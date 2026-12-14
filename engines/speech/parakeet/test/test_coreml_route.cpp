@@ -64,6 +64,48 @@
 //                         generated envelope and route are the same before
 //                         and after generation (fit-stable); a
 //                         memory-degraded instance has no generate route
+//   generated-encoder     the encoder's template: the matching one of the
+//                         probed encoder templates, else one the library has
+//                         (no_template), else none (prebuilt only); the
+//                         encoder request takes the template's default units
+//                         only with no bundle beside the GGUF; the fit charge
+//                         is the template's envelope split into its margined
+//                         resident part and the rest, zero for a prebuilt,
+//                         mismatching or unvalidated route, and the same
+//                         before and after generation (fit-stable)
+//   eou-window            the EOU template's capacity is the steady-state
+//                         window of an EOU stream with the default options
+//                         (left context + chunk + lookahead, as stream_start
+//                         sizes it: 1 + samples / hop mel frames)
+//   underfilled-capacity  an input that leaves a whole encoder frame of an
+//                         unmasked fixed capacity as padding under-fills it
+//                         (a generated CTC or Unified RNN-T encoder runs it
+//                         on ggml in automatic mode); every long-form window
+//                         fills it; a masked or flexible encoder never is
+//   short-input-rule      the rule that keeps a short input of a generated
+//                         CTC or Unified RNN-T encoder on ggml: automatic
+//                         against require, generated against prebuilt, below
+//                         the threshold, at it, a caller-padded mel (counted
+//                         by its valid frames), a 15 s clip and every
+//                         long-form window with its trailing zero frame (on
+//                         Core ML); the same rule before acquisition (no wait);
+//                         push-stream windows pad only under require or on
+//                         an owner route, for CTC and RNN-T; the stream
+//                         backend label comes from where the segments ran
+//   encoder-slot-capacity the capacity each encoder template is traced at
+//                         (its template.json `mel` input); a slot generates
+//                         from it only on route generate: a bundle present
+//                         when the slot is registered wins over a template
+//                         the probe matched, and the slot is not generated
+//   template-diagnostic   a CTC GGUF whose vocabulary is IndicConformer's
+//                         (5633, not 1025) gets the CTC template's reason, and
+//                         that metadata key reaches the status JSON and the
+//                         error of a use = require acquisition
+//   eou-full-window       a stream window whose last mel frame is zero is a
+//                         full Core ML call only for an EOU model with
+//                         causal downsampling whose valid prefix gives the
+//                         same first subsampling stage (1300 of 1301 frames,
+//                         not 1299)
 //   diarizer-capacities   fit and discovery choose the same generated
 //                         capacities; a capacity that is not generated keeps
 //                         a status-only slot that never serves a pass, is
@@ -77,16 +119,28 @@
 //   diarizer-loaded-source generated capacities prepare only from the
 //                         identity the load passes (a file renamed over the
 //                         path after the load: source_changed)
+//   transcribe-encoder    MOSS-Transcribe's encoder slot: the MOSS_COREML_*
+//                         environment (not PARAKEET_COREML_*) resolves its
+//                         options; the request (adjacent bundle, loader kind
+//                         and window as geometry, stage default units); the
+//                         fit charge per route (disabled, none, prebuilt at
+//                         the expanded fp16 floor with the 1.25 margin)
 
 #include "coreml/parakeet_coreml_sidecars.h"
 #include "coreml_fit.h"
 #include "encoder_route.h"
 #include "long_form.h"
+#include "moss/transcribe_coreml_slot.h"
+#include "parakeet/streaming.h"
 #include "qvac_coreml/generation.h"
+#include "streaming_defaults.h"
+
+#include "nlohmann/json.hpp"
 
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
 #include "gguf.h"
+#include "nlohmann/json.hpp"
 #endif
 
 #include <algorithm>
@@ -94,12 +148,14 @@
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1543,6 +1599,474 @@ void case_generated_sidecar() {
     ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
 }
 
+// The encoder's generate route: template choice, request and fit charge.
+void case_generated_encoder() {
+    const fs::path dir = make_temp_dir("generated-encoder");
+    const fs::path templates = dir / "templates";
+    fs::create_directories(templates);
+    fs::copy(fs::path(QVAC_COREML_TOY_TEMPLATES) / "toy-stateless", templates / "toy-stateless");
+    {
+        // Validated for its own default units (all) only.
+        std::ifstream in(templates / "toy-stateless" / "template.json");
+        std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string from = "\"validated_for\": []";
+        const size_t at = j.find(from);
+        CHECK(at != std::string::npos, "the toy template lists validated_for");
+        if (at == std::string::npos) return;
+        j.replace(at, from.size(), "\"validated_for\": [{\"units\": \"all\", \"os\": \"test\", \"chip\": \"test\"}]");
+        write_text(templates / "toy-stateless" / "template.json", j);
+    }
+    ::setenv("QVAC_COREML_TEMPLATE_DIR", templates.c_str(), 1);
+    const fs::path gguf = dir / "m.gguf";
+    write_toy_gguf(gguf, "stateless", 1.0f);
+    const fs::path other = dir / "other.gguf";
+    write_toy_gguf(other, "multi", 1.0f);
+    pcm::generation::set_compile_override(&fake_compile);
+
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+    opts.cache_dir = (dir / "cache").string();
+    opts.wait = CoremlOptions::Wait::construct;
+
+    // The library's encoder template ids are distinct.
+    const std::vector<std::string> & ids = encoder_template_ids();
+    CHECK(!ids.empty() && std::set<std::string>(ids.begin(), ids.end()).size() == ids.size(),
+          "encoder template ids are distinct");
+
+    const std::string bundle = (dir / "m-encoder.mlmodelc").string();  // absent
+    auto request_for = [&](const pcm::generation::Candidate * c, const fs::path & model) {
+        pcm::SourceStat source;
+        pcm::generation::source_stat(model.string(), source);
+        return encoder_request("encoder", bundle, false, false, true, &generated_load, c, source);
+    };
+    auto charge_sum = [](const CoremlCharge & c) { return c.resident + c.transient; };
+
+    CoremlSidecars sidecars(opts, m);
+    const std::vector<pcm::generation::Candidate> probed =
+        pcm::generation::probe({"no-such-template", "toy-stateless"}, gguf.string(), sidecars.resolved());
+    const std::vector<pcm::generation::Candidate> mismatch =
+        pcm::generation::probe({"no-such-template", "toy-stateless"}, other.string(), sidecars.resolved());
+    CHECK(probed.size() == 2 && mismatch.size() == 2, "probed both templates");
+    if (probed.size() != 2 || mismatch.size() != 2) return;
+    CHECK(pick_encoder_template(probed) == &probed[1], "the matching template is chosen");
+    CHECK(pick_encoder_template(mismatch) == &mismatch[1] && !mismatch[1].matched,
+          "with no match, a template the library has (its route reports no_template)");
+    CHECK(pick_encoder_template({probed[0]}) == nullptr, "no template the library has: prebuilt only");
+    CHECK(pick_encoder_template({}) == nullptr, "no probe: prebuilt only");
+
+    // With no match, the no_template reason is the one of the template
+    // traced from the GGUF's model type (an IndicConformer GGUF, model type
+    // ctc, gets the CTC template's vocabulary reason, not the EOU one's).
+    std::vector<pcm::generation::Candidate> none;
+    for (const std::string & id : ids) {
+        pcm::generation::Candidate c;
+        c.template_id = id;
+        c.available = true;
+        c.reason = "refused by " + id;
+        none.push_back(c);
+    }
+    for (const pcm::generation::Candidate & c : none) {
+        const std::string type = encoder_template_model_type(c.template_id);
+        CHECK(!type.empty() && pick_encoder_template(none, type) == &c,
+              (c.template_id + ": a GGUF of its model type gets its reason").c_str());
+    }
+    CHECK(pick_encoder_template(none) == &none[0], "no model type: the first template the library has");
+    CHECK(pick_encoder_template(none, "nemotron") == &none[0], "no template of that model type: the first");
+    std::vector<pcm::generation::Candidate> ctc_missing = none;
+    for (pcm::generation::Candidate & c : ctc_missing) {
+        if (encoder_template_model_type(c.template_id) == "ctc") c.available = false;
+    }
+    CHECK(pick_encoder_template(ctc_missing, "ctc") == &ctc_missing[0],
+          "the model type's template not in the library: the first one it has");
+    std::vector<pcm::generation::Candidate> one_matches = none;
+    one_matches[0].matched = true;
+    CHECK(pick_encoder_template(one_matches, "ctc") == &one_matches[0], "a matching template always wins");
+    CHECK(encoder_template_model_type("no-such-template").empty(), "an unlisted id has no model type");
+
+    const SidecarRequest req = request_for(&probed[1], gguf);
+    CHECK(req.stage == "encoder" && req.generated == &probed[1] && !req.present, "a generated request");
+    CHECK(req.stage_default == pcm::ComputeUnits::all, "the template's default units are the stage default");
+    CHECK(req.geometry == sidecar_geometry(SidecarLoader::encoder), "the encoder loader's geometry");
+    const SidecarRequest prebuilt = encoder_request("encoder", bundle, true, true, true, &generated_load,
+                                                    &probed[1], req.source);
+    CHECK(prebuilt.generated == nullptr && prebuilt.stage_default == pcm::ComputeUnits::cpu_and_ane,
+          "a bundle beside the GGUF wins and keeps its export's default units");
+    CHECK(encoder_request("bypass-encoder", bundle, true, false, false, nullptr, nullptr, {}).geometry ==
+              sidecar_geometry(SidecarLoader::bypass_encoder),
+          "the bypass encoder keeps its loader");
+
+    const pcm::generation::TemplateMemory & mem = probed[1].memory;
+    const uint64_t envelope = pcm::generation::envelope_bytes(mem, pcm::ComputeUnits::all);
+    const CoremlCharge charge = encoder_generated_charge(sidecars, req);
+    CHECK(charge_sum(charge) == envelope, "the generated encoder charge is the template's envelope");
+    CHECK(charge.resident ==
+              static_cast<uint64_t>(std::ceil(static_cast<double>(pcm::generation::resident_bytes(mem)) * 1.25)),
+          "its resident part is the margined resident bytes");
+    CHECK(charge_sum(encoder_generated_charge(sidecars, prebuilt)) == 0, "a prebuilt bundle is not charged here");
+    CHECK(charge_sum(encoder_generated_charge(sidecars, request_for(&mismatch[1], other))) == 0,
+          "a mismatching GGUF is not charged");
+    CoremlOptions gpu = opts;
+    gpu.compute_units = "cpu_and_gpu";
+    CoremlSidecars gpu_sidecars(gpu, m);
+    CHECK(charge_sum(encoder_generated_charge(gpu_sidecars, req)) == 0, "unvalidated units are not charged");
+
+    // The slot generates, then the charge is unchanged (plan() never reads the cache).
+    auto slot = sidecars.add(req);
+    CHECK(slot->spec().route == pcm::Route::generate, "route generate");
+    sidecars.start();
+    CHECK(slot->state() == pcm::SlotState::ready && slot->status().route == pcm::StatusRoute::generated,
+          "generated and loaded");
+    const std::vector<pcm::generation::Candidate> again =
+        pcm::generation::probe({"toy-stateless"}, gguf.string(), sidecars.resolved());
+    CHECK(!again.empty() && charge_sum(encoder_generated_charge(sidecars, request_for(&again[0], gguf))) == envelope,
+          "fit-stable: the same charge once the artifact exists");
+
+    pcm::generation::set_compile_override(nullptr);
+    ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+}
+
+// The EOU encoder template is traced at the mel width of a default EOU
+// stream's full window, so every steady-state window fits it exactly.
+void case_eou_window() {
+    const StreamingOptions defaults;
+    const int chunk_ms = resolve_transcription_chunk_ms(defaults.chunk_ms, /*full_eu=*/false);
+    const int sr = 16000, hop = 160;  // every EOU GGUF's preprocessor
+    const int window_samples = sr * defaults.left_context_ms / 1000 + sr * chunk_ms / 1000 +
+                               sr * defaults.right_lookahead_ms / 1000;
+    const int window_mel = 1 + window_samples / hop;
+    CHECK(window_mel == 1301, "the default EOU stream window is 1301 mel frames");
+    const std::vector<std::string> & ids = encoder_template_ids();
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-eou-120m-f" + std::to_string(window_mel)) != ids.end(),
+          "the EOU encoder template is traced at that window");
+}
+
+// The offline encoder templates are traced at 15 s, the capacity the TDT
+// route serves in one pass and the CTC and Unified RNN-T routes tile
+// (1 + 240000 / 160 mel frames).
+void case_offline_encoder_templates() {
+    const int window_mel = 1 + 16000 * 15 / 160;
+    CHECK(window_mel == 1501, "15 s is 1501 mel frames");
+    const std::vector<std::string> & ids = encoder_template_ids();
+    const std::string suffix = "-600m-f" + std::to_string(window_mel) + "-p6";
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-tdt" + suffix) != ids.end(),
+          "the TDT 0.6B template is traced at 15 s with 6-bit weights");
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-ctc" + suffix) != ids.end(),
+          "the CTC 0.6B template is traced at 15 s with 6-bit weights");
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-unified" + suffix) != ids.end(),
+          "the Unified RNN-T 0.6B template is traced at 15 s with 6-bit weights");
+
+    // Each id's model type is the one its template.json matches.
+    for (const std::string & id : ids) {
+        std::ifstream in(std::string(PARAKEET_COREML_TEMPLATES) + "/" + id + "/template.json");
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string key = "\"parakeet.model.type\": \"";
+        const size_t at = text.find(key);
+        const size_t end = at == std::string::npos ? at : text.find('"', at + key.size());
+        const std::string matched = end == std::string::npos ? "" : text.substr(at + key.size(), end - at - key.size());
+        CHECK(!matched.empty() && matched == encoder_template_model_type(id),
+              (id + ": the model type its template.json matches (" + matched + ")").c_str());
+    }
+}
+
+// Each encoder template's capacity is its traced `mel` input, and a slot is
+// generated only when the route that registered it is generate.
+void case_encoder_slot_capacity() {
+    for (const std::string & id : encoder_template_ids()) {
+        std::ifstream in(std::string(PARAKEET_COREML_TEMPLATES) + "/" + id + "/template.json");
+        const nlohmann::json t = nlohmann::json::parse(in, nullptr, false);
+        int traced = 0;
+        if (t.is_object() && t.contains("functions")) {
+            for (const auto & input : t["functions"][0]["inputs"]) {
+                if (input.value("name", "") == "mel") traced = input["shape"].back().get<int>();
+            }
+        }
+        CHECK(traced > 0 && traced == encoder_template_mel_frames(id),
+              (id + ": the capacity is its traced mel input (" + std::to_string(traced) + ")").c_str());
+    }
+    CHECK(encoder_template_mel_frames("no-such-template") == 0, "an unlisted id has no capacity");
+
+    pcm::generation::Candidate matched;
+    matched.template_id = "parakeet-ctc-600m-f1501-p6";
+    matched.available = true;
+    matched.matched = true;
+    const std::string bundle = "/nonexistent/m-encoder.mlmodelc";
+    // The probe matched, but the bundle was published beside the GGUF before
+    // the request was made: the request and the plan choose the prebuilt.
+    const SidecarRequest prebuilt =
+        encoder_request("encoder", bundle, /*present=*/true, false, true, nullptr, &matched, {});
+    CHECK(prebuilt.generated == nullptr, "a present bundle drops the matched template from the request");
+    CHECK(generated_encoder_mel_frames(prebuilt, pcm::Route::prebuilt) == 0,
+          "a prebuilt bundle that won over a matching template: not generated");
+    const SidecarRequest generated =
+        encoder_request("encoder", bundle, /*present=*/false, false, true, nullptr, &matched, {});
+    CHECK(generated_encoder_mel_frames(generated, pcm::Route::generate) == 1501,
+          "no bundle and route generate: generated, with the template's 1501-frame capacity");
+    CHECK(generated_encoder_mel_frames(generated, pcm::Route::none) == 0,
+          "no route (no_template, disabled, unvalidated units): not generated");
+}
+
+// A GGUF of the CTC model type whose vocabulary the CTC template does not
+// accept (IndicConformer's 5633 tokens, not 1025): its no_template reason
+// names that metadata key in the status JSON and in a strict acquisition's
+// error, the two diagnostics a caller sees.
+void case_template_diagnostic() {
+    const fs::path dir = make_temp_dir("template-diagnostic");
+    const std::string id = "parakeet-ctc-600m-f1501-p6";
+    const std::string key = "parakeet.ctc.vocab_size";
+    std::ifstream manifest_in(std::string(PARAKEET_COREML_TEMPLATES) + "/" + id + "/reference-gguf.json");
+    const nlohmann::json manifest = nlohmann::json::parse(manifest_in, nullptr, false);
+    CHECK(manifest.is_object() && manifest.contains("metadata"), "the CTC template's reference GGUF manifest");
+    if (!manifest.is_object() || !manifest.contains("metadata")) return;
+
+    // The reference GGUF's scalar metadata (what the match reads) with the
+    // vocabulary changed; no tensors, as the match refuses on metadata first.
+    const fs::path twin = dir / "indic-vocab.gguf";
+    {
+        gguf_context * g = gguf_init_empty();
+        bool vocab_set = false;
+        for (const auto & e : manifest["metadata"]) {
+            const std::string k = e["key"].get<std::string>();
+            const char * kc = k.c_str();
+            switch (e["gguf_type"].get<int>()) {
+                case GGUF_TYPE_UINT32:
+                    gguf_set_val_u32(g, kc, k == key ? 5633u : e["value"].get<uint32_t>());
+                    vocab_set = vocab_set || k == key;
+                    break;
+                case GGUF_TYPE_INT32: gguf_set_val_i32(g, kc, e["value"].get<int32_t>()); break;
+                case GGUF_TYPE_FLOAT32: gguf_set_val_f32(g, kc, e["value"].get<float>()); break;
+                case GGUF_TYPE_BOOL: gguf_set_val_bool(g, kc, e["value"].get<bool>()); break;
+                case GGUF_TYPE_STRING: gguf_set_val_str(g, kc, e["value"].get<std::string>().c_str()); break;
+                default: break;  // arrays: the tokenizer, which the match does not read
+            }
+        }
+        CHECK(vocab_set, "the reference records the CTC vocabulary as a uint32");
+        gguf_write_to_file(g, twin.c_str(), false);
+        gguf_free(g);
+    }
+
+    ::setenv("QVAC_COREML_TEMPLATE_DIR", PARAKEET_COREML_TEMPLATES, 1);
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+    opts.cache_dir = (dir / "cache").string();
+    const std::string bundle = (dir / "indic-vocab-encoder.mlmodelc").string();  // absent
+
+    CoremlSidecars sidecars(opts, m);
+    const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, twin.string());
+    const pcm::generation::Candidate * picked = pick_encoder_template(probed, "ctc");
+    CHECK(picked != nullptr && picked->template_id == id && picked->available && !picked->matched,
+          "the CTC template is picked and does not match");
+    if (picked == nullptr || picked->matched) {
+        ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+        return;
+    }
+    std::printf("       template-diagnostic: probe reason: %s\n", picked->reason.c_str());
+    CHECK(picked->reason.find(key) != std::string::npos, "the probe names the vocabulary key");
+    const SidecarRequest request =
+        encoder_request("encoder", bundle, false, false, true, &generated_load, picked, pcm::SourceStat{});
+    const pcm::Plan plan = sidecars.plan(request);
+    CHECK(plan.none_state == pcm::SlotState::no_template && plan.reason.find(key) != std::string::npos,
+          "the plan's no_template reason names the vocabulary key");
+    auto slot = sidecars.add(request);
+    CHECK(slot->status().reason.find(key) != std::string::npos, "the slot keeps that reason");
+    CHECK(generated_encoder_mel_frames(request, slot->spec().route) == 0, "a no_template slot is not generated");
+    const std::string status = sidecars.status_json();
+    std::printf("       template-diagnostic: status: %.400s\n", status.c_str());
+    CHECK(status.find("\"state\":\"no_template\"") != std::string::npos && status.find(key) != std::string::npos,
+          "the status JSON reports no_template and names the vocabulary key");
+
+    CoremlOptions strict = opts;
+    strict.use = CoremlOptions::Use::require;
+    CoremlSidecars strict_sidecars(strict, m);
+    auto strict_slot = strict_sidecars.add(request);
+    std::string error;
+    try {
+        (void) strict_slot->acquire(pcm::Demand::now);
+    } catch (const pcm::CoremlError & e) {
+        error = e.what();
+    }
+    std::printf("       template-diagnostic: require: %s\n", error.c_str());
+    CHECK(error.find("no_template") != std::string::npos && error.find(key) != std::string::npos,
+          "use = require: the acquisition's error names the vocabulary key");
+    ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+    fs::remove_all(dir);
+}
+
+// An unmasked fixed-capacity encoder is under-filled by an input that leaves
+// a whole encoder frame of its capacity as padding. The long-form plan's
+// windows (whole encoder frames of the capacity) fill it; a masked encoder, a
+// flexible capacity and the ggml route are never under-filled.
+void case_underfilled_capacity() {
+    FakeEncoder enc;
+    const auto held = [&](int fixed_mel_frames, bool masked) {
+        EncoderRouteGeometry g;
+        g.fixed_mel_frames = fixed_mel_frames;
+        g.masks_mel_padding = masked;
+        return EncoderRoute::coreml(reinterpret_cast<parakeet_coreml_context *>(&enc), g, kFakeLabel, nullptr,
+                                    EncoderRoute::Ops{}, false);
+    };
+    const int capacity = 1 + 16000 * 15 / 160;  // 1501 mel frames, 187 whole encoder frames
+    const EncoderRoute unmasked = held(capacity, false);
+    CHECK(route_underfills_capacity(unmasked, kSub, 1126), "a 11.25 s input under-fills the 15 s capacity");
+    CHECK(route_underfills_capacity(unmasked, kSub, 1401), "a 14 s input under-fills it");
+    CHECK(route_underfills_capacity(unmasked, kSub, 1495), "one mel frame short of 187 encoder frames under-fills it");
+    CHECK(!route_underfills_capacity(unmasked, kSub, 1496), "187 whole encoder frames fill it");
+    CHECK(!route_underfills_capacity(unmasked, kSub, capacity), "the capacity fills it");
+
+    // Every window the long-form plan cuts from a longer input fills it.
+    const LongFormPlan plan = routed_plan(unmasked, 6001);
+    CHECK(plan.enabled && plan.window_frames == capacity / kSub, "a 60 s input is tiled at the capacity");
+    const std::vector<LongFormWindow> windows = plan_long_form_windows_asymmetric(
+        6001, plan.center_frames * kSub, plan.left_context_frames * kSub, plan.right_context_frames * kSub);
+    CHECK(windows.size() > 1, "the 60 s input has several windows");
+    for (const LongFormWindow & w : windows) {
+        CHECK(!route_underfills_capacity(unmasked, kSub, w.window_len), "a long-form window fills the capacity");
+    }
+
+    CHECK(!route_underfills_capacity(held(capacity, true), kSub, 160), "a masked encoder is never under-filled");
+    CHECK(!route_underfills_capacity(held(0, false), kSub, 160), "a flexible capacity is never under-filled");
+    CHECK(!route_underfills_capacity(EncoderRoute::ggml(), kSub, 160), "the ggml route is never under-filled");
+}
+
+// The short-input rule of a generated CTC or Unified RNN-T encoder (no
+// valid-frame mask) as run_encoder applies it, and before acquisition.
+void case_short_input_rule() {
+    FakeEncoder enc;
+    const int capacity = 1 + 16000 * 15 / 160;  // 1501 mel frames
+    const auto held = [&](bool strict, bool owner = false) {
+        EncoderRouteGeometry g;
+        g.fixed_mel_frames = capacity;
+        EncoderRoute::Ops ops;
+        ops.encode = &fake_encode;
+        return EncoderRoute::coreml(reinterpret_cast<parakeet_coreml_context *>(&enc), g, kFakeLabel, nullptr, ops,
+                                    owner, strict);
+    };
+    const EncoderRoute automatic = held(false);
+    const EncoderRoute require = held(true);
+
+    // The frames the rule counts: the valid ones and one trailing zero frame.
+    CHECK(signal_mel_frames(1500, 1501) == 1501, "a 15 s clip (one zero frame) counts in full");
+    CHECK(signal_mel_frames(1501, 1501) == 1501, "every frame valid counts in full");
+    CHECK(signal_mel_frames(1400, 1501) == 1401, "a caller-padded mel counts up to its first padded row");
+    CHECK(signal_mel_frames(0, 1501) == 1501, "no valid frame found: the stored rows (run_encoder's convention)");
+
+    const auto on_ggml = [&](const EncoderRoute & r, bool generated, int mel_valid, int n_mel) {
+        return generated_short_input_on_ggml(r, generated, /*unmasked_family=*/true, kSub, mel_valid, n_mel);
+    };
+    // automatic, generated
+    CHECK(on_ggml(automatic, true, 1400, 1401), "automatic: a 14 s clip (1400 valid of 1401) runs on ggml");
+    CHECK(on_ggml(automatic, true, 1400, capacity),
+          "automatic: the same clip zero-padded by the caller to 1501 rows still runs on ggml");
+    CHECK(on_ggml(automatic, true, 1400, 1496), "automatic: padded to the threshold, still on ggml");
+    CHECK(on_ggml(automatic, true, 1494, 1495), "automatic: one frame below the threshold runs on ggml");
+    CHECK(on_ggml(automatic, true, 1495, 1495), "automatic: 1495 valid frames, none zeroed, run on ggml");
+    CHECK(!on_ggml(automatic, true, 1495, 1496),
+          "automatic: at the threshold (1495 valid + its zero frame) on Core ML");
+    CHECK(!on_ggml(automatic, true, 1496, 1496), "automatic: 1496 valid frames on Core ML");
+    CHECK(!on_ggml(automatic, true, 1500, capacity), "automatic: a full 15 s engine clip (1500 of 1501) on Core ML");
+    CHECK(!on_ggml(automatic, true, capacity, capacity), "automatic: the capacity, every frame valid, on Core ML");
+    CHECK(on_ggml(automatic, true, 1300, capacity), "automatic: a 13 s clip padded to the capacity runs on ggml");
+    // require (strict), generated: padded on Core ML
+    CHECK(!on_ggml(require, true, 1400, 1401), "require: a 14 s clip stays on Core ML (padded)");
+    CHECK(!on_ggml(require, true, 1400, capacity), "require: a caller-padded clip stays on Core ML");
+    // prebuilt (not generated): keeps its padded calls in both modes
+    CHECK(!on_ggml(automatic, false, 1400, 1401), "prebuilt, automatic: a 14 s clip keeps its padded call");
+    CHECK(!on_ggml(require, false, 1400, capacity), "prebuilt, require: a caller-padded clip keeps its padded call");
+    // other families, a masked encoder and the ggml route
+    CHECK(!generated_short_input_on_ggml(automatic, true, /*unmasked_family=*/false, kSub, 1400, 1401),
+          "TDT / EOU: never");
+    EncoderRouteGeometry masked_g;
+    masked_g.fixed_mel_frames = capacity;
+    masked_g.masks_mel_padding = true;
+    const EncoderRoute masked = EncoderRoute::coreml(reinterpret_cast<parakeet_coreml_context *>(&enc), masked_g,
+                                                     kFakeLabel, nullptr, EncoderRoute::Ops{}, false);
+    CHECK(!on_ggml(masked, true, 1400, 1401), "a masked encoder: never");
+    CHECK(!on_ggml(EncoderRoute::ggml(), true, 1400, 1401), "the ggml route: never");
+
+    // Every window the long-form plan cuts from 60 s, the last one with the
+    // zero frame the preprocessing leaves at the end, stays on Core ML.
+    const LongFormPlan plan = routed_plan(automatic, 6001);
+    const std::vector<LongFormWindow> windows = plan_long_form_windows_asymmetric(
+        6001, plan.center_frames * kSub, plan.left_context_frames * kSub, plan.right_context_frames * kSub);
+    CHECK(windows.size() > 1, "a 60 s input has several windows");
+    for (size_t i = 0; i < windows.size(); ++i) {
+        const int len = windows[i].window_len;
+        const int valid = i + 1 == windows.size() ? len - 1 : len;
+        CHECK(!on_ggml(automatic, true, valid, len),
+              ("long-form window " + std::to_string(i) + " (" + std::to_string(valid) + " valid of " +
+               std::to_string(len) + ") stays on Core ML").c_str());
+    }
+
+    // Before acquisition: from the template's capacity and the policy.
+    const auto skips = [&](int template_frames, bool strict, int mel_valid, int n_mel) {
+        return short_input_skips_encoder_wait(template_frames, /*unmasked_family=*/true, strict, kSub, mel_valid,
+                                              n_mel);
+    };
+    CHECK(skips(capacity, false, 1400, 1401), "a short automatic call does not wait for the generated encoder");
+    CHECK(skips(capacity, false, 1400, capacity), "a caller-padded short call does not wait either");
+    CHECK(!skips(capacity, false, 1500, capacity), "a 15 s call acquires (and waits under wait = call)");
+    CHECK(!skips(capacity, true, 1400, 1401), "require: a short call acquires");
+    CHECK(!skips(0, false, 1400, 1401), "a prebuilt bundle (no template capacity): a short call acquires");
+    CHECK(!skips(capacity, false, 1400, 1601), "more rows than the capacity (a windowed plan): acquires");
+    CHECK(!short_input_skips_encoder_wait(capacity, /*unmasked_family=*/false, false, kSub, 1400, 1401),
+          "TDT / EOU: acquires");
+
+    // Push-stream windows (1301 rows, the last zeroed) pad only where every
+    // window must run on Core ML.
+    CHECK(!stream_window_pads(automatic, true), "automatic: push windows are not padded (they run on ggml)");
+    CHECK(stream_window_pads(require, true), "require: a CTC / RNN-T push window runs padded on Core ML");
+    CHECK(stream_window_pads(held(false, /*owner=*/true), true),
+          "an encoder Core ML owns: push windows run padded (there is no ggml encoder)");
+    CHECK(!stream_window_pads(require, false),
+          "require, TDT (all-valid windows, as before) / EOU / Nemotron (exact shape): never padded");
+    CHECK(!stream_window_pads(EncoderRoute::ggml(), true), "the ggml route: never padded");
+    const EncoderRoute failed = held(true);
+    failed.fail("test");
+    CHECK(!stream_window_pads(failed, true), "a failed route: never padded");
+    // What run_encoder then decides for a 1301-row window, 1300 valid: the
+    // shape check passes padded calls only, and the capacity fits.
+    CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) && route_fits_capacity(require, 1301),
+          "require: a default CTC push window of a generated encoder is served on Core ML");
+
+    // The CLI's push-stream backend: where the segments ran.
+    EncoderBackendTally segments;
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "ggml", "no segment: ggml");
+    segments.add(false, "");
+    segments.add(false, "");
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "ggml",
+          "every segment on ggml with the sidecar ready: ggml, not the sidecar's label");
+    segments.add(true, "");
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "mixed", "some on Core ML: mixed");
+    EncoderBackendTally all;
+    all.add(true, "");
+    all.add(true, "");
+    CHECK(stream_segments_backend(all, "coreml-ane") == "coreml-ane", "all on Core ML: the sidecar's label");
+    CHECK(stream_segments_backend(all, "") == "coreml", "all on Core ML, no label: coreml");
+}
+
+// A stream window whose last mel frame is zero is a full Core ML call only
+// where both backends give the same encoder output: an EOU model with causal
+// downsampling, and a valid prefix with the same first-stage length as the
+// whole window (1300 of 1301 frames). 1299 of 1301 gives the same final frame
+// count (164) but a different first stage (650 outputs against 651), so it
+// stays a padded call.
+void case_eou_full_window() {
+    CHECK(coreml_full_window(true, true, 1301, 1301), "every frame valid: full");
+    CHECK(coreml_full_window(false, false, 1501, 1501), "every frame valid, any model: full");
+    CHECK(coreml_full_window(true, true, 1300, 1301), "EOU window, the last frame zeroed: full");
+    CHECK(!coreml_full_window(true, true, 1299, 1301), "two frames short: not full");
+    CHECK(!coreml_full_window(true, true, 1290, 1301), "eleven frames short: not full");
+    CHECK(!coreml_full_window(true, true, 1301, 1302) && !coreml_full_window(true, true, 1299, 1300),
+          "an even window one frame short: not full");
+    CHECK(!coreml_full_window(false, true, 1300, 1301), "not EOU: not full");
+    CHECK(!coreml_full_window(true, false, 1300, 1301), "EOU without causal downsampling: not full");
+}
+
 // The diarizer capacities of a model: fit and discovery choose the same ones
 // (diarizer_capacities + plan); a template capacity that is not generated
 // keeps a status-only slot, which the construction group lists (every one of
@@ -1950,7 +2474,451 @@ void case_diarizer_loaded_source() {
     pcm::generation::set_compile_override(nullptr);
     ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
 }
+
+// MOSS-Transcribe's encoder on the generated route, through the slot glue:
+// the toy template, installed under the encoder's template id and validated
+// for `all`, stands in for the real one. The fit charge is the template's
+// envelope with the margin applied once, and with no warm hint, with the
+// hint a completed load writes, and with that hint made stale, the route,
+// the validated charge and the verdicts fit_params' own calculation returns
+// at the same budgets are the same.
+void case_transcribe_encoder_generated() {
+    namespace moss = parakeet::moss::detail;
+    const fs::path dir = make_temp_dir("transcribe-generated");
+    const fs::path templates = dir / "templates";
+    const fs::path installed = templates / moss::TRANSCRIBE_ENCODER_TEMPLATE;
+    fs::create_directories(templates);
+    fs::copy(fs::path(QVAC_COREML_TOY_TEMPLATES) / "toy-stateless", installed);
+    {
+        std::ifstream in(installed / "template.json");
+        std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string id = "\"id\": \"toy-stateless\"";
+        const std::string validated = "\"validated_for\": []";
+        const size_t id_at = j.find(id);
+        const size_t validated_at = j.find(validated);
+        CHECK(id_at != std::string::npos && validated_at != std::string::npos,
+              "the toy template lists its id and validated_for");
+        if (id_at == std::string::npos || validated_at == std::string::npos) return;
+        j.replace(validated_at, validated.size(),
+                  "\"validated_for\": [{\"units\": \"all\", \"os\": \"test\", \"chip\": \"test\"}]");
+        j.replace(id_at, id.size(), std::string("\"id\": \"") + moss::TRANSCRIBE_ENCODER_TEMPLATE + "\"");
+        write_text(installed / "template.json", j);
+        // The recipe names its template too.
+        std::ifstream rin(installed / "recipe.txt");
+        std::string r((std::istreambuf_iterator<char>(rin)), std::istreambuf_iterator<char>());
+        const std::string named = "template toy-stateless";
+        const size_t named_at = r.find(named);
+        CHECK(named_at != std::string::npos, "the toy recipe names its template");
+        if (named_at == std::string::npos) return;
+        r.replace(named_at, named.size(), std::string("template ") + moss::TRANSCRIBE_ENCODER_TEMPLATE);
+        write_text(installed / "recipe.txt", r);
+    }
+    ::setenv("QVAC_COREML_TEMPLATE_DIR", templates.c_str(), 1);
+    const fs::path gguf = dir / "moss-transcribe-diarize-q8_0.gguf";
+    write_toy_gguf(gguf, "stateless", 1.0f);
+    pcm::generation::set_compile_override(&fake_compile);
+
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+    opts.cache_dir = (dir / "cache").string();
+    const moss::TranscribeEncoderWindow window{80, 3000, 375, 1024};
+    const uint64_t parameters = 1000000;
+
+    auto project = [&] {
+        return moss::transcribe_encoder_fit(CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX),
+                                            gguf.string(), window, parameters);
+    };
+    const moss::TranscribeEncoderFit no_hint = project();
+    const pcm::generation::Candidate probed = moss::probe_transcribe_encoder_template(
+        CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX), gguf.string());
+    CHECK(probed.available && probed.matched, "the installed template matches the GGUF");
+    if (!probed.matched) {
+        std::fprintf(stderr, "  probe: %s\n", probed.reason.c_str());
+        return;
+    }
+    const pcm::generation::TemplateMemory & memory = probed.memory;
+    const uint64_t envelope = pcm::generation::envelope_bytes(memory, pcm::ComputeUnits::all);
+    const uint64_t resident = static_cast<uint64_t>(
+        std::ceil(static_cast<double>(pcm::generation::resident_bytes(memory)) * memory.margin));
+    CHECK(no_hint.enabled && no_hint.route == pcm::Route::generate && no_hint.validated,
+          "no bundle and a matching template validated for all: route generate, a validated charge");
+    CHECK(no_hint.charge.resident == resident && no_hint.charge.resident + no_hint.charge.transient == envelope,
+          "the generated charge is the template's envelope, the margin applied once");
+    CHECK(no_hint.weight_file_bytes == 0, "the generated route reads no bundle's weight file");
+
+    // The verdicts fit_params returns, through its own calculation
+    // (apply_coreml_encoder, then finish_coreml_fit with a memory budget), for
+    // each state's projected charge at budgets on both sides of the Core ML
+    // boundary (the ggml total plus the no-hint charge) and of the ggml one.
+    const uint64_t ggml_device = 1ull << 30;
+    const uint64_t ggml_host = 64ull << 20;
+    const uint64_t ggml_required = ggml_device + ggml_host;
+    auto check_state = [&](const moss::TranscribeEncoderFit & fit, const std::string & state) {
+        CHECK(fit.enabled && fit.route == no_hint.route && fit.validated == no_hint.validated &&
+                  fit.charge.resident == no_hint.charge.resident && fit.charge.transient == no_hint.charge.transient,
+              (state + ": the same route and validated charge as with no hint").c_str());
+        const uint64_t at_charge = ggml_required + no_hint.charge.resident + no_hint.charge.transient;
+        struct Boundary {
+            uint64_t budget;
+            bool ggml_only, coreml, effective;
+            const char * reason;
+        };
+        const Boundary boundaries[] = {
+            {at_charge, true, true, true, ""},
+            {at_charge - 1, true, false, true, "memory"},
+            {ggml_required, true, false, true, "memory"},
+            {ggml_required - 1, false, false, false, ""},
+        };
+        for (const Boundary & b : boundaries) {
+            parakeet::FitResult r;
+            r.device_shares_host_memory = true;
+            r.device.weights_bytes = ggml_device;
+            r.host_bytes = ggml_host;
+            r.device_free_bytes = b.budget;
+            const bool charged = moss::apply_coreml_encoder(r, moss::transcribe_encoder_projection(fit));
+            moss::finish_coreml_fit(r, ggml_host, 0, true);
+            const std::string what = state + " at " + std::to_string(b.budget) + " bytes: ";
+            CHECK(charged && r.coreml.encoder_route == "generate" && r.coreml.validated &&
+                      r.coreml.bytes == no_hint.charge.resident + no_hint.charge.transient,
+                  (what + "the fit charges the validated generated encoder").c_str());
+            CHECK(r.ggml_only_fits == b.ggml_only, (what + "the ggml-only verdict").c_str());
+            CHECK(r.coreml.fits == b.coreml, (what + "the Core ML-inclusive verdict").c_str());
+            CHECK(r.fits == b.effective && r.coreml.disabled_reason == b.reason,
+                  (what + "the effective verdict and its memory-degrade").c_str());
+        }
+    };
+    check_state(no_hint, "no hint");
+
+    // A completed load of the generated encoder writes its warm hint.
+    CoremlOptions load = opts;
+    load.wait = CoremlOptions::Wait::construct;
+    load.prewarm = CoremlOptions::Prewarm::all;
+    CoremlSidecars loaded(load, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+    SidecarRequest request = moss::transcribe_encoder_request(gguf.string(), window, {}, &probed, &generated_load, {});
+    pcm::generation::source_stat(gguf.string(), request.source);
+    auto slot = loaded.add(request);
+    CHECK(slot->spec().route == pcm::Route::generate, "the engine's request plans route generate");
+    loaded.start();
+    CHECK(slot->state() == pcm::SlotState::ready && slot->status().route == pcm::StatusRoute::generated,
+          "the encoder is generated and loaded");
+    const std::string hint_path = slot->hint_path();
+    CHECK(fs::exists(hint_path) && slot->hint().has_value() && !slot->hint()->stale,
+          "the load wrote a warm hint that is not stale");
+    check_state(project(), "fresh hint");
+
+    // Stale it: stale_until far ahead.
+    {
+        std::ifstream in(hint_path);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto pos = text.find("\"stale_until\"");
+        CHECK(pos != std::string::npos, "the hint record has stale_until");
+        if (pos != std::string::npos) {
+            const auto colon = text.find(':', pos);
+            const auto end = text.find_first_of(",}", colon);
+            text.replace(colon + 1, end - colon - 1, "\"2999-01-01T00:00:00Z\"");
+            std::ofstream(hint_path, std::ios::trunc) << text;
+        }
+    }
+    CHECK(slot->hint().has_value() && slot->hint()->stale, "the encoder's hint now reads as stale");
+    check_state(project(), "stale hint");
+
+    pcm::generation::set_compile_override(nullptr);
+    ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+    fs::remove_all(dir);
+}
 #endif
+
+void case_transcribe_encoder() {
+    namespace moss = parakeet::moss::detail;
+    const fs::path dir = make_temp_dir("transcribe");
+    const fs::path gguf = dir / "moss-transcribe-diarize-q8_0.gguf";
+    write_text(gguf, "not a gguf");
+    const moss::TranscribeEncoderWindow window{80, 3000, 375, 1024};
+
+    moss::TranscribeEncoderWindow back;
+    CHECK(moss::transcribe_encoder_window_of(moss::transcribe_encoder_geometry(window), back) &&
+              back.n_mels == 80 && back.frames == 3000 && back.tokens == 375 && back.width == 1024,
+          "the window round-trips through the slot geometry");
+    CHECK(!moss::transcribe_encoder_window_of(sidecar_geometry(SidecarLoader::encoder, {80, 3000, 375, 1024}), back),
+          "another loader's geometry is not a MOSS-Transcribe window");
+    CHECK(moss::transcribe_encoder_io_bytes(window) == (80ull * 3000 + 375ull * 1024) * 4, "window I/O bytes");
+
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+
+    ::setenv("PARAKEET_COREML_DISABLE", "1", 1);
+    CHECK(CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX).resolved().enabled(),
+          "PARAKEET_COREML_DISABLE leaves MOSS-Transcribe's encoder enabled");
+    ::unsetenv("PARAKEET_COREML_DISABLE");
+    ::setenv("MOSS_COREML_DISABLE", "1", 1);
+    {
+        CoremlSidecars disabled(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        CHECK(!disabled.resolved().enabled() && disabled.resolved().disabled_reason == "MOSS_COREML_DISABLE",
+              "MOSS_COREML_DISABLE turns MOSS-Transcribe's encoder off");
+        const moss::TranscribeEncoderFit fit = moss::transcribe_encoder_fit(disabled, gguf.string(), window, 1000);
+        CHECK(!fit.enabled && fit.disabled_reason == "MOSS_COREML_DISABLE" && fit.route == pcm::Route::none &&
+                  fit.charge.resident == 0 && fit.charge.transient == 0,
+              "a disabled encoder charges nothing and reports why");
+        CHECK(!moss::probe_transcribe_encoder_template(disabled, gguf.string()).available,
+              "a disabled instance probes no template");
+    }
+    ::unsetenv("MOSS_COREML_DISABLE");
+    ::setenv("MOSS_COREML_STRICT", "1", 1);
+    CHECK(CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX).resolved().strict(),
+          "MOSS_COREML_STRICT resolves use = require");
+    ::unsetenv("MOSS_COREML_STRICT");
+    ::setenv("MOSS_COREML_COMPUTE_UNITS", "cpu_and_gpu", 1);
+    CHECK(CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX)
+                  .resolved()
+                  .units_or(pcm::ComputeUnits::all) == pcm::ComputeUnits::cpu_and_gpu,
+          "MOSS_COREML_COMPUTE_UNITS sets the compute units");
+    ::unsetenv("MOSS_COREML_COMPUTE_UNITS");
+
+    CoremlSidecars sidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+    const SidecarRequest absent = moss::transcribe_encoder_request(gguf.string(), window, {}, nullptr, nullptr, {});
+    CHECK(absent.stage == "encoder" && !absent.present && absent.minimal &&
+              absent.path == (dir / "moss-transcribe-diarize-encoder.mlmodelc").string() &&
+              absent.stage_default == pcm::ComputeUnits::all &&
+              absent.geometry == moss::transcribe_encoder_geometry(window),
+          "the request: the adjacent bundle without the quantization tag, the window, default units all");
+    pcm::generation::Candidate templated;
+    templated.available = true;
+    templated.matched = true;
+    templated.default_units = pcm::ComputeUnits::cpu_and_ane;
+    CHECK(moss::transcribe_encoder_request(gguf.string(), window, {}, &templated, nullptr, {}).stage_default ==
+              pcm::ComputeUnits::cpu_and_ane,
+          "with no bundle, the template's default units are the stage's");
+    const moss::TranscribeEncoderFit none = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, 1000);
+    CHECK(none.enabled && none.route == pcm::Route::none && none.charge.resident == 0 && none.charge.transient == 0,
+          "no bundle and no matching template: route none, nothing charged");
+
+    const fs::path bundle = dir / "moss-transcribe-diarize-encoder.mlmodelc";
+    const uint64_t weight_file = 4096;
+    write_text(bundle / "weights" / "weight.bin", std::string(weight_file, 'w'));
+    const SidecarRequest present = moss::transcribe_encoder_request(gguf.string(), window, {}, &templated, nullptr, {});
+    CHECK(present.present && present.stage_default == pcm::ComputeUnits::all,
+          "an adjacent bundle is present and keeps the default units all");
+    CHECK(sidecars.plan(present).route == pcm::Route::prebuilt, "an adjacent bundle plans route prebuilt");
+    const uint64_t parameters = 1000000;
+    const moss::TranscribeEncoderFit prebuilt = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, parameters);
+    CoremlFitProgram program;
+    program.weight_file_bytes = weight_file;
+    program.runtime_floor_bytes = 2 * parameters;
+    program.io_bytes = moss::transcribe_encoder_io_bytes(window);
+    program.units = CoremlFitUnits::all;
+    const CoremlCharge expected = coreml_programs_charge({program});
+    CHECK(prebuilt.route == pcm::Route::prebuilt && !prebuilt.validated &&
+              prebuilt.charge.resident == expected.resident && prebuilt.charge.transient == expected.transient,
+          "a prebuilt bundle is charged at its expanded fp16 geometry with the 1.25 margin");
+    CHECK(prebuilt.charge.resident == (2 * parameters + 2 * program.io_bytes) * 5 / 4,
+          "the resident part: 2 bytes per encoder parameter and twice the I/O, x1.25");
+    CHECK(prebuilt.weight_file_bytes == weight_file, "the fit reports the bundle's weight file");
+    const moss::TranscribeEncoderFit declared = moss::transcribe_encoder_fit(
+        sidecars, gguf.string(), window, parameters, [](const char *) -> uint64_t { return 64ull << 20; });
+    program.io_bytes = 64ull << 20;
+    CHECK(declared.charge.resident == coreml_programs_charge({program}).resident,
+          "a bundle that declares more I/O than the window is charged its declared I/O");
+    const moss::TranscribeEncoderFit smaller = moss::transcribe_encoder_fit(
+        sidecars, gguf.string(), window, parameters, [](const char *) -> uint64_t { return 1; });
+    CHECK(smaller.charge.resident == prebuilt.charge.resident,
+          "a smaller declared I/O keeps the window's I/O");
+    opts.compute_units = "cpu_and_ane";
+    const moss::TranscribeEncoderFit ane =
+        moss::transcribe_encoder_fit(CoremlSidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX),
+                                     gguf.string(), window, parameters);
+    CHECK(ane.route == pcm::Route::prebuilt && ane.charge.transient == prebuilt.charge.transient &&
+              ane.charge.transient == weight_file * 5 / 4,
+          "a prebuilt bundle is charged the all-units load transient whatever the units");
+    opts.compute_units.reset();
+
+    // Admission of a cold load of the prebuilt bundle: with the template
+    // matched and validated for the units, the compiler reserve is the
+    // template's measured one when it is the larger; otherwise the bundle's
+    // default (1.6 x its weight file). At a memory reading between the two
+    // the measured reserve defers the load and the default admits it.
+    {
+        const uint64_t default_reserve = static_cast<uint64_t>(1.6 * static_cast<double>(weight_file));
+        const uint64_t measured = 1ull << 20;
+        pcm::Config between = fast_config();
+        between.platform = pcm::Platform::macos;
+        between.os = pcm::OsVersion{15, 7, 0};
+        between.available_memory = [] { return uint64_t(256) << 10; };  // 256 KiB: between the two reserves
+        auto gated = pcm::Manager::create(between);
+        pcm::generation::Candidate validated = templated;
+        validated.memory.ane_compile_reserve_bytes = measured;
+        validated.memory.validated_units = {pcm::ComputeUnits::all};
+        pcm::generation::Candidate other_units = validated;
+        other_units.memory.validated_units = {pcm::ComputeUnits::cpu_and_gpu};
+        pcm::generation::Candidate smaller = validated;
+        smaller.memory.ane_compile_reserve_bytes = 1024;
+        auto reserve_of = [&](const pcm::generation::Candidate * c) {
+            CoremlSidecars s(opts, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+            return s.add(moss::transcribe_encoder_request(gguf.string(), window, {}, c, &fake_load, {}))
+                ->spec()
+                .ane_compile_reserve_bytes;
+        };
+        CHECK(reserve_of(nullptr) == default_reserve, "a bundle with no template keeps the default reserve");
+        CHECK(reserve_of(&validated) == measured,
+              "a bundle whose template matched and was validated for the units takes the measured reserve");
+        CHECK(reserve_of(&other_units) == default_reserve,
+              "units the template was not validated for keep the default reserve");
+        CHECK(reserve_of(&smaller) == default_reserve, "the larger of the two reserves is kept");
+
+        CoremlOptions load = opts;
+        load.wait = CoremlOptions::Wait::none;
+        CoremlSidecars deferred(load, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto held = deferred.add(moss::transcribe_encoder_request(gguf.string(), window, {}, &validated, &fake_load, {}));
+        deferred.start();
+        // Its own manager: the same bundle in one manager would share the model.
+        CoremlSidecars admitted(load, pcm::Manager::create(between), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto loaded = admitted.add(moss::transcribe_encoder_request(gguf.string(), window, {}, nullptr, &fake_load, {}));
+        admitted.start();
+        bool settled = false;
+        for (int i = 0; i < 400 && !settled; ++i) {
+            settled = held->state() == pcm::SlotState::deferred_memory && loaded->state() == pcm::SlotState::ready;
+            if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(held->state() == pcm::SlotState::deferred_memory,
+              "between the reserves, the measured reserve defers the cold load of the bundle");
+        CHECK(loaded->state() == pcm::SlotState::ready, "and the default reserve alone admits it");
+    }
+
+    fs::remove(bundle / "weights" / "weight.bin");
+    const moss::TranscribeEncoderFit unweighted = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, parameters);
+    CHECK(unweighted.route == pcm::Route::prebuilt && unweighted.weight_file_bytes == 0,
+          "a bundle without a weight file reports none (the fit has no estimate for it)");
+    fs::remove_all(dir);
+}
+
+// The template's measured memory gates a cold load of an adjacent prebuilt
+// bundle of the template's network whether or not the library has the
+// generator: with it, the probe returns the matched template; without it
+// (no generator, iOS's default build), the probe returns an unavailable
+// candidate, and the engine's request still carries the measured memory.
+// The exporter's q8_0 bundle (weights/weight.bin 624,952,768 bytes, a 1.6x
+// reserve of 999,924,428) at a reading of 1,100 MiB is deferred in both, as
+// the measured reserve (1,586,495,488) requires.
+void case_transcribe_encoder_measured_admission() {
+    namespace moss = parakeet::moss::detail;
+    const moss::TranscribeEncoderWindow window{80, 3000, 375, 1024};
+    const moss::TranscribeEncoderShape shape{24, 1024, 4096, 16, 1500, 4, 1e-5f, 1e-6f};
+    const pcm::generation::TemplateMemory * measured = moss::transcribe_encoder_measured_memory(window, shape);
+    CHECK(measured != nullptr, "the template's network has measured memory");
+    if (measured == nullptr) return;
+
+    // The constants are the template's own.
+    {
+        std::ifstream in(std::string(PARAKEET_MOSS_TEMPLATE_DIR) + "/template.json");
+        const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        CHECK(!j.is_discarded() && j.contains("match") && j.contains("memory"), "template.json parses");
+        if (j.is_discarded()) return;
+        const nlohmann::json & md = j["match"]["metadata"];
+        const nlohmann::json & mem = j["memory"];
+        auto i = [&](const char * key) { return md.value(key, -1); };
+        auto f = [&](const char * key) { return static_cast<float>(md.value(key, -1.0)); };
+        CHECK(window.n_mels == i("moss-transcribe.audio.n_mels") &&
+                  window.frames == i("moss-transcribe.audio.chunk_frames") &&
+                  window.width == i("moss-transcribe.text.embedding_length") &&
+                  shape.layers == i("moss-transcribe.encoder.block_count") &&
+                  shape.embd == i("moss-transcribe.encoder.embedding_length") &&
+                  shape.ff == i("moss-transcribe.encoder.feed_forward_length") &&
+                  shape.heads == i("moss-transcribe.encoder.attention.head_count") &&
+                  shape.ctx == i("moss-transcribe.encoder.context_length") &&
+                  shape.merge == i("moss-transcribe.adaptor.merge_size") &&
+                  window.tokens == shape.ctx / shape.merge &&
+                  shape.eps == f("moss-transcribe.encoder.attention.layer_norm_epsilon") &&
+                  shape.adaptor_eps == f("moss-transcribe.adaptor.layer_norm_epsilon"),
+              "the measured network is the template's match");
+        std::vector<pcm::ComputeUnits> units;
+        for (const nlohmann::json & v : mem["validated_for"]) {
+            const auto u = pcm::parse_compute_units(v.value("units", std::string()));
+            if (u && std::find(units.begin(), units.end(), *u) == units.end()) units.push_back(*u);
+        }
+        CHECK(measured->ane_compile_reserve_bytes &&
+                  *measured->ane_compile_reserve_bytes == mem.value("ane_compile_reserve_bytes", uint64_t(0)) &&
+                  measured->runtime_weight_bytes == mem.value("runtime_weight_bytes", uint64_t(0)) &&
+                  measured->validated_units == units,
+              "the measured reserve, weights and validated units are template.json's");
+    }
+    moss::TranscribeEncoderShape other = shape;
+    other.layers = 12;
+    CHECK(moss::transcribe_encoder_measured_memory(window, other) == nullptr,
+          "another encoder has no measured memory");
+
+    const fs::path dir = make_temp_dir("transcribe-admission");
+    const fs::path gguf = dir / "moss-transcribe-diarize-q8_0.gguf";
+    write_text(gguf, "not a gguf");
+    const fs::path weights = dir / "moss-transcribe-diarize-encoder.mlmodelc" / "weights" / "weight.bin";
+    fs::create_directories(weights.parent_path());
+    const uint64_t weight_file = 624952768;  // the exporter's q8_0 bundle, sparse here
+    std::ofstream(weights).close();
+    fs::resize_file(weights, weight_file);
+    const uint64_t file_reserve = static_cast<uint64_t>(1.6 * static_cast<double>(weight_file));
+    const uint64_t measured_reserve = *measured->ane_compile_reserve_bytes;
+    CHECK(file_reserve == 999924428 && measured_reserve == 1862270976, "the two reserves of the q8_0 bundle");
+
+    pcm::Config reading = fast_config();
+    reading.platform = pcm::Platform::macos;
+    reading.os = pcm::OsVersion{15, 7, 0};
+    reading.available_memory = [] { return uint64_t(1100) << 20; };  // 1,100 MiB: between the two reserves
+    CoremlOptions opts;
+    opts.wait = CoremlOptions::Wait::none;
+
+    pcm::generation::Candidate unprobed;  // what the probe returns without the generator
+    unprobed.template_id = moss::TRANSCRIBE_ENCODER_TEMPLATE;
+    pcm::generation::Candidate probed;    // and with it: the template matched
+    probed.template_id = moss::TRANSCRIBE_ENCODER_TEMPLATE;
+    probed.available = true;
+    probed.matched = true;
+    probed.memory = *measured;
+    struct Case {
+        const char * name;
+        const pcm::generation::Candidate * candidate;
+        moss::TranscribeEncoderShape shape;
+        bool deferred;
+    };
+    const Case cases[] = {
+        {"without the generator", &unprobed, shape, true},
+        {"with the generator", &probed, shape, true},
+        {"another encoder without the generator", &unprobed, other, false},
+    };
+    for (const Case & c : cases) {
+        // Its own manager: the same bundle in one manager would share the model.
+        CoremlSidecars sidecars(opts, pcm::Manager::create(reading), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        const SidecarRequest request =
+            moss::transcribe_encoder_request(gguf.string(), window, c.shape, c.candidate, &fake_load, {});
+        CHECK(request.present && sidecars.plan(request).route == pcm::Route::prebuilt,
+              (std::string(c.name) + ": the bundle plans route prebuilt").c_str());
+        auto slot = sidecars.add(request);
+        CHECK(slot->spec().ane_compile_reserve_bytes == (c.deferred ? measured_reserve : file_reserve),
+              (std::string(c.name) + ": the cold load's reserve").c_str());
+        sidecars.start();
+        const pcm::SlotState want = c.deferred ? pcm::SlotState::deferred_memory : pcm::SlotState::ready;
+        for (int n = 0; n < 400 && slot->state() != want; ++n) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(slot->state() == want,
+              (std::string(c.name) + (c.deferred ? ": deferred at 1,100 MiB" : ": admitted at 1,100 MiB")).c_str());
+    }
+
+    // A file-based reserve larger than the measured one is kept.
+    fs::resize_file(weights, uint64_t(2) << 30);
+    {
+        CoremlSidecars sidecars(opts, pcm::Manager::create(reading), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto slot = sidecars.add(moss::transcribe_encoder_request(gguf.string(), window, shape, &unprobed,
+                                                                  &fake_load, {}));
+        CHECK(slot->spec().ane_compile_reserve_bytes ==
+                  static_cast<uint64_t>(1.6 * static_cast<double>(uint64_t(2) << 30)),
+              "a larger file-based reserve is kept");
+    }
+    fs::remove_all(dir);
+}
 
 int main() {
     case_null_route_plan();
@@ -1972,10 +2940,21 @@ int main() {
     case_generated_diarizer_envelope();
     case_sortformer_aosc_diarizer_charge();
     case_coreml_verdicts_validated();
+    case_eou_full_window();
+    case_underfilled_capacity();
+    case_short_input_rule();
+    case_transcribe_encoder();
+    case_transcribe_encoder_measured_admission();
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
+    case_generated_encoder();
+    case_eou_window();
+    case_offline_encoder_templates();
+    case_encoder_slot_capacity();
+    case_template_diagnostic();
     case_diarizer_capacities();
     case_diarizer_loaded_source();
+    case_transcribe_encoder_generated();
 #endif
     std::printf("test-parakeet-coreml-route: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

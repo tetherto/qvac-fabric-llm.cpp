@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -599,7 +600,7 @@ bool fs_supported(const FsFacts & f) {
 // ---- Writing a package (step 5) ------------------------------------------------------
 
 Error write_package(const recipe::Template & t, recipe::TensorSource & src, const std::string & pkg,
-                    recipe::EvalStats * stats, const recipe::ReadObserver & observer) {
+                    recipe::EvalStats * stats, const recipe::ReadObserver & observer, const recipe::Stop & stop) {
     const std::string data = pkg + "/Data/com.apple.CoreML";
     std::error_code ec;
     fs::create_directories(data + "/weights", ec);
@@ -655,10 +656,9 @@ Error write_package(const recipe::Template & t, recipe::TensorSource & src, cons
         e = recipe::evaluate(
             r, src,
             [&](const recipe::BlobOut & b) {
-                return w.blob(b.offset, b.dtype == recipe::BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32,
-                              b.data, b.bytes);
+                return w.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
             },
-            stats, observer);
+            stats, observer, stop);
     }
     if (stats) {
         // The two passes run one after the other: the larger peak is the generator's.
@@ -744,7 +744,11 @@ struct Job {
             }
             return {};
         };
-        Error e = write_package(t, src, pkg, &stats, observer);
+        // A generation nobody waits for any more stops between blobs, between
+        // and within groups, and before the compile.
+        recipe::Stop stop;
+        if (ctx) stop = [c = ctx] { return c->abandoned(); };
+        Error e = write_package(t, src, pkg, &stats, observer, stop);
         out.generation_peak_bytes = stats.peak_bytes;
         if (e.ok()) {
             SourceStat st1;
@@ -755,6 +759,23 @@ struct Job {
         }
         out.write_ms = ms_since(t0);
         if (!e.ok()) return {e, failed::Stage::prepare};
+        // The last subscriber may have left after the last blob's question,
+        // during the final write or fsync: the compile starts only for a
+        // generation somebody still waits for. An exception from the question
+        // is reported as evaluate() reports one.
+        if (stop) {
+            bool gone = false;
+            try {
+                gone = stop();
+            } catch (...) {
+                return {failed::exception_error(std::current_exception(), "prepare: stop"), failed::Stage::prepare};
+            }
+            if (gone) {
+                return {
+                    Error::transient("prepare: stopped before the compile", failed::ERROR_DOMAIN, failed::INTERRUPTED),
+                    failed::Stage::prepare};
+            }
+        }
 
         // Step 6: compile into staging/.../publish/model.mlmodelc.
         phase(PreparePhase::compiling);
@@ -960,19 +981,25 @@ PrepareOutcome prepare(const PrepareInputs & in, PrepareContext * ctx) {
             if (Error qe = quarantine_locked(l, t.id(), key); !qe.ok()) return failed_outcome(out, qe);
         }
         auto [ge, stage] = job.generate(key);
+        // An interrupted generation (nobody waited for it) is no failure of
+        // the key: it leaves no record, so the next request starts at once.
+        const bool interrupted = ge.domain == failed::ERROR_DOMAIN && ge.code == failed::INTERRUPTED;
         // Both outcomes are published under EX, so a failure record and the
         // clear of a later success are ordered by the key lock: a failure can
         // never land after another process's success and resurrect a streak.
         if (ge.ok()) {
             failed::clear(l.failed, key);  // a success ends the failure streak
-        } else {
+        } else if (!interrupted) {
             failed::record(l.failed, key, stage, ge, t.id(), in.os_build, now);
         }
         ex.release();
         if (in.after_key_unlock) in.after_key_unlock();
         if (!ge.ok()) {
             const bool changed = ge.domain == failed::ERROR_DOMAIN && ge.code == failed::SOURCE_CHANGED;
-            return failed_outcome(out, ge, changed ? "source_changed" : std::string(failed::to_string(stage)));
+            return failed_outcome(out, ge,
+                                  changed       ? "source_changed"
+                                  : interrupted ? "interrupted"
+                                                : std::string(failed::to_string(stage)));
         }
         // Step 8: adopt (the lease) and hand over to the load lane.
         Adoption mine = adopt(l, t.id(), key, &out.memo_id, &job.memo);

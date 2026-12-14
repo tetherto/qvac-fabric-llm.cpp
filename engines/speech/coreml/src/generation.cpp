@@ -156,6 +156,27 @@ TemplateMemory memory_of(const recipe::Template & t) {
     return m;
 }
 
+std::map<std::string, int64_t> expected_warm_of(const recipe::Template & t) {
+    std::map<std::string, int64_t> out;
+    const recipe::TemplateFile * f = t.file("template.json");
+    const json j = json::parse(std::string(reinterpret_cast<const char *>(f->data), f->size), nullptr, false);
+    if (!j.is_object()) return out;
+    auto w = j.find("expected_warm_load_ms");
+    if (w == j.end() || !w->is_object()) return out;
+    for (auto it = w->begin(); it != w->end(); ++it) {
+        if (it->is_number_integer() && it->get<int64_t>() > 0) out[it.key()] = it->get<int64_t>();
+    }
+    return out;
+}
+
+bool multifunction_ane_of(const recipe::Template & t) {
+    const recipe::TemplateFile * f = t.file("template.json");
+    const json j = json::parse(std::string(reinterpret_cast<const char *>(f->data), f->size), nullptr, false);
+    if (!j.is_object()) return false;
+    auto m = j.find("multifunction_ane");
+    return m != j.end() && m->is_boolean() && m->get<bool>();
+}
+
 std::vector<std::string> prefer_ggml_on_of(const recipe::Template & t) {
     std::vector<std::string> out;
     const recipe::TemplateFile * f = t.file("template.json");
@@ -308,6 +329,9 @@ Candidate describe(const recipe::Template & t) {
     c.default_units = parse_compute_units(t.info().default_compute_units);
     c.memory = memory_of(t);
     c.prefer_ggml_on = prefer_ggml_on_of(t);
+    c.expected_warm_load_ms = expected_warm_of(t);
+    c.functions = t.info().functions;
+    c.multifunction_ane = multifunction_ane_of(t);
     return c;
 }
 
@@ -397,12 +421,35 @@ PrepareResult result_of(cache::PrepareOutcome & o) {
             break;
         case cache::PrepareOutcome::Kind::failed:
             r.error = o.error.ok() ? Error::transient(o.reason.empty() ? "prepare failed" : o.reason) : o.error;
+            r.interrupted = o.reason == "interrupted";
             break;
     }
     return r;
 }
 
 }  // namespace internal
+
+bool lookup(const PrepareRequest & req, PrepareResult & out) {
+    if (req.tmpl == nullptr || req.cache_dir.empty() || req.source.path.empty()) return false;
+    // A source marked changed is not certainly the file the engine loaded:
+    // prepare refuses it, and so does the lookup.
+    if (req.source.changed) return false;
+    const auto * t = static_cast<const recipe::Template *>(req.tmpl);
+    SourceStat now;
+    if (!stat_path(req.source.path, now) || !same_identity(now, req.source)) return false;
+    const std::string options = req.options.empty() ? std::string(digest::DEFAULT_OPTIONS) : req.options;
+    const std::string memo_id = digest::memo_id(req.source.path, now.size, now.mtime_ns, now.ino, now.dev,
+                                                t->sha256(), GENERATOR_VERSION, options);
+    const cache::Layout l(req.cache_dir);
+    const std::optional<cache::MemoFile> mf = cache::find_memo(l, memo_id);
+    if (!mf || !mf->memo || mf->memo->template_id != t->id() || mf->memo->artifact_key != mf->key32) return false;
+    const std::string dir = l.artifact_dir(t->id(), mf->key32);
+    if (cache::validate(dir) != cache::Validity::ok) return false;
+    out.artifact_path = dir + "/model.mlmodelc";
+    out.artifact_key = mf->key32;
+    out.cache_hit = true;
+    return true;
+}
 
 bool begin_load(const LoadRequest & req, LoadResult & out) {
     if (req.tmpl == nullptr) return true;  // prebuilt
@@ -520,6 +567,8 @@ PrepareResult prepare(const PrepareRequest &, PrepareContext &) {
     r.error = Error::deterministic("this build has no Core ML generator");
     return r;
 }
+
+bool lookup(const PrepareRequest &, PrepareResult &) { return false; }
 
 bool begin_load(const LoadRequest &, LoadResult &) { return true; }
 void end_load(const LoadRequest &, LoadResult &) {}

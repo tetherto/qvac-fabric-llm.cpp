@@ -16,7 +16,8 @@ transcripts ([Metal decoding](docs/moss-transcribe.md#metal-decoding)). Its `par
 weights, encoder/decoder graphs, KV cache and host memory, including scheduler storage
 and CPU scratch for the configured threads, using GGUF metadata and, when a Core ML
 encoder sidecar is present, its weight file and bounded I/O metadata. The Core ML
-charge includes an expanded FP16 weight floor and load transient. An unreadable
+charge includes an expanded FP16 weight floor and load transient; the encoder generated
+from the GGUF is charged its template's measured envelope. An unreadable
 `weights/weight.bin` or separate Core ML and ggml memory pools returns
 `coreml-memory-estimate-unavailable`; see
 [docs/moss-transcribe.md](docs/moss-transcribe.md).
@@ -294,6 +295,11 @@ these templates in the library:
 | `nemotron-diar-f745` | Nemotron 3 Diarization diarizer | 745 |
 | `nemotron-diar-f1125` | Nemotron 3 Diarization diarizer | 1125 |
 | `sortformer-diar-f410` | Sortformer v2.1 (`sortformer-streaming-v2.1-aosc`) diarizer | 410 |
+| `parakeet-eou-120m-f1301` | Parakeet Realtime EOU 120M encoder | 1301 |
+| `parakeet-tdt-600m-f1501-p6` | Parakeet TDT 0.6B v3 encoder, 6-bit palettized weights | 1501 |
+| `parakeet-ctc-600m-f1501-p6` | Parakeet CTC 0.6B (English) encoder, 6-bit palettized weights | 1501 |
+| `parakeet-unified-600m-f1501-p6` | Parakeet Unified RNN-T 0.6B encoder, 6-bit palettized weights | 1501 |
+| `moss-transcribe-enc-f3000` | MOSS-Transcribe-Diarize audio encoder and adaptor | 3000 mel frames (one 30 s window, 375 tokens) |
 
 When a capacity has no adjacent bundle, the engine generates it from the GGUF
 alone: it writes the package's weights from the GGUF's tensors (dequantised by
@@ -342,6 +348,95 @@ any adjacent prebuilt bundles on the way); see
 The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
+
+Among the Parakeet ASR encoders, the EOU, TDT 0.6B v3, CTC 0.6B (English) and
+Unified RNN-T 0.6B encoders are generated. Another GGUF of those families (TDT
+1.1B, IndicConformer) with no adjacent bundle reports `no_template` for its
+encoder and runs it on ggml. A full fp16 0.6B or 1.1B encoder does not place on
+the Neural Engine, so the 0.6B templates write 6-bit grouped-channel
+palettized weights, as
+`export-encoder-coreml.py --palettize-bits 6` does: the generator clusters
+each group of 16 output channels with the same k-means as coremltools, so the
+bundle has the exporter's weights (or, for the small convolution groups
+coremltools clusters with scikit-learn, the fp16 centroids with the least
+reconstruction error, never more than the exporter's). The TDT template's
+capacity is 15 s (1501 mel frames; longer inputs stay on ggml), its default
+units are `cpu_and_ane`, where the M2 places 1439 of its 1449 operations on
+the Neural Engine and 10 on the CPU, and the k-means makes its generation
+take about 7 minutes on an M2 before the compile. Keep the engine loaded
+until the encoder is ready: releasing or evicting the last engine that waits
+for it stops the generation and discards its progress, so the next load
+starts again from the beginning. Its memory envelope is validated for
+`cpu_and_ane` on an M2 and on the M4 Max CI runners: 728 MiB, the 440 MiB
+palettized weights as resident (the schema's convention, not a measurement:
+the settled footprint grew by at most 43 MiB) plus a 288 MiB preparation
+allowance. See
+[docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
+
+The CTC 0.6B and Unified RNN-T 0.6B templates have the same 15 s capacity and
+default units, but follow their families' fixed-capacity contract: a longer
+offline input is split into overlapping 15 s windows, each run on the
+generated encoder (Unified RNN-T's cache-aware streaming stays on ggml). These
+exports take no `mel_valid_mask`, so a shorter input would be zero-padded to
+15 s, and that can change its transcript: on 14 s clips the padded generated
+encoders differ from ggml in 28 of 965 (CTC) and 45 of 959 (Unified) words,
+and the Unified one gives no text on one clip (`abcba.wav`, 112 to 126 s)
+where ggml gives 29 words. Under the default `use = automatic`, an input
+shorter than the capacity therefore runs on ggml, so generating these
+encoders never changes a short transcript. The rule counts the input's
+signal, not its stored rows: a mel the caller zero-padded to 15 s runs on
+ggml too, while a 15 s clip and the last window of a long input run on Core
+ML. Such a call runs on ggml whether or not the encoder is ready, so it does
+not wait for it under `wait = call` and does not report `coreml_pending`. A
+host that only sends clips under 15 s still pays for the generation and the
+fit charge (about 728 MiB) for an encoder its calls do not use, and can set
+`generate = never`. `use = require` still runs a short input on the
+generated encoder, zero-padded, and so does each window of a CTC push stream
+(under `use = automatic` push-stream windows run on ggml); a bundle beside
+the GGUF keeps its padded calls. The M2 places all 1264 operations of each
+on the Neural Engine.
+Their transcripts match the exporter's 6-bit bundles' on whole files, which
+differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948 words on 15
+s windows. The CTC template records the English 1025-token
+vocabulary, so IndicConformer keeps its encoder on ggml. Their memory
+envelopes are validated for `cpu_and_ane` on an M2 and on the M4 Max CI
+runner: 728 MiB (CTC) and 729 MiB (Unified), the palettized weights as
+resident plus the TDT template's 288 MiB preparation and 64 MiB load
+allowances, kept as a ceiling. Folded over their own runs (three on the M2,
+two on the M4 Max, which peaked at 183.5 and 184.4 MiB of preparation) they
+would charge 232 MiB of preparation and 24 MiB (CTC) or 32 MiB (Unified) of
+load; the same-size TDT encoder has peaked at 226.2 MiB of preparation on
+the M4 Max runners. The settled footprint did not grow. See
+[docs/backends.md](docs/backends.md#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized).
+
+The EOU encoder template's capacity is the window of a default EOU stream
+(10 s left context, 1 s chunk, 2 s lookahead: 1301 mel frames), so every
+steady-state streaming window runs on it; EOU uses only exact-shape calls on
+Core ML. A bundle beside the GGUF still wins by precedence, so remove a
+manually placed `<model>-encoder.mlmodelc` exported at another shape (for
+example the 1101-frame one from the `jfk.wav` export example) to use the
+generated encoder. Its memory envelope is validated for the default `all`
+compute units on an M2 and an M4 Max; other units report
+`unsupported(unvalidated_units)` and keep the encoder on ggml. The measured
+envelope is 824 MiB: 400 MiB resident plus a 424 MiB load allowance, set by
+the M4 Max, where the settled footprint grew by up to 314 MiB (in most runs
+more than the fp16 weights) against at most 63 MiB on the M2. The template
+matches only the EOU geometry it was traced from and refuses a GGUF that
+holds an optional encoder bias its graph has not (`no_template`); its
+matrices may use any block type ggml reads, including every IQ type. See
+[docs/backends.md](docs/backends.md#generated-encoders), and
+[docs/testing.md](docs/testing.md#generated-core-ml-encoder) for the device
+tests (`PARAKEET_TEST_GENERATED_ENCODER_GGUFS`).
+
+The MOSS-Transcribe-Diarize encoder works the same way in
+`parakeet::moss::TranscribeEngine` and the `moss-transcribe` CLI: with no
+`<stem>-encoder.mlmodelc` beside the GGUF, the engine generates the encoder
+from the GGUF (architecture `moss-transcribe`, the template's window and
+encoder hyperparameters, matrices in f32, f16, bf16, q8_0, q6_k, q5_k, q5_0,
+q4_k or q4_0) into `TranscribeOptions::coreml.cache_dir`, about 600 MB, and
+every 30 s window runs on ggml until it is ready. The template is validated for
+the `all` compute units (the encoder's default). See
+[docs/moss-transcribe.md](docs/moss-transcribe.md#core-ml-encoder-sidecar).
 
 ## Backend selection
 

@@ -1,4 +1,5 @@
 #include "tts-cpp/chatterbox/engine.h"
+#include "tts-cpp/chatterbox/fit.h"
 
 #include <atomic>
 #include <chrono>
@@ -13,6 +14,7 @@
 
 #include "backend_selection.h"
 #include "chatterbox_coreml.h"
+#include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
 #include "gpt2_bpe.h"
 #include "mtl_tokenizer.h"
@@ -75,6 +77,9 @@ struct Engine::Impl {
     // The slots load in the background; dropping them never waits.
     CoremlOptions        coreml;
     std::shared_ptr<detail::s3gen_sidecars> sidecars;
+    // Fit's memory-degrade turned Core ML off at construction (the status
+    // reports every S3Gen stage disabled with reason "memory").
+    bool coreml_memory_degraded = false;
     // S3Gen stage backends reported by every s3gen_synthesize_to_wav call of
     // the current synthesize(); folded into SynthesisResult::s3gen_backend.
     std::set<std::string> s3gen_backends;
@@ -110,7 +115,6 @@ struct Engine::Impl {
                                              opts.coreml_strict ? (*opts.coreml_strict ? 1 : 0) : -1,
                                              /*disabled=*/false);
         detail::validate_coreml_options(coreml);
-
         ggml_time_init();
         g_log_verbose = opts.verbose ? 1 : 0;
 
@@ -126,6 +130,31 @@ struct Engine::Impl {
         }
         if (!opts.opencl_cache_dir.empty()) {
             ::tts_cpp::detail::set_opencl_cache_dir(opts.opencl_cache_dir);
+        }
+
+        // Fit's memory-degrade: with a budget, Core ML is dropped when only
+        // the ggml projection fits it. Only a generated route can degrade, so
+        // only then is the projection measured; it runs after the backend
+        // configuration above (its backend probe would otherwise initialise
+        // the registry first) and before the weights load, so it reads the
+        // same free memory fit_params reports.
+        if (coreml.memory_budget_bytes &&
+            detail::coreml_route_for_fit(opts.s3gen_gguf_path, coreml).route == "generate") {
+            FitOptions fit;
+            fit.t3_gguf_path = opts.t3_gguf_path;
+            fit.s3gen_gguf_path = opts.s3gen_gguf_path;
+            fit.n_gpu_layers = opts.n_gpu_layers;
+            fit.n_ctx = opts.n_ctx;
+            fit.kv_cache_type = opts.kv_cache_type;
+            fit.backends_dir = opts.backends_dir;
+            fit.backend = opts.backend;
+            fit.n_predict = opts.n_predict;
+            fit.coreml = coreml;
+            detail::coreml_test().trace("engine fit probe");
+            if (detail::coreml_memory_degrades(fit)) {
+                coreml.use = CoremlOptions::Use::off;
+                coreml_memory_degraded = true;
+            }
         }
 
         // Note: we deliberately do NOT call ggml_log_set here.  The
@@ -253,7 +282,7 @@ struct Engine::Impl {
         // Engines never share or clobber each other's requests, predictions
         // or groups (the runtime still shares their loads and models), and
         // dropping this Engine cancels its unstarted loads.
-        sidecars = detail::s3gen_sidecars::create(opts.s3gen_gguf_path, coreml);
+        sidecars = detail::s3gen_sidecars::create(opts.s3gen_gguf_path, coreml, coreml_memory_degraded);
         if (sidecars) sidecars->start_construction(&cancel_flag);
     }
 

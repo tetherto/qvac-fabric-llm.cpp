@@ -1200,7 +1200,8 @@ EngineResult Engine::transcribe_mel_impl(PrecomputedMel && precomputed, double p
     // One encoder route for the whole call, acquired at its start:
     // the window plan, the segment cap and the Nemotron switch below all come
     // from it, so a sidecar that becomes ready mid-call never changes them.
-    const EncoderRoute route = acquire_encoder_route(pimpl_->model, &pimpl_->cancel_flag);
+    const EncoderRoute route =
+        acquire_encoder_route_for_input(pimpl_->model, mel.data(), n_mel_frames, &pimpl_->cancel_flag);
 
 #ifdef PARAKEET_USE_COREML
     // An eligible TDT sidecar decodes pause-cut segments in parallel on its
@@ -1565,7 +1566,8 @@ EngineResult Engine::transcribe_samples_stream(const float * samples,
     const double gate_ms = ms_since(t_gate);
 
     // One route for the whole call.
-    const EncoderRoute route = acquire_encoder_route(pimpl_->model, &pimpl_->cancel_flag);
+    const EncoderRoute route =
+        acquire_encoder_route_for_input(pimpl_->model, mel.data(), n_mel_frames, &pimpl_->cancel_flag);
     double encoder_ms = gate_ms;
     EncoderOutputs enc_out;
     const LongFormPlan lf =
@@ -2525,10 +2527,15 @@ void StreamSession::Impl::process_window(const float * window_samples, int windo
                                            engine_impl->model.mel_cfg.n_mels, plan, route,
                                            engine_impl->cancel_flag, enc_out, stats, true);
     } else {
+        // A window is padded only where the route must serve it on Core ML
+        // (use = require, or an encoder Core ML owns), as stream_start
+        // checked it; otherwise a window with its zeroed last frame runs on ggml.
         encoder_rc = run_encoder(engine_impl->model, mel.data(), n_mel_frames,
                              engine_impl->model.mel_cfg.n_mels, enc_out, route,
                              /*max_layers=*/-1,
-                             /*capture_intermediates=*/false, false, {}, 0, true);
+                             /*capture_intermediates=*/false,
+                             /*allow_coreml_padded=*/model_stream_window_pads(engine_impl->model, route), {}, 0,
+                             true);
     }
     if (encoder_rc != 0) {
         throw std::runtime_error("StreamSession: run_encoder failed (rc=" +

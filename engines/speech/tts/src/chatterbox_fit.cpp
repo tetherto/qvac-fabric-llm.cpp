@@ -16,6 +16,7 @@
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
+#include "coreml_fit_verdict.h"
 #include "fit_util.h"
 
 #include "ggml-backend.h"
@@ -65,19 +66,22 @@ FitResult fit_params(const FitOptions & opts) {
         return r;
     }
 
-    // The prebuilt S3Gen Core ML route runs outside ggml: its resident models
-    // and prediction buffers are not projected yet (CosyVoice's rule), so it
-    // keeps this refusal until the route's memory is measured. The route
-    // depends only on presence and options, so the verdict is the same before
-    // and after the sidecars load.
-    bool coreml_route = false;
+    // The S3Gen Core ML route depends only on presence, options, OS and the
+    // templates' match, never on what is loaded or cached, so the verdict is
+    // the same before and after the sidecars load or are generated. A
+    // prebuilt sidecar runs outside ggml and its resident models and
+    // prediction buffers are not projected yet (CosyVoice's rule), so it
+    // keeps this refusal until the route's memory is measured; generated
+    // sidecars add their templates' measured Core ML envelope below.
+    detail::coreml_fit_route coreml_route;
     try {
-        coreml_route = detail::coreml_prebuilt_route(opts.s3gen_gguf_path, opts.coreml);
+        coreml_route = detail::coreml_route_for_fit(opts.s3gen_gguf_path, opts.coreml);
     } catch (const std::invalid_argument &) {
         r.reason = "invalid-arguments";
         return r;
     }
-    if (coreml_route) {
+    r.coreml.route = coreml_route.route;
+    if (coreml_route.route == "prebuilt") {
         r.reason = "coreml-memory-estimate-unavailable";
         r.report = "The S3Gen Core ML sidecars' resident models and prediction buffers cannot be projected; "
                    "set CHATTERBOX_COREML_DISABLE=1 to project the ggml S3Gen instead.\n";
@@ -219,7 +223,25 @@ FitResult fit_params(const FitOptions & opts) {
     if (r.device_shares_host_memory) {
         required = sat_add(required, r.host_bytes);
     }
-    r.fits   = required <= r.device_free_bytes;
+    // Core ML-inclusive verdict: the ggml projection keeps its residency
+    // (ggml serves every stage until its sidecar is ready) plus the generated
+    // stages' envelope. With coreml.memory_budget_bytes a generated route
+    // compares every verdict against min(free, budget), and when only the
+    // ggml projection fits, the Engine resolves use = off (memory-degrade)
+    // and charges ggml alone. Without a generated route the budget plays no
+    // part: the verdict is today's ggml one.
+    const bool generate = coreml_route.route == "generate";
+    r.coreml.bytes = generate ? coreml_route.envelope_bytes : 0;
+    r.coreml.validated = generate && coreml_route.validated;
+    const ::tts_cpp::detail::coreml_fit_verdict v = ::tts_cpp::detail::decide_coreml_fit(
+        required, r.coreml.bytes, generate, r.device_free_bytes, opts.coreml.memory_budget_bytes);
+    const uint64_t limit = v.capacity;
+    r.coreml.ggml_only_fits = v.ggml_only_fits;
+    r.coreml.fits = v.coreml_fits;
+    const bool degraded = v.degraded;
+    if (degraded) r.coreml.disabled_reason = "memory";
+    const uint64_t charged = v.charged;
+    r.fits   = v.fits;
     r.status = r.fits ? FitStatus::Success : FitStatus::Failure;
     r.reason = r.fits ? "fits" : "does-not-fit";
 
@@ -265,12 +287,22 @@ FitResult fit_params(const FitOptions & opts) {
         std::snprintf(line, sizeof(line), "margin:          %14s\n",
                       fmt_mib(opts.margin_bytes).c_str());
         s += line;
+        if (generate) {
+            std::snprintf(line, sizeof(line), "core ml:         %14s (generated S3Gen sidecars%s%s)\n",
+                          fmt_mib(r.coreml.bytes).c_str(), r.coreml.validated ? ", validated" : "",
+                          degraded ? "; memory-degrade: ggml only" : "");
+            s += line;
+        }
+        if (limit < r.device_free_bytes) {
+            std::snprintf(line, sizeof(line), "budget:          %14s\n", fmt_mib(limit).c_str());
+            s += line;
+        }
         if (r.fits) {
             std::snprintf(line, sizeof(line), "verdict: FITS (headroom %s)\n",
-                          fmt_mib(r.device_free_bytes - required).c_str());
+                          fmt_mib(limit - charged).c_str());
         } else {
             std::snprintf(line, sizeof(line), "verdict: DOES NOT FIT (short by %s)\n",
-                          fmt_mib(required - r.device_free_bytes).c_str());
+                          fmt_mib(charged - limit).c_str());
         }
         s += line;
         r.report = std::move(s);
@@ -278,6 +310,60 @@ FitResult fit_params(const FitOptions & opts) {
 
     return r;
 }
+
+namespace detail {
+
+coreml_memory_projection project_coreml_memory(const FitOptions & fit, int speech_tokens) {
+    coreml_memory_projection p;
+    coreml_fit_route route;
+    try {
+        route = coreml_route_for_fit(fit.s3gen_gguf_path, fit.coreml);
+    } catch (const std::invalid_argument &) {
+        return p;
+    }
+    p.generate = route.route == "generate";
+    if (!p.generate) return p;
+    p.coreml_bytes = route.envelope_bytes;
+    if (!fit.t3_gguf_path.empty()) {
+        // fit_params' own requirement (its verdict compares the same sum).
+        FitOptions plain = fit;
+        plain.coreml.memory_budget_bytes.reset();
+        const FitResult r = fit_params(plain);
+        if (r.status == FitStatus::Error) return p;
+        uint64_t required = sat_add(r.device.total_bytes, fit.margin_bytes);
+        if (r.device_shares_host_memory) required = sat_add(required, r.host_bytes);
+        p.ggml_bytes = required;
+        p.device_free = r.device_free_bytes;
+        p.assessed = true;
+        return p;
+    }
+    if (speech_tokens <= 0) return p;
+    if (!fit.backends_dir.empty()) ::tts_cpp::detail::set_backends_directory(fit.backends_dir);
+    s3gen_fit_measure sm;
+    std::string error;
+    if (!s3gen_measure_fit(fit.s3gen_gguf_path, fit.n_gpu_layers, fit.backend, speech_tokens, sm, &error)) return p;
+    uint64_t required = sat_add(sat_add(sm.weights_bytes, sm.device_compute_bytes), fit.margin_bytes);
+    if (sm.shares_host_memory) {
+        uint64_t host = sat_add(sat_add(sm.host_compute_bytes, sm.host_arena_bytes), sm.host_slab_bytes);
+        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * 480, sizeof(float)));  // the output PCM
+        required = sat_add(required, host);
+    }
+    p.ggml_bytes = required;
+    p.device_free = sm.device_free_bytes;
+    p.assessed = true;
+    return p;
+}
+
+bool coreml_memory_degrades(const FitOptions & fit, int speech_tokens) {
+    if (!fit.coreml.memory_budget_bytes) return false;
+    const coreml_memory_projection p = project_coreml_memory(fit, speech_tokens);
+    if (!p.assessed || !p.generate) return false;
+    return ::tts_cpp::detail::decide_coreml_fit(p.ggml_bytes, p.coreml_bytes, true, p.device_free,
+                                                fit.coreml.memory_budget_bytes)
+        .degraded;
+}
+
+}  // namespace detail
 
 }  // namespace chatterbox
 }  // namespace tts_cpp

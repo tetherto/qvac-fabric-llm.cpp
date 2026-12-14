@@ -54,7 +54,10 @@ slot with no model and no running job fails with the reason
 `the process is exiting: no new Core ML work starts` (logged once per library
 on stderr): a fresh request, and a slot whose job was still queued. A strict
 caller gets an error instead of waiting, also one already waiting. A ready
-model stays usable, and a running job still publishes.
+model stays usable, and a running job still publishes, except a generation,
+which stops at its next blob or palettized group, partway through a group
+of thousands of values, or before its compile (step 6 of
+[Generating a stage's sidecar in an engine](#generating-a-stages-sidecar-in-an-engine)).
 
 The wait runs from:
 
@@ -180,15 +183,19 @@ route `generate`:
 
 1. `generation::probe(ids, gguf, resolved)` looks the templates up (embedded,
    or under the development override) and matches each against the GGUF:
-   `general.architecture`, `match.metadata` and every recipe `source` (name,
-   allowed type, shape). It reads the GGUF's header only, never the cache. A
-   `Candidate` carries the template, its match result and its `memory` section.
+   `general.architecture`, `match.metadata`, every recipe `source` (name,
+   allowed type, shape) and `match.absent_tensors`, the optional weights the
+   traced graph folded to a constant (a bias the exported model never had),
+   none of which the GGUF may hold. It reads the GGUF's header only, never the cache. A
+   `Candidate` carries the template, its match result, its `memory` section,
+   its function names (`functions`, one slot each for a multi-function
+   template such as Chatterbox's encoder and CFM) and `multifunction_ane`.
 2. `plan()` gets `generation_built`, `template_available`,
-   `template_matched` and the template's `validated_for` units in its
-   `PlanInput`. With no adjacent prebuilt it returns `generate` when the
-   build has the generator, the GGUF matches, a cache directory is set,
-   `generate` is not `never`, the OS is macOS 15 or later and the resolved
-   units are validated.
+   `template_matched`, `multifunction_ane` and the template's `validated_for`
+   units in its `PlanInput`. With no adjacent prebuilt it returns `generate`
+   when the build has the generator, the GGUF matches, a cache directory is
+   set, `generate` is not `never`, the OS is macOS 15 or later (15.7 for a
+   `multifunction_ane` template) and the resolved units are validated.
 3. The slot's `SlotSpec` gets `prepare = generation::prepare_request(...)`
    (the template, the identity of the GGUF the engine loaded its weights
    from, the cache directory), `prepare_fn = generation::prepare` (the cache
@@ -230,6 +237,26 @@ route `generate`:
    apfs or hfs volume) gives `PrepareResult::unsupported = "cache_fs"`: the
    slot reports `unsupported(cache_fs)`, terminal and with no error class,
    and the stage stays on ggml.
+6. A generation nobody waits for any more (every slot of the job dropped or
+   evicted, or the process exiting: `PrepareContext::abandoned()`) stops at
+   its next blob or palettized group, partway through a group of thousands
+   of values (every palettization worker asks), or after its last blob
+   before the compile, with a transient `interrupted` failure. Its progress
+   is discarded.
+   It publishes nothing and leaves no failure record, so the next request
+   generates at once; a slot that subscribed meanwhile gets the job queued
+   again. A compile, load or warm-up that has started runs to its end.
+6. Each unit acquires its slot once with `Demand::now` and one deadline: the
+   time the unit would take on ggml on this host. With `wait = none` the
+   slot waits only on a non-stale warm hint (`<cache>/qvac-coreml-v1/hints`),
+   and only while 1.5 x the hinted warm load fits before the deadline. A wait
+   that expires while the slot's own load runs past 1.5 x its warm time marks
+   the hint stale for 24 hours; a stale hint is never waited on. The next load
+   that started on the stale hint and finishes within 1.5 x the hinted warm
+   time ends the cooldown and records its time as warm, since the plan is
+   evidently cached again. An engine that reloads at every unit (ACE-Step's
+   low-memory mode) would otherwise not wait for a day. A `stale_until`
+   written while that load ran is kept.
 
 Fit charges a generated stage with `generation::envelope_bytes(memory,
 units)`: resident (runtime weights, twice the function I/O, state,
@@ -255,7 +282,7 @@ Supertonic vocoder's; both attribute each sample to a phase with
 `test/memory_schedule.h`. Their constants follow this convention:
 
 - Each constant is 1.25 times the largest value measured over every run on
-  every host in `validated_for`, rounded up to 1 MiB:
+  every host in `validated_for`, rounded up to 8 MiB:
   - `compile_peak_bytes`: the prepare (from the start of generation to the end
     of the compile, over the footprint just before generation), less
     `generation_peak_bytes` and 8 MiB;
@@ -535,7 +562,11 @@ script).
 3. Complete `recipe.txt` by hand (the recipe language: `include/qvac_coreml/recipe.h`
    and the vocabulary below).
 4. Write `template.json` with the fields only the author knows (`family`,
-   `stage`, `export_kind`, `match.metadata`, `exporter` with `{gguf}` and
+   `stage`, `export_kind`, `match.metadata` (each key's required value, or
+   `{"one_of": [...]}` when the converter writes several equivalent
+   spellings), `match.absent_tensors` for the
+   optional tensors the engine would use but the export folded away (a name the
+   recipe reads is refused), `exporter` with `{gguf}` and
    `{out}` in its `args`, `default_compute_units`, `memory`), then extract:
 
    ```sh
@@ -543,7 +574,16 @@ script).
    ```
 
    `extract` runs the exporter on twins A and B (seeds 1 and 2) and compares
-   the two specs field by field. An inline fp16 or fp32 constant whose value
+   the two specs field by field. For every `meta "<key>" str` line already
+   in `recipe.txt`, twins A and B carry different strings of that key (of its
+   reference length), so a spec metadata string the exporter copies from it
+   becomes a `str` patch site with a drafted `meta_s` line. A one-value tensor
+   has no spread in its reference statistics, so twins A and B would agree on
+   it; widen its range in `reference-gguf.json` when the spec inlines it (the
+   Pocket Mimi template does this for its final convolution bias).
+   `template.json` `exporter.gguf_name` (or `--exporter-gguf-name`) makes the
+   exporter see every input GGUF under that file name, for exporters that
+   record it in the spec. An inline fp16 or fp32 constant whose value
    differs between A and B (a weight the compiler folded into the program,
    such as a bias it negated) becomes a patch site: `model.mlmodel` holds a
    deterministic sentinel there, `template.json` `patches` records
@@ -576,12 +616,24 @@ script).
    python coreml/python/coreml_template.py --tool build/qvac-coreml-tool report --template-dir <dir>
    ```
 
-   For twins A and B (f32) and Q (`--quant-types`, default `q8_0`; the
+   For twins A and B (f32) and Q (`--quant-types` overrides the template's
+   `report_quant_types` or the `q8_0` default, and the
    exporter gets `qvac-coreml-tool f32` of it), `report` generates the
    package with the C++ generator (`qvac-coreml-tool generate`), compares its
    `weight.bin` blob by blob with the exporter's (`qvac-coreml-tool verify`)
    and its spec, patches applied, with the exporter's. `--all` checks every
-   template under `engines/*/coreml-templates/`.
+   template under `engines/*/coreml-templates/`. Each twin's files (the twin,
+   its f32 expansion, both packages) are deleted once it is checked, and
+   twins A and B are compared by per-tensor digests, so a 0.6B encoder's
+   report holds one f32 twin (2.4 GB) at a time.
+
+   An exporter whose arguments include `--palettize-bits` runs with
+   coremltools' k-means in parallel: every `OpPalettizerConfig` it makes
+   defaults to `QVAC_COREML_KMEANS_WORKERS` worker processes (default: the
+   host's cores, at most 8). coremltools clusters each channel group on its
+   own, so the package is the same as in one process; only the run time
+   changes (about half an hour of k-means for a 0.6B encoder in one
+   process). `extract` and `real` run the exporter the same way.
 
    On a production GGUF the same comparison is the real-weights gate:
 
@@ -636,23 +688,128 @@ affected.
 ### Recipe vocabulary
 
 This generator version knows `t f32 f64 f16 add mul div recip clip reshape
-permute take concat`, `let` bindings, and:
+permute take concat`, `let` bindings, the palettization ops `lut_indices`
+and `lut_values` (below the table), and:
 
 | Op | Semantics |
 |---|---|
 | `slice(x, axis, begin, end[, step])` | half-open, `0 <= begin < end <= dim`, `step >= 1` |
+| `tile(x, axis, count)` | concatenates whole copies along an axis (for example `[a,b,c,a,b,c]` for a three-element vector tiled twice) |
 | `neg(x)` | IEEE negation (`neg(0)` is `-0`) |
 | `zeros([d...])`, `ones([d...])` | f32 constants |
 | `lit("id")` | a `template.json` `literals` entry `{id, dtype, shape, offset}`: bytes of `literals.bin` (fp16 or fp32, numpy order), as f32 |
 | `sub(x, y)` | IEEE subtraction in the promoted dtype, numpy broadcasting (like `add`); `sub(x, x)` is `+0` |
 | `sqrt(x)` | IEEE square root, correctly rounded in the operand's dtype (so still `exact`); a negative input gives NaN, which the output cast rejects |
+| `meta_f("key")` | a numeric GGUF metadata value (`meta "key" u32\|i32\|f32\|f64\|bool`) as a weak scalar, like a numeric literal |
+| `meta_s("key")` | a GGUF metadata string (`meta "key" str`); only the value of a `patch ... str` line or a `provided()` dependency |
+| `provided("key", [deps...])` | an f32 array of the shape `template.json` `provided` declares for `key` (`{"key", "shape"}`), computed by the C++ function the engine registered under `key` (`recipe::register_provided`). `deps` lists what it reads, each `t("name")`, `meta_f("key")` or `meta_s("key")` of a declared `source` or `meta` line, so the source digest covers it; the function sees only those. A blob that uses it is `ulp` |
+| `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
+| `exp(x)`, `sin(x)`, `cos(x)` | the function computed in f64 by libm, element-wise, rounded to `x`'s dtype |
+| `matmul(a, b)` | the matrix product of a `[M, K]` and a `[K, N]` array, `[M, N]` in the promoted dtype; each output sums its `K` products in f64, `k` ascending, and is rounded once (a projection `x·Wᵀ` is `matmul(x, permute(w, [1, 0]))`) |
+| `i32(x)` | only the whole expression of an `int32` blob: `x`'s values as little-endian int32; a value that is not an integer in range is a deterministic failure |
+| `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
+
+A blob whose expression contains `exp`, `sin`, `cos`, `matmul`, `l2norm`, or `provided()` is compared in the `ulp`
+class (at most 1 ulp, or within 2^-10 of the blob's largest magnitude): libm
+and the exporter's own arithmetic (NumPy's `float32` `exp`, a pairwise `f32`
+sum) may round differently in the last place. The two blobs of a palettized
+weight are compared in the `lut` class (below). Every other blob must be
+byte-equal.
+
+**Palettized weights.** coremltools' `palettize_weights` (`mode="kmeans"`,
+`granularity="per_grouped_channel"`, as the Parakeet exporters'
+`--palettize-bits` / `--nbits` use it) replaces a weight with a
+`constexpr_lut_to_dense` of two blobs: the indices (`uint<nbits>`, packed from
+the least significant bit of each byte up) and the LUT (fp16). A recipe
+writes them from a `let` of the weight's f32 values, shaped as the
+exporter's const:
+
+```
+let w = reshape(t("encoder.blk.0.ff1.linear1.weight"), [4096,1024])
+blob 9024 uint6 4194304 lut_indices(w, 6, 16, 0)
+blob 3154816 fp16 16384 f16(lut_values(w, 6, 16, 0))
+```
+
+`lut_indices(x, nbits, group, axis)` and `lut_values(x, nbits, group, axis)`
+round `x` to fp16, split the channels along `axis` into groups of `group`
+(0: the whole axis) and cluster each group's values into at most 2^`nbits`
+centroids; `lut_indices` is a `uint<nbits>` blob's whole expression and
+`lut_values` the argument of an fp16 blob's `f16()`, with coremltools' LUT
+shape (the groups on `axis`, then 2^`nbits`, then 1). Both blobs of one
+weight name the same let with the same arguments, and the clustering runs
+once for the pair. `nbits` is 1, 2, 3, 4, 6 or 8; `group` divides the axis.
+Each group is clustered over its distinct fp16 values weighted by their
+counts. A group coremltools clusters with `kmeans1d` (fp16, 10000 values or
+more) gets the optimal 1-D k-means with the floating-point operations of the
+`kmeans1d` package coremltools vendors (fused multiply-adds included, as
+explicit `fma` calls), so the same indices and LUT bytes. coremltools
+clusters a smaller group with scikit-learn's k-means++, which the generator
+does not reproduce: there it runs the 1-D dynamic program on each cluster's
+error with its centroid rounded to fp16, which gives the least
+reconstruction error of any LUT of 2^`nbits` fp16 values (for a fixed LUT
+the nearest entry is best, which makes the clusters contiguous; for a fixed
+cluster the best entry is the fp16 value nearest its mean). The optimal
+clustering with exact centroids is not enough there: rounding its centroids
+can cost more than the exporter's clustering. The LUT holds the centroids in
+ascending order, then zeros. The work runs on the calling thread and up to
+three helpers (half the host's threads in all, at the calling thread's QoS
+class on Apple platforms), with the same result for any count; an exception
+in any of them ends the clustering with a transient error once every thread
+has stopped, and a helper that cannot be started leaves its groups to the
+others (the result is the same). Every worker asks the evaluation's stop
+predicate before each group it takes and, inside a small group's search,
+every 1024 ends of its scan, so the predicate must be thread-safe.
+
+That search scores every start of every cluster: a group of n distinct
+values costs up to O(k n^2) at k = 2^`nbits` clusters, where `kmeans1d`
+costs O(k n), and no starting bound shortens the scan (where it stops
+depends only on the best total it settles on). One group at 64 clusters on
+an M2 takes:
+
+| distinct values | small-group search | `kmeans1d` |
+|---:|---:|---:|
+| 144 | 0.9 to 1.6 ms | under 0.5 ms |
+| 4096 | 0.8 to 3.1 s | 12 to 16 ms |
+| 9984 | 4.6 to 16.7 s | 32 to 39 ms |
+
+(one thread, best of one to three runs, from normal weights to a mix of
+three magnitudes; `kmeans1d` takes 52 ms for 16384 distinct values and 98 ms
+for 32768). The TDT 0.6B template's 1616 small groups (1584 of 144 values,
+32 of 4096) add half a CPU-minute to two to its generation. A template whose
+groups hold 4097 to 9999 values spends seconds on each, hours for a large
+model: `parse()` records a warning for such a `lut_indices()` line, which
+`qvac-coreml-tool` prints on stderr and `coreml_template.py extract`
+repeats. Groups of 4096 values or fewer, or of 10000 or more (`kmeans1d`),
+keep generation short.
+
+A `lut` pair passes `verify` group by group: the group's indices and LUT are
+byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over
+the group, `x` the fp16 weight) is at most the reference's times 1 + 2^-10
+(plus 2^-40). The generator meets the second rule by construction, so the
+tolerance only covers floating-point sums. The second rule reads the source
+weight, so `verify` needs `--gguf` when a pair differs. `report` and `real`
+pass it.
 
 `patch <spec_offset> fp16|fp32 <count> <expr>` lines write `count` values
 into `model.mlmodel` at `spec_offset`, replacing the sentinel that
-`template.json` `patches` records there. Patch lines come in spec offset
-order and must not overlap; each lies on a declared patch site of exactly its
-length, and every site has a line. `patch ... str`, `provided()`, `meta_f`
-and `meta_s` belong to a later generator version.
+`template.json` `patches` records there. `patch <spec_offset> str <len>
+meta_s("key")` writes a GGUF metadata string of exactly `len` bytes there (a
+checkpoint hash the spec's metadata records); a value of another length is a
+deterministic failure, and that GGUF stays on ggml. Patch lines come in spec
+offset order and must not overlap; each lies on a declared patch site of
+exactly its length, and every site has a line.
+
+**provided() implementations.** An engine keeps them in
+`engines/<engine>/coreml-provided/*.cpp`, written against `TensorSource`
+under `QVAC_COREML_NS` (no ggml): `qvac_coreml_add_to(... PROVIDED <files>)`
+compiles them into the engine's generator, and `qvac-coreml-tool` compiles
+every engine's, so `generate`, `report`, `real` and the golden check cover
+every template. Each file registers its keys when linked (the tool) and
+exposes a registration function the engine calls before it probes a template
+(a static library may drop an unreferenced object). A template whose recipe
+uses a key with no registered implementation does not match (`no_template`).
+An implementation is part of the generator: a change that alters its output
+must bump `GENERATOR_VERSION`.
 
 ### Gates in CI
 
@@ -666,7 +823,8 @@ The real-weights gate (`coreml_template.py real`) runs in the engine's Core
 ML lane on a staged production GGUF: the Parakeet lane in `parakeet-ci.yml`
 checks the Nemotron 3 Diarization templates on the official q8_0 GGUF
 (pinned revision and sha256), then runs the parity test on diarizers the
-engine generated from it.
+engine generated from it, and does the same for the MOSS-Transcribe-Diarize
+encoder template on the model registry's q8_0 GGUF (pinned key and sha256).
 
 `coreml/test/golden.txt` holds, per template, the generator version,
 `template_sha256` and the sha256 of the `weight.bin` generated from twin A.
@@ -676,6 +834,9 @@ template stay the same: a generator change that alters output must bump
 `GENERATOR_VERSION` (`include/qvac_coreml/recipe.h`). A version or template
 change, a template without a line or a line without a template also fail
 until `golden.py update` is run and `golden.txt` committed.
+The ctest runs `check --skip-palettized`: a template with palettized weights
+(minutes of k-means) must have its line but is not regenerated there; the
+templates CI job's full `check` regenerates it.
 
 ### Toy templates
 
@@ -773,6 +934,7 @@ always a GGUF that the generator and `f32` can read:
 | legacy quants | `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0` |
 | k-quants | `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k` |
 | non-linear quants | `iq4_nl`, `iq4_xs` |
+| ternary quants | `tq1_0`, `tq2_0` |
 
 Any other type, for example `f64` or `q8_k` (ggml has no quantiser for them)
 or `q8_1` (ggml cannot read it back), fails with
@@ -834,16 +996,19 @@ qvac-coreml-tool digest --template templates/mimi-decoder --gguf models/mimi.ggu
 ### verify
 
 ```
-qvac-coreml-tool verify --template <dir> (--gguf <model.gguf> | --ours <weight.bin>) --ref <weight.bin>
+qvac-coreml-tool verify --template <dir> [--gguf <model.gguf>] [--ours <weight.bin>] --ref <weight.bin>
 ```
 
 Compares a `weight.bin` with a reference one (usually the coremltools export
-of the same weights), blob by blob. The left side is either generated from
-`--gguf` in memory or read from `--ours`. For each blob it prints the offset,
-the comparison class (`exact`, or `ulp` for blobs whose recipe uses
-operations that may differ in the last place), the dtype, the number of
-differing elements, the largest ULP distance and `ok` or `FAIL`; layout
-errors (header, metadata, offsets, padding) are reported first. The last line
+of the same weights), blob by blob. The left side is read from `--ours`, or
+generated from `--gguf` in memory; with both, `--gguf` is the source the
+`lut` class reads. For each blob it prints the offset, the comparison class
+(`exact`; `ulp` for blobs whose recipe uses operations that may differ in the
+last place; `lut` for a palettized weight's two blobs, with the pair's
+differing groups and worst reconstruction-error ratio), the dtype, the
+number of differing elements, the largest ULP distance and `ok` or `FAIL`;
+layout errors (header, metadata, offsets, padding) are reported first. A
+template with palettized weights adds a `lut:` summary line. The last line
 is `PASS` or `FAIL`.
 
 ```sh

@@ -21,7 +21,12 @@ compares is written by the C++ interpreter through `qvac-coreml-tool`).
             the program). Inline spec constants whose values differ
             between A and B (weights folded into the spec) become patch sites:
             model.mlmodel holds a sentinel there and template.json `patches`
-            records it; the recipe's patch lines compute the values. Literals
+            records it; the recipe's patch lines compute the values. The same
+            holds for a spec metadata string that differs between A and B: for
+            every `meta "<key>" str` line of the recipe, twins A and B carry
+            different values of that GGUF string, so a spec string the
+            exporter copies from it (a checkpoint hash) becomes a `str` patch
+            site the recipe fills with meta_s("<key>"). Literals
             declared in template.json with an `exporter_blob` offset are copied
             from that weight.bin blob into literals.bin, once A and B agree on it.
   report    The extraction and cross-seed gates: for each template, runs the
@@ -29,7 +34,9 @@ compares is written by the C++ interpreter through `qvac-coreml-tool`).
             exporter sees `qvac-coreml-tool f32 Q`), generates the package with
             the C++ generator (`qvac-coreml-tool generate`) and compares its
             weight.bin blob by blob (`qvac-coreml-tool verify`); the generated
-            spec, patches applied, must equal the exporter's.
+            spec, patches applied, must equal the exporter's. Each twin
+            carries its own value of every GGUF string the recipe declares
+            (`meta "<key>" str`), so a string baked into the spec fails B and Q.
   real      The real-weights gate on one GGUF (a production model): the
             exporter runs on `qvac-coreml-tool f32` of it, the C++ generator
             reads the GGUF itself, and the two packages are compared as in
@@ -37,9 +44,11 @@ compares is written by the C++ interpreter through `qvac-coreml-tool`).
 
 Twins come from the template's reference-gguf.json (`qvac-coreml-tool dump`
 of a real GGUF) through `qvac-coreml-tool twin`. The exporter is described by
-template.json `exporter`: {"path", "args"}; in `args`, {gguf} is replaced by
-the input GGUF and {out} by an output directory, which must then hold exactly
-one .mlpackage.
+template.json `exporter`: {"path", "args"[, "gguf_name"]}; in `args`, {gguf}
+is replaced by the input GGUF and {out} by an output directory, which must
+then hold exactly one .mlpackage. With `gguf_name`, the exporter always sees
+the input GGUF under that file name (for exporters that record it in the
+spec), so every export of the template carries the same name.
 
 Requirements: numpy, gguf (gguf-py) and coremltools, pinned by
 parakeet/scripts/requirements-coreml.txt; the exporter's own
@@ -65,6 +74,10 @@ import numpy as np
 SEED_A, SEED_B, SEED_Q = 1, 2, 3
 SCHEMA = 1
 MIL_FP16, MIL_FP32 = 1, 2
+# Palettization index blobs (lut_indices): MILBlob unsigned sub-byte types and
+# their bits per element.
+MIL_UINT_BITS = {3: 8, 9: 1, 10: 2, 11: 4, 12: 3, 13: 6}
+MIL_INT32 = 14
 REQUIRED_FILES = ("Manifest.json", "model.mlmodel", "recipe.txt", "template.json")
 # Keys of template.json that `extract` recomputes; everything else is the author's.
 COMPUTED_KEYS = ("schema", "id", "exporter", "toolchain", "functions", "stateful", "weight_bin_size",
@@ -84,20 +97,35 @@ class TemplateError(RuntimeError):
 @dataclass
 class Blob:
     offset: int        # metadata offset (the recipe's blob offset)
-    dtype: int         # MIL_FP16 | MIL_FP32
+    dtype: int         # MIL_FP16 | MIL_FP32 | a MIL_UINT_BITS key (palettization indices)
     nbytes: int
     data_offset: int
     raw: bytes = field(repr=False, default=b"")
 
     @property
     def dtype_name(self):
+        if self.dtype in MIL_UINT_BITS:
+            return f"uint{MIL_UINT_BITS[self.dtype]}"
+        if self.dtype == MIL_INT32:
+            return "int32"
         return "fp16" if self.dtype == MIL_FP16 else "fp32"
 
     @property
+    def packed(self):
+        return self.dtype in MIL_UINT_BITS
+
+    @property
     def count(self):
-        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)
+        # Packed indices: the most elements the payload can hold. The last
+        # byte's padding bits make that an upper bound (3 uint6 indices take 3
+        # bytes, which could hold 4); blob_counts() has the spec's count.
+        if self.packed:
+            return self.nbytes * 8 // MIL_UINT_BITS[self.dtype]
+        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)  # fp32 and int32: 4 bytes
 
     def array(self):
+        if self.dtype in MIL_UINT_BITS or self.dtype == MIL_INT32:
+            return None  # packed indices or integers: no value array (suggest leaves them unexplained)
         return np.frombuffer(self.raw, dtype="<f2" if self.dtype == MIL_FP16 else "<f4")
 
 
@@ -117,8 +145,9 @@ def read_weight_bin(data):
             raise TemplateError(f"weight.bin: bad sentinel at {off}")
         if doff != off + 64 or doff + nbytes > len(data):
             raise TemplateError(f"weight.bin: blob at {off} has data offset {doff} and {nbytes} bytes")
-        if dtype not in (MIL_FP16, MIL_FP32):
-            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (only fp16 and fp32 are generated)")
+        if dtype not in (MIL_FP16, MIL_FP32, MIL_INT32) and dtype not in MIL_UINT_BITS:
+            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (the generator writes fp16, fp32, "
+                                "int32 and the unsigned 1- to 8-bit palettization indices)")
         blobs.append(Blob(off, dtype, nbytes, doff, bytes(data[doff:doff + nbytes])))
         off = (doff + nbytes + 63) // 64 * 64
     return blobs
@@ -266,6 +295,41 @@ def spec_summary(spec):
 # ---- inline constants and patch sites ------------------------------------------------------
 
 
+def blob_counts(spec):
+    """{blob metadata offset: element count} of an ML program's weight.bin constants, from their shapes.
+
+    A constant is an op attribute (a `const` op's "val") or a value bound to
+    an op input: coremltools writes the packed indices of a palettized weight
+    as constexpr_lut_to_dense's "indices" input, not as an attribute.
+    """
+    out = {}
+    if spec.WhichOneof("Type") != "mlProgram":
+        return out
+
+    def count(v):
+        if v.WhichOneof("value") != "blobFileValue" or v.type.WhichOneof("type") != "tensorType":
+            return
+        dims = v.type.tensorType.dimensions
+        if all(d.WhichOneof("dimension") == "constant" for d in dims):
+            out[v.blobFileValue.offset] = int(np.prod([d.constant.size for d in dims], dtype=np.int64))
+
+    def walk(block):
+        for op in block.operations:
+            for k in op.attributes:
+                count(op.attributes[k])
+            for k in op.inputs:
+                for binding in op.inputs[k].arguments:
+                    if binding.WhichOneof("binding") == "value":
+                        count(binding.value)
+            for b in op.blocks:
+                walk(b)
+
+    for fn in spec.mlProgram.functions.values():
+        for block in fn.block_specializations.values():
+            walk(block)
+    return out
+
+
 def inline_constants(spec):
     """(path, attribute) of every op attribute whose tensor value is inline in an ML program spec.
 
@@ -354,6 +418,206 @@ def _set_payload(attr, data, dtype):
         t.floats.values.extend(struct.unpack(f"<{len(data) // 4}f", data))
 
 
+def str_sentinel(path, n):
+    """A deterministic, path-specific ASCII string of n characters for a string patch site."""
+    out, c = "", 0
+    while len(out) < n:
+        out += hashlib.sha256(SENTINEL_TAG + b"str\0" + path.encode() + struct.pack("<I", c)).hexdigest()
+        c += 1
+    return out[:n].encode()
+
+
+# Every twin label a template's gates use: extract makes A and B, report A,
+# B and Q. The string table is built over all of them at once, so A's value
+# is the same in both.
+TWIN_LABELS = ("a", "b", "q")
+_TWIN_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _twin_candidate(key, label, n, counter):
+    """n characters from _TWIN_ALPHABET, derived from (key, label, counter)."""
+    out, block = [], 0
+    while len(out) < n:
+        digest = hashlib.sha256(b"qvac-coreml-twin-string\0" + label.encode() + b"\0" + key.encode() +
+                                struct.pack("<II", counter, block)).digest()
+        out += [_TWIN_ALPHABET[b % len(_TWIN_ALPHABET)] for b in digest]
+        block += 1
+    return "".join(out[:n])
+
+
+def twin_string_table(refs):
+    """{label: {key: value}} for the GGUF strings `refs` ({key: reference
+    value}): for each key an ASCII value of the reference's UTF-8 byte length
+    (a `patch str` site's length is in bytes) per twin label. Deterministic,
+    and never ambiguous: a key's values differ between every two labels and
+    from the reference value (so extraction sees every declared string vary,
+    and a template that baked one twin's or the reference's value fails the
+    others), and within one label no two keys share a value (so a spec string
+    maps to one key). Raises TemplateError when the length leaves too few
+    distinct values."""
+    table = {label: {} for label in TWIN_LABELS}
+    for key in sorted(refs):
+        ref = refs[key]
+        n = len(ref.encode("utf-8"))
+        taken = {ref}
+        for label in TWIN_LABELS:
+            for counter in range(4096):
+                v = _twin_candidate(key, label, n, counter)
+                if v not in taken and v not in table[label].values():
+                    break
+            else:
+                raise TemplateError(f"twin strings: no distinct {n}-byte value left for GGUF string {key} "
+                                    f"(twin {label.upper()})")
+            taken.add(v)
+            table[label][key] = v
+    return table
+
+
+def recipe_logical_lines(recipe_text):
+    """The recipe's logical lines, as the C++ parser reads them: `#` comments
+    removed (outside strings), a newline inside an open `(` or `[` is
+    whitespace, each line trimmed of spaces, tabs and CRs, blank lines dropped."""
+    out, cur, depth, in_str, in_comment = [], [], 0, False, False
+
+    def flush():
+        line = "".join(cur).strip(" \t\r")
+        if line:
+            out.append(line)
+        cur.clear()
+
+    for c in recipe_text or "":
+        if c == "\n":
+            in_comment = False
+            if depth > 0:
+                cur.append(" ")
+            else:
+                flush()
+            continue
+        if in_comment:
+            continue
+        if in_str:
+            in_str = c != '"'
+            cur.append(c)
+            continue
+        if c == "#":
+            in_comment = True
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "([":
+            depth += 1
+        elif c in ")]":
+            depth = max(depth - 1, 0)
+        cur.append(c)
+    flush()
+    return out
+
+
+def recipe_str_metas(recipe_text):
+    """The keys of the recipe's `meta "<key>" str` declarations, in any
+    spacing the recipe grammar accepts (indented, tabs, a trailing comment)."""
+    keys = []
+    for line in recipe_logical_lines(recipe_text):
+        m = re.fullmatch(r'meta[ \t]+"([^"]+)"[ \t]+str', line)
+        if m:
+            keys.append(m.group(1))
+    return keys
+
+
+def recipe_source_types(recipe_text):
+    """name -> the ggml types the recipe's `source` line accepts, in order."""
+    out = {}
+    for line in recipe_logical_lines(recipe_text):
+        m = re.match(r'source[ \t]+"([^"]+)"[ \t]+([A-Za-z0-9_,]+)[ \t]*\[', line)
+        if m:
+            out[m.group(1)] = [t.lower() for t in m.group(2).split(",")]
+    return out
+
+
+# Block sizes of the types twin Q may take (elements per block along ne[0]).
+_BLOCK = {"f32": 1, "f16": 1, "bf16": 1}
+
+
+def _block_size(t):
+    if t in _BLOCK:
+        return _BLOCK[t]
+    import gguf
+
+    return gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[t.upper()]][0]
+
+
+def q_twin_tensor_types(manifest, source_types, quant_types):
+    """`twin --tensor-type` entries for twin Q: each tensor the reference
+    holds in f32 whose recipe source accepts a lower precision takes the first
+    of `quant_types` the recipe accepts, else the recipe's first type below
+    f32 (so a template whose sources accept f16 has its f16 conversion
+    exercised, not only f32). Tensors below f32 in the reference keep the
+    twin writer's own rotation; f32-only sources stay f32."""
+    wanted = [t.strip().lower() for t in quant_types.split(",") if t.strip()]
+    entries = {}
+    for t in manifest.get("tensors", []):
+        name, ref = t.get("name"), str(t.get("type", "")).lower()
+        allowed = source_types.get(name)
+        if ref != "f32" or not allowed:
+            continue
+        lower = [x for x in allowed if x != "f32" and t["ne"][0] % _block_size(x) == 0]
+        pick = next((x for x in wanted if x in lower), lower[0] if lower else None)
+        if pick:
+            entries[name] = pick
+    return entries
+
+
+def verified_types(path):
+    """name -> ggml type name of every tensor the GGUF at `path` holds."""
+    import gguf
+
+    return {t.name: t.tensor_type.name.lower() for t in gguf.GGUFReader(str(path)).tensors}
+
+
+def type_summary(types):
+    """'f16 x119, f32 x8' for a name -> type map."""
+    counts = {}
+    for t in types.values():
+        counts[t] = counts.get(t, 0) + 1
+    return ", ".join(f"{t} x{n}" for t, n in sorted(counts.items()))
+
+
+def twin_sets(manifest, keys, label):
+    """`twin --set` values giving each GGUF string in `keys` its value in
+    twin `label` from twin_string_table (distinct per label and per key)."""
+    ref = {m.get("key"): m.get("value") for m in manifest.get("metadata", [])}
+    refs = {}
+    for k in keys:
+        v = ref.get(k)
+        if not isinstance(v, str) or not v:
+            raise TemplateError(f"extract: the recipe reads GGUF string {k}, which the reference manifest lacks")
+        refs[k] = v
+    table = twin_string_table(refs)[label]
+    return [f"{k}={table[k]}" for k in keys]
+
+
+def differing_strings(spec_a, spec_b, strings=()):
+    """Spec user metadata strings copied from a twin GGUF string: [(path, spec key, GGUF key)].
+
+    `strings` lists (GGUF key, twin A value, twin B value) of the strings the
+    twins vary (twin_sets). A spec string that holds A's value in A and B's in
+    B becomes a site; any other difference is left to spec_diff, which fails
+    the extraction.
+    """
+    ua, ub = spec_a.description.metadata.userDefined, spec_b.description.metadata.userDefined
+    out = []
+    for k in sorted(set(ua.keys()) & set(ub.keys())):
+        if k in VOLATILE_METADATA or ua[k] == ub[k]:
+            continue
+        keys = [gguf_key for gguf_key, va, vb in strings if ua[k] == va and ub[k] == vb]
+        if len(keys) > 1:
+            raise TemplateError(f"extract: spec string {k!r} matches GGUF strings {keys} in both twins; "
+                                "the mapping is ambiguous")
+        if keys:
+            out.append((f"description.metadata.userDefined[{k!r}]", k, keys[0]))
+    return out
+
+
 def find_sites(spec_bytes, sentinels):
     """[{spec_offset, len, sentinel_hex}] for (path, sentinel) pairs; each must occur once."""
     sites = []
@@ -365,16 +629,18 @@ def find_sites(spec_bytes, sentinels):
     return sorted(sites, key=lambda p: p["spec_offset"])
 
 
-def patch_spec(spec_a, spec_b):
-    """A's spec with a sentinel at every weight-dependent inline constant.
+def patch_spec(spec_a, spec_b, strings=()):
+    """A's spec with a sentinel at every weight-dependent inline constant and metadata string.
 
-    Returns (spec message, [(path, sentinel bytes, dtype, A's payload)]). The
-    sentinel spec must equal B structurally once B gets the same sentinels;
-    otherwise the graphs differ and TemplateError is raised.
+    Returns (spec message, [(path, sentinel bytes, dtype, A's payload)]), dtype
+    'fp16', 'fp32' or 'str' (for a str site the payload is A's string bytes).
+    The sentinel spec must equal B structurally once B gets the same
+    sentinels; otherwise the graphs differ and TemplateError is raised.
     """
     from coremltools.proto import Model_pb2
 
     sites = differing_constants(spec_a, spec_b)
+    strings = differing_strings(spec_a, spec_b, strings)
     sa, sb = Model_pb2.Model(), Model_pb2.Model()
     sa.CopyFrom(spec_a)
     sb.CopyFrom(spec_b)
@@ -386,6 +652,12 @@ def patch_spec(spec_a, spec_b):
         _set_payload(ca[path], sent, dtype)
         _set_payload(cb[path], sent, dtype)
         out.append((path, sent, dtype, payload))
+    for path, key, gguf_key in strings:
+        payload = sa.description.metadata.userDefined[key].encode()
+        sent = str_sentinel(path, len(payload))
+        sa.description.metadata.userDefined[key] = sent.decode()
+        sb.description.metadata.userDefined[key] = sent.decode()
+        out.append((path, sent, "str:" + gguf_key, payload))
     diff = spec_diff(sa, sb)
     if diff:
         raise TemplateError("extract: the exporter's spec differs between twin A and twin B at\n  " +
@@ -415,10 +687,12 @@ def run(cmd, what, capture=True, env=None):
     return p.stdout if capture else ""
 
 
-def make_twin(tool, manifest, seed, types, out, sets=()):
+def make_twin(tool, manifest, seed, types, out, sets=(), tensor_types=None):
     cmd = [tool, "twin", "--manifest", manifest, "--seed", str(seed), "--types", types, "-o", out]
     for s in sets:
         cmd += ["--set", s]
+    for name, t in sorted((tensor_types or {}).items()):
+        cmd += ["--tensor-type", f"{name}={t}"]
     run(cmd, f"twin seed {seed}")
     return out
 
@@ -452,6 +726,19 @@ def coinciding_tensors(twin_a, twin_b):
     return sorted(n for n in a if n in b and a[n] == b[n])
 
 
+def tensor_digests(path):
+    """name -> sha256 of each tensor's bytes, so twins can be compared after they are deleted."""
+    import gguf
+
+    return {t.name: hashlib.sha256(np.asarray(t.data).tobytes()).hexdigest()
+            for t in gguf.GGUFReader(str(path)).tensors}
+
+
+def coinciding_digests(a, b):
+    """coinciding_tensors() of two twins from their tensor_digests()."""
+    return sorted(n for n in a if n in b and a[n] == b[n])
+
+
 def check_twins_differ(twin_a, twin_b, what):
     same = coinciding_tensors(twin_a, twin_b)
     if same:
@@ -476,8 +763,42 @@ def expand_args(args, gguf, out):
     return res
 
 
+# Runs an exporter script (argv[1], then its own arguments) with every
+# OpPalettizerConfig it makes defaulting to QVAC_COREML_KMEANS_WORKERS k-means
+# worker processes. coremltools clusters each channel group of a palettized
+# weight on its own, with the same function in one process or in a pool, so
+# the workers change the exporter's run time (about half an hour for a 0.6B
+# encoder in one process), not its output.
+KMEANS_BOOTSTRAP = """
+import os, runpy, sys
+import coremltools.optimize.coreml as cto_coreml
+_config = cto_coreml.OpPalettizerConfig
+def _with_workers(*args, **kwargs):
+    kwargs.setdefault("num_kmeans_workers", int(os.environ["QVAC_COREML_KMEANS_WORKERS"]))
+    return _config(*args, **kwargs)
+cto_coreml.OpPalettizerConfig = _with_workers
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+# The exporter flag that turns on coremltools k-means palettization.
+PALETTIZE_FLAGS = ("--palettize-bits",)
+
+
+def kmeans_workers():
+    """Worker processes for a palettizing exporter: $QVAC_COREML_KMEANS_WORKERS, else up to 8."""
+    env = os.environ.get("QVAC_COREML_KMEANS_WORKERS")
+    if env:
+        return max(1, int(env))
+    return max(1, min(8, os.cpu_count() or 1))
+
+
 def run_exporter(exporter, gguf, out_dir, python=None, root=None):
-    """Runs template.json-style `exporter` {path, args} on `gguf`; returns the .mlpackage."""
+    """Runs template.json-style `exporter` {path, args[, gguf_name]} on `gguf`; returns the .mlpackage.
+
+    An exporter whose args palettize weights runs under KMEANS_BOOTSTRAP with
+    kmeans_workers() worker processes (the same package, sooner)."""
     root = Path(root or repo_root())
     script = Path(exporter["path"])
     if not script.is_absolute():
@@ -486,8 +807,26 @@ def run_exporter(exporter, gguf, out_dir, python=None, root=None):
         raise TemplateError(f"exporter {script} not found")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [python or sys.executable, str(script)] + expand_args(exporter.get("args", []), gguf, out_dir)
-    run(cmd, f"exporter {script.name}")
+    name = exporter.get("gguf_name")
+    if name:
+        if Path(name).name != name or not name.endswith(".gguf"):
+            raise TemplateError(f"exporter gguf_name {name!r} must be a plain *.gguf file name")
+        feed_dir = out_dir.parent / (out_dir.name + "-input")
+        feed_dir.mkdir(parents=True, exist_ok=True)
+        feed = feed_dir / name
+        if feed.exists() or feed.is_symlink():
+            feed.unlink()
+        feed.symlink_to(Path(gguf).resolve())
+        gguf = feed
+    args = expand_args(exporter.get("args", []), gguf, out_dir)
+    env = None
+    workers = kmeans_workers()
+    if workers > 1 and any(a in PALETTIZE_FLAGS for a in args):
+        cmd = [python or sys.executable, "-c", KMEANS_BOOTSTRAP, str(script)] + args
+        env = dict(os.environ, QVAC_COREML_KMEANS_WORKERS=str(workers))
+    else:
+        cmd = [python or sys.executable, str(script)] + args
+    run(cmd, f"exporter {script.name}", env=env)
     pkgs = sorted(p for p in out_dir.rglob("*.mlpackage") if p.is_dir())
     if len(pkgs) != 1:
         raise TemplateError(f"exporter {script.name} left {len(pkgs)} .mlpackage under {out_dir}, expected 1")
@@ -606,19 +945,29 @@ def explain_blob(blob, tensors, max_candidates=8):
     return out
 
 
-def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None):
-    """Draft recipe.txt text and the list of unexplained blob offsets."""
+def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None, counts=None):
+    """Draft recipe.txt text and the list of unexplained blob offsets.
+
+    `counts` ({offset: elements}, blob_counts() of the spec) gives packed
+    blobs their element count; without it a packed blob's count is the upper
+    bound its bytes allow, flagged for the author to check against the shape.
+    """
+    counts = counts or {}
     ref_types = {}
     if manifest:
         for t in manifest.get("tensors", []):
             ref_types[t["name"]] = t["type"]
     body, used, flagged, ambiguous = [], [], [], []
     for b in blobs:
-        cands = explain_blob(b, tensors)
+        cands = explain_blob(b, tensors) if b.array() is not None else []
         if not cands:
             flagged.append(b.offset)
             body.append(f"# UNEXPLAINED: complete this blob by hand (see the recipe language in include/qvac_coreml/recipe.h)")
-            body.append(f"blob {b.offset} {b.dtype_name} {b.count} ???")
+            count = counts.get(b.offset, b.count)
+            if b.packed and b.offset not in counts:
+                body.append(f"# COUNT: at most {b.count} (the last byte may hold padding bits): "
+                            "use the element count of the weight's shape")
+            body.append(f"blob {b.offset} {b.dtype_name} {count} ???")
             continue
         if len(cands) > 1:
             ambiguous.append(b.offset)
@@ -716,7 +1065,10 @@ def load_manifest(path):
 
 
 def exporter_from_args(a):
-    return {"path": a.exporter, "args": list(a.exporter_arg or [])}
+    e = {"path": a.exporter, "args": list(a.exporter_arg or [])}
+    if getattr(a, "exporter_gguf_name", None):
+        e["gguf_name"] = a.exporter_gguf_name
+    return e
 
 
 def cmd_suggest(a):
@@ -728,22 +1080,33 @@ def cmd_suggest(a):
         parts = package_parts(pkg)
         data = parts["weights"].read_bytes()
         blobs = read_weight_bin(data)
-        spec_sha = hashlib.sha256(canonical_spec_bytes(parts["spec"])).hexdigest()
-        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest)
+        spec = load_spec(parts["spec"])
+        spec_sha = hashlib.sha256(spec.SerializeToString(deterministic=True)).hexdigest()
+        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest,
+                                                blob_counts(spec))
     Path(a.output).write_text(text)
     print(f"suggest: {len(blobs)} blobs, {len(flagged)} unexplained, {len(ambiguous)} ambiguous -> {a.output}",
           file=sys.stderr)
     return 0
 
 
-def _export_twin(tool, tdir_manifest, exporter, seed, types, work, python, root, label, sets=()):
-    twin = make_twin(tool, tdir_manifest, seed, types, work / f"twin-{label}.gguf", sets)
+def _export_twin(tool, tdir_manifest, exporter, seed, types, work, python, root, label, sets=(), tensor_types=None):
+    twin = make_twin(tool, tdir_manifest, seed, types, work / f"twin-{label}.gguf", sets, tensor_types)
     feed = twin
-    if types != "f32":
+    if types != "f32" or tensor_types:
         feed = work / f"twin-{label}-f32.gguf"
         run([tool, "f32", twin, "-o", feed], f"f32 of twin {label}")
     pkg = run_exporter(exporter, feed, work / f"export-{label}", python, root)
     return twin, pkg
+
+
+def free_twin(work, label):
+    """Deletes what _export_twin() and compare_packages() wrote for twin `label` under `work`."""
+    work = Path(work)
+    for f in (work / f"twin-{label}.gguf", work / f"twin-{label}-f32.gguf"):
+        f.unlink(missing_ok=True)
+    for d in (work / f"export-{label}", work / f"export-{label}-input", work / f"gen-{label}.mlpackage"):
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def extract_literals(declared, blobs_a, blobs_b):
@@ -789,6 +1152,10 @@ def patch_drafts(sites, patch_sites, tensors):
     drafts = []
     for path, sent, dtype, payload in sites:
         site = by_sent[sent.hex()]
+        if dtype.startswith("str:"):
+            key = dtype[4:]
+            drafts.append((site["spec_offset"], f'patch {site["spec_offset"]} str {len(payload)} meta_s("{key}")', path))
+            continue
         blob = Blob(site["spec_offset"], MIL_FP16 if dtype == "fp16" else MIL_FP32, len(payload), 0, payload)
         cands = explain_blob(blob, tensors)
         expr = cands[0] if cands else "???"
@@ -834,6 +1201,10 @@ def cmd_extract(a):
         raise TemplateError("extract: no exporter (pass --exporter or keep template.json `exporter`)")
     root = Path(a.root) if a.root else repo_root()
     template_id = a.id or existing.get("id") or out.name
+    recipe_path = out / "recipe.txt"
+    # GGUF strings the recipe reads (meta "<key>" str): twin-specific values,
+    # so a spec string copied from one of them becomes a str patch site.
+    str_keys = recipe_str_metas(recipe_path.read_text() if recipe_path.is_file() else "")
     with tempfile.TemporaryDirectory(prefix="qvac-coreml-extract-") as tmp:
         work = Path(tmp)
         # Every output is staged first: `writes` holds the files to replace,
@@ -849,14 +1220,16 @@ def cmd_extract(a):
             stage.mkdir(parents=True)
         if manifest_path.resolve() != (out / "reference-gguf.json").resolve():
             writes["reference-gguf.json"] = manifest_path.read_bytes()
-        twin_a, pkg_a = _export_twin(tool, manifest_path, exporter, SEED_A, "f32", work, a.python, root, "a")
-        twin_b, pkg_b = _export_twin(tool, manifest_path, exporter, SEED_B, "f32", work, a.python, root, "b")
+        sets_a, sets_b = twin_sets(manifest, str_keys, "a"), twin_sets(manifest, str_keys, "b")
+        twin_a, pkg_a = _export_twin(tool, manifest_path, exporter, SEED_A, "f32", work, a.python, root, "a", sets_a)
+        twin_b, pkg_b = _export_twin(tool, manifest_path, exporter, SEED_B, "f32", work, a.python, root, "b", sets_b)
+        strings = [(k, va.split("=", 1)[1], vb.split("=", 1)[1]) for k, va, vb in zip(str_keys, sets_a, sets_b)]
         check_twins_differ(twin_a, twin_b, "extract")
         pa, pb = package_parts(pkg_a), package_parts(pkg_b)
         spec_a, spec_b = load_spec(pa["spec"]), load_spec(pb["spec"])
         # Weight-dependent inline constants become patch sites (sentinels in
         # the template's spec); any other difference fails the extraction.
-        spec_a, sites = patch_spec(spec_a, spec_b)
+        spec_a, sites = patch_spec(spec_a, spec_b, strings)
         wa, wb = pa["weights"].read_bytes(), pb["weights"].read_bytes()
         blobs_a, blobs_b = read_weight_bin(wa), read_weight_bin(wb)
         la, lb = layout_of(blobs_a), layout_of(blobs_b)
@@ -891,9 +1264,10 @@ def cmd_extract(a):
         spec_sha = hashlib.sha256(spec_bytes).hexdigest()
         script = Path(exporter["path"])
         exp_abs = script if script.is_absolute() else root / script
-        computed = {"schema": SCHEMA, "id": template_id,
-                    "exporter": {"path": exporter["path"], "sha256": file_sha256(exp_abs),
-                                 "args": exporter.get("args", [])},
+        exporter_out = {"path": exporter["path"], "sha256": file_sha256(exp_abs), "args": exporter.get("args", [])}
+        if exporter.get("gguf_name"):
+            exporter_out["gguf_name"] = exporter["gguf_name"]
+        computed = {"schema": SCHEMA, "id": template_id, "exporter": exporter_out,
                     "toolchain": toolchain_versions(), "functions": functions, "stateful": stateful,
                     "weight_bin_size": len(wa), "patches": patch_sites}
         recipe = out / "recipe.txt"
@@ -923,6 +1297,8 @@ def cmd_extract(a):
             # parse and match; the generator's peak memory goes into template.json.
             gen = json.loads(run([tool, "generate", "--template", stage, "--gguf", work / "twin-a.gguf",
                                   "-o", work / "gen-a.mlpackage"], "generate (twin A)"))
+            for w in gen.get("warnings", []):
+                print(f"extract: warning: {w}", file=sys.stderr)
             j["generation_peak_bytes"] = int(gen["generation_peak_bytes"])
             writes["template.json"] = (json.dumps(j, indent=2) + "\n").encode()
         # Every check has passed: write the template.
@@ -937,8 +1313,9 @@ def cmd_extract(a):
     return 0
 
 
-def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=None):
-    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts."""
+def check_template(tool, tdir, python=None, root=None, quant_types=None, work=None, on_result=None):
+    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts;
+    `on_result`, when given, also gets each one as soon as its twin is checked."""
     tdir = Path(tdir)
     for f in REQUIRED_FILES + ("reference-gguf.json",):
         if not (tdir / f).is_file():
@@ -948,23 +1325,51 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
     if not exporter:
         raise TemplateError(f"{tdir}: template.json has no exporter")
     results = []
-    cases = [("A", SEED_A, "f32"), ("B", SEED_B, "f32"), ("Q", SEED_Q, quant_types)]
+    types_q = quant_types if quant_types is not None else tj.get("report_quant_types", tj.get("twin_quant_types", "q8_0"))
+    cases = [("A", SEED_A, "f32"), ("B", SEED_B, "f32"), ("Q", SEED_Q, types_q)]
+    # Each twin also gets its own value of every GGUF string the recipe
+    # declares (as `extract` does for A and B), so a template that baked one
+    # checkpoint's string into its spec instead of patching it fails B and Q.
+    recipe = tdir / "recipe.txt"
+    recipe_text = recipe.read_text()
+    str_keys = recipe_str_metas(recipe_text)
+    manifest = load_manifest(tdir / "reference-gguf.json")
+    # Twin Q holds the lower precisions the recipe accepts; the exporter sees
+    # its f32 expansion.
+    q_types = q_twin_tensor_types(manifest, recipe_source_types(recipe_text), types_q)
     owned = work is None
     work = Path(work or tempfile.mkdtemp(prefix="qvac-coreml-report-"))
     try:
-        twins = {}
+        digests = {}
         for label, seed, types in cases:
             r = {"template": tj.get("id", tdir.name), "twin": label, "seed": seed, "types": types}
+            forced = q_types if label == "Q" else None
             twin, pkg = _export_twin(tool, tdir / "reference-gguf.json", exporter, seed, types, work, python, root,
-                                     label.lower())
-            twins[label] = twin
+                                     label.lower(), twin_sets(manifest, str_keys, label.lower()), forced)
+            # The types the twin really holds, checked against the plan: a
+            # gate that claims a precision must have exercised it.
+            held = verified_types(twin)
+            r["verified_types"] = type_summary(held)
+            wrong = sorted(n for n, t in (forced or {}).items() if held.get(n) != t)
+            if label != "Q":
+                wrong += sorted(n for n, t in held.items() if t != "f32")
             r.update(compare_packages(tool, tdir, twin, pkg, work, label.lower()))
+            if wrong:
+                r["wrong_types"] = wrong
+                r["pass"] = False
+            if label in ("A", "B"):
+                digests[label] = tensor_digests(twin)
             if label == "B":
                 # A tensor equal in twins A and B is one these gates cannot
                 # check (the exporter may fold it into the program).
-                r["coinciding"] = coinciding_tensors(twins["A"], twin)
+                r["coinciding"] = coinciding_digests(digests["A"], digests["B"])
                 r["pass"] = r["pass"] and not r["coinciding"]
             results.append(r)
+            if on_result:
+                on_result(r)
+            # A 0.6B encoder's f32 twin alone is 2.4 GB: free each twin's
+            # files before the next one is made.
+            free_twin(work, label.lower())
     finally:
         if owned:
             shutil.rmtree(work, ignore_errors=True)
@@ -978,8 +1383,9 @@ def compare_packages(tool, tdir, gguf, pkg, work, label):
     run([tool, "generate", "--template", tdir, "--gguf", gguf, "-o", gen], f"generate ({label})")
     gen_parts = package_parts(gen)
     r = {"spec_diff": spec_diff(load_spec(gen_parts["spec"]), load_spec(parts["spec"]))}
+    # --gguf: the source a palettized pair's SSE rule reads when its bytes differ.
     p = subprocess.run([tool, "verify", "--template", str(tdir), "--ours", str(gen_parts["weights"]),
-                        "--ref", str(parts["weights"])], capture_output=True, text=True)
+                        "--gguf", str(gguf), "--ref", str(parts["weights"])], capture_output=True, text=True)
     r["verify_exit"] = p.returncode
     r["verify"] = p.stdout.strip().splitlines()
     r["verify_stderr"] = p.stderr.strip()
@@ -1042,23 +1448,32 @@ def cmd_report(a):
     if not dirs and not a.allow_empty:
         raise TemplateError("report: no templates (pass --template-dir or --all)")
     all_results, ok = [], True
+
+    def show(r):
+        status = "PASS" if r["pass"] else "FAIL"
+        extra = r.get("error") or (f"tensors not in their planned type: {r['wrong_types'][:5]}"
+                                   if r.get("wrong_types") else
+                                   f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
+                                   f"tensors equal in twins A and B: {r['coinciding'][:5]}"
+                                   if r.get("coinciding") else
+                                   (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
+        held = f"; holds {r['verified_types']}" if r.get("verified_types") else ""
+        print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}{held}): {extra}", flush=True)
+        if not r["pass"] and r.get("verify"):
+            for line in r["verify"]:
+                if "FAIL" in line or "error" in line.lower():
+                    print(f"    {line}", flush=True)
+
     for d in dirs:
+        # Each twin's line is printed as soon as it is checked, so a stopped
+        # run (a 6-bit 0.6B template takes an hour) still shows what passed.
         try:
-            res = check_template(tool, d, a.python, root, a.quant_types)
+            res = check_template(tool, d, a.python, root, a.quant_types, on_result=show)
         except TemplateError as e:
             res = [{"template": d.name, "twin": "-", "pass": False, "error": str(e)}]
+            show(res[0])
         for r in res:
             ok &= r["pass"]
-            status = "PASS" if r["pass"] else "FAIL"
-            extra = r.get("error") or (f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
-                                       f"tensors equal in twins A and B: {r['coinciding'][:5]}"
-                                       if r.get("coinciding") else
-                                       (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
-            print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}): {extra}")
-            if not r["pass"] and r.get("verify"):
-                for line in r["verify"]:
-                    if "FAIL" in line or "error" in line.lower():
-                        print(f"    {line}")
         all_results += res
     if a.json:
         Path(a.json).write_text(json.dumps(all_results, indent=1) + "\n")
@@ -1077,6 +1492,7 @@ def build_parser():
     s.add_argument("--manifest", required=True, help="reference-gguf.json")
     s.add_argument("--exporter", required=True, help="exporter script")
     s.add_argument("--exporter-arg", action="append", help="one exporter argument ({gguf}, {out}); repeatable")
+    s.add_argument("--exporter-gguf-name", help="file name the exporter sees its input GGUF under")
     s.add_argument("--id", required=True, help="template id")
     s.add_argument("-o", "--output", required=True, help="draft recipe.txt")
     s.set_defaults(fn=cmd_suggest)
@@ -1086,6 +1502,7 @@ def build_parser():
     e.add_argument("--manifest", help="reference-gguf.json (default: the template directory's)")
     e.add_argument("--exporter", help="exporter script (default: template.json `exporter`)")
     e.add_argument("--exporter-arg", action="append")
+    e.add_argument("--exporter-gguf-name", help="file name the exporter sees its input GGUF under")
     e.add_argument("--id", help="template id (default: template.json `id`, then the directory name)")
     e.set_defaults(fn=cmd_extract)
 
@@ -1093,7 +1510,7 @@ def build_parser():
     r.add_argument("--template-dir", action="append", help="repeatable")
     r.add_argument("--all", action="store_true", help="every */coreml-templates/* under --root")
     r.add_argument("--allow-empty", action="store_true", help="succeed when there is no template")
-    r.add_argument("--quant-types", default="q8_0", help="twin Q block types (default q8_0)")
+    r.add_argument("--quant-types", help="override twin Q block types (template setting or q8_0)")
     r.add_argument("--json", help="also write the results as JSON")
     r.set_defaults(fn=cmd_report)
 

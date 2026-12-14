@@ -322,6 +322,7 @@ set(TTS_CPP_LIB_SOURCES
     src/cosyvoice_pipeline.cpp
     src/cosyvoice_coreml.cpp
     src/cosyvoice_coreml_pipeline.cpp
+    src/cosyvoice_coreml_stages.cpp
     src/cosyvoice_instruct.cpp
     src/cosyvoice_frontend.cpp
     src/cosyvoice_engine.cpp
@@ -373,6 +374,7 @@ set(TTS_CPP_LIB_SOURCES
     src/audio8/lm.cpp
     src/audio8/codec_ops.cpp
     src/audio8/codec_decode.cpp
+    src/audio8/codec_coreml.cpp
     src/audio8/codec_encode.cpp
     src/audio8/window_stream.cpp
     src/audio8/coreml_path.cpp
@@ -415,6 +417,7 @@ set(TTS_CPP_LIB_SOURCES
     src/moss/speech_generation.cpp
     src/moss/speech_engine.cpp
     src/moss/coreml_sidecar.cpp
+    src/moss/coreml_generation.cpp
     src/moss/sfx_coreml.cpp
     src/moss/codec_coreml.cpp
     # Memory-fit preflight (include/tts-cpp/fit.h + the *-fit-params tools).
@@ -508,14 +511,28 @@ if (TTS_CPP_BUILD_LIBRARY)
         message(STATUS "tts-cpp: Core ML sidecars enabled (TTS_CPP_USE_COREML): Audio8 codec, Supertonic encoder/vector/vocoder, Chatterbox S3Gen stages, Pocket FlowLM step and Mimi decoder, CosyVoice3 stages, Parler DAC/optional decoder, MOSS stages, LavaSR denoiser/enhancer")
     endif()
     # Shared Core ML runtime (coreml): compiled into libtts-cpp under its
-    # own namespace when TTS_CPP_COREML is on. Parler's DAC and Supertonic's
-    # vocoder load through it and, with TTS_CPP_COREML_GENERATE (macOS default),
-    # are generated from the GGUF with the embedded templates below.
+    # own namespace when TTS_CPP_COREML is on. TTS_CPP_COREML_GENERATE
+    # (macOS default) embeds the models' weight-free generation templates.
     include(${CMAKE_CURRENT_SOURCE_DIR}/../coreml/qvac_coreml.cmake)
     qvac_coreml_add_to(tts-cpp NAMESPACE tts_cpp_coreml PREFIX TTS_CPP ENABLE ${TTS_CPP_COREML}
         TEMPLATES "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parler-dac-w128"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/cosyvoice3-frontend-f1024"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/cosyvoice3-hift-f0-m512"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/cosyvoice3-hift-m512"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-speech-tokenizer-30s"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-sfx-vae-w320"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/audio8-codec-w64"
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-w64"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64")
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-step-c1024"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-mimi"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-enc"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-cfm-b1"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-cfm-b2"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-hift-w128"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-mtl-hift-w128"
+        PROVIDED "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/pocket.cpp"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/chatterbox.cpp")
     target_link_libraries(tts-cpp PUBLIC ggml)
     find_package(Threads REQUIRED)
     target_link_libraries(tts-cpp PRIVATE Threads::Threads)
@@ -1231,6 +1248,12 @@ if (TTS_CPP_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tts-cpp-test-environment.cmake")
         set_tests_properties(test-runtime-environment PROPERTIES
             LABELS "unit" ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+        # The CosyVoice3 Core ML benchmark driver's status parsing and pass
+        # rules (scripts/bench-cosyvoice3-coreml.py), without a model.
+        add_test(NAME test-cosyvoice-bench-coreml-rules
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_bench_cosyvoice3_coreml.py")
+        set_tests_properties(test-cosyvoice-bench-coreml-rules PROPERTIES
+            LABELS "unit" ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         if (Python3_VERSION VERSION_GREATER_EQUAL "3.10")
             add_test(NAME test-moss-validated-cloning
                      COMMAND "${Python3_EXECUTABLE}"
@@ -1353,14 +1376,22 @@ if (TTS_CPP_BUILD_TESTS)
         set_tests_properties(test-pocket-coreml-exporter PROPERTIES
             LABELS "unit" ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" SKIP_REGULAR_EXPRESSION "SKIP: ")
 
+        set(TTS_CPP_MOSS_EXPORTER_PYTHON "" CACHE FILEPATH
+            "Python with the pinned Core ML dependencies for the speech tokenizer and SFX exporter tests")
         foreach(_moss_exporter IN ITEMS speech_tokenizer sfx codec)
             string(REPLACE "_" "-" _moss_exporter_test "${_moss_exporter}")
+            set(_moss_python "${Python3_EXECUTABLE}")
+            set(_moss_test_env "PYTHONDONTWRITEBYTECODE=1")
+            if (TTS_CPP_MOSS_EXPORTER_PYTHON AND NOT _moss_exporter STREQUAL "codec")
+                set(_moss_python "${TTS_CPP_MOSS_EXPORTER_PYTHON}")
+                list(APPEND _moss_test_env "MOSS_REQUIRE_EXPORTER_DEPS=1")
+            endif()
             add_test(NAME test-moss-${_moss_exporter_test}-coreml-exporter
-                     COMMAND "${Python3_EXECUTABLE}"
+                     COMMAND "${_moss_python}"
                              "${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_moss_${_moss_exporter}_coreml.py")
             set_property(TEST test-moss-${_moss_exporter_test}-coreml-exporter PROPERTY LABELS "unit")
             set_property(TEST test-moss-${_moss_exporter_test}-coreml-exporter
-                         PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+                         PROPERTY ENVIRONMENT "${_moss_test_env}")
             set_property(TEST test-moss-${_moss_exporter_test}-coreml-exporter
                          PROPERTY SKIP_REGULAR_EXPRESSION "SKIP: ")
         endforeach()
@@ -1563,12 +1594,70 @@ if (TTS_CPP_BUILD_TESTS)
     # GGUF. Self-contained (writes its own synthetic GGUF), so it always runs.
     add_executable(test-cosyvoice-coreml test/test_cosyvoice_coreml.cpp)
     target_link_libraries(test-cosyvoice-coreml PRIVATE tts-cpp)
-    target_include_directories(test-cosyvoice-coreml PRIVATE src)
+    # memory_schedule.h: the shared phase attribution of the Core ML memory
+    # schedules.
+    target_include_directories(test-cosyvoice-coreml PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test)
     if (TTS_CPP_COREML)
         target_compile_definitions(test-cosyvoice-coreml PRIVATE TTS_CPP_USE_COREML)
     endif()
     tts_cpp_apply_ccache(test-cosyvoice-coreml)
     tts_cpp_register_test(test-cosyvoice-coreml LABEL "unit")
+    # A failed F0 prediction is retired and the unit redone on ggml, equal to
+    # ggml alone, on a twin of the F0 template's reference manifest.
+    if (TARGET qvac-coreml-tool)
+        set(_cosy_hift_twin "${CMAKE_CURRENT_BINARY_DIR}/cosyvoice3-hift-twin.gguf")
+        add_test(NAME test-cosyvoice-hift-twin
+                 COMMAND qvac-coreml-tool twin
+                         --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/cosyvoice3-hift-m512/reference-gguf.json"
+                         --seed 1 --types f32 -o "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-hift-twin PROPERTIES LABELS "unit" FIXTURES_SETUP cosyvoice-hift-twin)
+        add_test(NAME test-cosyvoice-coreml-f0-redo COMMAND test-cosyvoice-coreml --f0-redo "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-coreml-f0-redo PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED cosyvoice-hift-twin)
+        # The HiFT decoder is acquired right before the decode, after the
+        # source STFT, so a sidecar ready by then serves that decode.
+        add_test(NAME test-cosyvoice-coreml-hift-acquire COMMAND test-cosyvoice-coreml --hift-acquire "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-coreml-hift-acquire PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED cosyvoice-hift-twin)
+    endif()
+
+    # The front-end, F0 and HiFT Core ML routes never read the cache, so fit
+    # is the same before and after a generation, with and without warm hints.
+    # Checked on twins of the templates' reference manifests (the front-end's
+    # flow tensors; the whole HiFT GGUF); CI also runs it with --fit on the
+    # staged model directory and the cache a generated run populated.
+    add_executable(test-cosyvoice-fit-stable test/test_cosyvoice_fit_stable.cpp)
+    target_link_libraries(test-cosyvoice-fit-stable PRIVATE tts-cpp)
+    target_include_directories(test-cosyvoice-fit-stable PRIVATE src test ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test)
+    if (TTS_CPP_COREML)
+        # The hint cases write records where the runtime looks for them, so
+        # the test uses the runtime's hint-path helper (same namespace).
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-cosyvoice-fit-stable PRIVATE TTS_CPP_USE_COREML
+                                   QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-cosyvoice-fit-stable PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src)
+    endif()
+    tts_cpp_apply_ccache(test-cosyvoice-fit-stable)
+    if (TARGET qvac-coreml-tool)
+        set(_cosy_flow_twin "${CMAKE_CURRENT_BINARY_DIR}/cosyvoice3-frontend-twin.gguf")
+        add_test(NAME test-cosyvoice-frontend-twin
+                 COMMAND qvac-coreml-tool twin
+                         --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/cosyvoice3-frontend-f1024/reference-gguf.json"
+                         --seed 1 --types f32 -o "${_cosy_flow_twin}")
+        set_tests_properties(test-cosyvoice-frontend-twin PROPERTIES LABELS "unit"
+                             FIXTURES_SETUP cosyvoice-frontend-twin)
+        # A generated sidecar serves only calls that loaded the file it was
+        # generated from (a GGUF replaced at the same path runs on ggml).
+        add_test(NAME test-cosyvoice-coreml-source-identity
+                 COMMAND test-cosyvoice-coreml --source-identity "${_cosy_flow_twin}" "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-coreml-source-identity PROPERTIES LABELS "unit" SKIP_RETURN_CODE 77
+                             FIXTURES_REQUIRED "cosyvoice-frontend-twin;cosyvoice-hift-twin")
+        add_test(NAME test-cosyvoice-fit-stable
+                 COMMAND test-cosyvoice-fit-stable --flow "${_cosy_flow_twin}" --hift "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-fit-stable PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED "cosyvoice-frontend-twin;cosyvoice-hift-twin")
+    endif()
     tts_cpp_register_test(test-cosyvoice-coreml-lm
         EXE test-cosyvoice-coreml LABEL "fixture" ARGS "--lm-fixture")
     tts_cpp_register_test(test-cosyvoice-coreml-stages
@@ -1616,6 +1705,43 @@ if (TTS_CPP_BUILD_TESTS)
     set_tests_properties(test-chatterbox-coreml-stages test-chatterbox-coreml-shapes test-chatterbox-coreml-pending
         test-chatterbox-coreml-engine test-chatterbox-coreml-engine-slow-load test-chatterbox-coreml-streaming
         PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Chatterbox S3Gen sidecars generated from the GGUF. The unit run checks
+    # that fit's route and envelope never depend on the cache (on twins of
+    # each template's reference manifest, written by qvac-coreml-tool); the
+    # device runs (--generated, --memory-schedule) take a real S3Gen GGUF.
+    add_executable(test-chatterbox-coreml-generated test/test_chatterbox_coreml_generated.cpp)
+    target_link_libraries(test-chatterbox-coreml-generated PRIVATE tts-cpp)
+    target_include_directories(test-chatterbox-coreml-generated PRIVATE src include)
+    if (TTS_CPP_COREML)
+        # The hint cases write records where the runtime looks for them (the
+        # runtime's hint-path helper, same namespace); the memory schedule
+        # uses the shared probes.
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-chatterbox-coreml-generated PRIVATE TTS_CPP_USE_COREML
+                                   QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-chatterbox-coreml-generated PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+    endif()
+    tts_cpp_apply_ccache(test-chatterbox-coreml-generated)
+    if (TARGET qvac-coreml-tool)
+        set(_chatterbox_twins "")
+        foreach (_cbt chatterbox-enc chatterbox-cfm-b1 chatterbox-cfm-b2 chatterbox-hift-w128 chatterbox-mtl-hift-w128)
+            set(_cbt_gguf "${CMAKE_CURRENT_BINARY_DIR}/${_cbt}-twin.gguf")
+            add_test(NAME test-chatterbox-coreml-generated-twin-${_cbt}
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/${_cbt}/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_cbt_gguf}")
+            set_tests_properties(test-chatterbox-coreml-generated-twin-${_cbt}
+                                 PROPERTIES LABELS "unit" FIXTURES_SETUP chatterbox-twins)
+            list(APPEND _chatterbox_twins --twin "${_cbt_gguf}")
+        endforeach()
+        add_test(NAME test-chatterbox-coreml-generated COMMAND test-chatterbox-coreml-generated ${_chatterbox_twins})
+        set_tests_properties(test-chatterbox-coreml-generated PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED chatterbox-twins)
+        tts_cpp_set_test_runtime_environment(test-chatterbox-coreml-generated)
+    endif()
 
     add_executable(test-cosyvoice-load test/test_cosyvoice_load.cpp ${_tcb_cosy_core_srcs})
     target_link_libraries(test-cosyvoice-load PRIVATE ggml)
@@ -1856,6 +1982,58 @@ if (TTS_CPP_BUILD_TESTS)
         ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test/reference-audio/jfk.wav")
     set_property(TEST test-moss-coreml-parity PROPERTY SKIP_RETURN_CODE 77)
 
+    # The MOSS speech tokenizer and SoundEffect VAE generated from their
+    # GGUFs (--tokenizer, --vae; CI passes the staged stage-only GGUFs):
+    # parity against ggml, routes, status, fit and memory-degrade, and with
+    # --memory-schedule the overlapped memory schedule. Self-skips (77)
+    # without TTS_CPP_COREML or a stage; --require-coreml fails instead.
+    add_executable(test-moss-coreml-generated test/moss/test_coreml_generated.cpp)
+    target_link_libraries(test-moss-coreml-generated PRIVATE tts-cpp)
+    # memory_probe.h and memory_schedule.h: the shared schedule rules.
+    target_include_directories(test-moss-coreml-generated PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test)
+    target_compile_definitions(test-moss-coreml-generated PRIVATE
+        TTS_CPP_MOSS_TEST_WAV="${CMAKE_CURRENT_SOURCE_DIR}/test/reference-audio/jfk.wav")
+    if (TTS_CPP_COREML)
+        target_compile_definitions(test-moss-coreml-generated PRIVATE TTS_CPP_USE_COREML)
+    endif()
+    tts_cpp_apply_ccache(test-moss-coreml-generated)
+
+    # The MOSS generated routes and the SoundEffect fit never read the cache,
+    # so they are the same before and after a generation, with and without
+    # warm hints. Checked on twins of the templates' reference manifests (the
+    # tokenizer in q4_0, small enough for every build); CI also runs it on
+    # the staged GGUFs with the cache a generated run populated.
+    add_executable(test-moss-fit-stable test/moss/test_fit_stable.cpp)
+    target_link_libraries(test-moss-fit-stable PRIVATE tts-cpp)
+    target_include_directories(test-moss-fit-stable PRIVATE src)
+    if (TTS_CPP_COREML)
+        # The hint cases write records where the runtime looks for them, so
+        # the test uses the runtime's hint-path helper (same namespace).
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-moss-fit-stable PRIVATE TTS_CPP_USE_COREML
+                                   QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-moss-fit-stable PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src)
+    endif()
+    tts_cpp_apply_ccache(test-moss-fit-stable)
+    if (TARGET qvac-coreml-tool)
+        set(_moss_vae_twin "${CMAKE_CURRENT_BINARY_DIR}/moss-sfx-vae-w320-twin.gguf")
+        set(_moss_tokenizer_twin "${CMAKE_CURRENT_BINARY_DIR}/moss-speech-tokenizer-30s-twin.gguf")
+        add_test(NAME test-moss-fit-stable-vae-twin
+                 COMMAND qvac-coreml-tool twin
+                         --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-sfx-vae-w320/reference-gguf.json"
+                         --seed 1 --types f32 -o "${_moss_vae_twin}")
+        add_test(NAME test-moss-fit-stable-tokenizer-twin
+                 COMMAND qvac-coreml-tool twin
+                         --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-speech-tokenizer-30s/reference-gguf.json"
+                         --seed 1 --types q4_0 -o "${_moss_tokenizer_twin}")
+        set_tests_properties(test-moss-fit-stable-vae-twin test-moss-fit-stable-tokenizer-twin
+                             PROPERTIES LABELS "unit" FIXTURES_SETUP moss-twins)
+        add_test(NAME test-moss-fit-stable COMMAND test-moss-fit-stable
+                 --vae "${_moss_vae_twin}" --tokenizer "${_moss_tokenizer_twin}")
+        set_tests_properties(test-moss-fit-stable PROPERTIES LABELS "unit" FIXTURES_REQUIRED moss-twins)
+    endif()
+
     # Parler DAC Core ML sidecar: the retire-on-failure, strict-mode and host
     # quantizer gates run on every build with a fake sidecar; the Core ML
     # parity gates run when <stem>-dac.mlmodelc sits next to the model.
@@ -2066,7 +2244,7 @@ if (TTS_CPP_BUILD_TESTS)
         # parity against ggml and Engine routing on a real bundle with
         # POCKET_COREML_TEST_BUNDLE (both sidecars exported next to their GGUFs).
         add_executable(test-pocket-coreml test/pocket/test_coreml.cpp src/pocket/frontend.cpp)
-        target_include_directories(test-pocket-coreml PRIVATE src include)
+        target_include_directories(test-pocket-coreml PRIVATE src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test)
         target_link_libraries(test-pocket-coreml PRIVATE tts-cpp ggml)
         if (TTS_CPP_COREML)
             target_compile_definitions(test-pocket-coreml PRIVATE TTS_CPP_USE_COREML)
@@ -2078,6 +2256,41 @@ if (TTS_CPP_BUILD_TESTS)
         tts_cpp_register_test(test-pocket-coreml-engine
             EXE test-pocket-coreml LABEL "fixture" ARGS "--engine-fixture")
         set_tests_properties(test-pocket-coreml-shapes test-pocket-coreml-engine PROPERTIES SKIP_RETURN_CODE 77)
+        # Pocket's Core ML routes never read the cache, so fit is the same
+        # before and after a generation, with and without warm hints. Checked
+        # on twins of the pocket-step-c1024 and pocket-mimi templates'
+        # reference manifests, written by qvac-coreml-tool; --bundle DIR also
+        # compares the whole fit result on a complete bundle.
+        add_executable(test-pocket-fit-stable test/pocket/test_fit_stable.cpp)
+        target_include_directories(test-pocket-fit-stable PRIVATE src)
+        target_link_libraries(test-pocket-fit-stable PRIVATE tts-cpp ggml)
+        if (TTS_CPP_COREML)
+            # The hint cases write records where the runtime looks for them,
+            # so the test uses the runtime's hint-path helper (same namespace).
+            get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+            target_compile_definitions(test-pocket-fit-stable PRIVATE TTS_CPP_USE_COREML
+                                       QVAC_COREML_NS=${_tcb_coreml_ns})
+            target_include_directories(test-pocket-fit-stable PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src)
+        endif()
+        tts_cpp_apply_ccache(test-pocket-fit-stable)
+        if (TARGET qvac-coreml-tool)
+            set(_pocket_step_twin "${CMAKE_CURRENT_BINARY_DIR}/pocket-step-c1024-twin.gguf")
+            set(_pocket_mimi_twin "${CMAKE_CURRENT_BINARY_DIR}/pocket-mimi-twin.gguf")
+            add_test(NAME test-pocket-fit-stable-twin-step
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-step-c1024/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_pocket_step_twin}")
+            add_test(NAME test-pocket-fit-stable-twin-mimi
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-mimi/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_pocket_mimi_twin}")
+            set_tests_properties(test-pocket-fit-stable-twin-step test-pocket-fit-stable-twin-mimi
+                                 PROPERTIES LABELS "unit" FIXTURES_SETUP pocket-twins)
+            add_test(NAME test-pocket-fit-stable COMMAND test-pocket-fit-stable
+                     --step-gguf "${_pocket_step_twin}" --mimi-gguf "${_pocket_mimi_twin}")
+            set_tests_properties(test-pocket-fit-stable PROPERTIES LABELS "unit" FIXTURES_REQUIRED pocket-twins)
+        endif()
         foreach(_pocket_backend opencl hexagon)
             string(TOUPPER "${_pocket_backend}" _pocket_backend_uc)
             if (TTS_CPP_POCKET_${_pocket_backend_uc}_TESTS)
@@ -2197,6 +2410,7 @@ if (TTS_CPP_BUILD_TESTS)
     # ---- Audio8 tests (fixtures from scripts/dump-audio8-*-reference.py) ----
     set(_tcb_audio8_core_srcs
         src/audio8/gguf.cpp
+        src/audio8/codec_coreml.cpp
         src/audio8/graph.cpp
         src/backend_selection.cpp
         src/sched_dispatch.cpp
@@ -2505,6 +2719,13 @@ if (TTS_CPP_BUILD_TESTS)
         add_executable(audio8-codec-bench-fixture test/audio8/codec_bench_fixture.cpp)
         target_link_libraries(audio8-codec-bench-fixture PRIVATE tts-cpp ggml)
         target_include_directories(audio8-codec-bench-fixture PRIVATE src)
+        if (TTS_CPP_COREML)
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=1)
+        else()
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=0)
+        endif()
         tts_cpp_apply_ccache(audio8-codec-bench-fixture)
         add_test(NAME test-audio8-codec-bench-runner
                  COMMAND "${Python3_EXECUTABLE}"
@@ -2638,8 +2859,21 @@ if (TTS_CPP_BUILD_TESTS)
     target_link_libraries(test-audio8-codec-coreml-parity PRIVATE tts-cpp ggml)
     target_include_directories(test-audio8-codec-coreml-parity PRIVATE include src test)
     if (TTS_CPP_COREML)
-        target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML)
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML
+            QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-audio8-codec-coreml-parity PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src")
+        # Hermetic: a fake model and cache entry, no fixtures or device.
+        add_test(NAME test-audio8-codec-coreml-hermetic
+                 COMMAND test-audio8-codec-coreml-parity --hermetic)
+        set_tests_properties(test-audio8-codec-coreml-hermetic PROPERTIES
+                             LABELS "unit")
     endif()
+    target_include_directories(test-audio8-codec-coreml-parity PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party")
     tts_cpp_apply_ccache(test-audio8-codec-coreml-parity)
     tts_cpp_register_test(test-audio8-codec-coreml-parity LABEL "fixture")
     set_property(TEST test-audio8-codec-coreml-parity PROPERTY SKIP_RETURN_CODE 77)

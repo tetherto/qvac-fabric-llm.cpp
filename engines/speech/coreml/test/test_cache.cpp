@@ -18,6 +18,7 @@
 #include "qvac_coreml/generation.h"
 #include "qvac_coreml/manager.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -323,6 +324,67 @@ void case_memo_hot_path() {
     PrepareOutcome o3 = env.prepare(a);
     CHECK(ready(o3) && !o3.cache_hit && o3.key32 != o.key32);
     CHECK(g_compiles == 2);
+}
+
+void case_generation_lookup() {
+    // The LookupFn of route generate: a memo-only lookup of what an earlier
+    // preparation published, without digesting; a miss for an empty cache,
+    // a changed source or an incomplete artifact.
+    Env env;
+    const std::string a = env.source("a.gguf");
+    PrepareRequest req;
+    req.tmpl = env.tpl.get();
+    req.cache_dir = env.cache;
+    req.options = digest::DEFAULT_OPTIONS;
+    CHECK(generation::source_stat(a, req.source));
+    PrepareResult r;
+    CHECK(!generation::lookup(req, r) && r.artifact_path.empty());
+    std::string model_path, key32;
+    {
+        PrepareOutcome o = env.prepare(a);
+        CHECK(ready(o));
+        model_path = o.model_path;
+        key32 = o.key32;
+    }
+    if (!generation::built()) {
+        CHECK(!generation::lookup(req, r));  // nothing to look up without the generator
+        return;
+    }
+    const int reads = g_file_raw_reads;
+    CHECK(generation::lookup(req, r));
+    CHECK(r.cache_hit && r.artifact_key == key32 && r.artifact_path == model_path);
+    CHECK(g_file_raw_reads == reads);  // no hashing
+    CHECK(g_compiles == 1);
+    // The same identity marked changed (the engine could not confirm it loaded
+    // this file): a miss, as prepare refuses it.
+    {
+        PrepareRequest marked = req;
+        marked.source.changed = true;
+        PrepareResult miss;
+        CHECK(!generation::lookup(marked, miss) && miss.artifact_path.empty());
+    }
+    // The artifact lost a file of its inventory: a miss (the preparation
+    // regenerates it).
+    {
+        const auto info = cache::read_artifact_json(env.layout().artifact_dir(env.tpl->id(), key32));
+        CHECK(info && !info->inventory.empty());
+        if (info && !info->inventory.empty()) {
+            const std::string victim = env.layout().artifact_dir(env.tpl->id(), key32) + "/" + info->inventory[0].path;
+            const std::string kept = victim + ".kept";
+            CHECK(std::rename(victim.c_str(), kept.c_str()) == 0);
+            PrepareResult miss;
+            CHECK(!generation::lookup(req, miss));
+            CHECK(std::rename(kept.c_str(), victim.c_str()) == 0);
+        }
+    }
+    // A changed source (new stat tuple) is not the file the memo names.
+    std::this_thread::sleep_for(20ms);
+    write_source_file(a, tensors(2.0f), kMeta);
+    PrepareResult changed;
+    CHECK(!generation::lookup(req, changed));
+    PrepareRequest fresh = req;
+    CHECK(generation::source_stat(a, fresh.source));
+    CHECK(!generation::lookup(fresh, changed));  // no memo for the new identity yet
 }
 
 void case_publish_race() {
@@ -1539,6 +1601,71 @@ void case_malformed_records() {
     CHECK(env.artifacts() == 0);
 }
 
+// A generation whose context says nobody waits any more stops between blobs:
+// no artifact, no staging, and no failure record, so the next request
+// generates at once instead of backing off.
+struct FixedContext final : PrepareContext {
+    explicit FixedContext(bool g) : gone(g) {}
+    void phase(PreparePhase) override {}
+    bool abandoned() const override {
+        ++asked;
+        return gone;
+    }
+    bool gone;
+    mutable std::atomic<int> asked{0};
+};
+
+void case_interrupted_generation() {
+    Env env;
+    const std::string a = env.source("a.gguf");
+    FixedContext gone(true);
+    PrepareOutcome o = cache::prepare(env.inputs(a), &gone);
+    CHECK_MSG(o.kind == PrepareOutcome::Kind::failed && o.reason == "interrupted", o.reason + ": " + o.error.message);
+    CHECK(o.error.cls == ErrorClass::transient && o.error.domain == failed::ERROR_DOMAIN &&
+          o.error.code == failed::INTERRUPTED);
+    CHECK(gone.asked >= 1);
+    CHECK(g_compiles == 0 && env.artifacts() == 0 && count_files(env.layout().staging) == 0);
+    CHECK(!failed::read(failed::record_path(env.layout().failed, o.key32)));
+    CHECK(generation::internal::result_of(o).interrupted);
+    // Generated at once, with a context that still has a subscriber.
+    FixedContext live(false);
+    o = cache::prepare(env.inputs(a), &live);
+    CHECK(ready(o) && !o.cache_hit && g_compiles == 1);
+    CHECK(live.asked >= static_cast<int>(env.tpl->recipe().blob_count));
+}
+
+// The last subscriber leaves after the generation asked before its last
+// blob, during the final write or fsync: the generation still stops, after
+// writing every blob and before the compile, as an interruption.
+struct LeavesAfter final : PrepareContext {
+    explicit LeavesAfter(int n) : live_answers(n) {}
+    void phase(PreparePhase) override {}
+    bool abandoned() const override { return ++asked > live_answers; }
+    int live_answers;
+    mutable std::atomic<int> asked{0};
+};
+
+void case_abandoned_before_compile() {
+    Env env;
+    const std::string a = env.source("a.gguf");
+    const int blobs = static_cast<int>(env.tpl->recipe().blob_count);
+    LeavesAfter late(blobs);  // a live answer before every blob, then gone
+    PrepareOutcome o = cache::prepare(env.inputs(a), &late);
+    CHECK_MSG(o.kind == PrepareOutcome::Kind::failed && o.reason == "interrupted", o.reason + ": " + o.error.message);
+    CHECK(o.error.cls == ErrorClass::transient && o.error.domain == failed::ERROR_DOMAIN &&
+          o.error.code == failed::INTERRUPTED);
+    CHECK_MSG(late.asked == blobs + 1, std::to_string(late.asked) + " questions");
+    CHECK(g_compiles == 0 && env.artifacts() == 0 && count_files(env.layout().staging) == 0);
+    CHECK(!failed::read(failed::record_path(env.layout().failed, o.key32)));
+    CHECK(generation::internal::result_of(o).interrupted);
+    // A subscriber that stays gets the artifact: one question per blob and
+    // one before the compile.
+    LeavesAfter stays(1 << 30);
+    o = cache::prepare(env.inputs(a), &stays);
+    CHECK(ready(o) && !o.cache_hit && g_compiles == 1);
+    CHECK_MSG(stays.asked == blobs + 1, std::to_string(stays.asked) + " questions");
+}
+
 void case_toctou() {
     Env env;
     const std::string a = env.source("a.gguf");
@@ -1746,8 +1873,11 @@ void case_would_block_requeue() {
     s1->request(Priority::now);
     s2->request(Priority::minimal);  // lower priority: runs only because s1 yields the gate
     CHECK(wait_state(s2, SlotState::ready));
-    CHECK(s1->state() == SlotState::queued);
     CHECK(mgr->stats().requeues >= 1);
+    // The retry can already be digesting when we observe the slot. The
+    // other process still holds the key lock, so it cannot advance past that.
+    const SlotState blocked_state = s1->state();
+    CHECK(blocked_state == SlotState::queued || blocked_state == SlotState::digesting);
     go.send('g');
     CHECK(reap(kid) == 0);
     CHECK(wait_state(s1, SlotState::ready));
@@ -2445,6 +2575,7 @@ int main(int argc, char ** argv) {
                          {"generate-and-artifact-json", case_generate_and_artifact_json},
                          {"patch-pass-peak", case_patch_pass_peak},
                          {"memo-hot-path", case_memo_hot_path},
+                         {"generation-lookup", case_generation_lookup},
                          {"publish-race", case_publish_race},
                          {"recheck-under-lock", case_recheck_under_lock},
                          {"hit-adoption", case_hit_adoption},
@@ -2476,6 +2607,8 @@ int main(int argc, char ** argv) {
                          {"prune-trash", case_prune_trash},
                          {"malformed-records", case_malformed_records},
                          {"toctou", case_toctou},
+                         {"interrupted-generation", case_interrupted_generation},
+                         {"abandoned-before-compile", case_abandoned_before_compile},
                          {"loaded-source", case_loaded_source},
                          {"preflight", case_preflight},
                          {"would-block-requeue", case_would_block_requeue},

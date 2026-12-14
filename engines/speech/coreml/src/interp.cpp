@@ -6,7 +6,9 @@
 
 #include "qvac_coreml/recipe.h"
 
+#include "failed.h"
 #include "milblob.h"
+#include "palettize.h"
 #include "sha256.h"
 #include "shape.h"
 
@@ -15,9 +17,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
+#include <thread>
 #include <type_traits>
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -162,8 +167,14 @@ BlobCompare compare_blob(BlobType dt, bool ulp, const uint8_t * ours, const uint
     return c;
 }
 
+namespace {
+// Checks the palettized pairs of a verify run (defined after the interpreter).
+void check_lut_pairs(const Recipe & r, const uint8_t * ours, const uint8_t * ref,
+                     const std::vector<milblob::Entry> & oi, TensorSource * src, std::vector<BlobCheck> & blobs);
+}  // namespace
+
 WeightBinCheck verify_weight_bin(const Recipe & r, const uint8_t * ours, size_t ours_size, const uint8_t * ref,
-                                 size_t ref_size) {
+                                 size_t ref_size, TensorSource * src) {
     WeightBinCheck v;
     std::string err;
     const auto oi = milblob::read_index(ours, ours_size, &err);
@@ -184,7 +195,7 @@ WeightBinCheck verify_weight_bin(const Recipe & r, const uint8_t * ours, size_t 
     for (const Item & it : r.items) {
         if (it.kind != Item::Kind::blob) continue;
         const uint64_t b = it.offset + milblob::METADATA_BYTES;
-        payloads.emplace_back(b, b + it.count * blob_type_size(it.dtype));
+        payloads.emplace_back(b, b + blob_bytes(it.dtype, it.count));
     }
     std::sort(payloads.begin(), payloads.end());
     const uint64_t common = std::min<uint64_t>(ours_size, ref_size);
@@ -210,11 +221,12 @@ WeightBinCheck verify_weight_bin(const Recipe & r, const uint8_t * ours, size_t 
         BlobCheck bc;
         bc.cmp.offset = it.offset;
         bc.cmp.ulp = it.ulp;
+        bc.lut = it.lut;
         const milblob::Entry * o = oi && bi < oi->size() ? &(*oi)[bi] : nullptr;
         const milblob::Entry * f = ri && bi < ri->size() ? &(*ri)[bi] : nullptr;
         ++bi;
-        const uint64_t bytes = it.count * blob_type_size(it.dtype);
-        const uint32_t dtype = it.dtype == BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32;
+        const uint64_t bytes = blob_bytes(it.dtype, it.count);
+        const uint32_t dtype = blob_mil_dtype(it.dtype);
         auto entry_ok = [&](const milblob::Entry * e, const char * who) {
             if (!e) {
                 bc.layout = std::string(who) + ": missing";
@@ -229,11 +241,24 @@ WeightBinCheck verify_weight_bin(const Recipe & r, const uint8_t * ours, size_t 
         };
         if (entry_ok(o, "ours") && entry_ok(f, "ref")) {
             const uint64_t at = o->data_offset;
-            bc.cmp = compare_blob(it.dtype, it.ulp, ours + at, ref + at, it.count);
+            if (it.dtype == BlobType::int32) {
+                bc.cmp.differing = 0;
+                for (uint64_t i = 0; i < it.count; ++i) {
+                    if (std::memcmp(ours + at + 4 * i, ref + at + 4 * i, 4) != 0) ++bc.cmp.differing;
+                }
+                bc.cmp.pass = bc.cmp.differing == 0;
+            } else if (it.lut != LutPart::none) {
+                // Settled per pair below; byte equality here.
+                bc.cmp.differing = std::memcmp(ours + at, ref + at, bytes) == 0 ? 0 : 1;
+                bc.cmp.pass = bc.cmp.differing == 0;
+            } else {
+                bc.cmp = compare_blob(it.dtype, it.ulp, ours + at, ref + at, it.count);
+            }
             bc.cmp.offset = it.offset;
         }
         v.blobs.push_back(std::move(bc));
     }
+    if (oi && ri && v.errors.empty()) check_lut_pairs(r, ours, ref, *oi, src, v.blobs);
     v.pass = v.errors.empty();
     for (const BlobCheck & b : v.blobs) v.pass = v.pass && b.layout.empty() && b.cmp.pass;
     return v;
@@ -308,6 +333,90 @@ struct Buf {
 };
 using V = std::shared_ptr<Buf>;
 
+// A GGUF metadata scalar's canonical bytes (TensorSource::meta_canonical) as a double.
+std::optional<double> meta_number(uint32_t type, const std::vector<uint8_t> & b) {
+    auto get = [&](auto v) -> std::optional<double> {
+        if (b.size() != sizeof(v)) return std::nullopt;
+        std::memcpy(&v, b.data(), sizeof(v));
+        return static_cast<double>(v);
+    };
+    switch (type) {
+        case GGUF_U8: return get(uint8_t{});
+        case GGUF_I8: return get(int8_t{});
+        case GGUF_U16: return get(uint16_t{});
+        case GGUF_I16: return get(int16_t{});
+        case GGUF_U32: return get(uint32_t{});
+        case GGUF_I32: return get(int32_t{});
+        case GGUF_U64: return get(uint64_t{});
+        case GGUF_I64: return get(int64_t{});
+        case GGUF_F32: return get(float{});
+        case GGUF_F64: return get(double{});
+        case GGUF_BOOL: {
+            if (b.size() != 1) return std::nullopt;
+            return b[0] != 0 ? 1.0 : 0.0;
+        }
+        default: return std::nullopt;
+    }
+}
+
+// A GGUF metadata string's canonical bytes (u32le length, then the bytes).
+std::optional<std::string> meta_string(uint32_t type, const std::vector<uint8_t> & b) {
+    if (type != GGUF_STRING || b.size() < 4) return std::nullopt;
+    uint32_t n = 0;
+    std::memcpy(&n, b.data(), 4);
+    if (b.size() - 4 != n) return std::nullopt;
+    return std::string(reinterpret_cast<const char *>(b.data()) + 4, n);
+}
+
+// What a ProvidedFn reads: only the call's dependencies, through the job's
+// source; each completed tensor read is reported to the observer like t().
+class DependencySource final : public TensorSource {
+public:
+    DependencySource(TensorSource & src, const ProvidedCall & call, const ReadObserver & obs)
+        : src_(src), call_(call), obs_(obs) {}
+
+    const TensorInfo * tensor(const std::string & name) const override {
+        return is_tensor(name) ? src_.tensor(name) : nullptr;
+    }
+    Error read_raw(const std::string & name, const std::function<bool(const uint8_t *, size_t)> & sink) override {
+        if (!is_tensor(name)) return undeclared(name);
+        return src_.read_raw(name, sink);
+    }
+    Error read_f32(const std::string & name, std::vector<float> & out, const RawTap & tap) override {
+        if (!is_tensor(name)) return undeclared(name);
+        detail::Sha256 h;
+        Error e = src_.read_f32(name, out, [&](const uint8_t * p, size_t n) {
+            if (obs_) h.update(p, n);
+            if (tap) tap(p, n);
+        });
+        if (e.ok() && obs_) e = obs_(name, h.finish());
+        return e;
+    }
+    bool meta_canonical(const std::string & key, uint32_t & gguf_type, std::vector<uint8_t> & bytes,
+                        uint32_t * array_elem_type) const override {
+        return is_meta(key) && src_.meta_canonical(key, gguf_type, bytes, array_elem_type);
+    }
+    std::string meta_json(const std::string & key) const override {
+        return is_meta(key) ? src_.meta_json(key) : std::string();
+    }
+
+private:
+    bool is_tensor(const std::string & n) const {
+        return std::find(call_.tensors.begin(), call_.tensors.end(), n) != call_.tensors.end();
+    }
+    bool is_meta(const std::string & k) const {
+        return std::find(call_.meta.begin(), call_.meta.end(), k) != call_.meta.end();
+    }
+    Error undeclared(const std::string & name) const {
+        return Error::deterministic("recipe:" + std::to_string(call_.line) + ": provided(\"" + call_.key +
+                                    "\") read tensor " + name + ", which it does not list as a dependency");
+    }
+
+    TensorSource & src_;
+    const ProvidedCall & call_;
+    const ReadObserver & obs_;
+};
+
 std::vector<size_t> strides_of(const std::vector<int64_t> & shape) {
     std::vector<size_t> s(shape.size(), 1);
     for (size_t i = shape.size(); i-- > 1;) s[i - 1] = count_of(shape, i);
@@ -327,6 +436,9 @@ public:
 
     Tracker tracker;
     uint64_t tensors_read = 0;
+    // evaluate()'s own predicate (never a copy, so a stateful one sees every
+    // question), asked before each palettized group; null in a patch pass.
+    const Stop * stop = nullptr;
 
     void plan_liveness() {
         // direct(x): the lets an expression names (not through other lets).
@@ -392,10 +504,47 @@ public:
         }
     }
 
+    // Drops every evaluated let (verify evaluates lets one at a time).
+    void forget_all() { cache_.clear(); }
+
     // The blob's bytes: the top cast applied to its argument.
     std::vector<uint8_t> blob_bytes(const Item & it, Tracker & tr) {
         const Expr & top = *it.expr;
         std::vector<uint8_t> out;
+        if (it.lut == LutPart::indices) {
+            // lut_indices(): the palette indices packed least significant bit
+            // first, as coremltools packs sub-byte types.
+            Palette & p = palette(top);
+            const uint32_t bits = blob_type_bits(it.dtype);
+            out.assign(static_cast<size_t>(recipe::blob_bytes(it.dtype, it.count)), 0);
+            tr.alloc(out.size());
+            uint64_t bit = 0;
+            for (uint8_t v : p.result.indices) {
+                for (uint32_t b = 0; b < bits; ++b, ++bit) {
+                    if ((v >> b) & 1u) out[bit >> 3] = static_cast<uint8_t>(out[bit >> 3] | (1u << (bit & 7)));
+                }
+            }
+            p.indices_done = true;
+            release_if_done(p);
+            return out;
+        }
+        if (it.dtype == BlobType::int32) {
+            V x = eval(*top.args[0]);
+            const size_t n = x->size();
+            out.resize(n * 4);
+            tr.alloc(out.size());
+            for (size_t i = 0; i < n; ++i) {
+                const double v = x->dt == DType::f32 ? static_cast<double>(x->f[i]) : x->g[i];
+                if (!(v == std::floor(v)) || v < -2147483648.0 || v > 2147483647.0) {
+                    throw EvalError(Error::deterministic("recipe:" + std::to_string(it.line) +
+                                                         ": int32 blob element " + std::to_string(i) +
+                                                         " is not an integer in range"));
+                }
+                const int32_t k = static_cast<int32_t>(v);
+                std::memcpy(out.data() + 4 * i, &k, 4);
+            }
+            return out;
+        }
         if (it.dtype == BlobType::fp16) {
             V x = eval(*top.args[0]);
             out.resize(x->f.size() * 2);
@@ -618,6 +767,16 @@ private:
 
     V call(const Expr & e) {
         const std::string & op = e.text;
+        if (op == "lut_values") {
+            // The LUT as f32 (each value an fp16 centroid, so the top f16() is exact).
+            Palette & p = palette(e);
+            V o = fresh();
+            o->alloc(DType::f32, e.shape);
+            for (size_t i = 0; i < p.result.lut.size(); ++i) o->f[i] = f16_to_f32(p.result.lut[i]);
+            p.values_done = true;
+            release_if_done(p);
+            return o;
+        }
         if (op == "t") return read_tensor(e);
         if (op == "f32") return cast(eval(*e.args[0]), DType::f32);
         if (op == "f64") return cast(eval(*e.args[0]), DType::f64);
@@ -780,8 +939,260 @@ private:
             }
             return o;
         }
+        if (op == "meta_f") {
+            const std::string & key = e.args[0]->text;
+            uint32_t type = 0;
+            std::vector<uint8_t> bytes;
+            std::optional<double> v;
+            if (src_.meta_canonical(key, type, bytes)) v = meta_number(type, bytes);
+            if (!v) {
+                throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) + ": metadata " + key +
+                                                     " is absent or not a number"));
+            }
+            V o = fresh();
+            o->weak = *v;
+            return o;
+        }
+        if (op == "provided") return provided(e);
+        if (op == "tile") {
+            // np.concatenate of n copies along `axis` (torch's 1-D repeat(n)).
+            V x = eval(*e.args[0]);
+            const size_t axis = static_cast<size_t>(e.args[1]->number);
+            const size_t n = static_cast<size_t>(e.args[2]->number);
+            const size_t outer = count_of(x->shape, 0, axis);
+            const size_t blk = count_of(x->shape, axis);
+            return relayout(x, e.shape, [&](const auto * in, auto * out) {
+                size_t w = 0;
+                for (size_t o = 0; o < outer; ++o) {
+                    for (size_t k = 0; k < n; ++k) {
+                        std::copy(in + o * blk, in + (o + 1) * blk, out + w);
+                        w += blk;
+                    }
+                }
+            });
+        }
+        if (op == "matmul") {
+            // Each output summed over k in order, products and sums in f64,
+            // rounded once to the promoted dtype.
+            V a = eval(*e.args[0]);
+            V b = eval(*e.args[1]);
+            const size_t m = static_cast<size_t>(e.shape[0]), n = static_cast<size_t>(e.shape[1]);
+            const size_t k = static_cast<size_t>(a->shape[1]);
+            auto at = [](const V & v, size_t i) {
+                return v->dt == DType::f32 ? static_cast<double>(v->f[i]) : v->g[i];
+            };
+            std::vector<double> bd(k * n), row(n);
+            tracker.alloc(bd.size() * 8 + row.size() * 8);
+            for (size_t i = 0; i < k * n; ++i) bd[i] = at(b, i);
+            V o = fresh();
+            o->alloc(e.dtype, e.shape);
+            for (size_t i = 0; i < m; ++i) {
+                std::fill(row.begin(), row.end(), 0.0);
+                for (size_t kk = 0; kk < k; ++kk) {
+                    const double x = at(a, i * k + kk);
+                    const double * br = bd.data() + kk * n;
+                    for (size_t j = 0; j < n; ++j) row[j] += x * br[j];
+                }
+                for (size_t j = 0; j < n; ++j) {
+                    if (e.dtype == DType::f32) {
+                        o->f[i * n + j] = static_cast<float>(row[j]);
+                    } else {
+                        o->g[i * n + j] = row[j];
+                    }
+                }
+            }
+            tracker.release(bd.size() * 8 + row.size() * 8);
+            return o;
+        }
+        if (op == "exp" || op == "sin" || op == "cos") {
+            // round_to_dtype(libm in f64), element-wise.
+            double (*fn)(double) = op == "exp"   ? static_cast<double (*)(double)>(std::exp)
+                                   : op == "sin" ? static_cast<double (*)(double)>(std::sin)
+                                                 : static_cast<double (*)(double)>(std::cos);
+            V x = eval(*e.args[0]);
+            V o = fresh();
+            if (x->dt == DType::weak) {
+                o->weak = fn(x->weak);
+                return o;
+            }
+            o->alloc(x->dt, x->shape);
+            for (size_t i = 0; i < x->f.size(); ++i) o->f[i] = static_cast<float>(fn(static_cast<double>(x->f[i])));
+            for (size_t i = 0; i < x->g.size(); ++i) o->g[i] = fn(x->g[i]);
+            return o;
+        }
+        if (op == "l2norm") {
+            // sqrt of the sum of squares over `axes`, reduced dims kept. One
+            // row-major pass over the input adds each element, in f64, to its
+            // output position, so every output sums its reduced elements in
+            // row-major order. The f64 sqrt is rounded to the input dtype.
+            V x = eval(*e.args[0]);
+            const size_t rank = x->shape.size();
+            const std::vector<size_t> os = strides_of(e.shape);
+            std::vector<size_t> st(rank);
+            for (size_t d = 0; d < rank; ++d) st[d] = e.shape[d] == x->shape[d] ? os[d] : 0;
+            V acc = fresh();
+            acc->alloc(DType::f64, e.shape);
+            const size_t n = x->size();
+            std::vector<int64_t> idx(rank, 0);
+            size_t off = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const double v = x->dt == DType::f32 ? static_cast<double>(x->f[i]) : x->g[i];
+                acc->g[off] += v * v;
+                for (size_t d = rank; d-- > 0;) {
+                    if (++idx[d] < x->shape[d]) {
+                        off += st[d];
+                        break;
+                    }
+                    off -= st[d] * static_cast<size_t>(idx[d] - 1);
+                    idx[d] = 0;
+                }
+            }
+            for (double & v : acc->g) v = std::sqrt(v);
+            return cast(acc, x->dt);
+        }
         throw EvalError(Error::deterministic("recipe: op " + op + "() cannot be evaluated"));
     }
+
+    // One palettized weight (lut_indices / lut_values over the same let and
+    // arguments): computed once, kept until both of its blobs are written.
+    struct Palette {
+        std::string key;
+        palettize::Result result;
+        bool indices_done = false;
+        bool values_done = false;
+        uint64_t bytes = 0;
+    };
+
+    static std::string palette_key(const Expr & e, int64_t channels) {
+        const int64_t group = static_cast<int64_t>(e.args[2]->number);
+        return e.args[0]->text + "|" + std::to_string(static_cast<int64_t>(e.args[1]->number)) + "|" +
+               std::to_string(group == 0 ? channels : group) + "|" +
+               std::to_string(static_cast<int64_t>(e.args[3]->number));
+    }
+
+    Palette & palette(const Expr & e) {
+        const int axis = static_cast<int>(e.args[3]->number);
+        V x = eval(*e.args[0]);
+        const int64_t channels = x->shape[static_cast<size_t>(axis)];
+        const std::string key = palette_key(e, channels);
+        auto found = palettes_.find(key);
+        if (found != palettes_.end()) return found->second;
+        if (x->dt != DType::f32) {
+            throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) + ": " + e.text +
+                                                 "() needs f32 values"));
+        }
+        palettize::Geometry g;
+        g.shape = x->shape;
+        g.axis = axis;
+        g.group = static_cast<int64_t>(e.args[2]->number);
+        g.nbits = static_cast<int>(e.args[1]->number);
+        std::vector<uint16_t> half(x->f.size());
+        const uint64_t half_bytes = half.size() * sizeof(uint16_t);
+        tracker.alloc(half_bytes);
+        for (size_t i = 0; i < half.size(); ++i) {
+            const float v = x->f[i];
+            const uint16_t h = f32_to_f16(v);
+            if (!std::isfinite(v) || !finite16(h)) {
+                tracker.release(half_bytes);
+                throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) +
+                                                     ": non-finite fp16 weight at element " + std::to_string(i) +
+                                                     " of a palettized weight"));
+            }
+            half[i] = h;
+        }
+        // The result (an index per element and each group's LUT) is
+        // allocated before the clustering and kept until both blobs are
+        // written; the workers' buffers (at most one group's distinct values
+        // each) live through run(). The charge is MAX_THREADS workers (fewer
+        // for fewer groups) whatever this host runs, so the peak a template
+        // records does not depend on the host that extracted it.
+        const uint64_t palette_size = uint64_t{1} << g.nbits;
+        const size_t size = static_cast<size_t>(g.group == 0 ? channels : g.group);
+        const uint64_t groups = size == 0 ? 0 : static_cast<uint64_t>(channels) / size;
+        const uint64_t group_values = std::min<uint64_t>(half.size() / static_cast<size_t>(channels) * size, 65536);
+        Palette p;
+        p.bytes = half.size() + groups * palette_size * sizeof(uint16_t);
+        tracker.alloc(p.bytes);
+        const uint64_t workers = std::max<uint64_t>(1, std::min<uint64_t>(palettize::MAX_THREADS, groups));
+        const uint64_t work = workers * palettize::worker_bytes(group_values, palette_size);
+        tracker.alloc(work);
+        const Stop none;
+        Error pe = palettize::run(half.data(), g, lut_threads(), p.result, stop ? *stop : none);
+        tracker.release(work);
+        tracker.release(half_bytes);
+        if (!pe.ok()) {
+            tracker.release(p.bytes);
+            if (pe.cls == ErrorClass::deterministic) {
+                pe.message = "recipe:" + std::to_string(e.line) + ": " + pe.message;
+            }
+            throw EvalError(pe);
+        }
+        p.key = key;
+        return palettes_.emplace(key, std::move(p)).first->second;
+    }
+
+    // Frees a palette once both of its blobs are written (`p` dangles after).
+    void release_if_done(Palette & p) {
+        if (!p.indices_done || !p.values_done) return;
+        tracker.release(p.bytes);
+        palettes_.erase(std::string(p.key));
+    }
+
+    // Threads of one palettization: half the host's, 1 to MAX_THREADS.
+    static unsigned lut_threads() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return std::max(1u, std::min(palettize::MAX_THREADS, hw / 2));
+    }
+
+    V provided(const Expr & e) {
+        ProvidedCall call;
+        call.key = e.args[0]->text;
+        call.shape = e.shape;
+        call.line = e.line;
+        for (const ExprP & d : e.args[1]->args) {
+            (d->text == "t" ? call.tensors : call.meta).push_back(d->args[0]->text);
+        }
+        const ProvidedFn fn = find_provided_fn(call.key);
+        if (fn == nullptr) {
+            throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) + ": provided(\"" + call.key +
+                                                 "\") has no implementation in this library"));
+        }
+        V o = fresh();
+        o->dt = DType::f32;
+        o->shape = e.shape;
+        DependencySource deps(src_, call, obs_);
+        Error err = fn(deps, call, o->f);
+        if (!err.ok()) throw EvalError(err);
+        o->account(o->f.size() * sizeof(float));
+        if (o->f.size() != count_of(e.shape)) {
+            throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) + ": provided(\"" + call.key +
+                                                 "\") returned " + std::to_string(o->f.size()) + " values, its shape has " +
+                                                 std::to_string(count_of(e.shape))));
+        }
+        return o;
+    }
+
+public:
+    // A patch str line's bytes: meta_s(key), exactly `count` bytes long.
+    std::vector<uint8_t> str_bytes(const Item & it) {
+        const std::string & key = it.expr->args[0]->text;
+        uint32_t type = 0;
+        std::vector<uint8_t> bytes;
+        std::optional<std::string> v;
+        if (src_.meta_canonical(key, type, bytes)) v = meta_string(type, bytes);
+        if (!v) {
+            throw EvalError(Error::deterministic("recipe:" + std::to_string(it.line) + ": metadata " + key +
+                                                 " is absent or not a string"));
+        }
+        if (v->size() != it.count) {
+            throw EvalError(Error::deterministic("recipe:" + std::to_string(it.line) + ": meta_s(\"" + key + "\") is " +
+                                                 std::to_string(v->size()) + " bytes, the patch holds " +
+                                                 std::to_string(it.count)));
+        }
+        return std::vector<uint8_t>(v->begin(), v->end());
+    }
+
+private:
 
     const Recipe & r_;
     TensorSource & src_;
@@ -790,19 +1201,139 @@ private:
     std::map<std::string, const Item *> lets_;
     std::map<std::string, V> cache_;
     std::map<std::string, size_t> last_use_;
+    std::map<std::string, Palette> palettes_;
 };
+
+uint32_t unpack_index(const uint8_t * p, uint64_t e, uint32_t bits) {
+    uint32_t v = 0;
+    const uint64_t bit = e * bits;
+    for (uint32_t b = 0; b < bits; ++b) {
+        const uint64_t at = bit + b;
+        v |= static_cast<uint32_t>((p[at >> 3] >> (at & 7)) & 1u) << b;
+    }
+    return v;
+}
+
+void check_lut_pairs(const Recipe & r, const uint8_t * ours, const uint8_t * ref,
+                     const std::vector<milblob::Entry> & oi, TensorSource * src, std::vector<BlobCheck> & blobs) {
+    struct Pair {
+        size_t indices = SIZE_MAX;
+        size_t values = SIZE_MAX;
+        const Item * idx = nullptr;
+        const Item * val = nullptr;
+    };
+    std::map<std::string, Pair> pairs;
+    size_t bi = 0;
+    for (const Item & it : r.items) {
+        if (it.kind != Item::Kind::blob) continue;
+        if (it.lut == LutPart::indices) pairs[it.lut_key].indices = bi, pairs[it.lut_key].idx = &it;
+        if (it.lut == LutPart::values) pairs[it.lut_key].values = bi, pairs[it.lut_key].val = &it;
+        ++bi;
+    }
+    const ReadObserver none;
+    std::unique_ptr<Interp> in;
+    for (auto & [key, p] : pairs) {
+        BlobCheck & a = blobs[p.indices];
+        BlobCheck & b = blobs[p.values];
+        if (!a.layout.empty() || !b.layout.empty() || p.indices >= oi.size() || p.values >= oi.size()) continue;
+        const Expr & lv = *p.val->expr->args[0];  // f16(lut_values(x, nbits, group, axis))
+        const std::vector<int64_t> & shape = p.idx->expr->shape;
+        const uint32_t bits = static_cast<uint32_t>(lv.args[1]->number);
+        const size_t axis = static_cast<size_t>(lv.args[3]->number);
+        const uint64_t channels = static_cast<uint64_t>(shape[axis]);
+        const uint64_t size = lv.args[2]->number == 0 ? channels : static_cast<uint64_t>(lv.args[2]->number);
+        const uint64_t groups = channels / size;
+        const uint64_t palette = uint64_t{1} << bits;
+        uint64_t inner = 1;
+        for (size_t d = axis + 1; d < shape.size(); ++d) inner *= static_cast<uint64_t>(shape[d]);
+        const uint64_t n = p.idx->count;
+        const uint8_t * oidx = ours + oi[p.indices].data_offset;
+        const uint8_t * ridx = ref + oi[p.indices].data_offset;
+        const uint8_t * olut = ours + oi[p.values].data_offset;
+        const uint8_t * rlut = ref + oi[p.values].data_offset;
+        auto group_of = [&](uint64_t e) { return ((e / inner) % channels) / size; };
+        std::vector<bool> differs(groups, false);
+        for (uint64_t g = 0; g < groups; ++g) {
+            differs[g] = std::memcmp(olut + 2 * g * palette, rlut + 2 * g * palette, 2 * palette) != 0;
+        }
+        for (uint64_t e = 0; e < n; ++e) {
+            if (unpack_index(oidx, e, bits) != unpack_index(ridx, e, bits)) differs[group_of(e)] = true;
+        }
+        const uint64_t differing = static_cast<uint64_t>(std::count(differs.begin(), differs.end(), true));
+        bool pass = differing == 0;
+        double worst = 0.0;
+        std::string note;
+        if (!pass && src == nullptr) {
+            note = "groups differ: the SSE rule needs the source weight (--gguf)";
+        } else if (!pass) {
+            // The fp16 weight both sides palettized, and each differing
+            // group's reconstruction error on either side.
+            try {
+                if (!in) in = std::make_unique<Interp>(r, *src, none);
+                Expr x;
+                x.kind = Expr::Kind::name;
+                x.text = lv.args[0]->text;
+                V w = in->eval(x);
+                std::vector<double> sse_ours(groups, 0.0), sse_ref(groups, 0.0);
+                for (uint64_t e = 0; e < n; ++e) {
+                    const uint64_t g = group_of(e);
+                    if (!differs[g]) continue;
+                    const double v = f16_to_f32(f32_to_f16(w->f[e]));
+                    uint16_t ho, hr;
+                    std::memcpy(&ho, olut + 2 * (g * palette + unpack_index(oidx, e, bits)), 2);
+                    std::memcpy(&hr, rlut + 2 * (g * palette + unpack_index(ridx, e, bits)), 2);
+                    const double dO = f16_to_f32(ho) - v, dR = f16_to_f32(hr) - v;
+                    sse_ours[g] += dO * dO;
+                    sse_ref[g] += dR * dR;
+                }
+                in->forget_all();
+                pass = true;
+                for (uint64_t g = 0; g < groups; ++g) {
+                    if (!differs[g]) continue;
+                    const double ratio = sse_ref[g] > 0 ? sse_ours[g] / sse_ref[g] : (sse_ours[g] > 0 ? INFINITY : 1.0);
+                    worst = std::max(worst, ratio);
+                    if (!(sse_ours[g] <= sse_ref[g] * (1.0 + LUT_SSE_RTOL) + LUT_SSE_ATOL)) pass = false;
+                }
+            } catch (const EvalError & e) {
+                pass = false;
+                note = "source: " + e.err.message;
+            }
+        }
+        for (BlobCheck * c : {&a, &b}) {
+            c->lut_groups = groups;
+            c->lut_groups_differing = differing;
+            c->lut_worst_ratio = worst;
+            c->lut_note = note;
+            c->cmp.pass = pass;
+        }
+    }
+}
 
 }  // namespace
 
 Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(const BlobOut &)> & sink,
-               EvalStats * stats, const ReadObserver & observer) {
+               EvalStats * stats, const ReadObserver & observer, const Stop & stop) {
     Interp in(r, src, observer);
+    in.stop = &stop;
     in.plan_liveness();
     size_t b = 0;
     Error result;
     try {
         for (const Item & it : r.items) {
             if (it.kind != Item::Kind::blob) continue;
+            // An exception from `stop` here is reported as palettize::run
+            // reports one from a group's question.
+            bool stopping = false;
+            try {
+                stopping = stop && stop();
+            } catch (...) {
+                result = failed::exception_error(std::current_exception(), "recipe: stop");
+                break;
+            }
+            if (stopping) {
+                result = Error::transient("recipe: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
+                break;
+            }
             std::vector<uint8_t> bytes = in.blob_bytes(it, in.tracker);
             BlobOut out;
             out.offset = it.offset;
@@ -811,6 +1342,7 @@ Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(c
             out.data = bytes.data();
             out.bytes = bytes.size();
             out.ulp = it.ulp;
+            out.lut = it.lut;
             out.line = it.line;
             Error e = sink(out);
             in.tracker.release(bytes.size());
@@ -851,10 +1383,12 @@ Error evaluate_patches(const Recipe & r, TensorSource & src, const std::function
     try {
         for (const Item & it : r.items) {
             if (it.kind != Item::Kind::patch) continue;
-            std::vector<uint8_t> bytes = in.blob_bytes(it, in.tracker);
+            std::vector<uint8_t> bytes = it.str ? in.str_bytes(it) : in.blob_bytes(it, in.tracker);
+            if (it.str) in.tracker.alloc(bytes.size());
             PatchOut out;
             out.offset = it.offset;
             out.dtype = it.dtype;
+            out.str = it.str;
             out.count = it.count;
             out.data = bytes.data();
             out.bytes = bytes.size();

@@ -35,7 +35,9 @@ void print_usage() {
         "       [--max-new-tokens 0]   0: use remaining model context; positive: explicit reply budget\n"
         "       [--greedy] [--temperature 0.7] [--top-p 0.95] [--top-k 20]\n"
         "       [--seed 0] [--text-reply] [--threads 4] [--gpu] [--backend auto|cpu|hexagon|DEVICE]\n"
-        "       [--backends-dir dir]\n");
+        "       [--backends-dir dir]\n"
+        "       sfx and s2s generate the SoundEffect VAE and speech tokenizer Core ML models on macOS into\n"
+        "       QVAC_COREML_CACHE_DIR, else ~/Library/Application Support/qvac-speech/coreml\n");
 }
 
 namespace {
@@ -75,7 +77,25 @@ bool parse_mode(const std::string & value, Mode & mode) {
     return false;
 }
 
+// The CLI keeps generated Core ML sidecars and their warm hints under
+// Application Support: Library/Caches can be purged, and a purge means a cold
+// compile. QVAC_COREML_CACHE_DIR, when set, still wins (the options leave the
+// field unset so the runtime reads it).
+void default_coreml_cache(CoremlOptions & coreml) {
+#if defined(__APPLE__)
+    const char * shared = std::getenv("QVAC_COREML_CACHE_DIR");
+    const char * home = std::getenv("HOME");
+    if (!coreml.cache_dir && (!shared || !*shared) && home && *home) {
+        coreml.cache_dir = std::string(home) + "/Library/Application Support/qvac-speech/coreml";
+    }
+#else
+    (void) coreml;
+#endif
+}
+
 void share_runtime_flags(CliArgs & args) {
+    default_coreml_cache(args.sound_options.coreml);
+    default_coreml_cache(args.s2s_options.coreml);
     args.sound_options.n_threads = args.options.n_threads;
     args.sound_options.use_gpu = args.options.use_gpu;
     args.sound_options.backend = args.options.backend;

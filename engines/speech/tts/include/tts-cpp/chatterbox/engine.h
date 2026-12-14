@@ -43,8 +43,10 @@
 // frontend and the rest of S3Gen stay on ggml. Loading never blocks
 // construction or synthesis by default: the functions load in the
 // background, and each sentence runs on ggml until the ones it needs are
-// ready. See `EngineOptions::coreml` and docs/chatterbox.md "Core ML
-// sidecars".
+// ready. Without sidecars next to the S3Gen GGUF, a build with the Core ML
+// generator generates them from the GGUF into `coreml.cache_dir` (macOS 15.7
+// or later), in the background as well. See `EngineOptions::coreml` and
+// docs/chatterbox.md "Core ML sidecars".
 //
 // Implemented in src/chatterbox_engine.cpp on top of the library-internal
 // helpers in src/chatterbox_t3_internal.h.
@@ -299,7 +301,10 @@ struct EngineOptions {
     // the constructor requests HiFT plus the widths this host loaded most
     // recently and never waits; each synthesize() requests the widths its
     // sentences need and runs each sentence's stages on Core ML only when their
-    // functions are ready at the start of that sentence.
+    // functions are ready at the start of that sentence. With
+    // coreml.memory_budget_bytes and generated sidecars, the constructor runs
+    // fit_params and resolves use = off when only the ggml projection fits
+    // that budget (memory-degrade).
     CoremlOptions coreml;
 };
 

@@ -47,6 +47,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,7 +59,9 @@
 #include "tts-cpp/parler/description.h"
 #include "tts-cpp/voice_controls.h"
 #include "voice_controls_cli.h"
+#include "chatterbox_cli_coreml.h"
 #include "chatterbox_coreml.h"
+#include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
 #include "t3_alignment_analyzer.h"
 #include "t3_mtl.h"
@@ -570,18 +573,7 @@ static void print_usage(const char * argv0) {
     fprintf(stderr, "                          OpenCL/Adreno can dispatch flash_attn_f32_f16.\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "  Chatterbox S3Gen Core ML sidecars (TTS_CPP_COREML builds; docs/chatterbox.md):\n");
-    fprintf(stderr, "  --coreml-use MODE       auto (default: each sentence runs a stage on Core ML\n");
-    fprintf(stderr, "                          once its function is loaded, on ggml until then), off,\n");
-    fprintf(stderr, "                          or require (wait, and fail instead of falling back)\n");
-    fprintf(stderr, "  --coreml-wait MODE      none (default: never block), construct (load every\n");
-    fprintf(stderr, "                          requested function before synthesis) or call (each\n");
-    fprintf(stderr, "                          sentence waits for its functions)\n");
-    fprintf(stderr, "  --coreml-prewarm SCOPE  none, minimal (HiFT + the widths this host loaded\n");
-    fprintf(stderr, "                          last), predicted (default: minimal, then the widths\n");
-    fprintf(stderr, "                          the text needs) or all (every function)\n");
-    fprintf(stderr, "  --coreml-compute-units U  all, cpu_and_ane (default), cpu_and_gpu or cpu_only\n");
-    fprintf(stderr, "  --coreml-cache-dir DIR  warm-load hints (default ~/Library/Application\n");
-    fprintf(stderr, "                          Support/qvac-speech/coreml, or QVAC_COREML_CACHE_DIR)\n");
+    fprintf(stderr, "%s", tts_cpp::chatterbox::detail::cli_coreml_usage());
     fprintf(stderr, "  --coreml-status-json PATH  write the sidecar status (JSON) to PATH on exit;\n");
     fprintf(stderr, "                          '-' writes to stdout (not with --out -)\n");
     fprintf(stderr, "  --coreml-slow-load-ms N Testing: delay every sidecar function load by N ms\n");
@@ -783,47 +775,10 @@ static bool parse_args(int argc, char ** argv, cli_params & params) {
             params.has_supertonic_options = true;
         }
         else if (arg == "--cfm-f16-kv-attn") { params.cfm_f16_kv_attn = true; }
-        else if (arg == "--coreml-use") {
-            auto v = next("--coreml-use"); if (!v) return false;
-            const std::string m = v;
-            using U = tts_cpp::CoremlOptions::Use;
-            if      (m == "auto")    params.coreml.use = U::automatic;
-            else if (m == "off")     params.coreml.use = U::off;
-            else if (m == "require") params.coreml.use = U::require;
-            else { fprintf(stderr, "error: --coreml-use must be auto, off or require (got '%s')\n", v); return false; }
+        else if (const int coreml = tts_cpp::chatterbox::detail::parse_cli_coreml_option(argc, argv, i, params.coreml);
+                 coreml != 0) {
+            if (coreml < 0) return false;
         }
-        else if (arg == "--coreml-wait") {
-            auto v = next("--coreml-wait"); if (!v) return false;
-            const std::string m = v;
-            using W = tts_cpp::CoremlOptions::Wait;
-            if      (m == "none")      params.coreml.wait = W::none;
-            else if (m == "construct") params.coreml.wait = W::construct;
-            else if (m == "call")      params.coreml.wait = W::call;
-            else { fprintf(stderr, "error: --coreml-wait must be none, construct or call (got '%s')\n", v); return false; }
-        }
-        else if (arg == "--coreml-prewarm") {
-            auto v = next("--coreml-prewarm"); if (!v) return false;
-            const std::string m = v;
-            using P = tts_cpp::CoremlOptions::Prewarm;
-            if      (m == "none")      params.coreml.prewarm = P::none;
-            else if (m == "minimal")   params.coreml.prewarm = P::minimal;
-            else if (m == "predicted") params.coreml.prewarm = P::predicted;
-            else if (m == "all")       params.coreml.prewarm = P::all;
-            else {
-                fprintf(stderr, "error: --coreml-prewarm must be none, minimal, predicted or all (got '%s')\n", v);
-                return false;
-            }
-        }
-        else if (arg == "--coreml-compute-units") {
-            auto v = next("--coreml-compute-units"); if (!v) return false;
-            if (!tts_cpp::chatterbox::detail::coreml_valid_units(v)) {
-                fprintf(stderr, "error: --coreml-compute-units must be all, cpu_and_ane, cpu_and_gpu or cpu_only "
-                                "(got '%s')\n", v);
-                return false;
-            }
-            params.coreml.compute_units = std::string(v);
-        }
-        else if (arg == "--coreml-cache-dir")    { auto v = next("--coreml-cache-dir");    if (!v) return false; params.coreml.cache_dir = std::string(v); }
         else if (arg == "--coreml-status-json")  { auto v = next("--coreml-status-json");  if (!v) return false; params.coreml_status_json = v; }
         else if (arg == "--coreml-slow-load-ms") { if (!parse_int("--coreml-slow-load-ms", params.coreml_slow_load_ms)) return false; }
         else if (arg == "--coreml-fail-stage") {
@@ -1193,19 +1148,86 @@ static void cli_free_t3(tts_cpp::chatterbox::detail::chatterbox_model & model) {
     model.ctx_override = nullptr;
 }
 
-// The CLI keeps warm hints under Application Support (Library/Caches can be
-// purged, and a purge means a new path and a cold Neural Engine compile).
-static void apply_cli_coreml_defaults(tts_cpp::CoremlOptions & coreml) {
-#if defined(__APPLE__)
-    const char * shared = std::getenv("QVAC_COREML_CACHE_DIR");
-    const char * home = std::getenv("HOME");
-    if (!coreml.cache_dir && (shared == nullptr || *shared == '\0') && home != nullptr && *home != '\0') {
-        coreml.cache_dir = std::string(home) + "/Library/Application Support/qvac-speech/coreml";
+// The CLI's S3Gen Core ML sidecar set. One that generates a stage is bound to
+// the S3Gen weights this process loads, so it is made, and its construction
+// group issued, on the thread that loaded them, right after the load (bind()).
+// Every other set starts its construction group at once.
+struct cli_coreml_set {
+    std::string gguf;
+    tts_cpp::CoremlOptions options;
+    bool wait_construct = false;  // the resolved options wait for the construction group
+
+    // Issues the construction group of a set made now, unless it must wait for
+    // the S3Gen weights.
+    void start(const std::string & s3gen_gguf, const tts_cpp::CoremlOptions & o, bool memory_degraded = false) {
+        started = std::chrono::steady_clock::now();
+        gguf = s3gen_gguf;
+        options = o;
+        namespace cb = tts_cpp::chatterbox::detail;
+        // Core ML off (use = off, the environment, memory-degrade): a set of
+        // statuses only, so --coreml-status-json lists each stage, disabled,
+        // with the reason.
+        auto early = cb::coreml_resolves_off(options) || memory_degraded
+            ? cb::s3gen_sidecars::create(gguf, options, memory_degraded)
+            : cb::s3gen_sidecars::get(gguf, options);
+        if (!early) return;
+        wait_construct = early->waits_at_construction();
+        std::lock_guard<std::mutex> lock(mu);
+        if (early->needs_loaded_weights()) {
+            after_load = true;
+            return;
+        }
+        early->start_construction(nullptr, /*defer_wait=*/true);
+        set = std::move(early);
     }
-#else
-    (void) coreml;
-#endif
-}
+    // The S3Gen weights were loaded through `gguf` (or the load failed): a
+    // set waiting for them is made now and its construction group issued.
+    void bind() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!after_load) return;
+            after_load = false;
+        }
+        auto bound = tts_cpp::chatterbox::detail::s3gen_sidecars::get(gguf, options);
+        if (bound) bound->start_construction(nullptr, /*defer_wait=*/true);
+        std::lock_guard<std::mutex> lock(mu);
+        set = std::move(bound);
+    }
+    bool waiting_for_weights() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return after_load;
+    }
+    std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> current() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return set;
+    }
+    // With wait = construct: blocks until the construction group finished,
+    // then reports when (since the sidecars were first resolved), whether it
+    // succeeded and how many of its slots are ready.
+    void wait() const {
+        auto s = current();
+        if (!s) return;
+        s->wait_construction();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        const std::string group = s->construction_json();
+        size_t ready = 0, slots = 0;
+        const size_t listed = group.find("\"slots\":");  // after skipped_route_none (keys are sorted)
+        for (size_t at = group.find("\"state\":", listed == std::string::npos ? group.size() : listed);
+             at != std::string::npos; at = group.find("\"state\":", at + 1)) {
+            ++slots;
+            static const std::string READY = "\"state\":\"ready\"";
+            ready += group.compare(at, READY.size(), READY) == 0 ? 1 : 0;
+        }
+        fprintf(stderr, "BENCH: COREML_CONSTRUCTION_MS=%.0f success=%d ready=%zu slots=%zu\n", ms,
+                group.find("\"success\":true") != std::string::npos ? 1 : 0, ready, slots);
+    }
+
+private:
+    std::chrono::steady_clock::time_point started;
+    mutable std::mutex mu;
+    bool after_load = false;
+    std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> set;
+};
 
 // Writes the Core ML sidecar status (--coreml-status-json) on every exit
 // path once the slots exist. Never over the audio: argument validation
@@ -1213,11 +1235,12 @@ static void apply_cli_coreml_defaults(tts_cpp::CoremlOptions & coreml) {
 // equates (a case-insensitive volume, a symlink) is caught here, once the WAV
 // exists.
 struct coreml_status_on_exit {
-    std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> sidecars;
+    const cli_coreml_set * coreml;
     std::string path;
     std::string out_wav;
     ~coreml_status_on_exit() {
         if (path.empty()) return;
+        const auto sidecars = coreml->current();
         const std::string json = sidecars ? sidecars->status_json()
                                           : tts_cpp::chatterbox::detail::coreml_status_without_sidecars();
         if (path == "-") {
@@ -1294,16 +1317,43 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         // Chatterbox S3Gen Core ML sidecars: the slots and their construction
         // group (HiFT plus the widths this host loaded most recently, by
         // default), loading in the background from here on. Every S3Gen call
-        // below resolves the same options to the same slots.
-        apply_cli_coreml_defaults(params.coreml);
+        // below resolves the same options to the same slots. A generated
+        // stage is made only from the S3Gen weights this process loaded, so
+        // a set that generates is made, with its construction group, once
+        // they are (cli_coreml_set::bind); with --coreml-wait construct the
+        // wait comes after that load, before any S3Gen call.
+        tts_cpp::chatterbox::detail::apply_cli_coreml_defaults(params.coreml);
+        // Fit's memory-degrade, as the Engine applies it, before any slot is
+        // made: with --coreml-memory-budget-mib on a generated route whose
+        // Core ML-inclusive projection exceeds the budget while the ggml one
+        // fits it, Core ML is off (use = off) and every S3Gen stage runs on
+        // ggml. Without --model (speech tokens alone) the projection is the
+        // one S3Gen call on those tokens.
+        bool coreml_memory_degraded = false;
+        if (params.coreml.memory_budget_bytes && !params.s3gen_gguf.empty()) {
+            tts_cpp::chatterbox::FitOptions fit;
+            fit.t3_gguf_path = params.model;
+            fit.s3gen_gguf_path = params.s3gen_gguf;
+            fit.n_gpu_layers = params.n_gpu_layers;
+            fit.n_ctx = params.n_ctx;
+            fit.kv_cache_type = params.kv_cache_type;
+            fit.backend = params.backend;
+            fit.n_predict = params.n_predict;
+            fit.coreml = params.coreml;
+            const bool tokens_only = params.model.empty() && !params.tokens_file.empty();
+            const int speech_tokens = tokens_only ? (int) read_token_file(params.tokens_file).size() : -1;
+            if (tts_cpp::chatterbox::detail::coreml_memory_degrades(fit, speech_tokens)) {
+                params.coreml.use = tts_cpp::CoremlOptions::Use::off;
+                coreml_memory_degraded = true;
+                fprintf(stderr, "chatterbox: memory-degrade: the Core ML memory budget fits only the ggml "
+                                "projection; every S3Gen stage runs on ggml\n");
+            }
+        }
         tts_cpp::chatterbox::detail::coreml_test().load_delay_ms = params.coreml_slow_load_ms;
         tts_cpp::chatterbox::detail::coreml_test().fail_stage = params.coreml_fail_stage;
-        std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> coreml_sidecars;
-        if (!params.s3gen_gguf.empty()) {
-            coreml_sidecars = tts_cpp::chatterbox::detail::s3gen_sidecars::get(params.s3gen_gguf, params.coreml);
-            if (coreml_sidecars) coreml_sidecars->start_construction();
-        }
-        const coreml_status_on_exit coreml_status_guard{coreml_sidecars, params.coreml_status_json, params.out_wav};
+        cli_coreml_set coreml_set;
+        if (!params.s3gen_gguf.empty()) coreml_set.start(params.s3gen_gguf, params.coreml, coreml_memory_degraded);
+        const coreml_status_on_exit coreml_status_guard{&coreml_set, params.coreml_status_json, params.out_wav};
 
         // Early preflight: if the user supplied --reference-audio, make sure
         // it's long enough for real voice cloning.  Bail out now with a clear
@@ -1448,6 +1498,14 @@ int tts_cpp_cli_main(int argc, char ** argv) {
                                                    params.n_threads, /*backend=*/nullptr,
                                                    params.verbose);
             }
+            // Core ML: the S3Gen weights load first, so a generated set is
+            // made from them and, with --coreml-wait construct, this call
+            // starts once its construction group finished.
+            if (coreml_set.waiting_for_weights() || coreml_set.wait_construct) {
+                if (s3gen_preload(params.s3gen_gguf, params.n_gpu_layers, params.backend) != 0) return 1;
+                coreml_set.bind();
+                if (coreml_set.wait_construct) coreml_set.wait();
+            }
             return s3gen_synthesize_to_wav(speech_tokens, opts);
         }
 
@@ -1487,9 +1545,16 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         if (!params.s3gen_gguf.empty()) {
             s3gen_preload_thread = std::thread([path = params.s3gen_gguf,
                                                 ngpu = params.n_gpu_layers,
-                                                backend = params.backend]() {
+                                                backend = params.backend, &coreml_set]() {
                 s3gen_preload(path, ngpu, backend);
+                coreml_set.bind();  // after a failed load too: its stages then fail at once
             });
+        }
+        if (coreml_set.wait_construct) {
+            if (s3gen_preload_thread.joinable()) {
+                s3gen_preload_thread.join();
+            }
+            coreml_set.wait();
         }
 
         // Voice-profile override on the T3 side.  We resolve two tensors
@@ -2301,11 +2366,13 @@ int tts_cpp_cli_main(int argc, char ** argv) {
             std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> sidecars;
             ~coreml_call_guard() { if (sidecars) sidecars->end_call(); }
         } coreml_call;
-        if (coreml_sidecars && !text_segments.empty()) {
-            // The S3Gen calls each sentence is expected to make (one, or its
-            // streamed chunk windows), from the text length: their widths
-            // load at `current` priority while T3 decodes, ahead of unstarted
-            // construction loads, and the resident cap keeps them.
+        // The S3Gen calls each sentence is expected to make (one, or its
+        // streamed chunk windows), from the text length: their widths load at
+        // `current` priority while T3 decodes, ahead of unstarted construction
+        // loads, and the resident cap keeps them. A set bound to the S3Gen
+        // weights that are still loading predicts once they are (below).
+        auto coreml_predict = [&](const std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> & coreml_sidecars) {
+            if (!coreml_sidecars || coreml_call.sidecars || text_segments.empty()) return;
             namespace cb = tts_cpp::chatterbox::detail;
             const cb::s3gen_gguf_facts & facts = coreml_sidecars->facts();
             std::vector<cb::s3gen_call_shape> calls;
@@ -2325,7 +2392,8 @@ int tts_cpp_cli_main(int argc, char ** argv) {
             }
             coreml_call.sidecars = coreml_sidecars;  // armed first: predict() may throw
             coreml_sidecars->predict(calls);
-        }
+        };
+        coreml_predict(coreml_set.current());
 
         // ----------- T3 autoregressive decode (per segment) ------------
         //
@@ -2608,6 +2676,7 @@ int tts_cpp_cli_main(int argc, char ** argv) {
             // s3gen_synthesize_to_wav — otherwise we race with its own lazy
             // load and pay the ~700 ms cost anyway.
             if (s3gen_preload_thread.joinable()) s3gen_preload_thread.join();
+            coreml_predict(coreml_set.current());
             s3gen_synthesize_opts opts;
             opts.s3gen_gguf_path = params.s3gen_gguf;
             opts.out_wav_path    = params.out_wav;

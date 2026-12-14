@@ -194,16 +194,79 @@ the engine does not generate it there unless `coreml.use = require`. Prebuilt
 Supertonic vocoder sidecars now load in the background too. See
 [Supertonic generated vocoder sidecar](docs/supertonic.md#generated-vocoder-sidecar).
 
-CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
-Pocket TTS, CosyVoice3 or prebuilt Parler-TTS sidecars present, `fit_params` returns `Error` with
+Pocket TTS's FlowLM step and Mimi decoder sidecars are generated the same way
+from `flow-lm.gguf` and `mimi.gguf` (templates `pocket-step-c1024` and
+`pocket-mimi`): with a cache directory and no prebuilt sidecar, each stage
+runs on ggml until its sidecar is ready, and each chunk takes its backends at
+its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
+refused when options are resolved) and the decoder on `cpu_and_ane`. See
+[Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+
+Chatterbox's S3Gen encoder, CFM estimator and HiFT decoder (Turbo and
+Multilingual, every quantisation tier) are generated the same way from the
+S3Gen GGUF, on macOS 15.7 or later: five templates (`chatterbox-enc`,
+`chatterbox-cfm-b1` and `-b2`, `chatterbox-hift-w128` and
+`chatterbox-mtl-hift-w128`) with the exporter's seven encoder and CFM widths,
+one slot per width, all on `cpu_and_ane`. Every stage runs on ggml until its
+function is ready. See
+[Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars).
+
+Audio8 uses the same background loader and holds the selected codec backend
+for the entire synthesis or stream. Its embedded 64-frame generation template
+is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
+runners); fit adds its envelope for a generated codec. `audio8-cli
+--coreml-ignore-prebuilt` measures the generated route on a decoder that ships
+a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
+[Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
+
+The [MOSS-Speech speech tokenizer and the MOSS-SoundEffect VAE](docs/moss.md#moss-on-device-generation)
+are generated the same way (`SpeechOptions::coreml`, `SoundEffectOptions::coreml`,
+with a cache directory): with no bundle next to the GGUF, the engine builds
+the sidecar from an embedded template, compiles it for the GPU
+(`cpu_and_gpu`) and loads it in the background, and the stage runs on ggml
+until it is ready. A compiled bundle next to the GGUF loads the same way, in
+the background. A request waits for a load in progress only when the stage has
+a hint and the hinted load ends within the request's estimated ggml time, so a
+new process with a previously loaded adjacent bundle (or, with
+`prewarm = none`, on a primed cache) runs its first request on Core ML. Each
+result's `coreml_pending` says when a stage ran on ggml only because its model
+was not ready yet, and both engines expose `coreml_status()`,
+`coreml_prewarm()` and `coreml_wait()`. SoundEffect `fit_params` adds the VAE's
+measured Core ML envelope (for a generated VAE or an adjacent copy of it) and,
+with a memory budget, drops Core ML when the longest request with the margin
+(`SoundEffectOptions::fit_margin_bytes`) would not fit beside it. `moss-cli` keeps the generated models under
+`~/Library/Application Support/qvac-speech/coreml` unless
+`QVAC_COREML_CACHE_DIR` is set.
+
+CosyVoice3's flow front-end, F0 predictor and HiFT decoder can be generated
+on the device the same way (`EngineOptions::coreml`, macOS 15 or later); each
+stage runs on ggml until its sidecar is ready, and a stage whose prediction
+fails is retired and redone on ggml. See
+[CosyVoice3 generated sidecars](docs/cosyvoice3.md#generated-sidecars-and-background-loading).
+
+CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled prebuilt Chatterbox,
+CosyVoice3, Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
+Generated CosyVoice3 stages are projected: fit adds their templates' Core ML
+envelope (see the CosyVoice3 guide).
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
-969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
-runner, where `all` runs on the GPU, with no further margin). Phones are not affected today, since sidecars are generated
+992 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
+runners, where `all` runs on the GPU, rounded up to 8 MiB, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
-A generated Supertonic vocoder is projected the same way: 131 MiB under `all` (132 MiB for the requantised
-`pw2d` template), measured on an M2 and on the M4 Max
-CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+A generated Supertonic vocoder is projected the same way: 144 MiB under `all` (the requantised
+`pw2d` template too), measured on an M2 and on the M4 Max
+CI runners ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+
+Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
+1148 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runners, rounded up to 8 MiB); see
+[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+Generated Chatterbox S3Gen sidecars are projected the same way: every stage's resident part (CFM
+three weight copies, seven with `prewarm: all`) plus the largest transient, 1054 MiB for Turbo and
+1079 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
+the M4 Max CI runner, rounded up to 8 MiB); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). With a
+memory budget (`coreml.memory_budget_bytes`, `tts-cli --coreml-memory-budget-mib`) that only the ggml
+projection fits, the `Engine` and `tts-cli` (also on `--tokens-file` alone) run every S3Gen stage on ggml. `pocket-cli
+--coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).
 

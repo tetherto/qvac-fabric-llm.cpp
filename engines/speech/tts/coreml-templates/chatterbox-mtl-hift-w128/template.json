@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "id": "chatterbox-mtl-hift-w128",
+  "family": "chatterbox",
+  "stage": "hift",
+  "export_kind": "chatterbox-hift-v1",
+  "exporter": {
+    "path": "tts/scripts/export-chatterbox-coreml.py",
+    "sha256": "6e90159851ba502084432b03b6a27d103205e7a02a68ed8a92cfab6f7e1001b0",
+    "args": [
+      "--gguf",
+      "{gguf}",
+      "--stage",
+      "hift",
+      "--output",
+      "{out}",
+      "--window",
+      "128"
+    ],
+    "gguf_name": "chatterbox-s3gen.gguf"
+  },
+  "min_os": {
+    "macos": "15.7"
+  },
+  "multifunction_ane": true,
+  "default_compute_units": "cpu_and_ane",
+  "shareable": true,
+  "pad_safe": false,
+  "match": {
+    "architecture": "chatterbox-s3gen",
+    "metadata": {
+      "s3gen.input_size": 512,
+      "s3gen.output_size": 80,
+      "s3gen.variant": "mtl"
+    }
+  },
+  "provided": [],
+  "state_bytes": 0,
+  "expected_warm_load_ms": {
+    "main": 120
+  },
+  "memory": {
+    "runtime_weight_bytes": 35484004,
+    "workspace_bytes": 0,
+    "compile_peak_bytes": 75497472,
+    "ane_compile_reserve_bytes": 1166016512,
+    "load_peak_bytes": {
+      "cpu_and_ane": 243269632,
+      "all": null,
+      "cpu_and_gpu": null,
+      "cpu_only": null
+    },
+    "margin": 1.0,
+    "coreml_bound": "measured",
+    "validated_for": [
+      {
+        "units": "cpu_and_ane",
+        "os": "27.2.1",
+        "chip": "M2"
+      },
+      {
+        "units": "cpu_and_ane",
+        "os": "26.7.2",
+        "chip": "M4 Max"
+      }
+    ],
+    "measured": {
+      "margin": 1.25,
+      "runs": 55,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (55 run reports covering this template: 7 on an Apple M2, macOS 27.2.1; 48 on the CI runners' Apple M4 Max, macOS 26.7.2; capped schedules, three widths per stage plus HiFT, and prewarm all), rounded up to 8 MiB, so the envelope's own margin is 1.0. The schedule (test-chatterbox-coreml-generated --memory-schedule DIR GGUF [--prewarm all]) generates, compiles, loads and warms the S3Gen sidecars in the background (one Core ML job at a time) while ggml S3Gen calls keep running: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this template's prepare over the footprint just before it began, and load_peak_bytes the load and warm-up of any one of its functions over the footprint just before that load. The resident part (runtime_weight_bytes per resident weight copy, 2 x I/O, workspace_bytes 0) covers the steady state: on the Neural Engine the weights stay outside the process, so the largest steady state with every needed function ready (404.4 MiB over the footprint before the first load, M4 Max) stays below the charged weights. ane_compile_reserve_bytes is 1.25 x ANECompilerService's largest absolute size while one of this template's functions loaded: the service never started clean in these runs, so its growth understates a cold compile."
+    }
+  },
+  "prefer_ggml_on": [],
+  "literals": [],
+  "toolchain": {
+    "coremltools": "9.0",
+    "torch": "2.7.0",
+    "numpy": "1.26.4"
+  },
+  "functions": [
+    {
+      "name": "main",
+      "inputs": [
+        {
+          "name": "mel",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            80,
+            128
+          ]
+        },
+        {
+          "name": "source",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            18,
+            15361
+          ]
+        },
+        {
+          "name": "valid",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            1,
+            128
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "spectrum",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            18,
+            15361
+          ]
+        }
+      ]
+    }
+  ],
+  "stateful": false,
+  "weight_bin_size": 35484004,
+  "patches": [],
+  "generation_peak_bytes": 25165824
+}
