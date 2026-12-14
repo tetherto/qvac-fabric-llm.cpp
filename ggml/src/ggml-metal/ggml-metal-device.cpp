@@ -2260,12 +2260,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_Q3_K;
             } break;
         case GGML_TYPE_Q4_K:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows (kernel_mul_mv_kq_r32_f32_impl), as q8_0's
+                static const int nsg_env = getenv("GGML_METAL_KQ_R32_NSG") ? atoi(getenv("GGML_METAL_KQ_R32_NSG")) : 0;
+                nsg = nsg_env > 0 ? nsg_env : ne00 >= 2048 ? 2*N_SG_KQ_R32 : N_SG_KQ_R32/2; // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M: 1 token down [512 -> 2048] 7.8 -> 7.5 us, gate [2048 -> 512] 8.8 -> 7.8
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
             } break;
         case GGML_TYPE_Q5_K:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                static const int nsg_env = getenv("GGML_METAL_KQ_R32_NSG") ? atoi(getenv("GGML_METAL_KQ_R32_NSG")) : 0;
+                nsg = nsg_env > 0 ? nsg_env : ne00 >= 2048 ? 2*N_SG_KQ_R32 : N_SG_KQ_R32/2; // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M: 1 token down [512 -> 2048] 7.8 -> 7.5 us, gate [2048 -> 512] 8.8 -> 7.8
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
                 if (const int rg = ggml_metal_mul_mv_id_kq_rg(op); rg > 1) {
@@ -2582,12 +2593,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
                 nr0 = N_R0_Q4_0_GLU;
             } break;
         case GGML_TYPE_Q4_K:
-            {
+        case GGML_TYPE_Q5_K:
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows of the up and the gate weights, its simdgroups split the units of K
+                nsg = N_SG_KQ_R32_GLU;
+                nr0 = GGML_METAL_R32_ROWS;
+                smem = 2*nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else if (tsrc0 == GGML_TYPE_Q4_K) {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
-            } break;
-        case GGML_TYPE_Q5_K:
-            {
+            } else {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
             } break;

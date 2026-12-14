@@ -2080,7 +2080,9 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 // matrix-unit paths of ggml_metal_op_mul_mat_id takes it, on any device) fuses with its pair and GLU as at one token: the
 // MTP verify batches of Qwen4-35B-A3B q8_0 (4 tokens of 8 of 256 experts)
 static bool ggml_metal_fusion_mul_mv_id_glu_tokens_ok(const ggml_tensor * mm) {
-    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) && !ggml_metal_op_mul_mat_id_use_mma(mm) &&
+    // (repacked tiles never take the few-row MMA kernels, see ggml_metal_op_mul_mat_id)
+    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) &&
+        (ggml_metal_tensor_is_r32(mm->src[0]) || !ggml_metal_op_mul_mat_id_use_mma(mm)) &&
         !ggml_metal_op_mul_mat_id_use_grp(mm) && !ggml_metal_op_mul_mat_id_use_srt(mm);
 }
 

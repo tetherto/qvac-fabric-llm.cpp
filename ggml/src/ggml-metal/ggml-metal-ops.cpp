@@ -5192,8 +5192,9 @@ static int ggml_metal_op_mul_mv_glu(ggml_metal_op_t ctx, int idx, int n_fuse, co
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
         // pairs x . x row blocks, see kernel_mul_mv_id_glu
+        // (the tile mat-vecs: nr0 = the 32 rows of a threadgroup)
         if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 ||
-                src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0) {
+                src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0)) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne123, (_ne1 + nr1 - 1)/nr1, (ne01 + nr0 - 1)/(nr0), 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne123, (_ne1 + nr1 - 1)/nr1, (ne01 + nr0*nsg - 1)/(nr0*nsg), 32, nsg, 1);
@@ -7064,6 +7065,11 @@ static bool ggml_metal_op_moe_i8_ok(const ggml_tensor * glu, const ggml_tensor *
     const int64_t ne21 = ids->ne[1];          // tokens
 
     if (!on || ne21 < min_tok) {
+        return false;
+    }
+
+    // repacked q8_0 only (the k-quant tiles have no int8 kernels)
+    if (gate->src[0]->type != GGML_TYPE_Q8_0 || up->src[0]->type != GGML_TYPE_Q8_0 || down->src[0]->type != GGML_TYPE_Q8_0) {
         return false;
     }
 
