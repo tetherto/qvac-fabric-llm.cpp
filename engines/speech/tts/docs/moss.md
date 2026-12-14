@@ -1471,17 +1471,19 @@ of the prepare and load charges, with no additional margin.
 
 | Template | Prepare | Load and warm-up | Resident | Envelope |
 |---|---:|---:|---:|---:|
-| `moss-speech-tokenizer-30s` | 128 MiB (99.9) | 976 MiB (776.3) | 976 MiB (777.5) | 1,952 MiB |
-| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,296 MiB (1031.6) | 1,312 MiB (1047.3) | 2,608 MiB |
+| `moss-speech-tokenizer-30s` | 128 MiB (99.9) | 976 MiB (776.3) | 1,064 MiB (848.8) | 2,040 MiB |
+| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,296 MiB (1036.7) | 1,312 MiB (1047.3) | 2,608 MiB |
 
-Parentheses show the largest measurement in MiB across twelve Apple M2 runs
+Parentheses show the largest measurement in MiB across fifteen Apple M2 runs
 (macOS 27.2.1) and Apple M4 Max CI runs (macOS 26.7.2) in `cpu_and_gpu`.
-The M4 Max results include seventy-two runs for each template.
-The largest whole-run increases above the warm ggml footprint were 866 MiB
-for the tokenizer and 1,235 MiB for the VAE. Both resident charges include
-fp16 weights, twice the function I/O, and workspace to cover the observed
-steady state. Neither GPU route needs a compiler reserve. CI rechecks the
-phases and envelope with three fresh runs per stage on the M4 Max.
+The M4 Max results include ninety-three runs for each template.
+The largest whole-run increases above the warm ggml footprint were 941 MiB
+for the tokenizer and 1,261 MiB for the VAE. Each resident charge follows the
+template schema: fp16 weights, twice the function I/O, and `workspace_bytes`.
+The workspace is the measured term, sized so that the sum is 1.25 times the
+largest steady state, rounded up to 8 MiB. Neither GPU route needs a compiler
+reserve. CI rechecks the phases and envelope with three fresh runs per stage
+on the M4 Max.
 
 **Tests.** `test-moss-coreml-generated --tokenizer GGUF --vae GGUF
 --cache-dir DIR --require-coreml` generates both stages into an empty cache
