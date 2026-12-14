@@ -1577,6 +1577,18 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     }
 }
 
+// these graphs compute a batch with tree parents (llama_batch_ext_set_tree_parent): every op that mixes tokens reads along
+// the tree paths, not only the attention (the tree mask) but the convs, the recurrent states and the n-grams too, checked
+// with llama-tree-check. The memory has to keep the accepted path as well, see llama_tree_verify_supported()
+bool llm_arch_supports_tree(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN4EXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_CLOVER_MOE:

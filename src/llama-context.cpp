@@ -2718,7 +2718,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    if (!balloc->init(batch_inp, vocab, output_all, llama_tree_verify_supported(this))) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -5906,6 +5906,11 @@ bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const boo
         return false;
     }
     return mem->tree_accept(seq_id, std::vector<bool>(keep, keep + n_tokens), pos_last);
+}
+
+bool llama_tree_verify_supported(const llama_context * ctx) {
+    const llama_memory_t mem = ctx->get_memory();
+    return llm_arch_supports_tree(ctx->get_model().arch) && mem && mem->can_tree_accept();
 }
 
 bool llama_memory_seq_rm(

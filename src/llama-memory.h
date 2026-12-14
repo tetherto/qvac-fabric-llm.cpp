@@ -153,6 +153,11 @@ struct llama_memory_i {
         return false;
     }
 
+    // whether tree_accept() works for every part of the memory, see llama_tree_verify_supported()
+    virtual bool can_tree_accept() const {
+        return false;
+    }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
     virtual uint32_t  seq_token_count(llama_seq_id seq_id) const = 0;

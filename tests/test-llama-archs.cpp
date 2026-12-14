@@ -212,6 +212,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
+    LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
@@ -3446,6 +3447,91 @@ static int test_layer_inp_mix() {
     return 0;
 }
 
+// tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
+// is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
+static int test_tree_verify_support() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    struct test_case {
+        llm_arch arch;
+        bool     moe;
+        uint32_t n_rs_seq;
+        bool     supported;
+    };
+    const test_case cases[] = {
+        { LLM_ARCH_QWEN4EXP, true,  2, true  },
+        { LLM_ARCH_QWEN4EXP, true,  0, false }, // no rollback slots
+        { LLM_ARCH_QWEN35,   false, 2, false }, // the delta net's conv slides over the batch
+        { LLM_ARCH_INKLING2, true,  2, false }, // same for its conv
+        { LLM_ARCH_LLAMA,    false, 0, false }, // a KV cache only, but the graph is not checked
+    };
+
+    int n_fail = 0;
+    for (const test_case & tc : cases) {
+        auto metadata = get_gguf_ctx(tc.arch, tc.moe);
+        llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 64;
+        cparams.n_rs_seq        = tc.n_rs_seq;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+
+        const bool supported = llama_tree_verify_supported(ctx.get());
+        const auto tokens    = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+        common_batch batch(ctx.get());
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[p], p, 0, false);
+        }
+        const bool prompt_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        // a root after the prompt and two children of it (positions are depths)
+        batch.clear();
+        batch.add(tokens[4], 4, 0, true);
+        batch.tokens.back().tree_parent = -1;
+        batch.add(tokens[5], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        batch.add(tokens[6], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        const bool tree_decoded = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        // keep the root and the second child
+        const bool keep[3] = { true, false, true };
+        const bool tree_ok = supported ?
+            tree_decoded && llama_memory_tree_accept(mem, 0, keep, 3, 5) && llama_memory_seq_rm(mem, 0, 6, -1) :
+            !tree_decoded;
+
+        batch.clear();
+        batch.add(tokens[7], supported ? 6 : 4, 0, true);
+        const bool next_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        const bool ok = prompt_ok && supported == tc.supported && tree_ok && next_ok;
+        char arch_name[64] = {};
+        llama_model_meta_val_str(model.get(), "general.architecture", arch_name, sizeof(arch_name));
+        printf("%s: %s, n_rs_seq %u: tree verify %s (expected %s), tree batch %s, next decode %s\n", ok ? "ok" : "FAIL",
+               arch_name, tc.n_rs_seq, supported ? "supported" : "not supported",
+               tc.supported ? "supported" : "not supported", tree_decoded ? "decoded" : "rejected", next_ok ? "ok" : "failed");
+        n_fail += ok ? 0 : 1;
+    }
+
+    if (n_fail > 0) {
+        printf("FAIL: tree verify support, %d of %zu cases\n", n_fail, sizeof(cases) / sizeof(cases[0]));
+        return 1;
+    }
+    printf("tree verify support test passed\n");
+    return 0;
+}
+
 // removes the files on every return from the test
 struct temp_files {
     std::vector<std::string> paths;
@@ -3959,6 +4045,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-mix") == 0) {
         return test_layer_inp_mix();
+    }
+    if (argc == 2 && strcmp(argv[1], "--tree-verify-support") == 0) {
+        return test_tree_verify_support();
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();

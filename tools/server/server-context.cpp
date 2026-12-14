@@ -1148,6 +1148,9 @@ private:
 
     common_speculative_ptr spec;
 
+    // the target verifies trees (llama_tree_verify_supported), set in init()
+    bool spec_tree_tgt = false;
+
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
     int32_t spec_n_auto_rows = 0;
@@ -1587,6 +1590,12 @@ private:
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
+        }
+
+        // tree drafts need a target that verifies them
+        spec_tree_tgt = spec && llama_tree_verify_supported(ctx_tgt);
+        if (spec && !spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
+            SRV_WRN("%s", "LLAMA_SPEC_TREE is ignored: the target model or its memory does not verify trees\n");
         }
 
         if (!spec && params_base.speculative.has_synth()) {
@@ -3871,10 +3880,10 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // LLAMA_SPEC_TREE=1: a lone greedy slot drafts a tree (the tree verify graph holds one sequence)
-        static const bool spec_tree = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
+        // LLAMA_SPEC_TREE=1: a lone greedy slot drafts a tree (the tree verify graph holds one sequence), where the target
+        // verifies trees
         server_slot * tree_slot = nullptr;
-        if (spec && spec_tree) {
+        if (spec && spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
             int32_t n_active = 0;
             for (auto & slot : slots) {
                 if (slot.state != SLOT_STATE_IDLE) {
@@ -5209,6 +5218,13 @@ private:
                                     pos_last - (llama_pos) (path.size() - 1) + (llama_pos) k, spec_i_batch[path[k]] });
                         }
                     }
+
+                    // accepted token k was sampled at the row of path entry k: populate_token_probs() below reads it there
+                    std::vector<int32_t> path_rows(path.size());
+                    for (size_t k = 0; k < path.size(); ++k) {
+                        path_rows[k] = spec_i_batch[path[k]];
+                    }
+                    spec_i_batch = std::move(path_rows);
 
                     slot.spec_draft_parents.clear();
                 } else if (!synth_probs.empty()) {

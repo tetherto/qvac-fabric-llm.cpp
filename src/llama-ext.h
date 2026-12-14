@@ -164,9 +164,15 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 
 // Tree verify: entry idx follows entry parent (a batch index below idx) instead of the entry before it, -1 for an entry
 // that follows the last token before the batch. The entries of a tree share positions (pos = depth): each one attends to
-// its ancestors only, and the models with token convolutions read their windows along the path. Models that support it:
-// Inkling 2. After the verify, llama_memory_tree_accept() keeps the accepted path
+// its ancestors only, and the models with token convolutions read their windows along the path. Only for a context where
+// llama_tree_verify_supported(), llama_decode rejects the batch otherwise. After the verify, llama_memory_tree_accept()
+// keeps the accepted path
 LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+
+// Whether ctx verifies trees: every op of its model's graph that mixes tokens reads along the tree paths (qwen4exp, the
+// Qwen4-35B-A3B arch), and every part of its memory implements llama_memory_tree_accept() (a KV cache; recurrent states
+// with rollback slots, n_rs_seq > 0, and without the deferred gated delta net commit)
+LLAMA_API bool llama_tree_verify_supported(const struct llama_context * ctx);
 
 // After a tree verify of seq_id: keep[i] (n_tokens entries, in batch order) tells whether entry i is on the accepted
 // path, pos_last is the position of the last accepted entry. Call before llama_memory_seq_rm(mem, seq_id, pos_last + 1, -1)

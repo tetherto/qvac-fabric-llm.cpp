@@ -189,10 +189,12 @@ public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
+    // tree_ok: entries may have tree parents (the context verifies trees, llama_tree_verify_supported)
     bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all,
+            bool tree_ok = false);
 
     const llama_batch & get_batch() const;
 

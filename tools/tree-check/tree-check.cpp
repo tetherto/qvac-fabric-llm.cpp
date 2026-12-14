@@ -1,4 +1,4 @@
-// tree verify check (scratch): the logits of the nodes of a tree batch against the same paths decoded as chains
+// tree verify check, run by hand: the logits of the nodes of a tree batch against the same paths decoded as chains
 //
 // usage: llama-tree-check -m model.gguf [-ngl 99]
 //
@@ -97,6 +97,10 @@ int main(int argc, char ** argv) {
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
+        return 1;
+    }
+    if (!llama_tree_verify_supported(ctx)) {
+        fprintf(stderr, "the model or its memory does not verify trees (llama_tree_verify_supported)\n");
         return 1;
     }
     llama_memory_t mem = llama_get_memory(ctx);

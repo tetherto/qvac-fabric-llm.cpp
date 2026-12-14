@@ -28,7 +28,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all,
+        bool tree_ok) {
     clear();
 
     this->vocab        = &vocab;
@@ -256,6 +257,11 @@ bool llama_batch_allocr::init(
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
         if (batch_inp.tokens[i].tree_parent != -2) {
+            if (!tree_ok) {
+                LLAMA_LOG_ERROR("%s: entry %d has a tree parent, but the model or its memory does not verify trees "
+                        "(llama_tree_verify_supported)\n", __func__, i);
+                return false;
+            }
             tree_parent.resize(n_tok, -1);
             const int32_t p = batch_inp.tokens[i].tree_parent;
             if (p >= i) {
