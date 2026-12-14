@@ -24,37 +24,35 @@ layout(push_constant) uniform Params {
 void main() {
     const uint ch = gl_WorkGroupID.x;
     const uint lane = gl_LocalInvocationID.x;
-    float value[4][cols];
-    float mixed[cols];
-    [[unroll]] for (uint j = 0; j < cols; ++j) {
-        mixed[j] = 0.0;
-        if (lane == 0) {
-            [[unroll]] for (uint i = 0; i < 4; ++i) {
-                value[i][j] = x[p.x_offset + j * p.x_stride + i * 2048 + ch];
-            }
-        }
+    // Use one lane per token for the four-stream mix. All lanes must
+    // still participate in every dot product and subgroup reduction.
+    const uint col = min(lane, cols - 1u);
+    float value[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        value[i] = x[p.x_offset + col * p.x_stride + i * 2048 + ch];
     }
 
+    float mixed = 0.0;
     [[unroll]] for (uint i = 0; i < 4; ++i) {
         const uint pos = (ch + i * 2048) * 32 + lane;
         const uint offset = (pos / 64) * 68;
         const ivec2 q = a[offset + pos % 64];
         const float s = unpackHalf2x16(scales[2 * offset + 128 + (pos % 64) / 8])[(pos / 4) % 2];
+        float logit = 0.0;
         [[unroll]] for (uint j = 0; j < cols; ++j) {
             const uint iy = j * 2 + lane / 16;
             const ivec2 codes = b[iy].qs[lane % 16];
             const float d = float(b[iy].ds[(lane / 4) % 4].x);
             const int v = dotPacked4x8EXT(q.x, codes.x) + dotPacked4x8EXT(q.y, codes.y);
             const float g = subgroupAdd(float(v) * s * d);
-            if (lane == 0) {
-                const float gate = 1.0 / (1.0 + exp(-g));
-                mixed[j] = fma(value[i][j], gate, mixed[j]);
+            if (j == col) {
+                logit = g;
             }
         }
+        const float gate = 1.0 / (1.0 + exp(-logit));
+        mixed = fma(value[i], gate, mixed);
     }
-    if (lane == 0) {
-        [[unroll]] for (uint j = 0; j < cols; ++j) {
-            dst[p.d_offset + j * p.d_stride + ch] = mixed[j] * p.scale;
-        }
+    if (lane < cols) {
+        dst[p.d_offset + lane * p.d_stride + ch] = mixed * p.scale;
     }
 }
