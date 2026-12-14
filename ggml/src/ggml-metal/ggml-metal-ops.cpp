@@ -7383,8 +7383,8 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
         ggml_metal_op_concurrency_reset(ctx);
 
-        // the GLU rows from the gate/up pass's partial sums
-        if (!gu) {
+        // the GLU rows from the gate/up pass's partial sums (one part: the pass wrote them)
+        if (!gu && kpg > 1) {
             ggml_metal_kargs_moe_sp_glu gargs = {
                 /*.nf   =*/ nf,
                 /*.nsrt =*/ nsrt,
@@ -7431,7 +7431,7 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, gu ? bid_inh : bid_sg, 3);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w), 4);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gu ? up->src[0] : w), 5);
-        ggml_metal_encoder_set_buffer  (enc, gu ? bid_part : bid_dst, 6);
+        ggml_metal_encoder_set_buffer  (enc, gu ? (kpg > 1 ? bid_part : bid_sg) : bid_dst, 6);
 
         // two simdgroups a K part, each a weight stage of 32 rows x (32 + 8) halves and an activation stage of rr rows x
         // (64 + 8)
