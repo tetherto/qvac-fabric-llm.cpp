@@ -19,6 +19,7 @@ layout(push_constant) uniform Parameters {
     uint s1, s2;
     uint s_hist;
     uint x_off;
+    uint packed_seqs;
 };
 
 layout(binding = 0) readonly buffer XBuf    { float data_x[];    };
@@ -31,20 +32,30 @@ shared float sh[HEAD_DIM];
 
 void main() {
     const uint ih = gl_WorkGroupID.x;
-    const uint t  = gl_WorkGroupID.y;
-    const uint is = gl_WorkGroupID.z;
+    uint t = gl_WorkGroupID.y;
+    uint is = gl_WorkGroupID.z;
     const uint tid = gl_LocalInvocationID.x;
     const uint c  = ih * HEAD_DIM + tid;
 
-    // A zero width selects per-sequence offsets and lengths in rec_idx.
-    const bool packed_rows = n_tokens == 0;
+    // Dispatch each packed token once. Workgroups share one sequence
+    // lookup across all channels of a head. The offsets are increasing.
+    const bool packed_rows = packed_seqs != 0;
+    if (packed_rows) {
+        uint end = packed_seqs;
+        while (is + 1 < end) {
+            const uint mid = (is + end) / 2;
+            if (uint(data_idx[mid * 5 + 3]) <= t) {
+                is = mid;
+            } else {
+                end = mid;
+            }
+        }
+    }
     const uint idx = (packed_rows ? 5u : 3u) * is;
     const uint batch = packed_rows ? 0u : is;
     const uint off = packed_rows ? uint(data_idx[idx + 3]) : 0u;
     const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
-    if (t >= count) {
-        return;
-    }
+    t -= off;
     const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
     const uint h_in    = uint(data_idx[idx + 1]) * s_hist;
     const uint h_out   = uint(data_idx[idx + 2]) * s_hist;

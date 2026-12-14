@@ -18546,18 +18546,19 @@ static void ggml_vk_gdn_conv_deferred(ggml_backend_vk_context * ctx, vk_context&
     const auto fs = [](size_t nb) { return (uint32_t) (nb / sizeof(float)); };
 
     const vk_op_gdn_conv_deferred_push_constants pc = {
-        C, packed ? 0 : n_tokens, (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
+        C, n_tokens, (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
         ggml_get_op_params_f32(dst, 3),
         fs(x->nb[1]), fs(x->nb[2]),
         fs(dst->nb[1]), fs(dst->nb[2]),
         fs(hist->nb[1]),
         get_misalign_bytes(ctx, x) / (uint32_t) sizeof(float),
+        packed ? n_seqs : 0u,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, x, true), ggml_vk_tensor_subbuffer(ctx, dst->src[1]), ggml_vk_tensor_subbuffer(ctx, hist),
          ggml_vk_tensor_subbuffer(ctx, dst->src[3]), ggml_vk_tensor_subbuffer(ctx, dst)},
-        pc, { C, n_tokens, n_seqs });
+        pc, { C, n_tokens, packed ? 1u : n_seqs });
 }
 
 static void ggml_vk_flash_attn_ext_back(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {

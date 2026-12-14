@@ -33232,6 +33232,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, n, 8, false, lens));
         test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, n, 8, true, lens));
     }
+    // many sequences, one long: the Vulkan convolution finds the sequence of a token by a search over tok_off
+    for (int K : {4, 8}) {
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 7, K, false, { 4, 4, 4, 4, 4, 4, 4 }));
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 8, K, false, { 32, 1, 2, 3, 4, 5, 6, 7 }));
+    }
     // the qwen4exp 35B-A3B shapes (16 k heads, 32 v heads, 8192 conv channels) at the n_max 7 verify widths
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 1, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 1, 4, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
