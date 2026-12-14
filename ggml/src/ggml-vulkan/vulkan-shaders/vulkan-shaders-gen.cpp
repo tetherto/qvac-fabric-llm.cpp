@@ -867,6 +867,8 @@ void process_shaders() {
         }
     }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("hc_up_pack", "hc_up_pack.comp", {});
+    string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
     string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
 #endif
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)

@@ -5674,6 +5674,7 @@ struct test_hc_pre_epilogue : public test_case {
     const bool self_compare, gate_reader;
     ggml_tensor * candidate = nullptr, * reference = nullptr;
     bool supported = false, decode_supported = false;
+    bool vec_supported = false;
     backend_dispatch_counter hc_gemm{"ggml_backend_vk_hc_gemm_count"};
     ggml_backend_t self_backend = nullptr;
 
@@ -5683,8 +5684,8 @@ struct test_hc_pre_epilogue : public test_case {
 
     std::string op_desc(ggml_tensor *) override { return "HC_PRE_EPILOGUE"; }
     std::string vars() override { return VARS_TO_STR6(type_w, n_embd, n_tokens, n_lo, self_compare, gate_reader); }
-    // a BF16 weight takes the f16 route only from a weights buffer
-    bool use_weight_context() override { return type_w == GGML_TYPE_BF16; }
+    // Both the BF16 tile and the small Q8_0 epilogue require immutable weights.
+    bool use_weight_context() override { return type_w == GGML_TYPE_BF16 || n_tokens <= 8; }
     bool run_whole_graph() override { return true; }
     // Only the HC-specialized accumulator/epilogue differs from the separate GEMM. Keep the legacy bit test elsewhere.
     bool bit_exact() const {
@@ -5715,6 +5716,8 @@ struct test_hc_pre_epilogue : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         const auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_count");
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_supported");
+        const auto vec = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_up_gate_supported");
+        vec_supported = read && vec && vec(backend);
         supported = read && has && has(backend);
         // the backend decides, from the pipeline the unfused gate would run on this device, whether the decode kernel replaces it;
         // GGML_TEST_VK_REQUIRE_HC_UP_PRE_DECODE=1 turns a library without that decision into a failure
@@ -5730,7 +5733,9 @@ struct test_hc_pre_epilogue : public test_case {
     }
     bool expect_fusion() override {
         const bool k_ok = n_lo % tile_k == 0 && (type_w != GGML_TYPE_Q8_0 || n_lo >= q8_0_tile_min_k);
-        return supported && !gate_reader && ((n_tokens > producer_wave_cols && k_ok) || decode_vec_route());
+        const bool vec = vec_supported && type_w == GGML_TYPE_Q8_0 && n_lo == 256 && n_embd == 2048 &&
+                         n_tokens >= 3 && n_tokens <= 8;
+        return !gate_reader && (vec || (supported && ((n_tokens > producer_wave_cols && k_ok) || decode_vec_route())));
     }
     bool expect_no_fusion() override { return supported && !expect_fusion(); }
     int expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
@@ -29140,7 +29145,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, true, false, false, GGML_TYPE_F32));
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, false, GGML_TYPE_F32));
-    // Qwen4-35B-A3B hc gate (2048 channels x 4 streams): a ragged column tile, producer-wave and mat-vec widths stay unfused
+    // Qwen4 HC gates. Only the gated, single-consumer path may omit the raw matrix.
+    for (int n : {2, 3, 4, 6, 7}) {
+        test_cases.emplace_back(new test_hc_pre_epilogue(GGML_TYPE_Q8_0, 2048, n, true));
+    }
+    test_cases.emplace_back(new test_hc_pre_epilogue(GGML_TYPE_Q8_0, 2048, 4, false, true));
     for (ggml_type type_w : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
         for (int64_t n_tokens : {512, 129, 65, 37, 17, 16, 12, 9, 8, 7, 5, 4, 3, 2, 1}) {
             test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 2048, n_tokens, false));

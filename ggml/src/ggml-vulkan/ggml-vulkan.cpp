@@ -2715,7 +2715,7 @@ static bool ggml_vk_mmvq_wide_device(const vk_device & device) {
 // On RADV RDNA3, two rows per workgroup share each q8_1 B load of the 9-16 column mat-vec.
 static constexpr uint32_t radv_rdna3_mmvq_wide_rows = 2;
 
-struct vk_mmvq_q4_k_push_constants {
+struct vk_mmvq_tile_push_constants {
     uint32_t blocks, rows;
 };
 
@@ -2879,6 +2879,11 @@ struct vk_hc_producer_pc {
     float eps;
     uint32_t gamma_stride;
 };
+struct vk_hc_up_gate_pc {
+    uint32_t x_offset, x_stride, d_offset, d_stride;
+    float scale;
+};
+
 struct vk_hc_up_pc {
     uint32_t n, a_offset, x_offset, x_stride, d_offset, d_stride;
     float scale;
@@ -5739,12 +5744,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
         ggml_vk_create_pipeline(device, device->pipeline_mmvq_q4_k_pack, "mmvq_q4_k_pack",
                                 mmvq_q4_k_pack_len, mmvq_q4_k_pack_data, "main", 2,
-                                sizeof(vk_mmvq_q4_k_push_constants), {128, 1, 1}, {}, 1);
+                                sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_mmvq_q4_k_tile, "mmvq_q4_k_tile",
                                 mmvq_q4_k_tile_cm1_len, mmvq_q4_k_tile_cm1_data, "main", 3,
-                                sizeof(vk_mmvq_q4_k_push_constants), {16, 1, 1}, {}, 1, false, true, 32);
+                                sizeof(vk_mmvq_tile_push_constants), {16, 1, 1}, {}, 1, false, true, 32);
     }
 #endif
+
+    const char * hc_up_pack = getenv("GGML_VK_HC_UP_PACK");
+    if (hc_up_pack && atoi(hc_up_pack) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
+        device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_size_control &&
+        device->subgroup_require_full_support && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32) {
+        ggml_vk_create_pipeline(device, device->pipeline_hc_up_pack, "hc_up_pack",
+                                hc_up_pack_len, hc_up_pack_data, "main", 2,
+                                sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
+        for (uint32_t n = 3; n <= std::min(8u, uint32_t(mul_mat_vec_max_cols)); ++n) {
+            ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[n - 1], "hc_up_gate",
+                                    hc_up_gate_len, hc_up_gate_data, "main", 4,
+                                    sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {n}, 1, true, true, 32);
+        }
+    }
 
     // Use the same 64-lane reduction as the generic matrix-vector product.
     const char * q45 = getenv("GGML_VK_MMID_Q45");
@@ -11474,9 +11493,6 @@ static bool ggml_vk_dispatch_hc_up_pre_vec(ggml_backend_vk_context * ctx, vk_con
     return true;
 }
 
-// Invalidate a packed copy when its weight buffer changes.
-// Cache only immutable descriptors. A graph writing that buffer, or a full
-// cache, keeps using the regular Q4_K kernel.
 static bool ggml_vk_bf16_write_pending(const ggml_backend_vk_context * ctx, ggml_backend_buffer_t buffer);
 
 // An opt-in DFlash2 proposal uses a compact copy of a contiguous Q6_K head.
@@ -11537,53 +11553,64 @@ static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subct
     return true;
 }
 
-static bool ggml_vk_mmvq_q4_k_tile(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
-                                    const vk_subbuffer & x, const vk_subbuffer & y, const vk_subbuffer & out) {
+// Cache immutable descriptors only. A write invalidates earlier packs.
+static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
+                                    const vk_subbuffer & x, vk_mmvq_tile_cache & cache, vk_pipeline & pack, uint32_t elements) {
     if (!weight->buffer || !ggml_backend_buffer_is_vk(weight->buffer) ||
         ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         (weight->flags & GGML_TENSOR_FLAG_PARAM) != 0 || ggml_vk_bf16_write_pending(ctx, weight->buffer)) {
-        return false;
+        return nullptr;
     }
 
     const auto * buf = (ggml_backend_vk_buffer_context *) weight->buffer->context;
     const size_t size = ggml_nbytes(weight);
-    const vk_bf16_weight_key key { buf, vk_tensor_offset(weight) + weight->view_offs, size };
+    const vk_bf16_weight_key range { buf, vk_tensor_offset(weight) + weight->view_offs, size };
+    const auto key = std::make_pair(range, uint32_t(weight->ne[0]));
     const uint64_t epoch = buf->bf16_epoch.load(std::memory_order_relaxed);
-    const vk_mmvq_q4_k_push_constants pc { uint32_t(weight->ne[0] / 256), uint32_t(weight->ne[1]) };
-    auto it = ctx->q4_k_tiles.find(key);
-    if (it == ctx->q4_k_tiles.end() || it->second.epoch != epoch) {
-        if (it == ctx->q4_k_tiles.end()) {
+    const vk_mmvq_tile_push_constants pc { uint32_t(weight->ne[0] / 256), uint32_t(weight->ne[1]) };
+    auto it = cache.weights.find(key);
+    if (it == cache.weights.end() || it->second.epoch != epoch) {
+        if (it == cache.weights.end()) {
             // Bound extra VRAM even when large models have many eligible matrices.
-            if (ctx->q4_k_tiles.size() >= 128 || ctx->q4_k_bytes + size > 192 * 1024 * 1024) {
-                return false;
+            if (cache.weights.size() >= 128 || cache.bytes + size > 192 * 1024 * 1024) {
+                return nullptr;
             }
             vk_buffer tiles;
             try {
                 tiles = ggml_vk_create_buffer_device(ctx->device, size);
             } catch (const vk::SystemError &) {
-                return false;
+                return nullptr;
             }
             if (!tiles) {
-                return false;
+                return nullptr;
             }
-            it = ctx->q4_k_tiles.emplace(key, vk_q4_k_tiles { tiles, epoch }).first;
-            ctx->q4_k_bytes += size;
+            it = cache.weights.emplace(key, vk_mmvq_tiles { tiles, epoch }).first;
+            cache.bytes += size;
         } else {
             // The upload invalidated the old contents. Finish all readers
             // before repacking into the existing allocation.
             ggml_vk_sync_buffers(ctx, subctx);
             it->second.epoch = epoch;
         }
-        vk_pipeline & pack = ctx->device->pipeline_mmvq_q4_k_pack;
         ggml_pipeline_request_descriptor_sets(ctx, pack, 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, pack, { x, vk_subbuffer { it->second.tiles, 0, size } },
-                                  pc, { pc.blocks * pc.rows, 1, 1 });
+                                  pc, { elements, 1, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
     }
+    return it->second.tiles;
+}
 
+static bool ggml_vk_mmvq_q4_k_tile(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
+                                    const vk_subbuffer & x, const vk_subbuffer & y, const vk_subbuffer & out) {
+    const vk_mmvq_tile_push_constants pc { uint32_t(weight->ne[0] / 256), uint32_t(weight->ne[1]) };
+    const vk_buffer packed = ggml_vk_mmvq_tiles(ctx, subctx, weight, x, ctx->q4_k_tiles,
+                                                ctx->device->pipeline_mmvq_q4_k_pack, pc.blocks * pc.rows);
+    if (!packed) {
+        return false;
+    }
     vk_pipeline & mat = ctx->device->pipeline_mmvq_q4_k_tile;
     ggml_pipeline_request_descriptor_sets(ctx, mat, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, mat, { vk_subbuffer { it->second.tiles, 0, size }, y, out },
+    ggml_vk_dispatch_pipeline(ctx, subctx, mat, { vk_subbuffer { packed, 0, ggml_nbytes(weight) }, y, out },
                               pc, { pc.rows, 1, 1 });
     ctx->prealloc_y_need_sync = true;
     return true;
@@ -11818,6 +11845,37 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
     if (quantize_y) {
         ggml_vk_matvec_quantize_b(ctx, subctx, to_q8_1, src1, d_Qy, d_Y, y_ne);
+    }
+
+    // Fuse the four HC gates into the mat-vec. The original gate matrix
+    // must have no other readers, as for the existing dense HC epilogue.
+    if (ctx->device->pipeline_hc_up_pack && quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&
+        !swap_inputs && !transpose_d && !ctx->num_additional_fused_ops && !swiglu &&
+        src0->type == GGML_TYPE_Q8_0 && ne00 == hc_rank && ne01 == hc_width &&
+        ne11 >= 3 && ne11 <= 8 && ne11 <= mul_mat_vec_max_cols &&
+        ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) &&
+        src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
+        const vk_hc_pre_epilogue hc = ggml_vk_match_hc_pre(ctx, cgraph, node_idx);
+        if (hc.out && !ggml_vk_subbuffers_overlap(d_Y, ggml_vk_tensor_range(ctx, hc.out))) {
+            const vk_buffer packed = ggml_vk_mmvq_tiles(ctx, subctx, src0, d_X, ctx->hc_up_tiles,
+                                                        ctx->device->pipeline_hc_up_pack, hc_rank * hc_width / 4);
+            if (packed) {
+                const vk_hc_up_gate_pc pc {
+                    get_misalign_bytes(ctx, hc.x) / 4u, uint32_t(hc.x->nb[2] / 4),
+                    get_misalign_bytes(ctx, hc.out) / 4u, uint32_t(hc.out->nb[1] / 4), hc.scale
+                };
+                vk_pipeline & gate = ctx->device->pipeline_hc_up_gate[ne11 - 1];
+                const auto x = ggml_vk_tensor_subbuffer(ctx, hc.x, true);
+                const auto out = ggml_vk_tensor_subbuffer(ctx, hc.out, true);
+                ggml_vk_hc_pre_sync(ctx, subctx, x, out);
+                ggml_pipeline_request_descriptor_sets(ctx, gate, 1);
+                ggml_vk_dispatch_pipeline(ctx, subctx, gate, { vk_subbuffer { packed, 0, ggml_nbytes(src0) }, d_Y, x, out },
+                                          pc, { hc_width / 4, 1, 1 });
+                ggml_vk_hc_pre_written(ctx, hc.node, x, out);
+                ctx->prealloc_y_need_sync = true;
+                return;
+            }
+        }
     }
 
     // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
@@ -23053,10 +23111,12 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
             ggml_vk_destroy_buffer(head.buffer);
         }
     }
-    for (auto & entry : ctx->q4_k_tiles) {
-        ggml_vk_destroy_buffer(entry.second.tiles);
+    for (auto * cache : { &ctx->q4_k_tiles, &ctx->hc_up_tiles }) {
+        for (auto & entry : cache->weights) {
+            ggml_vk_destroy_buffer(entry.second.tiles);
+        }
+        cache->weights.clear();
     }
-    ctx->q4_k_tiles.clear();
     ggml_vk_destroy_buffer(ctx->bf16_exp_slots);
     ctx->bf16_weight_slots.clear();
     ctx->prealloc_size_convrot_w = ctx->prealloc_size_convrot_a = 0;
@@ -32225,6 +32285,12 @@ static uint64_t ggml_backend_vk_hc_pre_epilogue_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->hc_pre_epilogue_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_hc_up_gate_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & dev = ((ggml_backend_vk_context *) backend->context)->device;
+    return dev->pipeline_hc_up_pack && dev->mmvq_mode != -1 && ggml_vk_hc_pre_epilogue_supported(dev);
+}
+
 static bool ggml_backend_vk_hc_pre_epilogue_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_hc_pre_epilogue_supported(((ggml_backend_vk_context *) backend->context)->device);
@@ -33050,6 +33116,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_epilogue_count") == 0) {
         return (void *) ggml_backend_vk_hc_pre_epilogue_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_up_gate_supported") == 0) {
+        return (void *) ggml_backend_vk_hc_up_gate_supported;
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_epilogue_supported") == 0) {
         return (void *) ggml_backend_vk_hc_pre_epilogue_supported;
