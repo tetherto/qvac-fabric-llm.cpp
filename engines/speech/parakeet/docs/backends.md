@@ -960,7 +960,7 @@ too (below). As for the TDT template, the resident part is not a
 measurement: by the schema's convention it is the palettized `weight.bin`,
 and the settled footprint did not grow when the encoder became ready.
 
-| Template | Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit) |
+| Template | Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1008) | Peak increment (MiB, fit) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | CTC 0.6B | M2 | 3 | 177.8 | 15.5 | 2.1 | 0.0 (440) | 478.2 | 167.4 (728) |
 | CTC 0.6B | M4 Max | 2 | 183.5 | 17.8 | 2.2 | 0.0 (440) | 469.5 | 167.3 (728) |
@@ -970,10 +970,10 @@ and the settled footprint did not grow when the encoder became ready.
 ANECompilerService already held 668 to 699 MiB on the M2 and 574 to 587 MiB
 on the M4 Max when these runs' loads began (a clean start needs root), so
 their compiler growth understates a cold compile, as the TDT template's
-dirty-start M2 runs did (472 to 741 MiB against 798.2 MiB from a clean
+dirty-start M2 runs did (472 to 741 MiB against 803.2 MiB from a clean
 start). The compiler reserve therefore
-keeps the TDT template's 1000 MiB, which covers that encoder geometry's
-clean-start growth on the M2 (798.2 MiB) and the M4 Max (775.8 MiB), until a
+keeps the TDT template's 1008 MiB, which covers that encoder geometry's
+clean-start growth on the M2 (803.2 MiB) and the M4 Max (775.8 MiB), until a
 clean-start run measures these templates.
 
 The CI macOS runner runs both schedules on every change and fails when a
