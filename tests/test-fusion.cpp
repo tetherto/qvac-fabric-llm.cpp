@@ -113,6 +113,21 @@ static std::string get_arch(const std::string & path) {
     return val ? val : "unknown";
 }
 
+// the baseline name of a model: its architecture, and for a variant of a generated layout, which
+// test-llama-archs writes as <arch>-dense-<variant>.gguf or <arch>-moe-<variant>.gguf, also the
+// variant (qwen35-dense-merged.gguf is qwen35-merged), since a variant fuses differently
+static std::string get_baseline_arch(const std::string & path) {
+    const std::string arch = get_arch(path);
+    const std::string stem = std::filesystem::path(path).stem().string();
+    for (const char * kind : { "-dense-", "-moe-" }) {
+        const std::string prefix = arch + kind;
+        if (stem.size() > prefix.size() && stem.compare(0, prefix.size(), prefix) == 0) {
+            return arch + "-" + stem.substr(prefix.size());
+        }
+    }
+    return arch;
+}
+
 static llama_model_ptr load_model(const std::string & path, ggml_backend_dev_t dev) {
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -376,7 +391,7 @@ int main(int argc, char ** argv) {
     const size_t seed = 1;
 
     for (const auto & model_path : models) {
-        const std::string arch = get_arch(model_path);
+        const std::string arch = get_baseline_arch(model_path);
         const std::string stem = std::filesystem::path(model_path).stem().string();
         const bool moe = stem.size() >= 4 && stem.compare(stem.size() - 4, 4, "-moe") == 0;
 
