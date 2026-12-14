@@ -975,6 +975,27 @@ typedef struct {
     uint64_t nb02;
 } ggml_metal_kargs_moe_i8;
 
+// kernel_moe_sp: ne00 inputs, ne0 outputs of the pass, ne20 slots, ne21 tokens, the weights' nb01/nb02 (r32 tiles)
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne0;
+    int32_t  ne20;
+    int32_t  ne21;
+    int32_t  kpg;   // K parts over the threadgroups of the gate/up pass (grid x = ne0/32*kpg)
+    int32_t  nsrt;  // sorted entries (ne20*ne21 + ne02)
+    int32_t  ncol;  // tiles of at most ncol pairs (at most 4) take the column tile
+    int32_t  pad0;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_moe_sp;
+
+// kernel_moe_sp_glu: the gate/up pass's kpg partial sums of nsrt entries x nf as the half GLU rows
+typedef struct {
+    int32_t nf;
+    int32_t nsrt;
+    int32_t kpg;
+} ggml_metal_kargs_moe_sp_glu;
+
 // kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
 // rows, ne1 tokens, dst rows nb1 bytes apart
 typedef struct {
