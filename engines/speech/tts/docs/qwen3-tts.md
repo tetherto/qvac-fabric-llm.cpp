@@ -72,7 +72,7 @@ Metal synthesis, and Whisper Tiny on CPU.
 | 1.7B Q4_K_M | Q8_0 | 0 / 34 |
 
 The converter accepts `--mmproj --outtype q8_0` for projector quantization.
-CUDA and Vulkan expand the Q8_0 waveform-decoder projection weights to F32
+CUDA and Vulkan expand the Q8_0 waveform-decoder projection weights to F16
 when they load the projector. This keeps streaming and one-shot decoding
 closer when different chunk sizes select different matrix multiplication kernels.
 
@@ -103,6 +103,11 @@ use the selected GGML device, with CPU fallback for unsupported operations.
 and CUDA enumerate devices independently, so check the device description
 when more than one GPU is visible.
 
+The native engine limits reference audio to 30 seconds by default for both
+cloning modes. Set a positive value in
+`SynthesisOptions::max_reference_seconds` to change the limit. Transcript-conditioned
+cloning also obeys the codec's 30-second cap.
+
 For transcript-conditioned cloning, set `speech.reference_transcript` to the
 words spoken in a reference clip of 30 seconds or less and use a Base
 projector with the upstream reference audio tokenizer. Reconvert Fabric
@@ -111,8 +116,10 @@ projectors exported with the earlier reference tensor layout.
 `Engine::synthesize_stream(text, callback, speech)` calls the callback with
 each chunk on the synthesis thread. Copy the PCM in the callback if the caller
 needs to keep it. Return `false` to stop the request or call `Engine::cancel()`
-from another thread. The engine can serve another request after either form of
-cancellation.
+from another thread. `cancel()` affects whichever request is active when it
+is called. It has no effect while the engine is idle. File loading and decoding
+run to completion before cancellation takes effect. The engine can serve
+another request after either form of cancellation.
 
 On Apple builds, set `MTMD_QWEN3TTS_COREML=ON` and use
 `tools/mtmd/export_qwen3tts_coreml.py` to export a code predictor from the exact

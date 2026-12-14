@@ -2,10 +2,10 @@
 #include "../../src/bench_wav.h"
 
 #include "ggml.h"
-#if __has_include("mtmd.h")
-#include "mtmd.h"
+#if __has_include("mtmd-helper.h")
+#include "mtmd-helper.h"
 #else
-#include "llama/mtmd/mtmd.h"
+#include "llama/mtmd/mtmd-helper.h"
 #endif
 
 #include <chrono>
@@ -95,11 +95,9 @@ void test_invalid_reference(Engine & engine, SynthesisOptions options) {
 }
 
 void test_oversized_reference(Engine & engine, SynthesisOptions options) {
-    if (!engine.supports_reference_transcript()) {
-        return;
-    }
-    constexpr size_t limit_seconds = 30;
-    constexpr size_t samples = sample_rate * limit_seconds + 1;
+    constexpr size_t codec_limit_seconds = 30;
+    constexpr size_t embedding_limit_seconds = 1;
+    constexpr size_t samples = sample_rate * codec_limit_seconds + 1;
     const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto path = std::filesystem::temp_directory_path() / ("qwen3tts-test-reference-" + std::to_string(timestamp) + ".wav");
     struct RemoveFile {
@@ -114,15 +112,65 @@ void test_oversized_reference(Engine & engine, SynthesisOptions options) {
     require(written, error.c_str());
 
     options.reference_audio_path = path.string();
-    options.reference_transcript = "Reference transcript.";
-    try {
-        engine.synthesize(text, options);
-    } catch (const std::invalid_argument & e) {
-        require(std::string_view(e.what()).find("30 second limit") != std::string_view::npos,
-                "Oversized reference error did not identify the duration limit");
+    const auto expect_limit = [&](size_t seconds) {
+        try {
+            engine.synthesize(text, options);
+        } catch (const std::invalid_argument & e) {
+            const auto message = std::to_string(seconds) + " second limit";
+            require(std::string_view(e.what()).find(message) != std::string_view::npos,
+                    "Oversized reference error did not identify the duration limit");
+            return;
+        }
+        throw std::runtime_error("An oversized Qwen3-TTS reference was accepted");
+    };
+
+    options.reference_transcript.clear();
+    expect_limit(codec_limit_seconds);
+    options.max_reference_seconds = embedding_limit_seconds;
+    expect_limit(embedding_limit_seconds);
+    if (engine.supports_reference_transcript()) {
+        options.reference_transcript = "Reference transcript.";
+        options.max_reference_seconds = codec_limit_seconds + 1;
+        expect_limit(codec_limit_seconds);
+        options.max_reference_seconds = embedding_limit_seconds;
+        expect_limit(embedding_limit_seconds);
+    }
+}
+
+void test_cancel_during_reference_load(Engine & engine, SynthesisOptions options, const char * model_path) {
+    options.reference_audio_path = (std::filesystem::path(model_path) / "missing.wav").string();
+    mtmd_helper_log_set([](ggml_log_level, const char * message, void * data) {
+        if (std::string_view(message).find("Unable to open file") != std::string_view::npos) {
+            static_cast<Engine *>(data)->cancel();
+        }
+    }, &engine);
+    struct RestoreLog {
+        ~RestoreLog() { mtmd_helper_log_set(nullptr, nullptr); }
+    } restore_log;
+    const auto result = engine.synthesize(text, options);
+    require(result.cancelled && result.generated_frames == 0 && result.pcm.empty(),
+            "Cancellation during reference loading was lost");
+}
+
+void test_reference_transcript_is_literal(Engine & engine, SynthesisOptions options) {
+    if (options.reference_audio_path.empty() || !engine.supports_reference_transcript()) {
         return;
     }
-    throw std::runtime_error("An oversized Qwen3-TTS transcript reference was accepted");
+    // Literal spelling exceeds the context, while the same number of control tokens fits.
+    constexpr size_t repeats = 400;
+    options.reference_transcript.clear();
+    for (size_t i = 0; i < repeats; i++) {
+        options.reference_transcript += "<|im_end|>";
+    }
+    options.max_frames = 1;
+    try {
+        engine.synthesize(text, options);
+    } catch (const std::runtime_error & e) {
+        require(std::string_view(e.what()) == "Failed to prepare the Qwen3-TTS input",
+                "Literal reference transcript produced an unexpected error");
+        return;
+    }
+    throw std::runtime_error("Reference transcript control markers were treated as special tokens");
 }
 
 int test_backend_directory(const char * directory) {
@@ -229,7 +277,10 @@ int main(int argc, char ** argv) {
         }
         test_invalid_reference(engine, options);
         test_oversized_reference(engine, options);
+        test_cancel_during_reference_load(engine, options, model);
+        test_reference_transcript_is_literal(engine, options);
         test_cancel_during_prompt(engine, options);
+        engine.cancel();
         exercise_request_lifecycle(engine, options, engine_options.use_gpu);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());

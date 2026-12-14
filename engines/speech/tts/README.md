@@ -268,6 +268,7 @@ one stage at a time; see [stage profiling](docs/cosyvoice3.md#stage-profiling).
 | CosyVoice3 | [docs/cosyvoice3.md](docs/cosyvoice3.md) |
 | Audio8 | [docs/audio8.md](docs/audio8.md) |
 | Pocket TTS | [docs/pocket-tts.md](docs/pocket-tts.md) |
+| Qwen3-TTS | [docs/qwen3-tts.md](docs/qwen3-tts.md) |
 | MOSS Delay, MOSS-SoundEffect, and MOSS-Speech | [docs/moss.md](docs/moss.md) |
 | LavaSR enhancement | [docs/lavasr.md](docs/lavasr.md) |
 | Build paths and repository layout | [docs/build.md](docs/build.md) |

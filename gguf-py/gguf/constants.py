@@ -574,6 +574,8 @@ class Keys:
         # name of the weight variant, for settings that are not in the checkpoint
         MODEL_VARIANT       = "clip.gen.audio.model_variant"
         DEFAULT_VOICE       = "clip.gen.audio.default_voice"
+        QWEN3TTS_SUPPORTS_INSTRUCTIONS = "clip.gen.audio.qwen3tts.supports_instructions"
+        QWEN3TTS_VOICE_LANGUAGE = "clip.gen.audio.qwen3tts.voice_language.{speaker}"
         EMBEDDING_LENGTH    = "clip.gen.audio.embedding_length"
         FEED_FORWARD_LENGTH = "clip.gen.audio.feed_forward_length"
         BLOCK_COUNT         = "clip.gen.audio.block_count"

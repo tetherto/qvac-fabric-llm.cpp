@@ -83,6 +83,9 @@ void validate_request(const std::string & text, const SynthesisOptions & options
     if (!options.reference_transcript.empty() && options.reference_audio_path.empty()) {
         throw std::invalid_argument("A Qwen3-TTS reference transcript requires reference audio");
     }
+    if (options.max_reference_seconds == 0) {
+        throw std::invalid_argument("Qwen3-TTS requires a positive reference duration limit");
+    }
     if (options.max_frames <= 0 || options.top_k <= 0 || !std::isfinite(options.temperature) ||
             options.temperature < 0.0f || !(options.top_p > 0.0f && options.top_p <= 1.0f) ||
             !std::isfinite(options.repetition_penalty) || options.repetition_penalty < 1.0f) {
@@ -171,15 +174,23 @@ struct Engine::Impl {
     mtmd::bitmap_ptr load_speaker(const SynthesisOptions & options) const {
         if (!options.reference_audio_path.empty()) {
             auto decode_options = mtmd_helper_init_opt_default();
+            const int sample_rate = mtmd_get_audio_sample_rate(codec.get());
+            decode_options.max_audio_frames = (uint64_t) options.max_reference_seconds * sample_rate;
             if (!options.reference_transcript.empty()) {
-                decode_options.max_audio_frames = mtmd_gen_audio_reference_max_samples(codec.get());
+                const auto codec_limit = mtmd_gen_audio_reference_max_samples(codec.get());
+                if (codec_limit > 0) {
+                    decode_options.max_audio_frames = std::min(decode_options.max_audio_frames, codec_limit);
+                }
             }
             auto ref = mtmd_helper_bitmap_init_from_file(
                 codec.get(), options.reference_audio_path.c_str(), false, decode_options);
             mtmd::bitmap_ptr bitmap(ref.bitmap);
             mtmd_helper::video_ptr video(ref.video_ctx);
+            if (is_cancelled()) {
+                return {};
+            }
             if (ref.status == MTMD_HELPER_BITMAP_AUDIO_TOO_LONG) {
-                const auto seconds = decode_options.max_audio_frames / mtmd_get_audio_sample_rate(codec.get());
+                const auto seconds = decode_options.max_audio_frames / sample_rate;
                 throw std::invalid_argument("Qwen3-TTS reference audio exceeds the " + std::to_string(seconds) + " second limit");
             }
             if (!bitmap) {
@@ -202,6 +213,9 @@ struct Engine::Impl {
 
     bool prepare_prompt(const std::string & text, const SynthesisOptions & options, bool stream) {
         const auto speaker = load_speaker(options);
+        if (is_cancelled()) {
+            return false;
+        }
         auto input = mtmd_helper_gen_audio_inp_default();
         input.prompt = text.data();
         input.prompt_len = text.size();

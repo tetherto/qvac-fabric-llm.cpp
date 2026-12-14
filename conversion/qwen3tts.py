@@ -263,10 +263,10 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
             variant == "custom_voice" and self.global_config["tts_model_size"] != "0b6"
         )
         self.gguf_writer.add_gen_audio_model_variant(variant)
-        self.gguf_writer.add_bool("clip.gen.audio.qwen3tts.supports_instructions", supports_instructions)
+        self.gguf_writer.add_gen_audio_qwen3tts_supports_instructions(supports_instructions)
         for speaker, dialect in talker_config.get("spk_is_dialect", {}).items():
             if dialect:
-                self.gguf_writer.add_string(f"clip.gen.audio.qwen3tts.voice_language.{speaker}", dialect)
+                self.gguf_writer.add_gen_audio_qwen3tts_voice_language(speaker, dialect)
         code_predictor_config = talker_config["code_predictor_config"]
         self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
         self.gguf_writer.add_gen_audio_embedding_length(code_predictor_config["hidden_size"])

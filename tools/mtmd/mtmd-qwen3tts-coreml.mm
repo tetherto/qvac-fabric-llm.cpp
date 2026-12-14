@@ -14,9 +14,9 @@ namespace {
 
 NSString * const contract_key = @"qwen3tts_code_predictor_contract";
 NSString * const fingerprint_key = @"qwen3tts_mmproj_sha256";
-NSString * const contract_version = @"1";
+NSString * const contract_version = @"2";
 NSString * const prefix_key = @"prefix";
-NSString * const selector_key = @"selector";
+NSString * const head_index_key = @"head_index";
 NSString * const logits_key = @"logits";
 
 void require(bool valid, const char * message, NSError * failure = nil) {
@@ -39,10 +39,11 @@ bool has_shape(MLMultiArray * array, NSArray<NSNumber *> * shape) {
 }
 
 bool has_feature(NSDictionary<NSString *, MLFeatureDescription *> * features,
-                 NSString * name, NSArray<NSNumber *> * shape) {
+                 NSString * name, NSArray<NSNumber *> * shape,
+                 MLMultiArrayDataType type = MLMultiArrayDataTypeFloat32) {
     MLFeatureDescription * feature = features[name];
     return feature.type == MLFeatureTypeMultiArray &&
-           feature.multiArrayConstraint.dataType == MLMultiArrayDataTypeFloat32 &&
+           feature.multiArrayConstraint.dataType == type &&
            [feature.multiArrayConstraint.shape isEqualToArray:shape];
 }
 
@@ -126,7 +127,7 @@ struct mtmd_qwen3tts_coreml {
     explicit mtmd_qwen3tts_coreml(const mtmd_model & model) :
         code0_embedding(model.gen_code_out_embd_w), acoustic_embedding(model.gen_code_embd_w),
         n_positions(model.gen_code_head_w->ne[2] + 1), n_embd(model.n_mmproj_embd()), vocab(model.gen_code_head_w->ne[1]),
-        prefix(n_positions * n_embd), selector(n_positions), logits(vocab), indices(vocab), probabilities(vocab) {}
+        prefix(n_positions * n_embd), logits(vocab), indices(vocab), probabilities(vocab) {}
 
     const ggml_tensor * code0_embedding;
     const ggml_tensor * acoustic_embedding;
@@ -134,7 +135,7 @@ struct mtmd_qwen3tts_coreml {
     const size_t n_embd;
     const size_t vocab;
     std::vector<float> prefix;
-    std::vector<float> selector;
+    int32_t head_index = 0;
     std::vector<float> logits;
     std::vector<int32_t> indices;
     std::vector<float> probabilities;
@@ -152,11 +153,11 @@ struct mtmd_qwen3tts_coreml {
 
 void mtmd_qwen3tts_coreml::bind_input_arrays() {
     NSArray<NSNumber *> * prefix_shape = @[@1, @(n_positions), @(n_embd)];
-    NSArray<NSNumber *> * selector_shape = @[@1, @1, @(n_positions)];
-    logits_shape = @[@1, @(n_positions - 1), @(vocab)];
+    NSArray<NSNumber *> * head_index_shape = @[@1];
+    logits_shape = @[@1, @1, @(vocab)];
     const auto * description = model.modelDescription;
     require(has_feature(description.inputDescriptionsByName, prefix_key, prefix_shape) &&
-            has_feature(description.inputDescriptionsByName, selector_key, selector_shape) &&
+            has_feature(description.inputDescriptionsByName, head_index_key, head_index_shape, MLMultiArrayDataTypeInt32) &&
             has_feature(description.outputDescriptionsByName, logits_key, logits_shape),
             "Qwen3-TTS Core ML features do not match the projector dimensions");
 
@@ -164,26 +165,26 @@ void mtmd_qwen3tts_coreml::bind_input_arrays() {
     MLMultiArray * prefix_input = [[MLMultiArray alloc] initWithDataPointer:prefix.data() shape:prefix_shape
         dataType:MLMultiArrayDataTypeFloat32 strides:@[@(prefix.size()), @(n_embd), @1] deallocator:nil error:&failure];
     require(prefix_input != nil, "cannot bind Core ML prefix", failure);
-    MLMultiArray * selector_input = [[MLMultiArray alloc] initWithDataPointer:selector.data() shape:selector_shape
-        dataType:MLMultiArrayDataTypeFloat32 strides:@[@(n_positions), @(n_positions), @1] deallocator:nil error:&failure];
-    require(selector_input != nil, "cannot bind Core ML selector", failure);
+    MLMultiArray * head_index_input = [[MLMultiArray alloc] initWithDataPointer:&head_index shape:head_index_shape
+        dataType:MLMultiArrayDataTypeInt32 strides:@[@1] deallocator:nil error:&failure];
+    require(head_index_input != nil, "cannot bind Core ML head index", failure);
     inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
         prefix_key: [MLFeatureValue featureValueWithMultiArray:prefix_input],
-        selector_key: [MLFeatureValue featureValueWithMultiArray:selector_input],
+        head_index_key: [MLFeatureValue featureValueWithMultiArray:head_index_input],
     } error:&failure];
     require(inputs != nil, "cannot bind Core ML code predictor inputs", failure);
 }
 
 void mtmd_qwen3tts_coreml::predict_logits(size_t group) {
+    head_index = (int32_t) group;
     @autoreleasepool {
         NSError * failure = nil;
         id<MLFeatureProvider> prediction = [model predictionFromFeatures:inputs error:&failure];
         require(prediction != nil, "Core ML code predictor failed", failure);
         MLMultiArray * output = [prediction featureValueForName:logits_key].multiArrayValue;
         require(has_shape(output, logits_shape), "invalid Core ML code predictor output");
-        const size_t row_offset = group * output.strides[1].unsignedLongLongValue;
         const size_t stride = output.strides[2].unsignedLongLongValue;
-        const float * data = static_cast<const float *>(output.dataPointer) + row_offset;
+        const float * data = static_cast<const float *>(output.dataPointer);
         for (size_t i = 0; i < vocab; ++i) {
             logits[i] = data[i * stride];
         }
@@ -200,7 +201,6 @@ void mtmd_qwen3tts_coreml::predict(mtmd_subctx_encode_params & params) {
 
     std::fill(prefix.begin(), prefix.end(), 0.0f);
     std::copy(embedding.begin(), embedding.end(), prefix.begin());
-    std::fill(selector.begin(), selector.end(), 0.0f);
     read_embedding(code0_embedding, params.code0, 0, prefix.data() + n_embd, embedding_row);
 
     std::vector<int32_t> codes(n_positions);
@@ -211,8 +211,6 @@ void mtmd_qwen3tts_coreml::predict(mtmd_subctx_encode_params & params) {
     auto rng = params.gen_state->rng;
     std::uniform_real_distribution<float> draw(0.0f, 1.0f);
     for (size_t group = 0; group + 1 < n_positions; ++group) {
-        selector[group] = 0.0f;
-        selector[group + 1] = 1.0f;
         predict_logits(group);
         const int32_t code = sample_code(logits, params.top_k, params.top_p, params.temp, draw(rng), indices, probabilities);
         codes[group + 1] = code;

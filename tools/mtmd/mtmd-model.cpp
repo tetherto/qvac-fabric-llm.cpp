@@ -1735,7 +1735,7 @@ struct mtmd_model_loader {
                            ggml_n_dims(cur) == 2 && name.compare(0, sizeof("a.gen.wav.") - 1, "a.gen.wav.") == 0 &&
                            name.find(".codebook.") == std::string::npos) {
                     // Avoid batch-size dependent activation quantization in the waveform decoder.
-                    data_tensor = ggml_new_tensor(model.ctx_data.get(), GGML_TYPE_F32, ggml_n_dims(cur), cur->ne);
+                    data_tensor = ggml_new_tensor(model.ctx_data.get(), GGML_TYPE_F16, ggml_n_dims(cur), cur->ne);
                 } else {
                     data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
                 }
@@ -3247,7 +3247,8 @@ struct mtmd_model_loader {
                         model.ref_quant_first_cb   = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_FIRST_CB, "weight"));
                         model.ref_quant_rest_in_w  = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_REST_IN,  "weight"));
 
-                        // the codes index the code predictor tables, see build_ref_encoder()
+                        // Reference codes index both talker embeddings and waveform decoder codebooks.
+                        const auto & c2w = model.c2w;
                         const int64_t n_acoustic = model.ref_quant_rest_cb->ne[2];
                         if (model.ref_enc_layers.empty() ||
                                 model.ref_quant_first_cb->type != GGML_TYPE_F32 ||
@@ -3255,7 +3256,10 @@ struct mtmd_model_loader {
                                 n_acoustic != model.gen_code_head_w->ne[2] ||
                                 n_acoustic > model.gen_code_embd_w->ne[2] ||
                                 model.ref_quant_first_cb->ne[1] > model.gen_code_out_embd_w->ne[1] ||
-                                model.ref_quant_rest_cb->ne[1]  > model.gen_code_embd_w->ne[1]) {
+                                model.ref_quant_rest_cb->ne[1]  > model.gen_code_embd_w->ne[1] ||
+                                model.ref_quant_first_cb->ne[1] > c2w.quant_first_cb_w->ne[1] ||
+                                model.ref_quant_rest_cb->ne[1]  > c2w.quant_rest_cb_w->ne[1] ||
+                                c2w.quant_rest_cb_w->ne[2] != n_acoustic) {
                             throw std::runtime_error(mtmd_format("%s: qwen3tts: unexpected reference encoder shape\n", __func__));
                         }
                     }
@@ -5010,7 +5014,7 @@ struct mtmd_model_loader {
                     if (!fin) {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
-                    if (t->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32) {
+                    if (t->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F16) {
                         const int64_t n = ggml_nelements(cur);
                         read_buf.resize(ggml_nbytes(t));
                         fin.read(reinterpret_cast<char *>(read_buf.data()), read_buf.size());
@@ -5019,7 +5023,9 @@ struct mtmd_model_loader {
                         }
                         conv_f32.resize(n);
                         ggml_get_type_traits(t->type)->to_float(read_buf.data(), conv_f32.data(), n);
-                        ggml_backend_tensor_set(cur, conv_f32.data(), 0, ggml_nbytes(cur));
+                        conv_f16.resize(n);
+                        ggml_fp32_to_fp16_row(conv_f32.data(), conv_f16.data(), n);
+                        ggml_backend_tensor_set(cur, conv_f16.data(), 0, ggml_nbytes(cur));
                         data_loaded += ggml_nbytes(t);
                         if (progress_callback && total_data_size > 0 &&
                             !progress_callback((float) data_loaded / (float) total_data_size, progress_callback_user_data)) {
