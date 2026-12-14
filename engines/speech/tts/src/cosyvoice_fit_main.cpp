@@ -6,11 +6,13 @@
 
 #include "tts-cpp/cosyvoice/fit.h"
 
+#include "cosyvoice_coreml_cli.h"
 #include "fit_util.h"
 
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -47,6 +49,11 @@ void print_usage(const char * argv0) {
         "                        name, as EngineOptions::backend (no fallback)\n"
         "  --margin-mib MIB      free-memory headroom to require (default 256)\n"
         "  --backends-dir DIR    directory scanned for dynamically-loaded ggml backends\n"
+        "  --coreml-cache-dir DIR, --coreml-units UNITS, --coreml-ignore-prebuilt\n"
+        "                        the Core ML route options of cosyvoice-cli, with its\n"
+        "                        cache default (QVAC_COREML_CACHE_DIR, else\n"
+        "                        ~/Library/Application Support/qvac-speech/coreml on\n"
+        "                        macOS), so the projection charges what it will run\n"
         "  --json                emit the projection as JSON on stdout\n"
         "  --help                this text\n",
         argv0);
@@ -71,22 +78,35 @@ void print_json(const tts_cpp::FitResult & r, uint64_t margin_bytes) {
     std::printf("  \"codecComputeBytes\": %" PRIu64 ",\n", r.device.codec_compute_bytes);
     std::printf("  \"deviceProjectedBytes\": %" PRIu64 ",\n", r.device.total_bytes);
     std::printf("  \"hostBytes\": %" PRIu64 ",\n", r.host_bytes);
+    std::printf("  \"coremlRoute\": \"%s\",\n", json_escape(r.coreml.route).c_str());
+    std::printf("  \"coremlBytes\": %" PRIu64 ",\n", r.coreml.bytes);
+    std::printf("  \"coremlFits\": %s,\n", b(r.coreml.fits));
+    std::printf("  \"coremlGgmlOnlyFits\": %s,\n", b(r.coreml.ggml_only_fits));
+    std::printf("  \"coremlDisabledReason\": \"%s\",\n", json_escape(r.coreml.disabled_reason).c_str());
     std::printf("  \"marginBytes\": %" PRIu64 "\n", margin_bytes);
     std::printf("}\n");
 }
 
 }  // namespace
 
-extern "C" int cosyvoice_fit_cli_main(int argc, char ** argv) {
-    tts_cpp::cosyvoice::FitOptions opts;
-    bool json = false;
+int cosyvoice_fit_parse_cli(int argc, char ** argv, tts_cpp::cosyvoice::FitOptions & opts, bool & json) {
+    opts = tts_cpp::cosyvoice::FitOptions{};
+    json = false;
+    cosyvoice_cli::coreml_args coreml;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") {
             print_usage(argv[0]);
             return 0;
-        } else if (a == "--llm" && i + 1 < argc) {
+        }
+        try {
+            if (cosyvoice_cli::parse_coreml_route_arg(i, argc, argv, coreml)) continue;
+        } catch (const std::invalid_argument & e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return (int) tts_cpp::FitStatus::Error;
+        }
+        if (a == "--llm" && i + 1 < argc) {
             opts.llm_gguf_path = argv[++i];
         } else if (a == "--flow" && i + 1 < argc) {
             opts.flow_gguf_path = argv[++i];
@@ -146,6 +166,15 @@ extern "C" int cosyvoice_fit_cli_main(int argc, char ** argv) {
         print_usage(argv[0]);
         return (int) tts_cpp::FitStatus::Error;
     }
+    cosyvoice_cli::apply_coreml_args(coreml, opts);
+    return -1;
+}
+
+extern "C" int cosyvoice_fit_cli_main(int argc, char ** argv) {
+    tts_cpp::cosyvoice::FitOptions opts;
+    bool json = false;
+    const int parsed = cosyvoice_fit_parse_cli(argc, argv, opts, json);
+    if (parsed >= 0) return parsed;
 
     const tts_cpp::FitResult r = tts_cpp::cosyvoice::fit_params(opts);
 

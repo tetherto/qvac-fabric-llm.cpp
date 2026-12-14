@@ -278,7 +278,7 @@ Supertonic vocoder's; both attribute each sample to a phase with
 `test/memory_schedule.h`. Their constants follow this convention:
 
 - Each constant is 1.25 times the largest value measured over every run on
-  every host in `validated_for`, rounded up to 1 MiB:
+  every host in `validated_for`, rounded up to 8 MiB:
   - `compile_peak_bytes`: the prepare (from the start of generation to the end
     of the compile, over the footprint just before generation), less
     `generation_peak_bytes` and 8 MiB;
@@ -485,7 +485,8 @@ script).
    python coreml/python/coreml_template.py --tool build/qvac-coreml-tool report --template-dir <dir>
    ```
 
-   For twins A and B (f32) and Q (`--quant-types`, default `q8_0`; the
+   For twins A and B (f32) and Q (`--quant-types` overrides the template's
+   `report_quant_types` or the `q8_0` default, and the
    exporter gets `qvac-coreml-tool f32` of it), `report` generates the
    package with the C++ generator (`qvac-coreml-tool generate`), compares its
    `weight.bin` blob by blob with the exporter's (`qvac-coreml-tool verify`)
@@ -562,6 +563,7 @@ and `lut_values` (below the table), and:
 | Op | Semantics |
 |---|---|
 | `slice(x, axis, begin, end[, step])` | half-open, `0 <= begin < end <= dim`, `step >= 1` |
+| `tile(x, axis, count)` | concatenates whole copies along an axis (for example `[a,b,c,a,b,c]` for a three-element vector tiled twice) |
 | `neg(x)` | IEEE negation (`neg(0)` is `-0`) |
 | `zeros([d...])`, `ones([d...])` | f32 constants |
 | `lit("id")` | a `template.json` `literals` entry `{id, dtype, shape, offset}`: bytes of `literals.bin` (fp16 or fp32, numpy order), as f32 |
@@ -690,7 +692,8 @@ The real-weights gate (`coreml_template.py real`) runs in the engine's Core
 ML lane on a staged production GGUF: the Parakeet lane in `parakeet-ci.yml`
 checks the Nemotron 3 Diarization templates on the official q8_0 GGUF
 (pinned revision and sha256), then runs the parity test on diarizers the
-engine generated from it.
+engine generated from it, and does the same for the MOSS-Transcribe-Diarize
+encoder template on the model registry's q8_0 GGUF (pinned key and sha256).
 
 `coreml/test/golden.txt` holds, per template, the generator version,
 `template_sha256` and the sha256 of the `weight.bin` generated from twin A.
