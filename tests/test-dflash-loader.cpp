@@ -392,10 +392,41 @@ static bool rejects_undersized_draft_vocab(llama_context * ctx) {
     return !llama_set_draft_vocab(ctx, UNDERSIZED_DRAFT_VOCAB_RANGE, 1) && ctx->get_cparams().draft_vocab.empty();
 }
 
+// A contiguous prefix needs no mapping when only the selector lattice is requested.
+// Compare it with the identical vocabulary supplied as two adjacent ranges.
+static bool check_prefix_vocab(llama_context * ctx, const std::vector<float> & full) {
+    constexpr int32_t prefix[] = { 0, 32 };
+    constexpr int32_t split[]  = { 0, 16, 16, 32 };
+    if (!llama_set_draft_vocab(ctx, prefix, 1) || !decode_block(ctx, false)) {
+        return false;
+    }
+    const float * lattice = llama_get_embeddings_nextn(ctx);
+    if (!lattice) {
+        return false;
+    }
+    const std::vector<float> expected(lattice, lattice + N_BLOCK * N_EMBD);
+    std::vector<float> logits;
+    if (!decode_block(ctx, true) || !read_last_logits(ctx, logits)) {
+        return false;
+    }
+    for (int32_t i = 0; i < N_VOCAB; ++i) {
+        if (i < prefix[1] ? std::fabs(logits[i] - full[i]) > REL_TOLERANCE * std::max(1.0f, std::fabs(full[i]))
+                          : logits[i] != -INFINITY) {
+            return false;
+        }
+    }
+    if (!llama_set_draft_vocab(ctx, split, 2) || !decode_block(ctx, false)) {
+        return false;
+    }
+    lattice = llama_get_embeddings_nextn(ctx);
+    return lattice && std::equal(expected.begin(), expected.end(), lattice);
+}
+
 static bool run_draft_vocab_decodes(llama_context * ctx) {
     std::vector<float> full;
     std::vector<float> restricted;
     return decode_block(ctx, true) && read_last_logits(ctx, full) && rejects_undersized_draft_vocab(ctx) &&
+        check_prefix_vocab(ctx, full) &&
         llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
         decode_block(ctx, false) && candidates_in_draft_vocab(ctx) &&
         decode_block(ctx, true) && read_last_logits(ctx, restricted) && logits_match_draft_vocab(restricted, full);
@@ -1024,7 +1055,8 @@ struct dflash2_pair {
 };
 
 // a CPU-only DFlash2 pair that drafts one token per step; the target decodes up to n_rows rows per batch
-static bool make_dflash2_pair(dflash2_pair & pair, case_type kind, uint32_t n_ctx, uint32_t n_rows, uint32_t n_ubatch_draft) {
+static bool make_dflash2_pair(dflash2_pair & pair, case_type kind, uint32_t n_ctx, uint32_t n_rows, uint32_t n_ubatch_draft,
+        bool vocab_auto = false) {
     if (!write_model(kind, true)) {
         return false;
     }
@@ -1056,13 +1088,18 @@ static bool make_dflash2_pair(dflash2_pair & pair, case_type kind, uint32_t n_ct
     params.draft.ctx_dft = pair.draft.get();
     params.draft.n_max = params.draft.n_min = 1;
     params.draft.p_min = 0.0f;
+    if (vocab_auto) {
+        params.draft.vocab_auto = true;
+        params.draft.vocab_ranges = { 0, 16 };
+    }
     pair.spec.reset(common_speculative_init(params, 1));
     GGML_ASSERT(pair.spec && llama_supports_embd_row(pair.draft.get()));
     return true;
 }
 
 // injects n_rows rows, as a verify step accepts them, then drafts and drops the drafted cells
-static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int n_rows) {
+static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int n_rows,
+        llama_token anchor = 1) {
     common_batch batch(target);
     for (int i = 0; i < n_rows; ++i, ++pos) {
         batch.add(1 + pos % (N_VOCAB - 1), pos, 0, false);
@@ -1074,10 +1111,46 @@ static void inject_and_draft(llama_context * target, llama_context * draft, comm
     auto & dp = common_speculative_get_draft_params(spec, 0);
     dp.drafting = true;
     dp.pos0 = pos;
-    dp.id_last = 1;
+    dp.id_last = anchor;
     dp.result = &proposal;
     common_speculative_draft(spec);
     llama_memory_seq_rm(llama_get_memory(draft), 0, pos, -1);
+}
+
+// Switch to the full head on low coverage, stay there, and restore
+// the prefix for a new request on the same slot.
+static bool check_auto_vocab() {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::batched_injection, 2 * N_EMBD, 2 * N_BLOCK, N_BLOCK, true)) {
+        return false;
+    }
+    llama_pos pos = 0;
+    llama_tokens history = { 17, 18 };
+    auto step = [&](bool full, llama_token anchor = 1) {
+        common_speculative_get_draft_params(pair.spec.get(), 0).prompt = &history;
+        inject_and_draft(pair.target.get(), pair.draft.get(), pair.spec.get(), pos, 1, anchor);
+        const auto & ranges = pair.draft->get_cparams().draft_vocab;
+        return full ? ranges.empty() : ranges == std::vector<int32_t>{ 0, 16 };
+    };
+    if (!step(false)) {
+        return false;
+    }
+    history.push_back(19);
+    if (!step(true)) {
+        return false;
+    }
+    history.clear();
+    if (!step(true)) {
+        return false;
+    }
+    common_speculative_begin(pair.spec.get(), 0, history);
+    if (!step(false)) {
+        return false;
+    }
+    // Exactly 63 prior tokens plus the sampled anchor are considered.
+    history = { 17, 18, 19 };
+    history.resize(64, 1);
+    return step(false) && step(true, 16);
 }
 
 // a draft that alternates injections of different sizes with drafts never re-plans at the same graph size, also when
@@ -1445,6 +1518,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_rate_widths(case_type::causal_width) || !check_rate_widths(case_type::noncausal_width)) {
         fprintf(stderr, "FAIL: DFlash2 rate-policy widths\n");
+        ++failures;
+    }
+    if (!check_auto_vocab()) {
+        fprintf(stderr, "FAIL: DFlash2 automatic draft vocabulary did not switch and reset\n");
         ++failures;
     }
     if (!check_injection_replan(false)) {

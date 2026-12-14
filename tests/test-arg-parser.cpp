@@ -244,7 +244,7 @@ static void test(void) {
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     // draft vocabulary ranges are B:E pairs of integers (llama_set_draft_vocab checks their order and bounds)
-    for (const char * ranges : {"0:10:20", "7", "a:5", "5:9x", "0:10,"}) {
+    for (const char * ranges : {"0:10:20", "7", "a:5", "5:9x", "0:10,", "auto:0", "auto:-1", "auto:", "auto:5,8:11"}) {
         argv = {"binary_name", "--spec-draft-vocab", ranges};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     }
@@ -485,8 +485,14 @@ static void test(void) {
         assert(presets.at("new-arg").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
     }
 
+    argv = {"binary_name", "--spec-draft-vocab", "auto:98304"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(params.speculative.draft.vocab_auto);
+    assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304}));
+
     argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(!params.speculative.draft.vocab_auto);
     assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304, 248032, 248320}));
 
     argv = {"binary_name", "-lm", "none"};

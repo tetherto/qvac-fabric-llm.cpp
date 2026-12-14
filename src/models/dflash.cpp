@@ -895,7 +895,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // DFlash2 draft vocabulary: logits over row ranges of the head only
     const bool use_draft_vocab = !cparams.draft_vocab.empty() && dflash_head_rows_viewable(*this, *head_owner, output);
-    draft_ids = use_draft_vocab ? build_inp_draft_vocab(*this, cparams.draft_vocab) : nullptr;
+    // For a prefix the selector's column indices already are target token ids.
+    // Avoid uploading a potentially large identity map on every draft. Explicit
+    // logits still need the scatter to restore the full vocabulary width.
+    const bool identity = cparams.draft_vocab.size() == 2 && cparams.draft_vocab[0] == 0;
+    draft_ids = use_draft_vocab && (!identity || n_outputs > 0) ? build_inp_draft_vocab(*this, cparams.draft_vocab) : nullptr;
 
     cur = use_draft_vocab ? build_draft_vocab_logits(ctx0, output, output_s, cur, cparams.draft_vocab) : build_lora_mm(output, cur, output_s);
 

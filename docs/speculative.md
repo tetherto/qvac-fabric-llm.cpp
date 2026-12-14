@@ -94,11 +94,18 @@ llama-server -m Inkling-2-Mini.gguf -md Inkling-2-Mini-DFlash2-Q8_0.gguf \
 ```
 
 A DFlash2 drafter can propose tokens from part of the vocabulary only.
-`--spec-draft-vocab` takes ascending, disjoint `[begin, end)` token id ranges. The drafter computes its output head over those rows only, and the target still verifies over the full vocabulary, so the output is unchanged.
+`--spec-draft-vocab` takes ascending, disjoint `[begin, end)` token id ranges. The drafter computes its output head over the selected rows only.
 Tokens outside the ranges are never drafted, which can lower acceptance for text that uses them.
 Each range adds a mat-mul and a concat to the draft graph, so a few wide ranges cost less than many narrow ones.
 The ranges have no effect when the draft output head has a LoRA adapter or a Hadamard rotation, or when the loader stores it in a repacked or split buffer type, such as `CPU_REPACK` for a quantized head on the CPU. The drafter then uses the full vocabulary.
-Invalid ranges, ranges that cover fewer tokens than the drafter's selector top-k, a speculative type other than `draft-dflash`, or a drafter that is not DFlash2 or has a reduced (d2t) vocabulary stop the speculative setup with an error.
+Invalid ranges, ranges that cover fewer tokens than the drafter's selector top-k, a speculative type other than `draft-dflash` or `draft-dflash2`, or a drafter that is not DFlash2 or has a reduced (d2t) vocabulary stop the speculative setup with an error.
+
+With `--spec-draft-vocab auto:N`, DFlash2 starts with the prefix `[0, N)`.
+If at least three of the latest 64 tokens (including the sampled anchor) fall outside the prefix, it uses the full draft vocabulary for the rest of that request.
+Chat control tokens do not count as misses. All sequences in a draft batch share the full head if any active sequence needs it.
+This can improve acceptance for languages whose tokens frequently exceed the prefix.
+The target always verifies over the full vocabulary. Changing proposals can change verification batch sizes and floating-point rounding.
+
 For the Qwen3.8 DFlash2 drafter, `0:98304,248032:248320` keeps the first 98304 tokens and the special tokens at the end of the vocabulary:
 
 ```bash
@@ -297,7 +304,10 @@ An example to use this approach can be the rewriting of source code by a LLM.
 
 #### n-gram Map (`ngram-simple`)
 
-This implementation looks for the last n-gram in history that matches the current n-gram and creates a draft using the m tokens following the matched n-gram. It is the simplest self-speculative approach with minimal overhead.
+This implementation looks for the most recent occurrence of the current n-gram in the token history and proposes up to m tokens from its continuation.
+If the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
+For a suffix of at least six tokens, the drafter can extend that period up to m tokens even if the history holds fewer than m tokens after the match.
+The target verifies each proposed token.
 
 ```
 llama-server [...] --spec-type ngram-simple --spec-draft-n-max 64
@@ -439,9 +449,9 @@ Each slot holds one recurrent and one convolution state per sequence, so a mixed
                                         time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts
                                         (default: 1.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_LONG_COST)
---spec-draft-vocab                      B:E[,B:E...]
-                                        token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary
-                                        (default: full vocabulary)
+--spec-draft-vocab                      B:E[,B:E...]|auto:N
+                                        DFlash2 draft token id ranges [B, E) or auto:N for [0, N) with a full-vocabulary fallback on low coverage.
+                                        The target always verifies over the full vocabulary (default: full vocabulary)
                                         (env: LLAMA_ARG_SPEC_DRAFT_VOCAB)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)

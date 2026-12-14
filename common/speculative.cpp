@@ -2130,6 +2130,8 @@ static bool common_model_has_metal_device(const llama_model * model) {
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    bool full_vocab = false;
+    std::vector<bool> needs_full_vocab;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -2190,6 +2192,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_seed.assign(n_seq, -1);
         vocab_tiers = params.draft.vocab_tiers;
         vocab_narrow_ok.assign(n_seq, 0);
+        needs_full_vocab.assign(n_seq, false);
         if (this->params.probabilistic && this->params.n_short > 0) {
             LOG_WRN("%s: --spec-draft-n-short applies to greedy drafts only, a sampled draft is never shortened by it\n", __func__);
         }
@@ -2211,6 +2214,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (seq_id < (llama_seq_id) deferred_beg.size()) {
                 deferred_beg[seq_id] = -1;
             }
+            needs_full_vocab[seq_id] = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2339,9 +2343,46 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         return dp.n_max >= 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
     }
 
+    // A prefix can miss much of a language's vocabulary. After three misses
+    // in the last 64 tokens, keep the full head for this request to avoid
+    // oscillating between graph shapes. Exclude chat template control tokens.
+    void select_vocab(const common_speculative_draft_params_vec & dparams) {
+        const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+        const int32_t limit = params.vocab_ranges[1];
+        const auto missed = [&](llama_token id) {
+            return id >= limit && id < llama_vocab_n_tokens(vocab) &&
+                    (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE || !llama_vocab_is_control(vocab, id));
+        };
+        // The draft head is shared by all sequences in a batch.
+        bool want_full = false;
+        for (uint32_t seq = 0; seq < n_seq; ++seq) {
+            const auto & dp = dparams[seq];
+            if (!dp.drafting) {
+                continue;
+            }
+            if (!needs_full_vocab[seq] && dp.prompt) {
+                const auto & history = *dp.prompt;
+                const size_t n = std::min<size_t>(63, history.size());
+                int misses = missed(dp.id_last);
+                for (size_t i = 0; i < n && misses < 3; ++i) {
+                    misses += missed(history[history.size() - 1 - i]);
+                }
+                needs_full_vocab[seq] = misses >= 3;
+            }
+            want_full |= needs_full_vocab[seq];
+        }
+        if (want_full != full_vocab) {
+            GGML_ASSERT(llama_set_draft_vocab(params.ctx_dft, params.vocab_ranges.data(), want_full ? 0 : 1));
+            full_vocab = want_full;
+        }
+    }
+
     void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (params.vocab_auto) {
+            select_vocab(dparams);
+        }
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -4452,6 +4493,9 @@ static void common_speculative_apply_draft_vocab(common_params_speculative & par
 
     const auto & ranges = params.draft.vocab_ranges;
 
+    if (params.draft.vocab_auto && (ranges.size() != 2 || ranges[0] != 0)) {
+        throw std::runtime_error("automatic draft vocabulary needs a prefix starting at token 0");
+    }
     if (!has_dflash || params.draft.ctx_dft == nullptr) {
         throw std::runtime_error("--spec-draft-vocab needs --spec-type draft-dflash or draft-dflash2 and a draft model");
     }
