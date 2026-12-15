@@ -34,6 +34,7 @@ layout(push_constant) uniform Params {
     uint reuse_slots;  // allocator reused this token's packed row for an output
     uint gamma_stride; // vec4s between streams (zero for broadcast)
     float eps;
+    uint res_flags;
 } p;
 
 layout(binding = 0, std430) readonly buffer Slots    { uvec2 slots[]; }; // 4 binary16 values per uvec2
@@ -77,6 +78,36 @@ float replay_post(float block, float weight, float base) {
 layout(binding = EXTRA_BINDING + 2 * DEFER_POST, std430) readonly buffer SharedLogit { float shared_logit[]; };
 #endif
 #endif
+
+// The optional private residual uses the same bindings and element indices.
+// res_flags has read, write, and FP16 (instead of BF16) bits.
+layout(binding = 3, std430) readonly buffer Residual16 { uvec2 residual16[]; };
+layout(binding = 5, std430) writeonly buffer Hc16     { uvec2 hc16[]; };
+
+vec4 read_residual(uint idx) {
+    if ((p.res_flags & 1u) == 0u) {
+        return residual[idx];
+    }
+    const uvec2 u = residual16[idx];
+    if ((p.res_flags & 4u) != 0u) {
+        return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+    }
+    return uintBitsToFloat(uvec4(u.x << 16, u.x & 0xffff0000u, u.y << 16, u.y & 0xffff0000u));
+}
+
+void write_residual(uint idx, vec4 x) {
+    if ((p.res_flags & 2u) == 0u) {
+        hc[idx] = x;
+    } else if ((p.res_flags & 4u) != 0u) {
+        hc16[idx] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
+    } else {
+        // Round to nearest with ties to even, as in fp32_to_bf16.
+        uvec4 u = floatBitsToUint(x);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        hc16[idx] = (u.xz >> 16) | (u.yw & 0xffff0000u);
+    }
+}
+
 
 vec4 sum_experts(uint first, uint col, uint count) {
     precise vec4 sum = vec4(0.0);
@@ -136,14 +167,14 @@ void main() {
             [[unroll]] for (uint s = 0; s < 4; ++s) {
                 const uint idx = (t * 4 + s) * p.width4 + col;
 #if DEFER_POST
-                const vec4 r = residual[idx];
+                const vec4 r = read_residual(idx);
                 const vec4 prior = vec4(replay_post(attn.x, attn_w[s], r.x), replay_post(attn.y, attn_w[s], r.y),
                                         replay_post(attn.z, attn_w[s], r.z), replay_post(attn.w, attn_w[s], r.w));
                 const vec4 x = fma(block_out[c], vec4(post_w[s]), prior);
 #else
-                const vec4 x = fma(block_out[c], vec4(post_w[s]), residual[idx]);
+                const vec4 x = fma(block_out[c], vec4(post_w[s]), read_residual(idx));
 #endif
-                hc[idx] = x; // the next HC and any other residual readers need this F32 output
+                write_residual(idx, x);
 #if NORMALIZE
                 values[c][s] = x;
                 // Keep the routed combine's per-lane F32 rounding boundaries.

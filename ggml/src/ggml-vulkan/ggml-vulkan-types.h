@@ -1963,6 +1963,12 @@ struct ggml_backend_vk_context {
     // HC tiles survive unrelated GEMMs between the grouped norm and the down projection.
     vk_buffer hc_producer_tiles;
     size_t hc_producer_bytes = 0;
+    // Optional, private inter-layer activation buffer for wide HC prefill.
+    vk_buffer hc_residual_buffer;
+    size_t hc_residual_bytes = 0;
+    const ggml_tensor * hc_residual = nullptr;
+    ggml_type hc_residual_type = GGML_TYPE_F32;
+    std::atomic<uint64_t> hc_residual_count {};
     const ggml_tensor * hc_producer_consumer = nullptr;
     bool hc_producer_need_sync = false;
     vk_buffer gdn_f16b_buf;
@@ -2168,6 +2174,7 @@ struct ggml_backend_vk_context {
         bool norm {};
         const ggml_tensor * deferred_post = nullptr;
         const ggml_tensor * shared_logit = nullptr;
+        bool pack_residual {};
     } moe_hc;
     const ggml_tensor * hc_deferred_post = nullptr;
     std::atomic<uint64_t> hc_defer_post_count {};

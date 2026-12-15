@@ -358,6 +358,7 @@ struct vk_op_dsv4_hc_post_push_constants {
 struct vk_moe_hc_combine_push_constants {
     uint32_t width4, used, has_router, reuse_slots, gamma_stride;
     float eps;
+    uint32_t res_flags;
 };
 
 struct vk_op_top_k_mask_push_constants {

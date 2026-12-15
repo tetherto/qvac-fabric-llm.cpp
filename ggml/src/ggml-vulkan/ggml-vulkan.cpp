@@ -2878,6 +2878,7 @@ struct vk_hc_down_pc {
 struct vk_hc_producer_pc {
     float eps;
     uint32_t gamma_stride;
+    uint32_t res_flags;
 };
 struct vk_hc_up_gate_pc {
     uint32_t x_offset, x_stride, d_offset, d_stride;
@@ -9046,6 +9047,18 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->almost_ready_fence = ctx->device->device.createFence({});
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
+#ifndef GGML_VULKAN_CHECK_RESULTS
+    if (ggml_vk_is_gfx1151(ctx->device) && ggml_vk_is_radv_gfx11(ctx->device) && ctx->device->fp16) {
+        const char * storage = getenv("GGML_VK_HC_RESIDUAL");
+        if (storage) {
+            if (strcmp(storage, "bf16") == 0) {
+                ctx->hc_residual_type = GGML_TYPE_BF16;
+            } else if (strcmp(storage, "f16") == 0) {
+                ctx->hc_residual_type = GGML_TYPE_F16;
+            }
+        }
+    }
+#endif
     if (ctx->device->async_use_transfer_queue) {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo ci{};
@@ -13254,6 +13267,37 @@ static vk_pipeline & ggml_vk_select_moe_hc_pipeline(const ggml_backend_vk_contex
     return ggml_vk_moe_hc_pipeline(ctx->device, mask, norm);
 }
 
+// Flags for the two HC shaders. BF16 is a storage format here. The post,
+// the four reductions and all weighted sums retain their F32 arithmetic.
+static constexpr uint32_t hc_read_packed  = 1u;
+static constexpr uint32_t hc_write_packed = 2u;
+static constexpr uint32_t hc_packed_f16   = 4u;
+
+static vk_subbuffer ggml_vk_hc_residual_buffer(const ggml_backend_vk_context * ctx, const ggml_tensor * hc) {
+    return { ctx->hc_residual_buffer, 0, ggml_nbytes(hc) / 2 };
+}
+
+// A graph may lose a fusion after preflight, for example if another HC
+// producer still owns the scratch tiles. Restore the graph's F32 input
+// before any post that cannot read the private representation directly.
+static void ggml_vk_restore_hc_residual(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * residual) {
+    if (!ctx->hc_residual || ctx->hc_residual != residual) {
+        return;
+    }
+    auto & pipe = ctx->hc_residual_type == GGML_TYPE_F16 ? ctx->device->pipeline_contig_cpy_f16_f32 :
+                                                           ctx->device->pipeline_contig_cpy_bf16_f32;
+    vk_op_unary_push_constants pc{};
+    pc.ne = uint32_t(ggml_nelements(residual));
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipe,
+                              { ggml_vk_hc_residual_buffer(ctx, residual), ggml_vk_tensor_range(ctx, residual) },
+                              pc, { 512, 512, CEIL_DIV(pc.ne, 262144u) });
+    ggml_vk_sync_buffers(ctx, subctx);
+    ctx->hc_residual = nullptr;
+}
+
+
 static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * slots,
         const ggml_tensor * router, const ggml_tensor * shared, const ggml_tensor * hc, const ggml_tensor * norm_mul,
         const ggml_cgraph * graph, int mul_idx) {
@@ -13265,12 +13309,40 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
     if (replay) {
         tensors[3] = replay->src[1]; // base residual, not the unwritten attention post
     }
-    const auto b = ggml_vk_moe_hc_buffers(ctx, tensors);
+    auto b = ggml_vk_moe_hc_buffers(ctx, tensors);
+    uint32_t residual_flags = 0;
+    if (ctx->hc_residual || ctx->moe_hc.pack_residual) {
+        // Each lane writes just the four values it read. The deferred
+        // attention post has already finished reading this same buffer.
+        if (ctx->hc_residual) {
+            GGML_ASSERT(ctx->hc_residual == tensors[3]);
+            b[3] = ggml_vk_hc_residual_buffer(ctx, tensors[3]);
+            residual_flags |= hc_read_packed;
+        }
+        if (ctx->moe_hc.pack_residual) {
+            const size_t bytes = ggml_nbytes(hc) / 2;
+            if (ctx->hc_residual_bytes < bytes) {
+                GGML_ASSERT(!ctx->hc_residual);
+                ctx->hc_residual_bytes = bytes;
+                ggml_vk_preallocate_buffers(ctx, subctx);
+            }
+            b[5] = ggml_vk_hc_residual_buffer(ctx, hc);
+            residual_flags |= hc_write_packed;
+            ctx->hc_residual_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ctx->hc_residual_type == GGML_TYPE_F16) {
+            residual_flags |= hc_packed_f16;
+        }
+        ggml_vk_sync_buffers(ctx, subctx);
+        ctx->hc_residual = ctx->moe_hc.pack_residual ? hc : nullptr;
+    }
+
     const uint32_t width4 = uint32_t(slots->ne[0] / 4);
     const vk_moe_hc_combine_push_constants pc{
         width4, uint32_t(slots->ne[1]), router != nullptr,
         ggml_vk_subbuffers_overlap(b[0], b[5]) || ggml_vk_subbuffers_overlap(b[0], b[7]),
         (rms && tensors[6]->ne[1] == 4) ? width4 : 0, rms ? ggml_get_op_params_f32(rms, 0) : 0.0f,
+        residual_flags,
     };
     const auto & weights = router ? b[1] : b[2]; // unused binding when adding unweighted slots
     const std::array<uint32_t, 3> groups{ uint32_t(slots->ne[2]), 1, 1 };
@@ -20947,10 +21019,22 @@ static bool ggml_vk_hc_producer_norm(ggml_backend_vk_context * ctx, vk_context &
     vk_hc_side side{};
     ggml_vk_prepare_hc_side(ctx, subctx, plan, side);
     const auto * gamma = mul->src[mul->src[0] == rms ? 1 : 0];
-    const auto in = ggml_vk_tensor_range(ctx, post ? post->src[1] : rms->src[0]), g = ggml_vk_tensor_range(ctx, gamma);
+    const auto * residual = post ? post->src[1] : rms->src[0];
+    auto in = ggml_vk_tensor_range(ctx, residual);
+    const auto g = ggml_vk_tensor_range(ctx, gamma);
+    uint32_t residual_flags = 0;
+    if (post && ctx->hc_residual == residual) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        in = ggml_vk_hc_residual_buffer(ctx, residual);
+        residual_flags = hc_read_packed | (ctx->hc_residual_type == GGML_TYPE_F16 ? hc_packed_f16 : 0u);
+        if (!defer) {
+            ctx->hc_residual = nullptr;
+        }
+    }
     const auto out = side.norm_half.buffer ? side.norm_half : ggml_vk_tensor_range(ctx, mul);
     auto & pipe = side.norm_half.buffer ? half : base;
-    const vk_hc_producer_pc pc{ggml_get_op_params_f32(rms, 0), gamma->ne[1] == 1 ? 0u : uint32_t(gamma->nb[1] / sizeof(float))};
+    const vk_hc_producer_pc pc{ ggml_get_op_params_f32(rms, 0),
+                                gamma->ne[1] == 1 ? 0u : uint32_t(gamma->nb[1] / sizeof(float)), residual_flags };
     const std::array<uint32_t, 3> groups{uint32_t(mul->ne[2]), 1, 1};
     ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
     if (defer) {
@@ -20972,6 +21056,7 @@ static void ggml_vk_hc_post_rms_norm(ggml_backend_vk_context * ctx, vk_context &
     if (ggml_vk_hc_producer_norm(ctx, subctx, cgraph, node_idx + 1, hc)) {
         return;
     }
+    ggml_vk_restore_hc_residual(ctx, subctx, hc->src[1]);
     const ggml_tensor * rms = cgraph->nodes[node_idx + 1];
     ggml_tensor * mul = cgraph->nodes[node_idx + 2];
     const ggml_tensor * residual = hc->src[1];
@@ -22618,6 +22703,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         ctx->prealloc_tile = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_tile);
     }
     ggml_vk_ensure_device_buffer(ctx, ctx->hc_producer_tiles, ctx->hc_producer_bytes);
+    ggml_vk_ensure_device_buffer(ctx, ctx->hc_residual_buffer, ctx->hc_residual_bytes);
     ggml_vk_ensure_device_buffer(ctx, ctx->gdn_f16b_buf, ctx->gdn_f16b_bytes);
     ggml_vk_preallocate_convrot_buffers(ctx);
 }
@@ -23194,6 +23280,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else if (ctx->fused_hc_post_rms_norm) {
             ggml_vk_hc_post_rms_norm(ctx, compute_ctx, cgraph, node_idx);
         } else {
+            ggml_vk_restore_hc_residual(ctx, compute_ctx, src1);
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, src0, src1, src2, src3, node);
         }
 
@@ -23606,6 +23693,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->sync_staging);
     ggml_vk_destroy_buffer(ctx->prealloc_tile);
     ggml_vk_destroy_buffer(ctx->hc_producer_tiles);
+    ggml_vk_destroy_buffer(ctx->hc_residual_buffer);
     ggml_vk_destroy_buffer(ctx->gdn_f16b_buf);
     ggml_vk_destroy_buffer(ctx->prealloc_convrot_w);
     ggml_vk_destroy_buffer(ctx->prealloc_convrot_a);
@@ -23662,6 +23750,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_sets.clear();
     ctx->descriptor_set_bindings.clear();
 
+    if (ctx->hc_residual_type != GGML_TYPE_F32 && getenv("GGML_VK_HC_RESIDUAL_REPORT")) {
+        GGML_LOG_INFO("ggml_vulkan: HC residual %s stores=%llu allocated=%zu bytes\n",
+                      ggml_type_name(ctx->hc_residual_type),
+                      (unsigned long long) ctx->hc_residual_count.load(std::memory_order_relaxed), ctx->hc_residual_bytes);
+    }
     ctx->compute_cmd_pool.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
@@ -28738,6 +28831,34 @@ static ggml_backend_vk_context::moe_hc_match ggml_vk_hc_pair_candidate(
     return {};
 }
 
+// Only the residual edge between two complete HC pairs can be private.
+// The current fused RMS reads the unrounded value in registers. The other
+// reader must be the very next attention post, in this same graph view.
+static bool ggml_vk_can_pack_hc_residual(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i,
+                                         vk_hc_pair_alias_index & aliases) {
+    const auto * hc = graph->nodes[i];
+    if (hc->ne[0] != 2048 || hc->ne[1] != 4 || hc->ne[2] < 512 || hc->ne[2] > 32768 ||
+        !ggml_node_has_n_uses(graph, i, 2) ||
+        !aliases.private_store(ctx, graph, i, hc, ggml_vk_tensor_range(ctx, hc))) {
+        return false;
+    }
+    for (int j = i + 3; j < graph->n_nodes; ++j) {
+        const auto * post = graph->nodes[j];
+        if (post->op != GGML_OP_DSV4_HC_POST) {
+            continue;
+        }
+        if (post->src[1] != hc || !(post->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            !ggml_vk_hc_producer_enabled() || !ctx->device->pipeline_hc_producer_post_defer[0]) {
+            return false;
+        }
+        int writer = -1, end = -1;
+        const auto m = ggml_vk_hc_pair_candidate(ctx, graph, j, false, writer, end, &aliases);
+        return m.slots && ggml_vk_hc_side_ok(ctx, graph, j + 2, ggml_vk_hc_producer_down(graph, j + 2), post);
+    }
+    return false;
+}
+
+
 // A gate can extend a pending replay, but must not displace it.
 static void ggml_vk_try_reserve_hc_gate(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i,
         int & hc_writer, int & hc_writer_end, vk_hc_pair_alias_index * index = nullptr) {
@@ -28910,6 +29031,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
         }
     }
+    ctx->hc_residual = nullptr;
     const uint64_t graph_flops = ggml_vk_current_graph_flops(ctx, cgraph);
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = graph_flops < 1'000'000'000ULL ? 0 :
@@ -29531,6 +29653,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (ctx->fused_glu_q8_1 != nullptr || ctx->fused_glu_matvec || ctx->routed_pair_output != GGML_TYPE_COUNT) {
             // Include the matmul at the second node, skipped by the outer loop.
             batch_flops += ggml_vk_get_node_flops(cgraph->nodes[i + 1]);
+        }
+
+        if (ctx->moe_hc.hc == i && ctx->moe_hc.norm && ctx->hc_residual_type != GGML_TYPE_F32) {
+            ctx->moe_hc.pack_residual = ggml_vk_can_pack_hc_residual(ctx, cgraph, i, hc_aliases);
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
