@@ -97,14 +97,18 @@ struct moe_grouped_rows {
     int64_t              n_padded = 0;
 };
 
+// The sort describes the sorted rows as tiles of at most a given width. With one tile as wide as all rows, that tile is
+// the first expert with rows, and the tile of every expert that follows starts at the first sorted row of the expert.
+static constexpr int MOE_GROUPED_SEAM_TILES = 1;
+
 // what the sort of the slots by expert leaves on the device
 struct moe_grouped_sorted {
     ggml_cuda_pool_alloc<int32_t> slot_rows;   // the sorted row of each slot, later its padded row
     ggml_cuda_pool_alloc<int32_t> row_slots;   // the slot of each sorted row, which the block does not read
-    ggml_cuda_pool_alloc<int32_t> bounds;      // first sorted row of each expert, then their number
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles; // the seam tile, then one tile per expert
 
     moe_grouped_sorted(ggml_cuda_pool & pool, const moe_grouped_dims & dims) :
-        slot_rows(pool, dims.n_slots), row_slots(pool, dims.n_slots), bounds(pool, dims.n_expert + 1) {}
+        slot_rows(pool, dims.n_slots), row_slots(pool, dims.n_slots), tiles(pool, MOE_GROUPED_SEAM_TILES + dims.n_expert) {}
 };
 
 struct moe_grouped_sizes {
@@ -608,19 +612,31 @@ static int64_t moe_grouped_ids_stride(const ggml_tensor * ids) {
     return ids->nb[1]/ids->nb[0];
 }
 
+// first sorted row of each expert, then the number of rows: the tile of an expert starts there, but for the expert of
+// the seam tile, whose own tile is what is left after the seam tile
+static std::vector<int32_t> moe_grouped_bounds(const std::vector<ggml_cuda_mm_id_tile_spec> & tiles, const moe_grouped_dims & dims) {
+    std::vector<int32_t> bounds(dims.n_expert + 1);
+    for (int64_t expert = 0; expert < dims.n_expert; ++expert) {
+        bounds[expert] = tiles[MOE_GROUPED_SEAM_TILES + expert].col_low;
+    }
+    bounds[tiles[0].expert] = tiles[0].col_low;
+    bounds[dims.n_expert]   = (int32_t) dims.n_slots;
+    return bounds;
+}
+
 // sorts the slots by expert on the device and reads the first sorted row of each expert back, which waits for the stream
 static std::vector<int32_t> moe_grouped_sort(
         const ggml_tensor * ids, const moe_grouped_dims & dims, moe_grouped_sorted & sorted, cudaStream_t stream) {
     ggml_cuda_launch_mm_ids_helper(
-        (const int32_t *) ids->data, sorted.slot_rows.get(), sorted.row_slots.get(), sorted.bounds.get(), (int) dims.n_expert,
-        (int) dims.n_tokens, (int) dims.n_expert_used, /*nchannels_y=*/MOE_GROUPED_FORWARD_ONLY, (int) moe_grouped_ids_stride(ids),
-        /*sis1=*/MOE_GROUPED_FORWARD_ONLY, /*write_inverse=*/true, stream);
+        (const int32_t *) ids->data, sorted.slot_rows.get(), sorted.row_slots.get(), sorted.tiles.get(), (int) dims.n_expert,
+        (int) dims.n_tokens, (int) dims.n_expert_used, /*nchannels_y=*/MOE_GROUPED_FORWARD_ONLY, /*tile_width=*/(int) dims.n_slots,
+        (int) moe_grouped_ids_stride(ids), /*sis1=*/MOE_GROUPED_FORWARD_ONLY, /*write_inverse=*/true, stream);
     CUDA_CHECK(cudaGetLastError());
 
-    std::vector<int32_t> bounds(dims.n_expert + 1);
-    CUDA_CHECK(cudaMemcpyAsync(bounds.data(), sorted.bounds.get(), bounds.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    std::vector<ggml_cuda_mm_id_tile_spec> tiles(MOE_GROUPED_SEAM_TILES + dims.n_expert);
+    CUDA_CHECK(cudaMemcpyAsync(tiles.data(), sorted.tiles.get(), tiles.size()*sizeof(ggml_cuda_mm_id_tile_spec), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    return bounds;
+    return moe_grouped_bounds(tiles, dims);
 }
 
 static void moe_grouped_add_expert(moe_grouped_rows & rows, const int32_t sorted_begin, const int32_t count) {
