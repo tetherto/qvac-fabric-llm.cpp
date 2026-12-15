@@ -600,7 +600,10 @@ void main() {
                 }
             } else {
                 const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
-                const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
+                // Eight-lane software subgroups need all warps in a partial
+                // workgroup to reach the shared-memory barriers together.
+                const bool is_in_bounds = WARP == 8 ? (!bounds_check_a && !bounds_check_b) :
+                                          dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
 
                 if (is_aligned && is_in_bounds) {
                     // Full coopMat is within bounds and stride_d is aligned with 16B
@@ -614,7 +617,7 @@ void main() {
                         data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-                } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
+                } else if (WARP == 8 || (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N)) {
                     // Partial coopMat is within bounds
                     coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
 
