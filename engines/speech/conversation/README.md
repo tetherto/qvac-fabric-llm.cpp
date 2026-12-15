@@ -128,9 +128,9 @@ match the profile when running the native CLI directly.
 
 ### Desktop tool calls on macOS
 
-Add `--desktop-tools` with a Qwen4 language model to let the assistant open
+Add `--desktop-tools` with a tool-capable model to let the assistant open
 Calculator, Calendar, or Notes. Say “Please open Calculator” after the
-microphone is ready. Qwen4 requests the action, the host opens the application,
+microphone is ready. The model requests the action, the host opens the application,
 and the model receives the launch result before giving a spoken response.
 The same flag can be passed to the clean terminal view after the log path.
 
@@ -138,8 +138,9 @@ The same flag can be passed to the clean terminal view after the log path.
 
 An application can supply its own tools in `LanguageModelConfig::tools`
 before calling `make_language_model`. Each `ConversationTool` declares a name,
-description, JSON object schema, and callback. Fabric uses the Qwen4 GGUF's
-tool-capable chat template and validates arguments before dispatch. The
+description, JSON object schema, and callback. The active Jinja template must
+support both tool definitions and tool calls. Fabric uses the shared llama.cpp
+chat parser for the model's format and validates arguments before dispatch. The
 callback runs synchronously on the generation thread and receives the turn's
 cancellation signal. The host owns permission checks and domain-specific validation.
 
@@ -156,11 +157,12 @@ and arguments within a turn returns an error. Set `read_only` for tools that
 can safely run again and may need to read updated data.
 Argument schema failures can be corrected by the model. A malformed,
 incomplete, oversized, or unknown call gets one recovery reply with tools
-disabled. The wire payload is limited to 20 KiB and callback results to 24 KiB.
+disabled. Tool-enabled model output is limited to 20 KiB and callback results to 24 KiB.
 Tool markup is kept out of speech.
-With local Qwen4, `--max-tokens` limits all spoken text across a turn,
-including tool preambles and recovery. The tool budget applies once the model starts a call. `--reasoning` retains its private token
-budget when tools are registered.
+`--max-tokens` limits spoken text across the turn, including tool preambles
+and recovery. `LanguageModelConfig::tool_max_tokens` reserves extra generation
+tokens when tools are offered. `--reasoning` has a separate private budget on
+templates that support bounded reasoning.
 
 ```cpp
 config.tools.push_back({
@@ -175,7 +177,7 @@ config.tools.push_back({
 
 #### CLI example tools
 
-Pass `--tool-workspace /path/to/folder` with a Qwen4 model to let it list and read
+Pass `--tool-workspace /path/to/folder` with a tool-capable model to let it list and read
 supported text files in that folder and save Markdown, HTML, or text documents
 there. On macOS it can also open those documents in their default application.
 The model can use several tools in one turn. For a long document or several
@@ -228,9 +230,12 @@ qvac-conversation-cli --llm-model /models/Qwen3.5-2B-Q4_K_M.gguf \
 
 `--llm-name` is optional and controls the model identity supplied in host context.
 Without it, recognizable filenames provide the family name; arbitrary filenames
-use a generic local-model identity. The GGUF's embedded chat template is used.
-Historical reasoning markers in a non-thinking template do not cause synthetic
-thinking blocks to be inserted into its generation prefix.
+use a generic local-model identity. Pass any decoder-only GGUF supported by
+Fabric to `--llm-model`. Conversation uses llama.cpp's shared Jinja renderer
+and output parser, with ChatML as the fallback for missing template metadata.
+Use `--chat-template-file /path/to/template.jinja` to supply a template for the
+model, or set `chatTemplateFile` in terminal settings. Existing named
+`--chat-template` overrides also work for text chat.
 The optional `conversation-qwen-models` test uses `CONVERSATION_TEST_QWEN` for the
 local weights path. Setting `CONVERSATION_TEST_QWEN_CASE=topic-change` focuses on
 an interrupted explanation followed by a new activity, including rejection of a

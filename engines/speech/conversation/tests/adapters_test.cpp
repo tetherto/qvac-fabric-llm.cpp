@@ -295,7 +295,7 @@ void test_llm_model(const std::string & path) {
     std::string response;
     model->generate(history, [&](const std::string & piece) { response += piece; return true; }, cancellation);
     require(!response.empty(), "LLM failed to trim old turns to the context budget");
-    std::cout << "BotPsy model smoke passed\n";
+    std::cout << "Local LLM smoke passed\n";
 }
 
 class TextTurnRecognizer final : public Recognizer {

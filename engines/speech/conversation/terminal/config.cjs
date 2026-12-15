@@ -78,7 +78,7 @@ function createDefaults(workspaceRoot = WORKSPACE_ROOT) {
     ttsTrailingSilenceMs: sharedDefaults.ttsTrailingSilenceMs, ttsSilenceRms: sharedDefaults.ttsSilenceRms,
     pocketMimi: '', pocketFrontend: '', referenceAudio: '', referenceText: '',
     chatterboxS3gen: '', cosyvoiceModelDir: '', audio8CodecDecoder: '', audio8CodecEncoder: '', vadModel: '',
-    backendsDir: '', chatTemplate: '', additionalArguments: []
+    backendsDir: '', chatTemplate: '', chatTemplateFile: '', additionalArguments: []
   };
 }
 
@@ -103,7 +103,7 @@ const STRINGS = [
   'executable', 'asrModel', 'llmModel', 'llmProfile', 'customLlmModel', 'ttsModel', 'language', 'ttsLanguage', 'replyLanguage', 'systemPrompt',
   'voice', 'voiceJson', 'description', 'pace', 'asrBackend', 'ttsBackend', 'pocketMimi',
   'pocketFrontend', 'referenceAudio', 'referenceText', 'chatterboxS3gen', 'cosyvoiceModelDir',
-  'audio8CodecDecoder', 'audio8CodecEncoder', 'vadModel', 'backendsDir', 'chatTemplate', 'speechVadModel'
+  'audio8CodecDecoder', 'audio8CodecEncoder', 'vadModel', 'backendsDir', 'chatTemplate', 'chatTemplateFile', 'speechVadModel'
 ];
 const FLAG_FIELDS = {
   asr: '--asr', asrModel: '--asr-model', llmModel: '--llm-model', tts: '--tts', ttsModel: '--tts-model',
@@ -125,7 +125,8 @@ const FLAG_FIELDS = {
   ttsLeadingSilenceMs: '--tts-leading-silence-ms', ttsTrailingSilenceMs: '--tts-trailing-silence-ms', ttsSilenceRms: '--tts-silence-rms',
   referenceAudio: '--reference-audio', referenceText: '--reference-text', chatterboxS3gen: '--chatterbox-s3gen',
   cosyvoiceModelDir: '--cosyvoice-model-dir', audio8CodecDecoder: '--audio8-codec-decoder',
-  audio8CodecEncoder: '--audio8-codec-encoder', vadModel: '--vad-model', backendsDir: '--backends-dir', chatTemplate: '--chat-template'
+  audio8CodecEncoder: '--audio8-codec-encoder', vadModel: '--vad-model', backendsDir: '--backends-dir', chatTemplate: '--chat-template',
+  chatTemplateFile: '--chat-template-file'
 };
 const TTS_FIELD_ENGINES = {
   voice: ['supertonic', 'pocket'], voiceJson: ['supertonic'],

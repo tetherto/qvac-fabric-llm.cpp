@@ -1879,7 +1879,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
 
-    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    common_peg_parse_flags flags = params.strict ? COMMON_PEG_PARSE_FLAG_NONE : COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
     }
@@ -1889,6 +1889,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
+    if (params.strict && (!result.success() || result.end != ctx.input.size())) {
+        throw std::runtime_error("The model produced incomplete or invalid chat output");
+    }
 
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
@@ -1949,6 +1952,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     auto applied = common_chat_templates_apply(tmpls, inputs);
 
     templated    = true;
+    require_complete_tool_calls = params.require_complete_tool_calls;
     prompt_parts = std::move(applied.prompt);
     result.role  = "assistant";
 
@@ -2014,7 +2018,15 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     finished = true;
     input.append(chunk);
     auto msg = common_chat_parse(input, false, parser_params);
-    if (!msg.empty()) {
+    if (require_complete_tool_calls && !msg.tool_calls.empty()) {
+        parser_params.strict = true;
+        auto strict_msg = common_chat_parse(input, false, parser_params);
+        if (strict_msg.tool_calls != msg.tool_calls) {
+            throw std::runtime_error("The model produced an ambiguous tool call");
+        }
+        msg = std::move(strict_msg);
+    }
+    if (require_complete_tool_calls || !msg.empty()) {
         result = std::move(msg);
     }
     return result;

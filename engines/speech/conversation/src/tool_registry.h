@@ -25,6 +25,7 @@ class ToolRegistry {
 public:
     explicit ToolRegistry(const std::vector<ConversationTool> & tools);
     bool empty() const { return tools_.empty(); }
+    const std::vector<common_chat_tool> & definitions() const { return definitions_; }
     void run_turn(const TokenCallback &, Cancellation &, const ToolInference &, const TokenCallback & fallback = {}) const;
 
 private:

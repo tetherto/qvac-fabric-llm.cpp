@@ -11,6 +11,13 @@ test('desktop tools are forwarded only when explicitly requested', () => {
   assert(buildArguments({ additionalArguments: ['--desktop-tools'] }).includes('--desktop-tools'));
 });
 
+test('custom models can forward a Jinja template file', () => {
+  const args = buildArguments({ llmModel: 'custom.gguf', chatTemplateFile: 'custom template.jinja' });
+  assert.equal(args[args.indexOf('--llm-model') + 1], 'custom.gguf');
+  assert.equal(args[args.indexOf('--chat-template-file') + 1], 'custom template.jinja');
+  assert(!buildArguments({}).includes('--chat-template-file'));
+});
+
 test('monorepo defaults resolve the sibling workspace and in-tree speech classifier', () => {
   assert.equal(WORKSPACE_ROOT, path.resolve(__dirname, '../../../../../..'));
   const defaults = createDefaults(WORKSPACE_ROOT);
