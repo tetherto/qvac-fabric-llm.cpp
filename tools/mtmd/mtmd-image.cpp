@@ -160,14 +160,23 @@ struct img_tool {
             h_bar = std::max(opts.align_size, round_by_factor(height));
         }
 
-        if (opts.max_pixels > 0 && h_bar * w_bar > opts.max_pixels) {
+        auto fit_max_pixels = [&]() {
             const auto beta = std::sqrt(static_cast<float>(height) * width / opts.max_pixels);
             h_bar = std::max(opts.align_size, floor_by_factor(height / beta));
             w_bar = std::max(opts.align_size, floor_by_factor(width  / beta));
+        };
+        if (opts.max_pixels > 0 && h_bar * w_bar > opts.max_pixels) {
+            fit_max_pixels();
         } else if (opts.min_pixels > 0 && h_bar * w_bar < opts.min_pixels) {
             const auto beta = std::sqrt(static_cast<float>(opts.min_pixels) / (static_cast<float>(height) * width));
             h_bar = ceil_by_factor(height * beta);
             w_bar = ceil_by_factor(width * beta);
+            // rounding both sides up can pass max_pixels when min_pixels is close to it: a 100x37 image at
+            // min = max = 1024 tokens of 32x32 would get 53x20 = 1060. max_pixels bounds the encoder's memory,
+            // so it wins over min_pixels.
+            if (opts.max_pixels > 0 && h_bar * w_bar > opts.max_pixels) {
+                fit_max_pixels();
+            }
         }
 
         return {w_bar, h_bar};
