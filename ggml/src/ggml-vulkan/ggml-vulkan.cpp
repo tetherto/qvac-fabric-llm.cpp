@@ -3096,6 +3096,12 @@ static bool ggml_vk_ssm_in_conv_enabled() {
     return on;
 }
 
+// One wave per 32 output channels. Four waves still cover a whole
+// 128-channel GDN head and halve the token tile and shared memory on Strix.
+static uint32_t ggml_vk_ssm_l2_rows(const vk_device & device) {
+    return ggml_vk_is_gfx1151(device) ? 128 : 256;
+}
+
 // GGML_VK_Q8_0_WMMA=0 keeps dense Q8_0 GEMMs on int8 MMQ.
 static bool ggml_vk_dense_q8_0_wmma_enabled() {
     static const bool enabled = [] {
@@ -4825,6 +4831,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         sizeof(vk_ssm_in_conv_push_constants), {4 * ssm_threads, 32, 1}, {}, 1);
                 if (device->subgroup_arithmetic && (device->subgroup_size == 32 || device->subgroup_size == 64) &&
                     std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers) >= 8) {
+                    const uint32_t rows = ggml_vk_ssm_l2_rows(device);
                     const char * pack = getenv("GGML_VK_SSM_IN_CONV_PACK");
                     if (ggml_vk_is_gfx1151(device) && (!pack || atoi(pack) != 0)) {
                         ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_pack, "ssm_in_conv_pack",
@@ -4832,11 +4839,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                 sizeof(vk_ssm_in_conv_push_constants), {128, 1, 1}, {}, 1);
                         ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2_packed, "ssm_in_conv_l2_packed",
                                                 ssm_in_conv_l2_packed_cm1_len, ssm_in_conv_l2_packed_cm1_data, "main", 8,
-                                                sizeof(vk_ssm_in_conv_l2_push_constants), {128, 256, 1}, {}, 1, false, true, wmma_subgroup_size);
+                                                sizeof(vk_ssm_in_conv_l2_push_constants), {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
                     }
                     ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2, "ssm_in_conv_l2", ssm_in_conv_l2_cm1_len,
                                             ssm_in_conv_l2_cm1_data, "main", 8, sizeof(vk_ssm_in_conv_l2_push_constants),
-                                            {128, 256, 1}, {}, 1, false, true, wmma_subgroup_size);
+                                            {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
                     ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_boundary_l2, "ssm_in_conv_boundary_l2",
                                             ssm_in_conv_boundary_l2_len, ssm_in_conv_boundary_l2_data, "main", 6,
                                             sizeof(vk_ssm_in_conv_l2_push_constants), {4 * ssm_threads, 32, 1}, {}, 1,
@@ -26999,7 +27006,9 @@ static bool ggml_vk_can_fuse_ssm_in_conv(ggml_backend_vk_context * ctx, const gg
         return false;
     }
     ctx->ssm_in_conv_tail_from = (uint32_t) tail_from;
-    ctx->fused_gdn_l2 = ggml_vk_gdn_l2_packed(ctx, g, i) && binding_ok(g->nodes[i + L2_Q_SCALE], 7) &&
+    const uint32_t rows = ggml_vk_ssm_l2_rows(ctx->device);
+    ctx->fused_gdn_l2 = CEIL_DIV(n, rows / 2) <= max[0] && mm->ne[0] / rows <= max[1] &&
+                        ggml_vk_gdn_l2_packed(ctx, g, i) && binding_ok(g->nodes[i + L2_Q_SCALE], 7) &&
                         binding_ok(g->nodes[i + L2_K_SCALE], 8);
     return true;
 #endif

@@ -9,7 +9,11 @@
 #define GDN_L2_BINDING 6
 #include "ssm_in_conv.glsl"
 
+#ifdef GDN_L2
+layout(local_size_x = 256, local_size_x_id = 0) in;
+#else
 layout(local_size_x = 256) in;
+#endif
 #ifdef PACKED_F16
 struct WeightTile { uvec4 plane[8]; };
 layout(std430, binding = 0) readonly buffer Weights { uvec4 planes[]; };
@@ -24,8 +28,9 @@ layout(binding = 3) writeonly buffer Raw { vec4 raw[]; };
 layout(binding = 4) writeonly buffer Silu { vec4 silu[]; };
 layout(binding = 5) writeonly buffer Concat { float concat_data[]; };
 
-const uint BM = 256, BN = 128, BK = 64, F = 16;
-const uint NF = BN / F, WAVES = 8, ROWS = BM / WAVES;
+// Two threads stage one B row. Each group covers one or two full GDN heads.
+const uint BM = gl_WorkGroupSize.x, BN = BM / 2, BK = 64, F = 16;
+const uint NF = BN / F, WAVES = BM / 32, ROWS = BM / WAVES;
 const uint OUT_STRIDE = (ROWS + 4) / 4;  // uvec4 per token, including bank padding
 #define W_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseA>
 #define X_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseB>
@@ -267,10 +272,10 @@ void epilogue(uint m0, uint n0) {
 }
 
 void main() {
-    // Raster 4096 tokens at a time. Interleave pairs of M tiles within that
-    // window; if M/256 is odd the last row tile walks the same window alone.
+    // Raster 32 token tiles at a time, interleaving pairs of row tiles.
+    // With an odd number of row tiles the last one walks that window alone.
     const uint nt = gl_NumWorkGroups.x, mt = gl_NumWorkGroups.y;
-    const uint window = 4096 / BN, span = window * mt;
+    const uint window = 32, span = window * mt;
     const uint linear = gl_WorkGroupID.y * nt + gl_WorkGroupID.x;
     const uint begin = linear / span * window, width = min(window, nt - begin);
     const uint within = linear % span, m_base = within / (2 * width) * 2;
