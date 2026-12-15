@@ -18,6 +18,7 @@ private:
     bool running  = false;
     bool terminated = false;
     bool sleeping = false;
+    bool cooperative = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
@@ -99,6 +100,8 @@ public:
      * - Exit sleeping state
      */
     void start_loop(int64_t idle_sleep_ms = -1);
+    void start_cooperative();
+    void step_cooperative();
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
@@ -188,6 +191,7 @@ public:
     // same as recv(), but have timeout in seconds
     // if timeout is reached, nullptr is returned
     server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
+    server_task_result_ptr try_recv(const std::unordered_set<int> & id_tasks);
 
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
@@ -252,6 +256,7 @@ struct server_response_reader {
     // return nullptr if should_stop() is true before receiving a result
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop);
+    server_task_result_ptr try_next();
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received
@@ -262,4 +267,7 @@ struct server_response_reader {
     batch_response wait_for_all(const std::function<bool()> & should_stop);
 
     void stop();
+
+private:
+    server_task_result_ptr accept_result(server_task_result_ptr result);
 };

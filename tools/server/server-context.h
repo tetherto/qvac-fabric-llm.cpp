@@ -77,6 +77,8 @@ struct server_context {
 
     // this function will block main thread until termination
     void start_loop();
+    void start_cooperative();
+    void step_cooperative();
 
     // terminate main loop (will unblock start_loop)
     void terminate();
@@ -168,12 +170,28 @@ struct server_routes {
                                   std::string &           reasoning_prefix,
                                   bool &                  tool_definitions_dropped);
     server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
+    std::unique_ptr<server_response_reader> qvac_submit_chat(const server_http_req & req,
+                                                            std::string & reasoning_prefix,
+                                                            bool & tool_definitions_dropped);
 
   private:
     json qvac_prepare(const server_http_req &   req,
                       std::vector<raw_buffer> & files,
                       common_chat_session &     session,
                       bool &                    tool_definitions_dropped);
+    json qvac_prepare_chat(const server_http_req & req,
+                           std::vector<raw_buffer> & files,
+                           common_chat_session & session,
+                           std::string & reasoning_prefix,
+                           bool & tool_definitions_dropped);
+    int32_t submit_completions(server_response_reader & reader,
+                               server_task_type type,
+                               const json & data,
+                               const std::vector<raw_buffer> & files,
+                               task_response_type res_type,
+                               const common_chat_session & chat_session,
+                               server_tokens * prepared_tokens,
+                               server_task_admission * admission);
     std::unique_ptr<server_res_generator> handle_completions_impl(const server_http_req &         req,
                                                                   server_task_type                type,
                                                                   const json &                    data,

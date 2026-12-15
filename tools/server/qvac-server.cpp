@@ -59,6 +59,12 @@ struct qvac_ram_entry {
 };
 
 struct qvac_fabric_server {
+    struct cooperative_job {
+        std::unique_ptr<server_response_reader> reader;
+        std::string reasoning_prefix;
+        qvac_fabric_server_stats stats{};
+        bool cancel_requested = false;
+    };
     common_params                                          params;
     std::unique_ptr<server_context>                        context = std::make_unique<server_context>();
     std::shared_mutex                                      engine_mutex;
@@ -83,6 +89,8 @@ struct qvac_fabric_server {
     std::list<qvac_ram_entry>                                  ram;
     uint64_t                                                   checkpoint_bytes = 0;
     std::string                                                checkpoint_directory;
+    bool cooperative = false;
+    std::map<uint64_t, cooperative_job> cooperative_jobs;
 
     ~qvac_fabric_server();
 };
@@ -1053,15 +1061,13 @@ void qvac_fabric_server_set_logger(qvac_fabric_server_log_cb callback, void * us
 } catch (...) {
 }
 
-qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
-                                                  size_t       size,
-                                                  int *        status_code,
-                                                  char *       error,
-                                                  size_t       error_size) {
+static qvac_fabric_server * create_service(const char * config, size_t size, bool cooperative,
+                                          int * status_code, char * error, size_t error_size) {
     std::unique_ptr<qvac_fabric_server> result;
     const int                           status = guarded(error, error_size, [&] {
         result                = std::make_unique<qvac_fabric_server>();
         result->configuration = parse(config, size);
+        result->cooperative   = cooperative;
         configure(*result, result->configuration);
         static std::once_flag init;
         std::call_once(init, [] { llama_backend_init(); });
@@ -1091,8 +1097,12 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
         result->slots.resize(result->params.n_parallel);
         result->context->qvac_set_media_limits(result->max_image_pixels, 0);
         result->routes->update_meta(*result->context);
-        auto * engine  = result.get();
-        result->worker = std::thread([engine] { engine->context->start_loop(); });
+        if (cooperative) {
+            result->context->start_cooperative();
+        } else {
+            auto * engine  = result.get();
+            result->worker = std::thread([engine] { engine->context->start_loop(); });
+        }
     });
     if (status != 0) {
         result.reset();
@@ -1103,11 +1113,148 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
     return result.release();
 }
 
+qvac_fabric_server * qvac_fabric_server_create_ex(const char * config, size_t size, int * status_code,
+                                                  char * error, size_t error_size) {
+    return create_service(config, size, false, status_code, error, error_size);
+}
+
+qvac_fabric_server * qvac_fabric_server_create_cooperative(const char * config, size_t size,
+                                                          char * error, size_t error_size) {
+    return create_service(config, size, true, nullptr, error, error_size);
+}
+
+int qvac_fabric_server_submit_cooperative(qvac_fabric_server * server, uint64_t id, const char * payload,
+                                         size_t size, char * error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        if (!server || !server->cooperative || server->cooperative_jobs.count(id)) {
+            throw std::invalid_argument("invalid cooperative completion job");
+        }
+        auto prepared = chat_body(parse(payload, size));
+        auto & body = prepared.body;
+        if (!prepared.files.empty() || body.contains("qvac_cacheKey") || body.contains("qvac_baseCacheKey") ||
+            json_value(body, "qvac_prefill", false)) {
+            throw std::invalid_argument("the cooperative proof accepts text generation without named caches");
+        }
+        body["cache_prompt"] = false;
+        qvac_fabric_server::cooperative_job job;
+        bool tool_definitions_dropped = false;
+        job.reader = server->routes->qvac_submit_chat(request(body, [] { return false; }), job.reasoning_prefix,
+                                                      tool_definitions_dropped);
+        job.stats.backend_device = server->backend_device;
+        job.stats.tool_definitions_dropped = tool_definitions_dropped;
+        server->cooperative_jobs.emplace(id, std::move(job));
+    });
+}
+
+int qvac_fabric_server_cancel_cooperative(qvac_fabric_server * server, uint64_t id, char * error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        if (!server || !server->cooperative) {
+            throw std::invalid_argument("invalid cooperative server");
+        }
+        const auto job = server->cooperative_jobs.find(id);
+        if (job != server->cooperative_jobs.end()) {
+            job->second.reader->stop();
+            job->second.cancel_requested = true;
+        }
+    });
+}
+
+size_t qvac_fabric_server_pending_cooperative(const qvac_fabric_server * server) {
+    return server ? server->cooperative_jobs.size() : 0;
+}
+
+int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric_server_event_cb callback,
+                                       void * user, char * error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        if (!server || !server->cooperative || !callback) {
+            throw std::invalid_argument("invalid cooperative server step");
+        }
+        server->context->step_cooperative();
+        for (auto it = server->cooperative_jobs.begin(); it != server->cooperative_jobs.end();) {
+            const auto id = it->first;
+            auto & job = it->second;
+            const auto emit = [&](const char * event, const std::string & data) {
+                return callback(id, event, data.data(), data.size(), user) != 0;
+            };
+            auto & stats = job.stats;
+            const auto finish = [&] {
+                emit("JobEnded", json{
+                    {"TTFT", stats.ttft_ms}, {"TPS", stats.tokens_per_second},
+                    {"ppTPS", stats.prompt_tokens_per_second}, {"CacheTokens", 0},
+                    {"promptTokens", stats.prompt_tokens}, {"generatedTokens", stats.generated_tokens},
+                    {"toolDefinitionsDropped", stats.tool_definitions_dropped},
+                    {"backendDevice", stats.backend_device}, {"stopReason", stats.stop_reason}
+                }.dump());
+            };
+            if (job.cancel_requested) {
+                // A single browser request settles with any output produced before cancellation.
+                finish();
+                it = server->cooperative_jobs.erase(it);
+                continue;
+            }
+            const auto output = [&](const std::string & data) {
+                if (data.empty() || !emit("Output", data)) {
+                    return true;
+                }
+                job.reader->stop();
+                job.cancel_requested = true;
+                return false;
+            };
+            while (const auto result = job.reader->try_next()) {
+                const auto data = result->to_json();
+                if (result->is_error()) {
+                    emit("Error", json_value(data, "message", std::string("Generation failed")));
+                    break;
+                }
+                stats.generated_tokens = json_value(data, "tokens_predicted", int64_t(0));
+                if (data.contains("tokens_evaluated")) {
+                    stats.prompt_tokens = json_value(data, "tokens_evaluated", int64_t(0)) -
+                                          json_value(data, "prompt_tokens_cached", int64_t(0));
+                }
+                if (data.contains("timings")) {
+                    const auto & timing = data.at("timings");
+                    stats.prompt_tokens = json_value(timing, "prompt_n", stats.prompt_tokens);
+                    stats.ttft_ms = json_value(timing, "qvac_prompt_ms", 0.0);
+                    stats.tokens_per_second = json_value(timing, "predicted_per_second", 0.0);
+                    stats.prompt_tokens_per_second = stats.ttft_ms > 0
+                        ? 1000.0 * stats.prompt_tokens / stats.ttft_ms
+                        : json_value(timing, "prompt_per_second", 0.0);
+                }
+                if (stats.generated_tokens > 0 && !job.reasoning_prefix.empty()) {
+                    if (!output(std::exchange(job.reasoning_prefix, {}))) {
+                        break;
+                    }
+                }
+                if (!result->is_stop()) {
+                    const auto text = json_value(data, "content", std::string());
+                    if (!output(text)) {
+                        break;
+                    }
+                    continue;
+                }
+                const auto reason = json_value(data, "stop_type", std::string());
+                stats.stop_reason = json_value(data, "truncated", false) ? 5 :
+                                    reason == "eos" ? 1 : reason == "word" ? 2 : reason == "limit" ? 3 : 0;
+                if (reason == "eos" && stats.generated_tokens > 0) {
+                    const auto sampled = stats.generated_tokens--;
+                    stats.tokens_per_second *= double(stats.generated_tokens) / sampled;
+                }
+                if (reason == "word" && !output(json_value(data, "stopping_word", std::string()))) {
+                    break;
+                }
+                finish();
+            }
+            it = job.cancel_requested || job.reader->has_next() ? std::next(it) : server->cooperative_jobs.erase(it);
+        }
+    });
+}
+
 qvac_fabric_server * qvac_fabric_server_create(const char * config, size_t size, char * error, size_t error_size) {
     return qvac_fabric_server_create_ex(config, size, nullptr, error, error_size);
 }
 
 qvac_fabric_server::~qvac_fabric_server() {
+    cooperative_jobs.clear();
     if (worker.joinable()) {
         for (size_t i = 0; i < slots.size(); ++i) {
             try {

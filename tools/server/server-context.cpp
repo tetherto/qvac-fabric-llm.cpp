@@ -5823,6 +5823,14 @@ void server_context::start_loop() {
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 
+void server_context::start_cooperative() {
+    impl->queue_tasks.start_cooperative();
+}
+
+void server_context::step_cooperative() {
+    impl->queue_tasks.step_cooperative();
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
 }
@@ -6106,6 +6114,16 @@ server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
                                              std::string &           reasoning_prefix,
                                              bool &                  tool_definitions_dropped) {
     common_chat_session session;
+    auto prepared = qvac_prepare_chat(req, files, session, reasoning_prefix, tool_definitions_dropped);
+    return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
+                                   prepared_tokens, admission);
+}
+
+json server_routes::qvac_prepare_chat(const server_http_req & req,
+                                      std::vector<raw_buffer> & files,
+                                      common_chat_session & session,
+                                      std::string & reasoning_prefix,
+                                      bool & tool_definitions_dropped) {
     auto                prepared = qvac_prepare(req, files, session, tool_definitions_dropped);
     const auto &        tag      = session.thinking_start_tag();
     if (session.thinking_forced_open() && !tag.empty()) {
@@ -6113,8 +6131,22 @@ server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
         const auto   start  = prompt.rfind(tag);
         reasoning_prefix    = start == std::string::npos ? tag : prompt.substr(start);
     }
-    return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
-                                   prepared_tokens, admission);
+    return prepared;
+}
+
+std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const server_http_req & req,
+                                                                       std::string & reasoning_prefix,
+                                                                       bool & tool_definitions_dropped) {
+    if (!ctx_server.has_cap_chat()) {
+        throw std::invalid_argument("this server does not support chat/completions");
+    }
+    common_chat_session session;
+    std::vector<raw_buffer> files;
+    auto prepared = qvac_prepare_chat(req, files, session, reasoning_prefix, tool_definitions_dropped);
+    auto reader = std::make_unique<server_response_reader>(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+    submit_completions(*reader, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
+                       nullptr, nullptr);
+    return reader;
 }
 
 server_tokens server_routes::qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files) {
@@ -6129,6 +6161,111 @@ server_tokens server_routes::qvac_tokenize(const server_http_req & req, std::vec
                                     ctx_server.init_opt);
 }
 
+int32_t server_routes::submit_completions(server_response_reader & rd,
+                                          server_task_type type,
+                                          const json & data,
+                                          const std::vector<raw_buffer> & files,
+                                          task_response_type res_type,
+                                          const common_chat_session & chat_session,
+                                          server_tokens * prepared_tokens,
+                                          server_task_admission * admission) {
+    const auto completion_id = gen_chatcmplid();
+    int32_t sse_ping_interval = params.sse_ping_interval;
+    std::vector<server_task> tasks;
+
+    const auto & prompt = data.at("prompt");
+    // TODO: this log can become very long, put it behind a flag or think about a more compact format
+    //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+
+    if (!params.path_prompts_log_dir.empty()) {
+        const auto file_path = std::filesystem::path(params.path_prompts_log_dir) / string_format("%012" PRId64 ".txt", ggml_time_ms());
+        std::ofstream f(file_path);
+        if (f) {
+            f << (prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+        } else {
+            SRV_ERR("failed to create %s\n", file_path.string().c_str());
+        }
+    }
+
+    // process prompt
+    std::vector<server_tokens> inputs;
+
+    if (prepared_tokens) {
+        inputs.push_back(std::move(*prepared_tokens));
+    } else if (ctx_server.mctx != nullptr && (res_type != TASK_RESPONSE_TYPE_NONE || !files.empty())) {
+        // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+        inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+    } else {
+        // Everything else, including multimodal completions.
+        inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+    }
+
+    // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+
+    for (size_t i = 0; i < inputs.size(); i++) {
+        server_task task = server_task(type);
+
+        task.id = rd.get_new_id();
+
+        task.tokens = std::move(inputs[i]);
+        task.params = server_schema::eval_llama_cmpl_schema(
+                ctx_server.vocab,
+                params,
+                meta->logit_bias_eog,
+                data);
+        task.params.qvac_contract = json_value(data, "qvac_contract", false);
+        if (task.params.qvac_contract) {
+            task.params.qvac_antiprompt = params.antiprompt;
+        }
+        task.params.qvac_restored_conversation = json_value(data, "qvac_restored_conversation", false);
+
+        const bool qvac_user_grammar =
+            task.params.qvac_contract && json_value(data, "qvac_explicit_grammar", false);
+        auto user_grammar = qvac_user_grammar ? std::move(task.params.sampling.grammar) : common_grammar{};
+        task.apply_chat_session(chat_session);
+        const auto qvac_preserved_before = task.params.sampling.preserved_tokens.size();
+        if (qvac_user_grammar) {
+            task.params.sampling.grammar      = std::move(user_grammar);
+            task.params.sampling.grammar_lazy = false;
+            task.params.sampling.generation_prompt.clear();
+            task.params.sampling.grammar_triggers.clear();
+            task.params.qvac_render_preserved_tokens = std::exchange(task.params.sampling.preserved_tokens, {});
+        }
+        const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
+        if (task.params.qvac_contract && diagnostics && std::strcmp(diagnostics, "1") == 0) {
+            SRV_WRN(
+                "QVAC_SERVER_DIAG "
+                "{\"event\":\"chat_sampling\",\"explicit_grammar\":%s,\"preserved_before\":%zu,\"preserved_after\":"
+                "%zu,\"render_preserved\":%zu,\"prefix_think\":%s,\"thinking_tag_bytes\":%zu}\n",
+                qvac_user_grammar ? "true" : "false", qvac_preserved_before,
+                task.params.sampling.preserved_tokens.size(), task.params.qvac_render_preserved_tokens.size(),
+                chat_session.generation_prompt().find("<think>") != std::string::npos ? "true" : "false",
+                chat_session.thinking_start_tag().size());
+        }
+
+        task.id_slot = json_value(data, "id_slot", -1);
+        sse_ping_interval = task.params.sse_ping_interval;
+
+        // OAI-compat
+        task.params.res_type          = res_type;
+        task.params.oaicompat_cmpl_id = completion_id;
+        task.params.oaicompat_model   = meta->model_name;
+
+        // prepare child tasks
+        if (task.params.n_cmpl > 1) {
+            int n_children = task.params.n_cmpl - 1;
+            for (int j = 0; j < n_children; j++) {
+                task.add_child(task.id, rd.get_new_id());
+            }
+        }
+
+        tasks.push_back(std::move(task));
+    }
+
+    rd.post_tasks(std::move(tasks), chat_session, false, admission);
+    return sse_ping_interval;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(const server_http_req &         req,
                                                                              server_task_type                type,
                                                                              const json &                    data,
@@ -6140,9 +6277,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
-    auto completion_id = gen_chatcmplid();
     auto & rd = res->rd;
-    auto & params = this->params;
 
     res->set_req(&req); // will also set spipe if needed
 
@@ -6154,98 +6289,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
     int32_t sse_ping_interval = params.sse_ping_interval;
 
     try {
-        std::vector<server_task> tasks;
-
-        const auto & prompt = data.at("prompt");
-        // TODO: this log can become very long, put it behind a flag or think about a more compact format
-        //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
-
-        if (!params.path_prompts_log_dir.empty()) {
-            const auto file_path = std::filesystem::path(params.path_prompts_log_dir) / string_format("%012" PRId64 ".txt", ggml_time_ms());
-            std::ofstream f(file_path);
-            if (f) {
-                f << (prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
-            } else {
-                SRV_ERR("failed to create %s\n", file_path.string().c_str());
-            }
-        }
-
-        // process prompt
-        std::vector<server_tokens> inputs;
-
-        if (prepared_tokens) {
-            inputs.push_back(std::move(*prepared_tokens));
-        } else if (ctx_server.mctx != nullptr && (res_type != TASK_RESPONSE_TYPE_NONE || !files.empty())) {
-            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
-        } else {
-            // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
-        }
-
-        // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
-
-        for (size_t i = 0; i < inputs.size(); i++) {
-            server_task task = server_task(type);
-
-            task.id = rd.get_new_id();
-
-            task.tokens = std::move(inputs[i]);
-            task.params = server_schema::eval_llama_cmpl_schema(
-                    ctx_server.vocab,
-                    params,
-                    meta->logit_bias_eog,
-                    data);
-            task.params.qvac_contract = json_value(data, "qvac_contract", false);
-            if (task.params.qvac_contract) {
-                task.params.qvac_antiprompt = params.antiprompt;
-            }
-            task.params.qvac_restored_conversation = json_value(data, "qvac_restored_conversation", false);
-
-            const bool qvac_user_grammar =
-                task.params.qvac_contract && json_value(data, "qvac_explicit_grammar", false);
-            auto user_grammar = qvac_user_grammar ? std::move(task.params.sampling.grammar) : common_grammar{};
-            task.apply_chat_session(chat_session);
-            const auto qvac_preserved_before = task.params.sampling.preserved_tokens.size();
-            if (qvac_user_grammar) {
-                task.params.sampling.grammar      = std::move(user_grammar);
-                task.params.sampling.grammar_lazy = false;
-                task.params.sampling.generation_prompt.clear();
-                task.params.sampling.grammar_triggers.clear();
-                task.params.qvac_render_preserved_tokens = std::exchange(task.params.sampling.preserved_tokens, {});
-            }
-            const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
-            if (task.params.qvac_contract && diagnostics && std::strcmp(diagnostics, "1") == 0) {
-                SRV_WRN(
-                    "QVAC_SERVER_DIAG "
-                    "{\"event\":\"chat_sampling\",\"explicit_grammar\":%s,\"preserved_before\":%zu,\"preserved_after\":"
-                    "%zu,\"render_preserved\":%zu,\"prefix_think\":%s,\"thinking_tag_bytes\":%zu}\n",
-                    qvac_user_grammar ? "true" : "false", qvac_preserved_before,
-                    task.params.sampling.preserved_tokens.size(), task.params.qvac_render_preserved_tokens.size(),
-                    chat_session.generation_prompt().find("<think>") != std::string::npos ? "true" : "false",
-                    chat_session.thinking_start_tag().size());
-            }
-
-            task.id_slot = json_value(data, "id_slot", -1);
-            sse_ping_interval = task.params.sse_ping_interval;
-
-            // OAI-compat
-            task.params.res_type          = res_type;
-            task.params.oaicompat_cmpl_id = completion_id;
-            task.params.oaicompat_model   = meta->model_name;
-
-            // prepare child tasks
-            if (task.params.n_cmpl > 1) {
-                int n_children = task.params.n_cmpl - 1;
-                for (int j = 0; j < n_children; j++) {
-                    task.add_child(task.id, rd.get_new_id());
-                }
-            }
-
-            tasks.push_back(std::move(task));
-        }
-
-        rd.post_tasks(std::move(tasks), chat_session, false, admission);
+        sse_ping_interval = submit_completions(rd, type, data, files, res_type, chat_session, prepared_tokens,
+                                               admission);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;

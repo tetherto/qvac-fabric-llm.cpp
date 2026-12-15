@@ -21,6 +21,20 @@ extern "C" {
 
 typedef struct qvac_fabric_server qvac_fabric_server;
 
+// Cooperative embedding interface. All calls and callbacks run on the context
+// owner. Callbacks must not reenter the service. Callback data is borrowed.
+// Return nonzero from an Output callback to cancel that job.
+typedef int (*qvac_fabric_server_event_cb)(uint64_t job, const char * event, const char * data, size_t size, void * user);
+QVAC_SERVER_API qvac_fabric_server * qvac_fabric_server_create_cooperative(
+    const char * config, size_t size, char * error, size_t error_size);
+QVAC_SERVER_API int qvac_fabric_server_submit_cooperative(
+    qvac_fabric_server * server, uint64_t job, const char * payload, size_t size, char * error, size_t error_size);
+QVAC_SERVER_API int qvac_fabric_server_cancel_cooperative(
+    qvac_fabric_server * server, uint64_t job, char * error, size_t error_size);
+QVAC_SERVER_API int qvac_fabric_server_step_cooperative(
+    qvac_fabric_server * server, qvac_fabric_server_event_cb callback, void * user, char * error, size_t error_size);
+QVAC_SERVER_API size_t qvac_fabric_server_pending_cooperative(const qvac_fabric_server * server);
+
 typedef struct qvac_fabric_server_stats {
     uint32_t struct_size;
     double   ttft_ms;  // Legacy JS prefill-evaluation time for generation requests.

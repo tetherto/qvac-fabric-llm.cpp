@@ -226,6 +226,11 @@ void server_queue::worker_stop() {
 }
 
 void server_queue::yield_to_queue(std::function<void()> && work) {
+    if (cooperative) {
+        // The host admits queued work between steps, on the context owner.
+        work();
+        return;
+    }
     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
 
     QUE_DBG("%s", "yielding to queue\n");
@@ -377,6 +382,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     worker_stop();
 }
 
+void server_queue::start_cooperative() {
+    GGML_ASSERT(!running && !terminated && !worker.thread.joinable());
+    cooperative = true;
+    running = true;
+    time_last_task = ggml_time_ms();
+}
+
+void server_queue::step_cooperative() {
+    GGML_ASSERT(cooperative);
+    if (!process_new_tasks(false)) {
+        callback_update_slots();
+    }
+}
+
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
     auto rm_func = [id_target](const server_task & task) {
@@ -490,6 +509,19 @@ server_task_result_ptr server_response::recv(int id_task) {
     return recv(id_tasks);
 }
 
+server_task_result_ptr server_response::try_recv(const std::unordered_set<int> & id_tasks) {
+    std::lock_guard<std::mutex> lock(mutex_results);
+    const auto it = std::find_if(queue_results.begin(), queue_results.end(), [&](const auto & result) {
+        return id_tasks.count(result->id) != 0;
+    });
+    if (it == queue_results.end()) {
+        return nullptr;
+    }
+    auto result = std::move(*it);
+    queue_results.erase(it);
+    return result;
+}
+
 void server_response::send(server_task_result_ptr && result) {
     RES_DBG("sending result for task id = %d\n", result->id);
 
@@ -576,25 +608,35 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
                 return nullptr;
             }
         } else {
-            if (result->is_error()) {
-                stop(); // cancel remaining tasks
-                SRV_DBG("%s", "received error result, stopping further processing\n");
-                return result;
-            }
-            if (!states.empty()) {
-                // update the generation state if needed
-                const size_t idx = result->index;
-                GGML_ASSERT(idx < states.size());
-                result->update(states[idx]);
-            }
-            if (result->is_stop()) {
-                received_count++;
-            }
-            return result;
+            return accept_result(std::move(result));
         }
     }
 
     // should not reach here
+}
+
+server_task_result_ptr server_response_reader::try_next() {
+    return has_next() ? accept_result(queue_results.try_recv(id_tasks)) : nullptr;
+}
+
+server_task_result_ptr server_response_reader::accept_result(server_task_result_ptr result) {
+    if (!result) {
+        return nullptr;
+    }
+    if (result->is_error()) {
+        stop();
+        SRV_DBG("%s", "received error result, stopping further processing\n");
+        return result;
+    }
+    if (!states.empty()) {
+        const size_t idx = result->index;
+        GGML_ASSERT(idx < states.size());
+        result->update(states[idx]);
+    }
+    if (result->is_stop()) {
+        received_count++;
+    }
+    return result;
 }
 
 server_response_reader::batch_response server_response_reader::wait_for_all(const std::function<bool()> & should_stop) {
