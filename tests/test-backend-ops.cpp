@@ -16437,6 +16437,7 @@ enum mul_mat_add_mode {
     MUL_MAT_ADD_RES_INPLACE, // res += mm
     MUL_MAT_ADD_B_INPLACE,   // b += mm: the sum overwrites the mat-mul input (m == k)
     MUL_MAT_ADD_MM_MM,       // mm2 + mm: the residual is itself a mat-mul output, so both operands are MUL_MAT
+    MUL_MAT_ADD_COL,         // mm + a one-column res, as for a conv bias
 };
 
 static std::string var_to_str(mul_mat_add_mode mode) {
@@ -16447,6 +16448,7 @@ static std::string var_to_str(mul_mat_add_mode mode) {
         case MUL_MAT_ADD_RES_INPLACE: return "res+=mm";
         case MUL_MAT_ADD_B_INPLACE:   return "b+=mm";
         case MUL_MAT_ADD_MM_MM:       return "mm2+mm";
+        case MUL_MAT_ADD_COL:         return "mm+col";
     }
     return "unknown";
 }
@@ -16512,7 +16514,7 @@ struct test_mul_mat_add : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
         ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mode == MUL_MAT_ADD_COL ? 1 : m, mode == MUL_MAT_ADD_ROW ? 1 : n);
 
         if (mode == MUL_MAT_ADD_B_INPLACE) {
             // as in a model graph, the sum overwrites an activation, not a graph leaf
@@ -16524,7 +16526,8 @@ struct test_mul_mat_add : public test_case {
         ggml_tensor * out = nullptr;
         switch (mode) {
             case MUL_MAT_ADD_MM_RES:
-            case MUL_MAT_ADD_ROW:         out = ggml_add(ctx, mm, res);         break;
+            case MUL_MAT_ADD_ROW:
+            case MUL_MAT_ADD_COL:         out = ggml_add(ctx, mm, res);         break;
             case MUL_MAT_ADD_RES_MM:      out = ggml_add(ctx, res, mm);         break;
             case MUL_MAT_ADD_RES_INPLACE: out = ggml_add_inplace(ctx, res, mm); break;
             case MUL_MAT_ADD_B_INPLACE:   out = ggml_add_inplace(ctx, b, mm);   break;
@@ -23415,7 +23418,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // one src1 row: the Q4_0 and MXFP4 mat-vec stores add the residual (Q8_0 has no such kernel and keeps the ADD)
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) {
-        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_COL, MUL_MAT_ADD_RES_INPLACE}) {
             test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 1, 1024, mode));
         }
         test_cases.emplace_back(new test_mul_mat_add(type_a, 2560, 1, 9728));
@@ -23466,7 +23469,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL,
                                  GGML_TYPE_IQ4_XS, GGML_TYPE_F16, GGML_TYPE_BF16}) {
-            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_COL, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
                 test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, n, 1024, mode));
             }
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
