@@ -30,7 +30,8 @@ on:
       'tests/**',
       'ggml/src/*',
       'ggml/src/ggml-cpu/**',
-      'ggml/src/ggml-cuda/**'
+      'ggml/src/ggml-cuda/**',
+      'engines/diffusion/**'
     ]
 
 cache-mode: none
@@ -91,6 +92,12 @@ jobs:
           git lfs install
           nvidia-smi
           GG_BUILD_CUDA=1 CUDACXX=/usr/local/cuda/bin/nvcc bash ./ci/run.sh ~/results/llama.cpp ~/mnt/llama.cpp
+
+      - name: Test LTX split-half RoPE caller
+        run: |
+          CUDACXX=/usr/local/cuda/bin/nvcc cmake -S . -B build-ci-ltx-rope -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_TESTS=ON -DSD_BUILD_EXAMPLES=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-ci-ltx-rope --target test-ltx-rope -j 2
+          ctest --test-dir build-ci-ltx-rope -R '^test-ltx-rope-cuda$' --no-tests=error --output-on-failure
 
       # The small batched matmul is on by default only on the GPUs it was measured on, which this runner's
       # GPU is not, so the run above tests the MUL_MAT cases on the other paths. Run them once more with it forced on.
