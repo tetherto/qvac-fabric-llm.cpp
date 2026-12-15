@@ -139,10 +139,22 @@ struct ctx_opts {
     // depend on the backend
     bool realloc_check = true;
 
-    // a scheduler eval callback, for a case that inspects the graph nodes (null = none)
+    // a scheduler eval callback, for a case that inspects the graph nodes (null = none), f.ex. observe_graph_nodes
+    // with a graph_node_observer
     ggml_backend_sched_eval_callback cb_eval           = nullptr;
     void *                           cb_eval_user_data = nullptr;
 };
+
+// Counts the nodes with one name in each graph that a context computes, one graph per ubatch: f.ex. the attention
+// outputs of the first layer, of which a ubatch has one per segment. A graph ends at its logits.
+struct graph_node_observer {
+    std::string      name;
+    std::vector<int> n_per_graph;
+    int              n_cur = 0;
+};
+
+// cb_eval of ctx_opts, with a graph_node_observer as cb_eval_user_data
+bool observe_graph_nodes(ggml_tensor * t, bool ask, void * user_data);
 
 llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check = true);
 llama_context_ptr make_ctx(llama_model * model, const common_params & params, const ctx_opts & opts);

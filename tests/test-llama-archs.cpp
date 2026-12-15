@@ -1536,6 +1536,61 @@ static int test_qsa_one_seq_rows(size_t seed, float stdev) {
     return 0;
 }
 
+static constexpr const char * GRAPH_LAST_NODE = "result_output";
+
+static bool count_graphs(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && strcmp(t->name, GRAPH_LAST_NODE) == 0) {
+        ++*(int *) user_data;
+    }
+    return false;
+}
+
+// tokens [0, n_tokens[s]) of sequence s, for every sequence, in one batch
+static void add_seqs_of_lengths(common_batch & batch, const std::vector<int32_t> & n_tokens, const std::vector<llama_token> & tokens) {
+    size_t i_token = 0;
+    for (size_t s = 0; s < n_tokens.size(); ++s) {
+        for (int32_t pos = 0; pos < n_tokens[s]; ++pos) {
+            batch.add(tokens[i_token++], pos, (llama_seq_id) s, pos + 1 == n_tokens[s]);
+        }
+    }
+}
+
+// graphs that a context computes for one batch of two sequences with 3 and 5 tokens
+static int count_graphs_of_uneven_batch(gguf_context * metadata, size_t seed, bool kv_unified, bool & takes_any_lengths) {
+    const std::vector<int32_t> n_tokens = { 3, 5 };
+
+    int n_graphs = 0;
+    auto model_and_ctx = get_model_and_ctx(metadata, nullptr, seed, 0.1f, {}, LLAMA_SPLIT_MODE_LAYER, false, nullptr, 0,
+            (uint32_t) n_tokens.size(), kv_unified, count_graphs, &n_graphs);
+    llama_context * ctx = model_and_ctx.second.get();
+    takes_any_lengths = llama_memory_takes_any_lengths(llama_get_memory(ctx));
+
+    common_batch batch(ctx);
+    add_seqs_of_lengths(batch, n_tokens, get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model_and_ctx.first.get())), seed));
+    n_graphs = 0;
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    return n_graphs;
+}
+
+// A unified KV cache splits a batch by tokens alone, so llama_memory_takes_any_lengths holds for it and two sequences
+// with different numbers of tokens are one ubatch. With a stream per sequence they are split by their lengths.
+static int test_unified_kv_any_lengths() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+
+    bool unified_takes = false;
+    bool streams_take  = false;
+    const int n_unified = count_graphs_of_uneven_batch(metadata.get(), seed, true,  unified_takes);
+    const int n_streams = count_graphs_of_uneven_batch(metadata.get(), seed, false, streams_take);
+    LOG_INF("%s: unified cache: any lengths %d, %d graphs; a stream per sequence: any lengths %d, %d graphs\n", __func__,
+            unified_takes, n_unified, streams_take, n_streams);
+
+    GGML_ASSERT(unified_takes && n_unified == 1);
+    GGML_ASSERT(!streams_take && n_streams == 2);
+    return 0;
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -3578,6 +3633,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--glm5-invalid-metadata") == 0) {
         return test_glm5_invalid_metadata();
+    }
+    if (argc == 2 && strcmp(argv[1], "--unified-kv-any-lengths") == 0) {
+        return test_unified_kv_any_lengths();
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-pos-min") == 0) {
         return test_layer_inp_pos_min();

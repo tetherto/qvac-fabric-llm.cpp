@@ -155,6 +155,16 @@ struct llama_memory_i {
     // the graphs of ragged ubatches differ from the equal-split ones, so the compute buffers are planned for each kind
     virtual bool get_ragged() const { return false; }
 
+    // a ubatch takes sequences whatever their ids are: no memory does that needs neighboring ids for its cache streams
+    virtual bool get_any_seqs() const { return false; }
+
+    // A ubatch takes sequences with different numbers of tokens. This is what a batch may hold, not how its graphs
+    // are planned: ragged ubatches do, and so does a memory that splits a batch by tokens alone (a unified KV cache).
+    virtual bool get_any_lengths() const { return get_ragged(); }
+
+    // the most segments that the attention of one ubatch is built in, see llama_ubatch_split_segments
+    virtual uint32_t get_n_segments_max() const { return 1; }
+
     //
     // state write/read
     //
