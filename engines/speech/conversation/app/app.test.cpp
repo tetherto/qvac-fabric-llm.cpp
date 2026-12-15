@@ -5,6 +5,7 @@
 #include <vector>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 
 using namespace qvac::conversation::app;
 namespace {
@@ -17,11 +18,11 @@ Options parse(const std::vector<const char *> & arguments) {
     return parse_options(static_cast<int>(arguments.size()), arguments.data());
 }
 
-class BoundaryWav {
+class TemporaryFile {
 public:
-    BoundaryWav() : path(std::filesystem::temp_directory_path() / ("qvac-conversation-boundary-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav")) {}
-    ~BoundaryWav() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    explicit TemporaryFile(const char * extension) : path(std::filesystem::temp_directory_path() / ("qvac-conversation-boundary-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + extension)) {}
+    ~TemporaryFile() { std::error_code ignored; std::filesystem::remove(path, ignored); }
     std::filesystem::path path;
 };
 
@@ -42,7 +43,7 @@ void test_wav_and_pipeline_accept_the_same_exact_boundary() {
     const auto options = parse({"cli", "--help", "--max-utterance-ms", "1002", "--silence-ms", "100", "--min-speech-ms", "20"});
     constexpr std::size_t boundary_samples = 16032;
     require(options.pipeline.max_utterance_samples == boundary_samples, "CLI lost the exact integer PCM limit");
-    BoundaryWav wav;
+    TemporaryFile wav(".wav");
     std::atomic<bool> stop{false};
     {
         AudioOutput output(false, -1, wav.path.string(), stop);
@@ -100,6 +101,20 @@ void test_options() {
     rejects([] { parse({"cli", "--help", "--speech-vad-threshold", "nan"}); });
     rejects([] { parse({"cli", "--help", "--speech-vad-threshold", "1"}); });
     rejects([] { parse({"cli", "--help", "--interruption-speech-ms", "0"}); });
+    const auto experiment = parse({"cli", "--help", "--playback-barge-in-ms", "400", "--asr-fast-final"});
+    require(experiment.capture.playback_barge_in_ms == 400 && experiment.asr_fast_final &&
+            assistant_defaults.capture.playback_barge_in_ms == 0 && !assistant_defaults.asr_fast_final,
+            "Playback barge-in and fast ASR finalization are opt-in");
+    rejects([] { parse({"cli", "--help", "--playback-barge-in-ms", "5001"}); });
+    const auto learned = parse({"cli", "--llm-model", "llm.gguf", "--asr-model", "asr.gguf", "--tts-model", "tts.gguf",
+        "--amphionlive-encoder-model", "encoder.gguf", "--amphionlive-yield-model", "head.gguf",
+        "--amphionlive-backend", "Vulkan0", "--amphionlive-yield-threshold", "0.01", "--threads", "3"});
+    require(learned.amphionlive.encoder_path == "encoder.gguf" && learned.amphionlive.yield_path == "head.gguf" &&
+            learned.amphionlive.backend == "Vulkan0" && learned.amphionlive.threshold == 0.01f &&
+            learned.amphionlive.threads == 3, "AmphionLive options must select both weights and the backend");
+    rejects([] { parse({"cli", "--amphionlive-yield-model", "head.gguf"}); });
+    rejects([] { parse({"cli", "--amphionlive-encoder-model", "encoder.gguf",
+        "--amphionlive-yield-model", "head.gguf", "--no-interruption"}); });
     require(assistant_defaults.synthesizer.stream_chunk_size == 0 && assistant_defaults.pipeline.max_segment_chars == 640,
             "Default speech preserves semantic segments without an extra character splitter");
     require(parse({"cli", "--help", "--tts-stream-chunk", "0"}).synthesizer.stream_chunk_size == 0,
@@ -129,6 +144,8 @@ void test_options() {
     const auto defaults = parse({"cli", "--help"});
     require(defaults.interruption && defaults.capture.adaptive_threshold, "Interruption and adaptive microphone sensitivity are enabled by default");
     require(!defaults.assistant_interruption, "Assistant interjections require an explicit opt-in");
+    require(!defaults.desktop_tools && parse({"cli", "--help", "--desktop-tools"}).desktop_tools,
+            "Desktop tools require an explicit opt-in");
     const auto interject = parse({"cli", "--help", "--assistant-interruption", "--no-interruption"});
     require(interject.assistant_interruption && !interject.interruption,
             "Assistant interjections and user barge-in must be independent settings");
@@ -192,6 +209,24 @@ void test_language_model_options() {
     require(custom.language_model.display_name == "My assistant" && custom.language_model.temperature == 0.7f &&
             custom.pipeline.runtime_context.find("Assistant name: My assistant.") != std::string::npos,
             "Explicit model name or sampling override was lost");
+}
+
+void test_chat_template_file() {
+    TemporaryFile fixture(".jinja");
+    const auto filename = fixture.path.u8string();
+    constexpr auto source = "{% for message in messages %}{{ message.content }}{% endfor %}";
+    rejects([&] { parse({"cli", "--help", "--chat-template-file", filename.c_str()}); });
+    std::ofstream(fixture.path) << source;
+    const auto options = parse({"cli", "--help", "--chat-template-file", filename.c_str()});
+    require(options.language_model.chat_template == source, "CLI did not load the Jinja template file");
+}
+
+void test_workspace_replacement_option() {
+    const auto options = parse({"cli", "--help", "--tool-workspace", "workspace", "--tool-replace-document", "report.txt"});
+    require(options.tool_workspace == "workspace" && options.tool_replace_document == "report.txt",
+            "CLI did not carry the authorized replacement filename");
+    rejects([] { parse({"cli", "--llm-model", "llm.gguf", "--tts-model", "tts.gguf", "--text", "Hello",
+                        "--tool-replace-document", "report.txt"}); });
 }
 
 void test_reply_language_options() {
@@ -330,6 +365,6 @@ void test_long_default_turn() {
 }
 }
 int main() {
-    try { test_options(); test_language_model_options(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
+    try { test_options(); test_language_model_options(); test_chat_template_file(); test_workspace_replacement_option(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
     catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

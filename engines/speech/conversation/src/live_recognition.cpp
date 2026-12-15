@@ -122,11 +122,11 @@ public:
         return true;
     }
 
-    std::future<std::string> finish(int turn, Audio final_audio) {
+    std::future<LiveTranscript> finish(int turn, Audio final_audio) {
         if (final_audio.sample_rate != input_sample_rate || final_audio.samples.size() > options_.maximum_samples) {
             throw std::invalid_argument("Final capture exceeds the recognition format or sample limit");
         }
-        auto result = std::make_shared<std::promise<std::string>>();
+        auto result = std::make_shared<std::promise<LiveTranscript>>();
         auto future = result->get_future();
         std::lock_guard<std::mutex> lock(mutex_);
         const auto state = find(turn);
@@ -153,7 +153,7 @@ public:
         } else {
             reference_cancellation_.reset();
             reference_pending_ = true;
-            enqueue({Kind::reference, {}, std::move(audio), result});
+            enqueue({Kind::reference, {}, std::move(audio), {}, result});
         }
         return future;
     }
@@ -192,7 +192,8 @@ private:
         Kind kind;
         std::shared_ptr<State> state;
         Audio audio;
-        std::shared_ptr<std::promise<std::string>> result;
+        std::shared_ptr<std::promise<LiveTranscript>> result;
+        std::shared_ptr<std::promise<std::string>> reference_result = {};
     };
     Recognizer & recognizer_;
     PartialCallback callback_;
@@ -262,13 +263,16 @@ private:
             const bool has_final_capture = !job.audio.samples.empty();
             const auto & batch_audio = has_final_capture ? job.audio : active_audio_;
             const bool run_batch = native_stream_ ? options_.finalize_with_batch : has_final_capture;
+            // Finishing a stream can publish a revised hypothesis.
+            const auto prior_hypothesis = options_.skip_batch_when_stable ? last_partial_ : std::string{};
             if (stream_ && (native_stream_ || !run_batch) &&
                 !job.state->discarded.load() && !cancellation_.cancelled()) {
                 text = clean_transcript(stream_->finish(cancellation_));
             }
             // Release the stream before starting the final batch pass on the same engine.
             stream_.reset();
-            if (run_batch && !batch_audio.samples.empty() &&
+            const bool stable = native_stream_ && !text.empty() && text == prior_hypothesis;
+            if (run_batch && !stable && !batch_audio.samples.empty() &&
                 !job.state->discarded.load() && !cancellation_.cancelled()) {
                 text = clean_transcript(recognizer_.transcribe(batch_audio, cancellation_));
                 publish(job.state, text);
@@ -282,7 +286,7 @@ private:
             if (active_ == job.state) active_.reset();
         }
         if (failure) job.result->set_exception(failure);
-        else job.result->set_value(std::move(text));
+        else job.result->set_value({std::move(text), std::chrono::steady_clock::now()});
     }
 
     void process_reference(const Job & job) {
@@ -298,8 +302,8 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             reference_pending_ = false;
         }
-        if (failure) job.result->set_exception(failure);
-        else job.result->set_value(std::move(text));
+        if (failure) job.reference_result->set_exception(failure);
+        else job.reference_result->set_value(std::move(text));
     }
 
     void process(const Job & job) {
@@ -339,7 +343,10 @@ private:
             process(job);
         }
         stream_.reset();
-        for (const auto & job : jobs_) if (job.result) job.result->set_value({});
+        for (const auto & job : jobs_) {
+            if (job.result) job.result->set_value({});
+            if (job.reference_result) job.reference_result->set_value({});
+        }
     }
 };
 
@@ -350,7 +357,7 @@ LiveRecognition::~LiveRecognition() = default;
 void LiveRecognition::start(int turn) { impl_->start(turn); }
 bool LiveRecognition::try_start(int turn) { return impl_->try_start(turn); }
 bool LiveRecognition::push(int turn, const float * samples, std::size_t count) { return impl_->push(turn, samples, count); }
-std::future<std::string> LiveRecognition::finish(int turn, Audio final_audio) {
+std::future<LiveTranscript> LiveRecognition::finish(int turn, Audio final_audio) {
     return impl_->finish(turn, std::move(final_audio));
 }
 std::future<std::string> LiveRecognition::transcribe_reference(Audio audio) { return impl_->transcribe_reference(std::move(audio)); }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "conversation/pipeline.h"
+#include "conversation/tools.h"
 
 #include <cstdint>
 #include <memory>
@@ -35,7 +36,7 @@ struct LanguageModelConfig {
     // Optional user-facing name; inference does not depend on it.
     std::string display_name;
     std::string backends_dir;
-    // Empty uses the GGUF's template. An unsupported template fails explicitly.
+    // Empty uses the GGUF's Jinja template, with ChatML as the fallback for missing metadata.
     std::string chat_template;
     int threads = 4;
     int gpu_layers = 0;
@@ -51,6 +52,8 @@ struct LanguageModelConfig {
     // Private reasoning is separate from the final-answer token budget.
     bool reasoning = false;
     int reasoning_tokens = default_reasoning_tokens;
+    std::vector<ConversationTool> tools;
+    int tool_max_tokens = 3072;
 };
 
 struct SynthesizerConfig {

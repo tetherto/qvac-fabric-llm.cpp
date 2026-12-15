@@ -90,6 +90,10 @@ public:
     virtual ~LanguageModel() = default;
     // Stop generation when the callback returns false. Do not retain callbacks.
     virtual void generate(const std::vector<Message> &, const TokenCallback &, Cancellation &) = 0;
+    virtual void generate_turn(const std::vector<Message> & messages, const TokenCallback & callback,
+                               Cancellation & cancellation) {
+        generate(messages, callback, cancellation);
+    }
     // Optional private reasoning for judgments; adapters keep it out of callbacks.
     virtual void generate_reasoned(const std::vector<Message> & messages, const TokenCallback & callback,
                                    Cancellation & cancellation) {

@@ -59,6 +59,12 @@ void test_prefilled_reasoning_remains_private() {
     require(visible == "A brief correction.", "Prefilled reasoning corrupted the visible correction");
     require(!output.reasoning_pending(), "The final answer retained a private-reasoning state");
 }
+
+void test_legacy_tool_markup_is_hidden() {
+    require(filter({"<tool_", "call>payload</tool_call>"}).empty(), "Tool payload was spoken with tools disabled");
+    require(filter({"Before. <tool_call>unfinished"}) == "Before. ", "Incomplete tool markup reached speech");
+}
+
 } // namespace
 
 int main() {
@@ -67,6 +73,7 @@ int main() {
         test_incomplete_output();
         test_stop();
         test_prefilled_reasoning_remains_private();
+        test_legacy_tool_markup_is_hidden();
         std::cout << "Response filter tests passed\n";
         return 0;
     } catch (const std::exception & error) {

@@ -3,7 +3,7 @@
 A local, modular voice bot: microphone audio → utterance detection → TranscribePsy EU
 (Parakeet engine) or Whisper ASR → a local GGUF language model → Supertonic,
 Pocket, Parler, Chatterbox, CosyVoice3, or Audio8 TTS → speaker output. BotPsy,
-Qwen3.5 2B, Qwen3 4B Instruct, and compatible custom GGUF language models use
+Qwen4 35B A3B, Qwen3.5 2B, Qwen3 4B Instruct, and compatible custom GGUF language models use
 the same native backend.
 The terminal application is `qvac-conversation-cli`.
 
@@ -114,6 +114,78 @@ Set `--llm-model` to the chosen GGUF and restart the session to load it.
 The clean view also accepts a JSON configuration with these model and sampling
 values; `config/llm-models.json` records the tested model profiles.
 
+The [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) profile
+(`qwen4-35b-a3b`) uses the split Unsloth UD-IQ1_M GGUF. Download both
+files from the [pinned GGUF revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ1_M)
+into the same directory and pass the first shard to `--llm-model`. For the
+terminal profile's default path, place both files in
+`speech-to-speech-exploration/models/qwen4` under the workspace.
+Together the shards take about 22.3 GB of disk space. The runtime reads
+the large per-layer embedding table on demand. The voice adapter uses the
+Qwen4 text chat format and defaults to immediate answers. Use
+`--temperature 1.0 --top-p 0.95 --top-k 20 --repeat-penalty 1.0` to
+match the profile when running the native CLI directly.
+
+### Desktop tool calls on macOS
+
+Add `--desktop-tools` with a tool-capable model to let the assistant open
+Calculator, Calendar, or Notes. Say “Please open Calculator” after the
+microphone is ready. The model requests the action, the host opens the application,
+and the model receives the launch result before giving a spoken response.
+The same flag can be passed to the clean terminal view after the log path.
+
+### Registering tools
+
+An application can supply its own tools in `LanguageModelConfig::tools`
+before calling `make_language_model`. Each `ConversationTool` declares a name,
+description, JSON object schema, and callback. The active Jinja template must
+support both tool definitions and tool calls. Fabric uses the shared llama.cpp
+chat parser for the model's format and validates arguments before dispatch. The
+callback runs synchronously on the generation thread and receives the turn's
+cancellation signal. The host owns permission checks and domain-specific validation.
+
+The supported schema is a closed object with up to 16 named properties and
+six required names. Properties support `string`, `boolean`, `integer` (JSON
+integer syntax), `number`, and `null`, with optional `enum` and `description`.
+The root accepts `properties`, `required`, `description`, and
+`additionalProperties: false` (the default for conversation tools).
+Unsupported schema keywords or types are rejected at registration.
+
+Fabric runs one call per model response and allows up to 12 call attempts per
+user turn. Each result is returned with its call ID. Repeating the same tool
+and arguments within a turn returns an error. Set `read_only` for tools that
+can safely run again and may need to read updated data.
+Argument schema failures can be corrected by the model. A malformed,
+incomplete, oversized, or unknown call gets one recovery reply with tools
+disabled. Tool-enabled model output is limited to 20 KiB and callback results to 24 KiB.
+Tool markup is kept out of speech.
+`--max-tokens` limits spoken text across the turn, including tool preambles
+and recovery. `LanguageModelConfig::tool_max_tokens` reserves extra generation
+tokens when tools are offered. `--reasoning` has a separate private budget on
+templates that support bounded reasoning.
+
+```cpp
+config.tools.push_back({
+    "lookup_order",
+    "Look up the status of an order by ID.",
+    R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+    [&](std::string_view arguments_json, qvac::conversation::Cancellation & cancellation) {
+        return order_service.lookup(arguments_json, cancellation);
+    },
+});
+```
+
+#### CLI example tools
+
+Pass `--tool-workspace /path/to/folder` with a tool-capable model to let it list and read
+supported text files in that folder and save Markdown, HTML, or text documents
+there. Listings are paginated. Pass the returned `next_page` as `after` to
+`list_files` to continue. To authorize replacing one filename for the session,
+pass `--tool-replace-document NAME`. On macOS, opening a document hands a
+private temporary copy to its default application.
+The model can use several tools in one turn. For a long document or several
+input files, allow more context, for example `--context 12288`.
+
 The smaller Qwen profile uses [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)
 through its text generation route. The pinned Unsloth Q4_K_M export is
 1,280,835,840 bytes and belongs at
@@ -161,9 +233,12 @@ qvac-conversation-cli --llm-model /models/Qwen3.5-2B-Q4_K_M.gguf \
 
 `--llm-name` is optional and controls the model identity supplied in host context.
 Without it, recognizable filenames provide the family name; arbitrary filenames
-use a generic local-model identity. The GGUF's embedded chat template is used.
-Historical reasoning markers in a non-thinking template do not cause synthetic
-thinking blocks to be inserted into its generation prefix.
+use a generic local-model identity. Pass any decoder-only GGUF supported by
+Fabric to `--llm-model`. Conversation uses llama.cpp's shared Jinja renderer
+and output parser, with ChatML as the fallback for missing template metadata.
+Use `--chat-template-file /path/to/template.jinja` to supply a template for the
+model, or set `chatTemplateFile` in terminal settings. Existing named
+`--chat-template` overrides also work for text chat.
 The optional `conversation-qwen-models` test uses `CONVERSATION_TEST_QWEN` for the
 local weights path. Setting `CONVERSATION_TEST_QWEN_CASE=topic-change` focuses on
 an interrupted explanation followed by a new activity, including rejection of a
@@ -434,6 +509,95 @@ calibration. File and text input modes work without a microphone.
 The JSON event interface reports microphone activity during responses and
 identifies interrupted turns. Configure interruption with `--no-interruption`
 and calibration with `--fixed-vad-threshold` and `--vad-threshold`.
+
+### Compare interruption and response timing
+
+Use the same models, devices and prompts for each run. Start with the default
+settings and `--events-json`. Repeat with `--playback-barge-in-ms 400`. Ask
+for a long reply, say a brief “uh-huh” during playback, then try “actually,
+switch to the second topic” during another reply. The experimental gate
+requires additional voiced audio after playback begins and allows pauses
+shorter than 120 ms within the candidate. The original speech gate still
+applies before playback. Check short commands such as “stop” too. The gate
+uses acoustic duration and can ignore a short intentional interruption.
+`--playback-barge-in-ms 0` selects the default behavior.
+
+To compare response latency separately, repeat with `--asr-fast-final` and
+compare `endpoint_to_asr_ready_ms` and the final transcript. It skips the
+batch pass if the native streaming final matches its last nonempty hypothesis.
+The batch pass still handles revised or empty native results and batch-only
+recognizers. Include short commands, exact names, and several input languages
+when comparing transcript quality. See [the event fields](app/events.md#events).
+
+For a paired ASR benchmark, set `CONVERSATION_TEST_ASR` to your streaming
+model and run `test-conversation-live-recognition-models --benchmark first.wav
+second.wav ...`. Set `CONVERSATION_TEST_ASR_LANGUAGE_GATE_MS` to the same
+value as in the conversation CLI (3000 for the standard live profile).
+The runner streams each WAV at real-time speed in both modes, alternates the
+mode order, and reports endpoint latency, whether batch inference ran, and
+whether the final transcripts matched. Use the same audio, including the
+same trailing pause, for comparable results.
+
+To replay the same overlap through both gates, build the conversation tests
+and run the capture test executable in replay mode:
+
+```sh
+test-conversation-duplex-capture --replay mic.wav playback.wav silero.bin
+```
+
+Use two equal-duration WAVs with a common start. The microphone track should
+contain the sound the mic actually received. The playback track is the clean
+assistant output, including any leading or trailing silence. Use one overlap
+scenario per clip. The command reports the first interrupt on the WAV timeline,
+or that the assistant continued. Omit the Silero path to compare with energy
+detection only. Replay uses a fixed input threshold and the software echo
+reference path. Use a live mic and speakers to check the device and room.
+
+### AmphionLive barge-in
+
+A learned interruption can retain speech shorter than the ordinary onset
+threshold. Capture holds finished overlap audio while the score is pending
+within the learned gate's quiet window. Encoder backlog clears stale work
+and uses duration-based detection for that overlap.
+
+The experimental detector uses the released AmphionLive 1.0 1.7B yield weights
+and Nemotron 3.5 ASR streaming encoder. It scores continuous 16 kHz audio on
+the encoder's two-frame operating point and uses the learned null vector in
+place of AmphionLive's Thinker state throughout playback. The upstream stack
+uses this vector during active text generation and switches to its Thinker
+state when only playback remains. QVAC's ASR, text LLM, and TTS still own the
+conversation. Use this mode to test acoustic yielding across languages.
+
+Obtain `heads.safetensors` from the published 1.7B checkpoint at
+`12944596d746d842ad263c8604055da16349c7a7`. Convert it with the repo's GGUF
+Python package and `safetensors`. Convert NVIDIA's `.nemo` archive with the
+[Fabric Nemotron converter](../parakeet/docs/models.md#nemotron-35-asr-conversion).
+The NVIDIA ASR GGUF from Hugging Face has a different layout.
+
+```sh
+python engines/speech/conversation/convert-amphionlive-yield-to-gguf.py heads.safetensors yield-1.7b.f16.gguf
+qvac-conversation-cli --llm-model llm.gguf --asr-model asr.gguf --tts-model tts.gguf \
+  --speech-vad-model silero.bin --amphionlive-encoder-model fabric-nemotron.q8_0.gguf \
+  --amphionlive-yield-model yield-1.7b.f16.gguf --events-json
+```
+
+`--amphionlive-backend` selects the encoder and yield head backend. It
+defaults to `cpu`. `--amphionlive-yield-threshold` defaults to the upstream
+0.005 probability threshold. Add `--playback-barge-in-ms 400` to combine the
+learned decision with a duration fallback. With the default duration of zero,
+the learned decision controls yielding during playback.
+
+Use the following runner to compare legacy detection, the duration gate, and
+the learned decision on synchronized microphone and playback WAVs:
+
+```sh
+test-conversation-duplex-capture --replay-amphionlive mic.wav playback.wav \
+  fabric-nemotron.q8_0.gguf yield-1.7b.f16.gguf silero.bin
+```
+
+The AmphionLive checkpoint is Apache 2.0 with inherited upstream notices.
+The NVIDIA encoder uses OpenMDW 1.1. Preserve notices and license texts if
+redistributing converted weights.
 
 ## TTS choices and voice controls
 

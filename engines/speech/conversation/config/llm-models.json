@@ -38,6 +38,18 @@
     "downloadUrl": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
   },
   {
+    "id": "qwen4-35b-a3b",
+    "name": "Qwen4 35B A3B",
+    "path": "speech-to-speech-exploration/models/qwen4/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
+    "sampling": {
+      "temperature": 1.0,
+      "topP": 0.95,
+      "topK": 20,
+      "repeatPenalty": 1.0
+    },
+    "source": "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+  },
+  {
     "id": "custom",
     "name": "Custom GGUF",
     "path": ""

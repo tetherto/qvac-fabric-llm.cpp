@@ -17,6 +17,7 @@ TurnDetector::TurnDetector(CaptureOptions options) : options_(options) {
         options.silence_ms <= 0 || options.minimum_speech_ms <= 0 ||
         options.maximum_utterance_ms < options.silence_ms + options.minimum_speech_ms ||
         options.interruption_speech_ms <= 0 ||
+        options.playback_barge_in_ms < 0 || options.playback_barge_in_ms > 5000 ||
         !std::isfinite(options.speech_probability_threshold) ||
         options.speech_probability_threshold <= 0 || options.speech_probability_threshold >= 1 ||
         options.preroll_ms < 0 || options.preroll_ms > milliseconds_per_second * 5 ||
@@ -26,7 +27,7 @@ TurnDetector::TurnDetector(CaptureOptions options) : options_(options) {
     audio_.reserve(samples_for_ms(options.maximum_utterance_ms));
 }
 
-bool TurnDetector::push(const float * samples, std::size_t count) {
+bool TurnDetector::push(const float * samples, std::size_t count, bool hold_candidate) {
     if (count == 0) return false;
     double energy = 0;
     for (std::size_t i = 0; i < count; ++i) energy += samples[i] * samples[i];
@@ -50,6 +51,8 @@ bool TurnDetector::push(const float * samples, std::size_t count) {
         }
         return false;
     }
+    // Keep the endpoint while waiting for a score, but let new speech reopen it.
+    if (hold_candidate && started_ && !voiced && silence_samples_ >= samples_for_ms(options_.silence_ms)) return true;
     started_ = true;
     const auto capacity = samples_for_ms(options_.maximum_utterance_ms);
     const auto accepted = std::min(count, capacity - audio_.size());
@@ -57,7 +60,7 @@ bool TurnDetector::push(const float * samples, std::size_t count) {
     if (audio_.size() == capacity) exceeded_limit_ = true;
     update_activity(voiced, count);
     if (silence_samples_ < samples_for_ms(options_.silence_ms)) return false;
-    if (has_speech() || exceeded_limit_) return true;
+    if (has_speech() || exceeded_limit_ || hold_candidate) return true;
     audio_.clear();
     started_ = false;
     speech_samples_ = silence_samples_ = 0;
@@ -79,6 +82,10 @@ void TurnDetector::update_activity(bool voiced, std::size_t count) {
 
 bool TurnDetector::has_speech() const {
     return speech_samples_ >= samples_for_ms(options_.minimum_speech_ms);
+}
+
+void TurnDetector::accept_candidate() {
+    if (started_) speech_samples_ = samples_for_ms(options_.minimum_speech_ms);
 }
 
 std::vector<float> TurnDetector::take() {
