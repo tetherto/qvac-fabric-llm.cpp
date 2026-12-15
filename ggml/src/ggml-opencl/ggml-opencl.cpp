@@ -33507,8 +33507,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                       !use_adreno_moe_kernels(backend_ctx, src0) &&
                       use_q4_0_bin_kernels(backend_ctx, src0);
 #endif
+    // a part of a transposed q8_0 weight has no layout the q8_0 kernels read
+    bool q8_0_trans_part = false;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (src0t == GGML_TYPE_Q8_0 && src0->view_src != nullptr) {
+        q8_0_trans_part = enable_adreno_trans_weight(backend_ctx, src0->view_src) &&
+                          (src0->view_offs != 0 || !ggml_are_same_shape(src0, src0->view_src));
+    }
+#endif
     if ((src0t == GGML_TYPE_Q4_0 || src0t == GGML_TYPE_Q8_0) && !q4_0_bin_layout &&
-        (!ggml_is_contiguous(src0) || src1->ne[2] > src0->ne[2])) {
+        (!ggml_is_contiguous(src0) || src1->ne[2] > src0->ne[2] || q8_0_trans_part)) {
         cl_mem f16_buf = ggml_cl_mul_mat_dequant_quant_to_f16(backend_ctx, src0, nullptr);
 
         ggml_tensor         fake_src0 = *src0;
@@ -33964,9 +33972,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             return;
         }
 
-        // q8_0 x fp32
+        // q8_0 x fp32, only the whole weight has the transposed layout
         if (src0t == GGML_TYPE_Q8_0 && src1t == GGML_TYPE_F32 &&
-            enable_adreno_trans_weight(backend_ctx, src0)) {
+            enable_adreno_trans_weight(backend_ctx, soa0_src) && src0->view_offs == 0 && ggml_are_same_shape(src0, soa0_src)) {
                 ggml_cl_mul_mat_q8_0_f32_adreno(backend, src0, src1, dst);
                 return;
         }
@@ -34488,7 +34496,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 if (ne11 < 32) {
                     break;
                 }
-                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
+                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || src0->view_offs != 0) {
                     break;
                 }
 
@@ -35897,6 +35905,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne1));
             CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+            {
+                // view offset in the block layout, the kernel maps it to the q and d buffers
+                GGML_ASSERT(src0->view_offs % ggml_type_size(GGML_TYPE_Q8_0) == 0);
+                const cl_ulong view_offs0 = src0->view_offs;
+                CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &view_offs0));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_q8_0_f32;
 
