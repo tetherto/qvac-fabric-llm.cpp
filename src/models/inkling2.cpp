@@ -227,6 +227,129 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     return ggml_cont(ctx0, ggml_permute(ctx0, out, 1, 0, 2, 3));
 }
 
+// Column of [past states of all sequences | tokens] with the conv input `lag` tokens before token t, the i-th token of
+// sequence s: a token of the ubatch, or one of the n_past inputs that the state of the sequence holds, oldest first.
+static int32_t conv_lag_column(int32_t t, int32_t i, int32_t s, int32_t lag, int32_t n_past, int32_t n_seqs) {
+    if (i >= lag) {
+        return n_seqs*n_past + t - lag;
+    }
+    return s*n_past + n_past + i - lag;
+}
+
+class llm_graph_input_inkling2_conv_lags : public llm_graph_input_i {
+public:
+    llm_graph_input_inkling2_conv_lags(int32_t n_past) : n_past(n_past) {}
+    virtual ~llm_graph_input_inkling2_conv_lags() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * lag_idx = nullptr; // I32 [n_tokens, n_past]
+
+    const int32_t n_past; // inputs before a token that the conv reads: n_conv - 1
+
+private:
+    void set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const;
+};
+
+void llm_graph_input_inkling2_conv_lags::set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const {
+    const int32_t n_tokens = ubatch->n_tokens;
+    const int32_t n_seqs   = ubatch->n_seqs;
+    for (int32_t t = ubatch->seq_off[s]; t < ubatch->seq_off[s + 1]; ++t) {
+        for (int32_t lag = 1; lag <= n_past; ++lag) {
+            data[(size_t) (lag - 1)*n_tokens + t] = conv_lag_column(t, t - ubatch->seq_off[s], s, lag, n_past, n_seqs);
+        }
+    }
+}
+
+void llm_graph_input_inkling2_conv_lags::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->is_ragged() && lag_idx->ne[0] == ubatch->n_tokens);
+
+    std::vector<int32_t> data((size_t) ubatch->n_tokens*n_past);
+    for (int32_t s = 0; s < (int32_t) ubatch->n_seqs; ++s) {
+        set_seq(data, ubatch, s);
+    }
+    ggml_backend_tensor_set(lag_idx, data.data(), 0, ggml_nbytes(lag_idx));
+}
+
+bool llm_graph_input_inkling2_conv_lags::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.is_ragged() && lag_idx->ne[0] == params.ubatch.n_tokens;
+}
+
+ggml_tensor * llama_model_inkling2::graph::build_conv_lag_idx() {
+    const int64_t n_past = hparams.n_shortconv_l_cache - 1;
+
+    auto inp = std::make_unique<llm_graph_input_inkling2_conv_lags>((int32_t) n_past);
+
+    inp->lag_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens, n_past);
+    ggml_set_input(inp->lag_idx);
+    ggml_set_name(inp->lag_idx, "conv_lag_idx");
+
+    ggml_tensor * lag_idx = inp->lag_idx;
+    res->add_input(std::move(inp));
+    return lag_idx;
+}
+
+// The input-dependent taps of a ragged ubatch, summed over the lags: the conv inputs `lag` tokens back are gathered
+// from the states of the sequences followed by the tokens, as the sequences have no common grid to slide over.
+ggml_tensor * llama_model_inkling2::graph::convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * past) {
+    const int64_t n_conv     = hparams.n_shortconv_l_cache;
+    const int64_t n_channels = cur->ne[0];
+    const int64_t n_seqs     = ubatch.n_seqs;
+    const int64_t n_heads    = dynamic->ne[0]/n_conv;
+
+    if (!conv_lag_idx) {
+        conv_lag_idx = build_conv_lag_idx();
+    }
+
+    // [n_channels, (n_conv - 1)*n_seqs] ahead of the tokens: the inputs of a sequence before the ubatch, oldest first
+    ggml_tensor * before = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));
+    before = ggml_reshape_2d(ctx0, before, n_channels, (n_conv - 1)*n_seqs);
+    ggml_tensor * inputs = ggml_concat(ctx0, before, cur, 1);
+
+    dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
+
+    ggml_tensor * out = nullptr;
+    for (int64_t lag = 0; lag < n_conv; ++lag) {
+        ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+        ggml_tensor * window = cur;
+        if (lag > 0) {
+            ggml_tensor * columns = ggml_view_1d(ctx0, conv_lag_idx, n_tokens, (lag - 1)*conv_lag_idx->nb[1]);
+            window = ggml_get_rows(ctx0, inputs, columns);
+        }
+        window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
+
+        ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
+
+        out = out ? ggml_add(ctx0, out, term) : term;
+    }
+    return out;
+}
+
+// The causal conv of a ragged ubatch: the op walks every sequence from its own state and returns the new states
+// behind the result. They go to the cells of the ubatch, where the equal split stores the last columns of its grid.
+ggml_tensor * llama_model_inkling2::graph::convolve_ragged(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past,
+        ggml_tensor * state, llm_graph_input_rs * inp, int64_t offset) {
+    const int64_t n_conv     = hparams.n_shortconv_l_cache;
+    const int64_t n_channels = cur->ne[0];
+    const int64_t n_seqs     = ubatch.n_seqs;
+    const int64_t n_state    = (n_conv - 1)*n_channels;
+
+    GGML_ASSERT(inp->seq_off != nullptr && cparams.n_rs_seq == 0);
+
+    ggml_tensor * conv = ggml_ssm_conv_ragged(ctx0, cur, past, weight, inp->seq_off, false);
+
+    const size_t row_size = ggml_row_size(conv->type, n_channels);
+
+    ggml_tensor * states_new = ggml_view_2d(ctx0, conv, n_state, n_seqs, ggml_row_size(conv->type, n_state), n_tokens*row_size);
+    ggml_tensor * cells      = ggml_view_2d(ctx0, state, n_state, n_seqs, state->nb[1],
+            inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, states_new, cells));
+
+    return ggml_view_2d(ctx0, conv, n_channels, n_tokens, row_size, 0);
+}
+
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
 // the last n_conv - 1 inputs of each sequence live in the recurrent state at channel offset `offset`
 ggml_tensor * llama_model_inkling2::graph::convolve(
@@ -248,6 +371,20 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+
+    if (ubatch.is_ragged()) {
+        past = ggml_cont(ctx0, past);
+
+        ggml_tensor * out = convolve_ragged(cur, weight, past, state, inp, offset);
+        if (dynamic) {
+            out = ggml_add(ctx0, out, convolve_ragged_taps(cur, dynamic, past));
+        }
+
+        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+        ggml_build_forward_expand(gf, out);
+
+        return out;
+    }
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);

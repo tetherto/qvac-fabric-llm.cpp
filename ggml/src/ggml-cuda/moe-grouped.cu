@@ -232,7 +232,7 @@ static bool moe_grouped_mul_mat_id_supported(const int device, const ggml_tensor
     }
     // the GEMM multiplies 4 bit activations
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), cc) != GGML_PREC_Q4) {
+    if (ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), ggml_cuda_mmq_src1_rows(dst), cc) != GGML_PREC_Q4) {
         return false;
     }
     return ids->ne[0]*ids->ne[1] >= MOE_GROUPED_MIN_MEAN_ROWS*src0->ne[2];

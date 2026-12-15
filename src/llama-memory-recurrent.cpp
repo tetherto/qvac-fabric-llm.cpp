@@ -103,6 +103,41 @@ static bool llama_rs_ragged_supported(ggml_backend_dev_t dev, const llama_hparam
     return ggml_backend_dev_supports_op(dev, conv) && ggml_backend_dev_supports_op(dev, gdn);
 }
 
+// whether dev can run the ragged conv of the short convolutions of a layer, as built by llama_model_inkling2::graph::convolve_ragged
+static bool llama_rs_ragged_conv_supported(ggml_backend_dev_t dev, const llama_hparams & hparams) {
+    const int64_t C      = hparams.n_sconv_channels;
+    const int64_t d_conv = hparams.n_shortconv_l_cache;
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr { ggml_init(params) };
+    ggml_context * ctx = ctx_ptr.get();
+
+    ggml_tensor * off  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 2);
+    ggml_tensor * cs   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1, C, 1);
+    ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
+    ggml_tensor * conv = ggml_ssm_conv_ragged(ctx, x, cs, w, off, false);
+
+    return ggml_backend_dev_supports_op(dev, conv);
+}
+
+// the archs whose graphs take ragged ubatches
+static bool llama_rs_ragged_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+}
+
+// whether dev can run the ragged ops of a layer of the arch
+static bool llama_rs_ragged_ops_supported(llm_arch arch, ggml_backend_dev_t dev, const llama_hparams & hparams) {
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        return llama_rs_ragged_conv_supported(dev, hparams);
+    }
+    return llama_rs_ragged_supported(dev, hparams);
+}
+
 llama_memory_recurrent::llama_memory_recurrent(
         const llama_model & model,
                  bool   no_alloc,
@@ -169,15 +204,14 @@ llama_memory_recurrent::llama_memory_recurrent(
     // speculative rollback (n_rs_seq > 0) keeps the equal split, which its snapshots rely on
     {
         const char * env = getenv("LLAMA_RS_RAGGED");
-        const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
-        rs_ragged = n_rs_seq == 0 && arch_ok && !(env && atoi(env) == 0);
+        rs_ragged = n_rs_seq == 0 && llama_rs_ragged_arch(model.arch) && !(env && atoi(env) == 0);
         for (int32_t il = 0; rs_ragged && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
             ggml_backend_dev_t dev = offload ? model.dev_layer(il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (!llama_rs_ragged_supported(dev, hparams)) {
-                LLAMA_LOG_INFO("%s: ragged ubatches disabled, %s does not support the ragged conv and gated delta net ops\n",
+            if (!llama_rs_ragged_ops_supported(model.arch, dev, hparams)) {
+                LLAMA_LOG_INFO("%s: ragged ubatches disabled, %s does not support the ragged ops of the recurrent layers\n",
                         __func__, ggml_backend_dev_name(dev));
                 rs_ragged = false;
             }

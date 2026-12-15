@@ -120,9 +120,19 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     return GGML_PREC_UNDEFINED;
 }
 
+// Rows of activations from which the native W4A4 instructions are the default. Below it they gain at most 2 % over Q8_1
+// activations (prefill of Inkling 2 Mini by ubatch on DGX Spark: 1.6 % at 8 rows, 2.1 % at 16, 5.5 % at 32), and those are
+// the batches of a decode step and of a draft under verification, which then stay close to the exact mat-vec path.
+static constexpr int64_t MMQ_Q4_MIN_ROWS = 17;
+
+int64_t ggml_cuda_mmq_src1_rows(const ggml_tensor * dst) {
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT_ID ? src1->ne[2] : src1->ne[1];
+}
+
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-// default to the native W4A4 instructions on Blackwell.
-ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
+// default to the native W4A4 instructions on Blackwell for batches of at least MMQ_Q4_MIN_ROWS rows.
+ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_src1, const int cc) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
 
     ggml_prec prec = prec_env;
@@ -134,6 +144,9 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
     if (prec == GGML_PREC_Q8 || !can_use_q4) {
+        return GGML_PREC_Q8;
+    }
+    if (prec == GGML_PREC_UNDEFINED && nrows_src1 < MMQ_Q4_MIN_ROWS) {
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;
@@ -190,7 +203,7 @@ size_t ggml_cuda_mmq_shared_src1_nbytes(const ggml_tensor * dst, const int devic
 
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
-    if (ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), cc) != GGML_PREC_Q8) {
+    if (ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), ggml_cuda_mmq_src1_rows(dst), cc) != GGML_PREC_Q8) {
         return 0;
     }
 
@@ -277,7 +290,8 @@ void ggml_cuda_mul_mat_q(
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
     // With fusion dst is the GLU output or the scale node, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+    const int64_t   nrows_src1 = ids ? src1->ne[2] : src1->ne[1];
+    const ggml_prec prec_src1  = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), nrows_src1, cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
@@ -611,7 +625,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
 
     // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
     const bool      fallback  = false;
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, ncols, cc);
     const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
     if (J_best == 0) {
         return false;

@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-inject.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1299,8 +1300,9 @@ protected:
     }
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
-    // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
-    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    // called after an injection for each of its chunks, while h_nextn still holds the context features of batch_inject:
+    // the n_rows rows of the chunk start at row i_row of that batch
+    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*i_row*/, int32_t /*n_rows*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1374,27 +1376,13 @@ public:
         return beg;
     }
 
-    bool process(const common_batch & batch_in) override {
-        if (batch_in.size() <= 0) {
-            return true;
-        }
+    using inject_chunk = common_speculative_inject_chunk;
 
-        // Target prefill may contain token IDs or multimodal embeddings. Both
-        // produce the target-layer features used to seed the draft KV cache, so
-        // embeddings are injected too, except the pinned ones skipped below.
-        // TODO: revisit after https://github.com/ggml-org/llama.cpp/pull/24669 is merged
-        const bool has_tokens     = batch_in.has_token();
-        const bool has_embeddings = batch_in.has_embd();
-        if (has_tokens == has_embeddings) {
-            return true;
-        }
-
-        const int32_t n_tokens = batch_in.size();
-
-        // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
-        std::vector<int32_t> i_batch_beg(n_seq, -1);
-        std::vector<int32_t> i_batch_end(n_seq, -1);
-        for (int32_t k = 0; k < n_tokens; ++k) {
+    // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch), -1 for a seq without rows
+    void find_seq_rows(const common_batch & batch_in, std::vector<int32_t> & i_batch_beg, std::vector<int32_t> & i_batch_end) const {
+        i_batch_beg.assign(n_seq, -1);
+        i_batch_end.assign(n_seq, -1);
+        for (int32_t k = 0; k < batch_in.size(); ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
                 continue;
@@ -1404,84 +1392,146 @@ public:
                 i_batch_beg[seq_id] = k;
             }
         }
+    }
 
-        auto * ctx_tgt = this->params.ctx_tgt;
-        auto * ctx_dft = this->params.ctx_dft;
+    // the rows to inject, by sequence and in pieces of at most one draft ubatch
+    std::vector<inject_chunk> find_inject_chunks(const common_batch & batch_in, bool has_embeddings) const {
+        std::vector<int32_t> i_batch_beg;
+        std::vector<int32_t> i_batch_end;
+        find_seq_rows(batch_in, i_batch_beg, i_batch_end);
 
-        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
-
+        std::vector<inject_chunk> chunks;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
             }
-            i_batch_beg[seq_id] = first_attended_row(batch_in, seq_id, i_batch_beg[seq_id], i_batch_end[seq_id]);
-            if (i_batch_beg[seq_id] > i_batch_end[seq_id]) {
+            const int32_t beg = first_attended_row(batch_in, seq_id, i_batch_beg[seq_id], i_batch_end[seq_id]);
+            const int32_t end = i_batch_end[seq_id];
+            if (beg > end) {
                 continue;
             }
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            const int32_t n_rows = end - beg + 1;
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
-            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+            const bool pos_pinned = batch_in.tokens[beg].pos[0] == batch_in.tokens[end].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
             }
+            common_speculative_inject_add_chunks(chunks, seq_id, beg, n_rows, (int32_t) llama_n_ubatch(params.ctx_dft));
+        }
+        return chunks;
+    }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
-
-                if (use_dev_features) {
-                    // the features are the target batch rows in the target's device buffer
-                    batch_inject.clear();
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
-                        const llama_pos p          = batch_in.tokens[row].pos[0];
-                        const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
-                    }
-
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                    if (rc != 0) {
-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                __func__, rc, (int) n_chunk, (int) offset);
-                        return false;
-                    }
-                    store_context_features(seq_id, n_chunk);
-                    continue;
-                }
-
-                // gather target features per extract layer; the fused decode encodes and
-                // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
-                    }
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
-                    }
-                }
-
-                batch_inject.clear();
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
-                    const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
-                }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
-                }
-                store_context_features(seq_id, n_chunk);
+    // gather the target features of one chunk per extract layer into features_buf from row i_row on
+    void gather_inject_features(const inject_chunk & chunk, int32_t i_row) {
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            const float * layer = llama_get_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k]);
+            if (!layer) {
+                GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+            }
+            for (int32_t i = 0; i < chunk.n_rows; ++i) {
+                float       * dst = features_buf.data() + (size_t) (i_row + i) * n_embd_enc + k * (size_t) n_embd_tgt;
+                const float * src = layer + (size_t) (chunk.beg + i) * n_embd_tgt;
+                std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
             }
         }
+    }
 
+    // the rows of a chunk with their features as host copies, in features_buf from row i_row on
+    void add_inject_rows(const common_batch & batch_in, const inject_chunk & chunk, int32_t i_row) {
+        for (int32_t i = 0; i < chunk.n_rows; ++i) {
+            const llama_pos p = batch_in.tokens[chunk.beg + i].pos[0];
+            const llama_pos pos_arr[4] = { p, p, p, 0 };
+            batch_inject.add_embd({ features_buf.data() + (size_t) (i_row + i) * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, chunk.seq_id, false);
+        }
+    }
+
+    // the rows of a chunk whose features are the target batch rows in the target's device buffer
+    void add_inject_dev_rows(const common_batch & batch_in, const inject_chunk & chunk) {
+        for (int32_t i = 0; i < chunk.n_rows; ++i) {
+            const int32_t   row        = chunk.beg + i;
+            const llama_pos p          = batch_in.tokens[row].pos[0];
+            const llama_pos pos_arr[4] = { p, p, p, 0 };
+            batch_inject.add_embd_row(row, pos_arr, chunk.seq_id, false);
+        }
+    }
+
+    void add_inject_chunk(const common_batch & batch_in, const inject_chunk & chunk, int32_t i_row) {
+        if (use_dev_features) {
+            add_inject_dev_rows(batch_in, chunk);
+            return;
+        }
+        gather_inject_features(chunk, i_row);
+        add_inject_rows(batch_in, chunk, i_row);
+    }
+
+    // features_buf is sized up front, so the views of the rows stay valid
+    void fill_inject_batch(const common_batch & batch_in, const std::vector<inject_chunk> & chunks, size_t first, size_t n_chunks) {
+        if (!use_dev_features) {
+            features_buf.resize((size_t) common_speculative_inject_count_rows(chunks, first, n_chunks) * n_embd_enc);
+        }
+        batch_inject.clear();
+
+        int32_t i_row = 0;
+        for (size_t c = first; c < first + n_chunks; ++c) {
+            add_inject_chunk(batch_in, chunks[c], i_row);
+            i_row += chunks[c].n_rows;
+        }
+    }
+
+    // the heads that keep context features read them chunk by chunk, see store_context_features()
+    void store_chunks_context_features(const std::vector<inject_chunk> & chunks, size_t first, size_t n_chunks) {
+        int32_t i_row = 0;
+        for (size_t c = first; c < first + n_chunks; ++c) {
+            store_context_features(chunks[c].seq_id, i_row, chunks[c].n_rows);
+            i_row += chunks[c].n_rows;
+        }
+    }
+
+    // One draft decode for the chunks [first, first + n_chunks), each of another sequence: the fused decode encodes the
+    // target features and injects them into the K/V cache at the target positions. The draft context keeps the rows of
+    // a sequence together in a ubatch, so every sequence gets what a decode of its own would compute.
+    bool inject(const common_batch & batch_in, const std::vector<inject_chunk> & chunks, size_t first, size_t n_chunks) {
+        fill_inject_batch(batch_in, chunks, first, n_chunks);
+
+        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+        if (rc != 0) {
+            LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, first seq_id=%d)\n",
+                    __func__, rc, (int) batch_inject.size(), (int) chunks[first].seq_id);
+            return false;
+        }
+        store_chunks_context_features(chunks, first, n_chunks);
         return true;
+    }
+
+    bool inject_all(const common_batch & batch_in, const std::vector<inject_chunk> & chunks) {
+        size_t first = 0;
+        for (const size_t n_chunks : common_speculative_inject_plan(chunks, n_decode_max)) {
+            if (!inject(batch_in, chunks, first, n_chunks)) {
+                return false;
+            }
+            first += n_chunks;
+        }
+        return true;
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (batch_in.size() <= 0) {
+            return true;
+        }
+
+        // Target prefill may contain token IDs or multimodal embeddings. Both
+        // produce the target-layer features used to seed the draft KV cache, so
+        // embeddings are injected too, except the pinned ones that find_inject_chunks() skips.
+        // TODO: revisit after https://github.com/ggml-org/llama.cpp/pull/24669 is merged
+        const bool has_tokens     = batch_in.has_token();
+        const bool has_embeddings = batch_in.has_embd();
+        if (has_tokens == has_embeddings) {
+            return true;
+        }
+
+        return inject_all(batch_in, find_inject_chunks(batch_in, has_embeddings));
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1658,7 +1708,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+    void store_context_features(llama_seq_id seq_id, int32_t i_row, int32_t n_rows) override {
         if (!has_markov_context) {
             return;
         }
@@ -1666,14 +1716,14 @@ protected:
         if (!state) {
             return;
         }
-        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-        for (int32_t i = 0; i < n_chunk; ++i) {
-            const llama_pos pos = batch_inject.tokens[i].pos[0];
+        const llama_pos pos_min = std::max(0, batch_inject.tokens[i_row + n_rows - 1].pos[0] - block_size);
+        for (int32_t i = 0; i < n_rows; ++i) {
+            const llama_pos pos = batch_inject.tokens[i_row + i].pos[0];
             if (pos < pos_min) {
                 continue;
             }
             const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
-            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) (i_row + i) * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             ctx_pos[slot] = pos;
         }
     }
@@ -2009,20 +2059,20 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+    void store_context_features(llama_seq_id seq_id, int32_t i_row, int32_t n_rows) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
             const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
-            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-            for (int32_t i = 0; i < n_chunk; ++i) {
-                const llama_pos pos = batch_inject.tokens[i].pos[0];
+            const llama_pos pos_min = std::max(0, batch_inject.tokens[i_row + n_rows - 1].pos[0] - block_size);
+            for (int32_t i = 0; i < n_rows; ++i) {
+                const llama_pos pos = batch_inject.tokens[i_row + i].pos[0];
                 if (pos < pos_min) {
                     continue;
                 }
                 const size_t slot = seq_offset + (size_t) pos % lilicorr_rows;
                 std::memcpy(lilicorr_embd.data() + slot * (size_t) n_embd_dec,
-                        projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                        projected + (size_t) (i_row + i) * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
                 lilicorr_pos[slot] = pos;
             }
         }
