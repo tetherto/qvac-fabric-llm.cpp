@@ -158,8 +158,8 @@ Argument schema failures can be corrected by the model. A malformed,
 incomplete, oversized, or unknown call gets one recovery reply with tools
 disabled. The wire payload is limited to 20 KiB and callback results to 24 KiB.
 Tool markup is kept out of speech.
-With local Qwen4, `--max-tokens` limits the spoken reply and the tool budget
-applies once the model starts a call. `--reasoning` retains its private token
+With local Qwen4, `--max-tokens` limits all spoken text across a turn,
+including tool preambles and recovery. The tool budget applies once the model starts a call. `--reasoning` retains its private token
 budget when tools are registered.
 
 ```cpp

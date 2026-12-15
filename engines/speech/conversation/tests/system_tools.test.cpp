@@ -6,6 +6,9 @@
 #include <chrono>
 #include <fstream>
 #include <thread>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 
@@ -87,38 +90,73 @@ void test_concurrent_workspace_creation_is_preserved() {
     std::ofstream(staged) << "tool";
     std::thread writer([&] { std::ofstream(destination) << "other writer"; });
     writer.join();
-    require(!app::detail::publish_document(staged, destination, false), "Publication overwrote a competing file");
+#if defined(_WIN32)
+    const auto directory = CreateFileW(workspace.path.c_str(), FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const auto file = CreateFileW(staged.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(directory != INVALID_HANDLE_VALUE && file != INVALID_HANDLE_VALUE, "Could not open publication fixture");
+    const bool published = app::detail::publish_document(directory, file, destination.filename().native(), false);
+    CloseHandle(file);
+    CloseHandle(directory);
+#elif defined(__unix__) || defined(__APPLE__)
+    const auto directory = ::open(workspace.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(directory >= 0, "Could not open publication fixture");
+    const bool published = app::detail::publish_document(directory, staged.filename().c_str(), destination.filename().c_str(), false);
+    ::close(directory);
+#else
+    const bool published = false;
+#endif
+    require(!published, "Publication overwrote a competing file");
     std::ifstream input(destination);
     const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     require(content == "other writer", "The competing file's content changed");
 }
 
-void test_workspace_reads_use_the_pinned_directory() {
-#if defined(__unix__) || defined(__APPLE__)
+void test_workspace_operations_use_the_pinned_directory() {
     Workspace workspace;
     const auto active = workspace.path / "active";
     const auto moved = workspace.path / "moved";
-    const auto outside = workspace.path / "outside";
     fs::create_directories(active);
-    fs::create_directories(outside);
     std::ofstream(active / "report.txt") << "original workspace";
-    std::ofstream(outside / "report.txt") << "outside workspace";
     auto tools = app::make_host_tools(false, active.string());
-    const auto read = std::find_if(tools.begin(), tools.end(), [](const ConversationTool & tool) {
-        return tool.name == "read_file";
-    });
-    require(read != tools.end(), "Workspace read tool was not registered");
     fs::rename(active, moved);
-    fs::create_directory_symlink(outside, active);
-    fs::create_symlink(outside / "report.txt", moved / "link.txt");
+    fs::create_directory(active);
+    std::ofstream(active / "report.txt") << "outside workspace";
+    std::ofstream(active / "different.txt") << "outside workspace";
+#if defined(__unix__) || defined(__APPLE__)
+    fs::create_symlink(active / "report.txt", moved / "link.txt");
+#endif
     std::ofstream(moved / "large.txt") << std::string(17 * 1024, 'x');
     Cancellation cancellation;
-    const auto result = [&](const char * filename) {
-        return ToolJson::parse(read->handler(ToolJson({{"filename", filename}}).dump(), cancellation));
+    const auto invoke = [&](const char * name, const ToolJson & args) {
+        const auto tool = std::find_if(tools.begin(), tools.end(), [&](const ConversationTool & item) {
+            return item.name == name;
+        });
+        require(tool != tools.end(), "Workspace tool was not registered");
+        return tool->handler(args.dump(), cancellation);
     };
-    require(result("report.txt").at("content") == "original workspace", "Read escaped the pinned directory");
-    require(result("link.txt").contains("error"), "Read followed a workspace symlink");
-    require(result("large.txt").contains("error"), "Read accepted an oversized file");
+    const auto read = [&](const char * name) {
+        return ToolJson::parse(invoke("read_file", {{"filename", name}}));
+    };
+    require(read("report.txt").at("content") == "original workspace", "Read escaped the pinned directory");
+#if defined(__unix__) || defined(__APPLE__)
+    require(read("link.txt").contains("error"), "Read followed a workspace symlink");
+#endif
+    require(read("large.txt").contains("error"), "Read accepted an oversized file");
+    const auto files = ToolJson::parse(invoke("list_files", ToolJson::object())).at("files");
+    require(files == ToolJson::array({"large.txt", "report.txt"}), "Listing escaped the pinned directory");
+    require(invoke("write_document", {{"filename", "report.txt"}, {"content", "updated"}, {"replace", true}}) ==
+        "Saved report.txt.", "Replacement did not use the pinned directory");
+    require(read("report.txt").at("content") == "updated", "Write and read used different workspaces");
+    std::ifstream outside(active / "report.txt");
+    require(std::string(std::istreambuf_iterator<char>(outside), {}) == "outside workspace",
+            "Replacement changed the new directory");
+    require(invoke("write_document", {{"filename", "new.txt"}, {"content", "new"}}) == "Saved new.txt." &&
+            fs::exists(moved / "new.txt") && !fs::exists(active / "new.txt"), "Creation escaped the pinned directory");
+#if defined(__APPLE__)
+    require(ToolJson::parse(invoke("open_document", {{"filename", "different.txt"}})).contains("error"),
+            "Opening a document used the replacement directory");
 #endif
 }
 
@@ -331,7 +369,7 @@ int main() {
     try {
         test_workspace_turn();
         test_concurrent_workspace_creation_is_preserved();
-        test_workspace_reads_use_the_pinned_directory();
+        test_workspace_operations_use_the_pinned_directory();
         test_native_tool_markup();
         test_caller_registration();
         test_schema_rejections();

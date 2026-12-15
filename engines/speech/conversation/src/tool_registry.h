@@ -25,7 +25,7 @@ class ToolRegistry {
 public:
     explicit ToolRegistry(const std::vector<ConversationTool> & tools);
     bool empty() const { return tools_.empty(); }
-    void run_turn(const TokenCallback &, Cancellation &, const ToolInference &) const;
+    void run_turn(const TokenCallback &, Cancellation &, const ToolInference &, const TokenCallback & fallback = {}) const;
 
 private:
     struct RegisteredTool {

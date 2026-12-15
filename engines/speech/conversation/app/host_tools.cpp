@@ -8,20 +8,22 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #include <winternl.h>
-#include <random>
 #endif
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <sys/param.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #endif
@@ -67,39 +69,38 @@ FileHandle open_workspace(const fs::path & path) {
     return directory;
 }
 
-FileHandle open_workspace_file(HANDLE directory, std::wstring name) {
-    using OpenFile = NTSTATUS (NTAPI *)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
-    static const auto open_file = reinterpret_cast<OpenFile>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenFile"));
+FileHandle open_workspace_file(HANDLE directory, std::wstring name, ACCESS_MASK access = FILE_GENERIC_READ,
+                               bool create = false) {
+    using NtCreate = NTSTATUS (NTAPI *)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    static const auto create_file = reinterpret_cast<NtCreate>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
     constexpr ULONG synchronous_io = 0x20;
     constexpr ULONG non_directory = 0x40;
     constexpr ULONG open_reparse_point = 0x00200000;
     constexpr ULONG case_insensitive = 0x40;
-    if (!open_file || name.size() > std::numeric_limits<USHORT>::max() / sizeof(wchar_t)) return {};
+    constexpr ULONG open_existing = 1;
+    constexpr ULONG create_new = 2;
+    if (!create_file || name.size() > std::numeric_limits<USHORT>::max() / sizeof(wchar_t)) return {};
     const auto bytes = static_cast<USHORT>(name.size() * sizeof(wchar_t));
     UNICODE_STRING filename{bytes, bytes, name.data()};
     OBJECT_ATTRIBUTES attributes{sizeof(OBJECT_ATTRIBUTES), directory, &filename, case_insensitive, nullptr, nullptr};
     IO_STATUS_BLOCK status{};
     HANDLE handle = nullptr;
-    if (open_file(&handle, FILE_GENERIC_READ, &attributes, &status, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                  synchronous_io | non_directory | open_reparse_point) < 0) return {};
+    const ULONG sharing = create ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    if (create_file(&handle, access, &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL, sharing,
+                    create ? create_new : open_existing, synchronous_io | non_directory | open_reparse_point,
+                    nullptr, 0) < 0) return {};
     return FileHandle(handle);
 }
 
-void publish_windows_document(const fs::path & path, const std::string & content, bool replace) {
-    std::random_device random;
-    const auto temporary = path.parent_path() /
-        (L".qvac-document-" + std::to_wstring(random()) + L"-" + std::to_wstring(random()));
-    const auto handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not create the document.");
-    DWORD written = 0;
-    const auto wrote = WriteFile(handle, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-    const auto closed = CloseHandle(handle);
-    if (!wrote || !closed || written != content.size() || !detail::publish_document(temporary, path, replace)) {
-        DeleteFileW(temporary.c_str());
-        throw std::runtime_error("Could not save the document.");
-    }
+bool regular_file_attributes(DWORD attributes) {
+    return !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+bool regular_file(HANDLE file, BY_HANDLE_FILE_INFORMATION & info) {
+    return GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
+        regular_file_attributes(info.dwFileAttributes);
 }
 #endif
 
@@ -118,7 +119,6 @@ public:
 #endif
     }
     fs::path document_name(const std::string &) const;
-    fs::path document_path(const std::string &) const;
     ToolJson list_files() const;
     std::string read_document(const fs::path &) const;
     void write_document(const fs::path &, const std::string &, bool) const;
@@ -168,8 +168,7 @@ std::string WorkspaceFiles::read_document(const fs::path & name) const {
 #elif defined(_WIN32)
     auto file = open_workspace_file(directory_.get(), name.native());
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    if (!file || !regular_file(file.get(), info)) {
         throw std::invalid_argument("The file does not exist or is not a regular workspace file.");
     }
     if (info.nFileSizeHigh || info.nFileSizeLow > maximum_document_bytes) {
@@ -205,61 +204,122 @@ fs::path WorkspaceFiles::document_name(const std::string & filename) const {
     return name;
 }
 
-fs::path WorkspaceFiles::document_path(const std::string & filename) const {
-    const auto path = workspace_ / document_name(filename);
-    if (fs::is_symlink(fs::symlink_status(path))) throw std::invalid_argument("Symbolic links are outside the tool workspace.");
-    return path;
-}
-
 ToolJson WorkspaceFiles::list_files() const {
     std::vector<std::string> files;
-    for (const auto & entry : fs::directory_iterator(workspace_)) {
-        const auto name = entry.path().filename().string();
-        if (name.front() != '.' && fs::is_regular_file(entry.symlink_status()) && readable_document(entry.path())) {
-            files.push_back(name);
+#if defined(__unix__) || defined(__APPLE__)
+    // Open a new directory stream so each list starts at its own offset.
+    const auto descriptor = ::openat(directory_.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (descriptor < 0) throw std::runtime_error("Could not list the workspace.");
+    std::unique_ptr<DIR, decltype(&::closedir)> entries(::fdopendir(descriptor), &::closedir);
+    if (!entries) {
+        ::close(descriptor);
+        throw std::runtime_error("Could not list the workspace.");
+    }
+    for (;;) {
+        errno = 0;
+        const auto * entry = ::readdir(entries.get());
+        if (!entry) {
+            if (errno) throw std::runtime_error("Could not list the workspace.");
+            break;
+        }
+        if (entry->d_name[0] == '.' || !readable_document(entry->d_name)) continue;
+        struct stat info{};
+        if (::fstatat(descriptor, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(info.st_mode)) {
+            files.emplace_back(entry->d_name);
         }
     }
+#elif defined(_WIN32)
+    alignas(FILE_ID_BOTH_DIR_INFO) std::array<unsigned char, maximum_document_bytes> buffer{};
+    auto info_class = FileIdBothDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(directory_.get(), info_class, buffer.data(), static_cast<DWORD>(buffer.size()))) {
+        const auto * entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(buffer.data());
+        for (;;) {
+            const fs::path name(std::wstring(entry->FileName, entry->FileNameLength / sizeof(wchar_t)));
+            if (!name.empty() && name.native().front() != L'.' && regular_file_attributes(entry->FileAttributes) &&
+                readable_document(name)) {
+                files.push_back(name.string());
+            }
+            if (!entry->NextEntryOffset) break;
+            const auto * next = reinterpret_cast<const unsigned char *>(entry) + entry->NextEntryOffset;
+            entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(next);
+        }
+        info_class = FileIdBothDirectoryInfo;
+    }
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Could not list the workspace.");
+#else
+    throw std::runtime_error("Workspace listing is unavailable on this platform.");
+#endif
     std::sort(files.begin(), files.end());
     return {{"workspace", workspace_.filename().string()}, {"files", files}};
 }
 
-void WorkspaceFiles::write_document(const fs::path & path, const std::string & content, bool replace) const {
-    if (!writable_document(path) || content.empty() || content.size() > maximum_document_bytes) {
+fs::path temporary_document_name() {
+    std::random_device random;
+    return ".qvac-document-" + std::to_string(random()) + "-" + std::to_string(random());
+}
+
+void WorkspaceFiles::write_document(const fs::path & name, const std::string & content, bool replace) const {
+    if (!writable_document(name) || content.empty() || content.size() > maximum_document_bytes) {
         throw std::invalid_argument("Supply a nonempty HTML, Markdown, or text document within the size limit.");
     }
-    if (fs::exists(path) && (!replace || !fs::is_regular_file(path))) {
+    const auto temporary = temporary_document_name();
+#if defined(__unix__) || defined(__APPLE__)
+    const auto directory = directory_.get();
+    struct stat existing{};
+    if (::fstatat(directory, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0 && (!replace || !S_ISREG(existing.st_mode))) {
         throw std::invalid_argument("That document already exists. Use replace only for a requested update.");
     }
-#if defined(__unix__) || defined(__APPLE__)
-    auto temporary = (workspace_ / ".qvac-document-XXXXXX").string();
-    const int descriptor = mkstemp(temporary.data());
+    const auto descriptor = ::openat(directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (descriptor < 0) throw std::runtime_error("Could not create the document.");
     std::size_t written = 0;
     while (written < content.size()) {
-        const auto count = write(descriptor, content.data() + written, content.size() - written);
+        const auto count = ::write(descriptor, content.data() + written, content.size() - written);
         if (count > 0) written += static_cast<std::size_t>(count);
         else if (count == 0 || errno != EINTR) break;
     }
-    const auto closed = close(descriptor);
-    const bool published = written == content.size() && closed == 0 && detail::publish_document(temporary, path, replace);
-    std::error_code cleanup;
-    fs::remove(temporary, cleanup);
+    const auto closed = ::close(descriptor);
+    const bool published = written == content.size() && closed == 0 &&
+        detail::publish_document(directory, temporary.c_str(), name.c_str(), replace);
+    ::unlinkat(directory, temporary.c_str(), 0);
     if (!published) throw std::runtime_error("Could not save the document.");
 #elif defined(_WIN32)
-    publish_windows_document(path, content, replace);
+    auto existing = open_workspace_file(directory_.get(), name.native(), FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (existing && (!replace || !regular_file(existing.get(), info))) {
+        throw std::invalid_argument("That document already exists. Use replace only for a requested update.");
+    }
+    existing.reset();
+    auto staged = open_workspace_file(directory_.get(), temporary.native(), FILE_GENERIC_WRITE | DELETE, true);
+    if (!staged) throw std::runtime_error("Could not create the document.");
+    DWORD written = 0;
+    if (!WriteFile(staged.get(), content.data(), static_cast<DWORD>(content.size()), &written, nullptr) ||
+        written != content.size() || !detail::publish_document(directory_.get(), staged.get(), name.native(), replace)) {
+        FILE_DISPOSITION_INFO remove{TRUE};
+        SetFileInformationByHandle(staged.get(), FileDispositionInfo, &remove, sizeof(remove));
+        throw std::runtime_error("Could not save the document.");
+    }
 #else
     throw std::runtime_error("Workspace file writes are unavailable on this platform.");
 #endif
 }
 
-void WorkspaceFiles::open_document(const fs::path & path) const {
-    if (!writable_document(path) || !fs::is_regular_file(path)) {
+void WorkspaceFiles::open_document(const fs::path & name) const {
+#if defined(__APPLE__)
+    FileDescriptor file(::openat(directory_.get(), name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct stat opened{};
+    if (!writable_document(name) || file.get() < 0 ||
+        ::fstat(file.get(), &opened) != 0 || !S_ISREG(opened.st_mode)) {
         throw std::invalid_argument("Select an existing HTML, Markdown, or text document.");
     }
-#if defined(__APPLE__)
-    std::string file = path.string();
+    // Launch Services needs a path. Resolve it from the open file, then verify its identity.
+    char resolved[MAXPATHLEN]{};
+    struct stat current{};
+    if (::fcntl(file.get(), F_GETPATH, resolved) != 0 || ::lstat(resolved, &current) != 0 ||
+        !S_ISREG(current.st_mode) || opened.st_dev != current.st_dev || opened.st_ino != current.st_ino) {
+        throw std::runtime_error("The workspace document moved before it could be opened.");
+    }
     char program[] = "/usr/bin/open";
-    char * arguments[] = {program, file.data(), nullptr};
+    char * arguments[] = {program, resolved, nullptr};
     pid_t child;
     if (posix_spawn(&child, program, nullptr, nullptr, arguments, *_NSGetEnviron()) != 0) {
         throw std::runtime_error("Could not open the document.");
@@ -306,15 +366,15 @@ void add_workspace_tools(std::vector<ConversationTool> & tools, const std::strin
     tools.push_back(host_tool("write_document", "Create a text, Markdown, or HTML document. Set replace only for a requested update.",
         {{"filename", filename}, {"content", {{"type", "string"}}}, {"replace", {{"type", "boolean"}}}}, {"filename", "content"},
         [files](const ToolJson & args) {
-            const auto path = files->document_path(args.at("filename").get<std::string>());
-            files->write_document(path, args.at("content").get<std::string>(), args.value("replace", false));
-            return "Saved " + path.filename().string() + ".";
+            const auto name = files->document_name(args.at("filename").get<std::string>());
+            files->write_document(name, args.at("content").get<std::string>(), args.value("replace", false));
+            return "Saved " + name.string() + ".";
         }));
     tools.push_back(host_tool("open_document", "Open a text, Markdown, or HTML document in its default application.",
         {{"filename", filename}}, {"filename"}, [files](const ToolJson & args) {
-            const auto path = files->document_path(args.at("filename").get<std::string>());
-            files->open_document(path);
-            return "Opened " + path.filename().string() + ".";
+            const auto name = files->document_name(args.at("filename").get<std::string>());
+            files->open_document(name);
+            return "Opened " + name.string() + ".";
         }));
 }
 

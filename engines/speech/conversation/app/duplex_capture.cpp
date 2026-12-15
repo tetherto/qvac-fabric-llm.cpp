@@ -100,7 +100,7 @@ void DuplexCaptureProcessor::set_responding(bool responding) {
     if (responding && !responding_) {
         interruption_speech_samples_ = 0;
         interruption_quiet_samples_ = 0;
-        overlap_candidate_ = overlap_completed_ = false;
+        overlap_candidate_ = false;
         voiced_onset_ = {};
         response_playback_sequence_ = audible_playback_sequence_.load(std::memory_order_relaxed);
         if (options_.speech_probability_reset) options_.speech_probability_reset();
@@ -152,7 +152,7 @@ void DuplexCaptureProcessor::reset_detector(bool reset_classifier) {
     detector_ = TurnDetector(calibrated);
     interruption_speech_samples_ = streamed_samples_ = 0;
     interruption_quiet_samples_ = 0;
-    overlap_candidate_ = overlap_completed_ = false;
+    overlap_candidate_ = false;
     voiced_onset_ = last_voiced_ = {};
     streaming_ = false;
     if (reset_classifier && options_.speech_probability_reset) options_.speech_probability_reset();
@@ -280,7 +280,6 @@ bool DuplexCaptureProcessor::track_interruption(const float * pcm, std::size_t c
             reset_detector();
             return false;
         }
-        overlap_completed_ = completed && wait_for_score;
     }
     return true;
 }
@@ -291,9 +290,8 @@ void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t co
         if (options_.playback_yield) options_.playback_yield(cleaned.data(), count, false);
         return;
     }
-    // A pending learned score can arrive after the candidate audio has ended.
-    const bool completed = overlap_completed_ ||
-        detector_.push(cleaned.data(), cleaned.size(), overlap_candidate_ && responding_ && bool(options_.playback_yield));
+    const bool hold_candidate = overlap_candidate_ && responding_ && bool(options_.playback_yield);
+    const bool completed = detector_.push(cleaned.data(), cleaned.size(), hold_candidate);
     if (detector_.voiced_last_frame()) last_voiced_ = AudioClock::now();
     if (responding_ || overlap_candidate_) {
         if (!track_interruption(cleaned.data(), count, completed, update)) return;

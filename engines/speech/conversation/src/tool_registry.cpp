@@ -165,7 +165,8 @@ ToolRegistry::ToolRegistry(const std::vector<ConversationTool> & tools) {
     }
 }
 
-void ToolRegistry::run_turn(const TokenCallback & reply, Cancellation & cancellation, const ToolInference & infer) const {
+void ToolRegistry::run_turn(const TokenCallback & reply, Cancellation & cancellation, const ToolInference & infer,
+                            const TokenCallback & fallback) const {
     std::vector<common_chat_msg> history;
     std::vector<std::pair<std::string, ToolJson>> invocations;
     std::string recovery = "The tool call limit was reached.";
@@ -215,7 +216,7 @@ void ToolRegistry::run_turn(const TokenCallback & reply, Cancellation & cancella
     const auto answer = infer(history, {}, reply, recovery);
     if (!cancellation.cancelled() && answer.status != ToolReplyStatus::stopped &&
         answer.message.content.find_first_not_of(" \t\r\n") == std::string::npos) {
-        reply(no_tool_reply);
+        (fallback ? fallback : reply)(no_tool_reply);
     }
 }
 

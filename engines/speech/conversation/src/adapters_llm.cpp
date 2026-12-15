@@ -301,9 +301,19 @@ public:
             generate(messages, callback, cancellation);
             return;
         }
+        int remaining_visible = config_.max_tokens;
         tools_.run_turn(callback, cancellation,
             [&](const auto & history, const auto & definitions, const TokenCallback & reply, std::string_view recovery) {
-                return generate_tool_reply(messages, history, definitions, reply, cancellation, recovery);
+                return generate_tool_reply(messages, history, definitions, reply, cancellation, recovery, remaining_visible);
+            }, [&](const std::string & fallback) {
+                if (remaining_visible == 0 || cancellation.cancelled()) return false;
+                const auto * vocab = llama_model_get_vocab(model_.get());
+                const auto tokens = common_tokenize(vocab, fallback, false, false);
+                std::string bounded;
+                for (std::size_t i = 0; i < tokens.size() && remaining_visible > 0; ++i, --remaining_visible) {
+                    bounded += token_piece(vocab, tokens[i]);
+                }
+                return bounded.empty() || callback(bounded);
             });
     }
 
@@ -338,15 +348,19 @@ public:
 private:
     ToolReply generate_tool_reply(const std::vector<Message> & messages, const std::vector<common_chat_msg> & history,
                                   const std::vector<common_chat_tool> & definitions, const TokenCallback & callback,
-                                  Cancellation & cancellation, std::string_view recovery) {
+                                  Cancellation & cancellation, std::string_view recovery, int & remaining_visible) {
         ToolReply answer;
         answer.message.role = "assistant";
+        if (remaining_visible == 0) {
+            answer.status = ToolReplyStatus::stopped;
+            return answer;
+        }
         const auto * vocab = llama_model_get_vocab(model_.get());
         const bool allow_tools = !definitions.empty();
         const auto context_tokens = llama_n_ctx(context_.get());
         const auto tool_budget = allow_tools ? std::min<int>(config_.tool_max_tokens, context_tokens / 4) : 0;
         const auto private_budget = config_.reasoning ? config_.reasoning_tokens : 0;
-        const auto reserve = reply_token_reserve({config_.max_tokens, private_budget}) + tool_budget;
+        const auto reserve = reply_token_reserve({remaining_visible, private_budget}) + tool_budget;
         ToolPrompt prompt;
         if (reserve < context_tokens) {
             prompt = fit_tool_prompt(vocab, tool_templates_.get(), messages, history, definitions, recovery,
@@ -376,7 +390,7 @@ private:
         // Stop the visible phase at a tool opener so payload tokens use their own budget.
         int used_visible = answer.message.content.empty() ? 0 : 1;
         if (output.tool_frame() == detail::ResponseFilter::ToolFrame::none) {
-            sample_output(vocab, position, sampler.get(), output, cancellation, config_.max_tokens,
+            sample_output(vocab, position, sampler.get(), output, cancellation, remaining_visible,
                 false, used_visible, allow_tools);
         }
         if (allow_tools && output.tool_frame() == detail::ResponseFilter::ToolFrame::incomplete) {
@@ -384,6 +398,7 @@ private:
             sample_output(vocab, position, sampler.get(), output, cancellation, tool_budget, false, used_tool);
         }
         output.finish();
+        remaining_visible -= output.visible_tokens();
         if (!cancellation.cancelled() && answer.status != ToolReplyStatus::stopped) {
             detail::parse_tool_frame(answer, output, prompt.chat, allow_tools, config_.reasoning);
         }
