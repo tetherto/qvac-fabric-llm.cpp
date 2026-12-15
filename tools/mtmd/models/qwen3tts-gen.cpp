@@ -203,7 +203,13 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
     ggml_tensor * gate = ggml_mul_mat(ctx0, layer.ff_gate_w, h2);
     ggml_tensor * up   = ggml_mul_mat(ctx0, layer.ff_up_w, h2);
     ggml_tensor * gu   = ggml_swiglu_split(ctx0, gate, up);
+    if (ffn_down_in_scale != 1.0f) {
+        gu = ggml_scale(ctx0, gu, ffn_down_in_scale);
+    }
     ggml_tensor * down = ggml_mul_mat(ctx0, layer.ff_down_w, gu);
+    if (ffn_down_in_scale != 1.0f) {
+        down = ggml_scale(ctx0, down, 1.0f / ffn_down_in_scale);
+    }
 
     return ggml_add(ctx0, cur, down);
 }
@@ -794,6 +800,10 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build_codes() {
     }
 
     code_gen cg(*this, top_k, top_p, temp);
+    if (backend_name == "HTP") {
+        // HTP runs F32 weights as F16 tiles with F16 activations, and the FFN intermediate peaks around 1.5e5
+        cg.ffn_down_in_scale = htp_ffn_down_in_scale;
+    }
     cg.positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv_pad);
     ggml_set_name(cg.positions, "inp_code_pos");
     ggml_set_input(cg.positions);
