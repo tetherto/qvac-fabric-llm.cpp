@@ -71,6 +71,11 @@ including CPU, Metal, Vulkan and Android. It defaults to 2000 ms chunks
 default. Auto push streams buffer the first 20 seconds for the model's gate,
 or gate shorter streams on `finalize()`; known `en`/`other` streams emit without
 that delay.
+The additive `Engine::stream_start(options, callback, auto_language_gate_ms)`
+overload accepts a positive value up to 20000 to shorten the automatic-language
+probe, trading language-selection evidence for earlier results. Zero and the
+original two-argument overload preserve the 20-second default. `StreamingOptions`
+retains its existing layout for previously compiled callers.
 See the [streaming API](docs/api.md) for the backend-independent contract.
 
 Nemotron 3 Diarization can also be converted to F16, BF16, Q6_K, Q5_K,

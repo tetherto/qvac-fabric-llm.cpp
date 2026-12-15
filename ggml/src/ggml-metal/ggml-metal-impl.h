@@ -1974,6 +1974,13 @@ typedef struct {
 } ggml_metal_kargs_argmax;
 
 typedef struct {
+    uint32_t points;
+    uint32_t samples;
+    uint32_t lanes;
+    float minimum;
+} ggml_metal_kargs_farthest_point_sample;
+
+typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_adamw;
 
