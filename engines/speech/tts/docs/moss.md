@@ -1472,11 +1472,11 @@ of the prepare and load charges, with no additional margin.
 | Template | Prepare | Load and warm-up | Resident | Envelope |
 |---|---:|---:|---:|---:|
 | `moss-speech-tokenizer-30s` | 128 MiB (99.9) | 976 MiB (776.3) | 1,064 MiB (848.8) | 2,040 MiB |
-| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,296 MiB (1036.7) | 1,312 MiB (1047.3) | 2,608 MiB |
+| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,320 MiB (1054.5) | 1,328 MiB (1061.5) | 2,648 MiB |
 
 Parentheses show the largest measurement in MiB across fifteen Apple M2 runs
 (macOS 27.2.1) and Apple M4 Max CI runs (macOS 26.7.2) in `cpu_and_gpu`.
-The M4 Max results include ninety-three runs for each template.
+The M4 Max results include 93 runs for the tokenizer and 108 for the VAE.
 The largest whole-run increases above the warm ggml footprint were 941 MiB
 for the tokenizer and 1,261 MiB for the VAE. Each resident charge follows the
 template schema: fp16 weights, twice the function I/O, and `workspace_bytes`.
