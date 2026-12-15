@@ -2737,15 +2737,23 @@ static bool ggml_vk_mmvq_wmma_enabled() {
     return on;
 }
 
-// The shader builds its operands in RADV's GFX11 WMMA register layout and needs full wave32 subgroups.
-// RADV RDNA3 runs Q8_0 at 9 to 48 columns on this WMMA mat-vec, where 16 columns share one weight fragment per tile;
-// GGML_VK_MMVQ_WMMA_WIDE=1 turns the route on; unset or 0 keeps them on the previous routes.
-// With GGML_VK_MMVQ_WMMA_WIDE_F16=1 as well, the f16 route takes the shapes it covers and this route the rest.
-static bool ggml_vk_mmvq_wmma_wide_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE");
+// GGML_VK_RELAXED_NUMERICS=1 turns on the opt-in routes that trade a small, measured KLD for speed (both wide WMMA mat-vecs below).
+// Each route's own switch, when set to any value, wins over it: GGML_VK_RELAXED_NUMERICS=1 GGML_VK_MMVQ_WMMA_WIDE=0 leaves the int8 route off.
+static bool ggml_vk_relaxed_numerics_route_switch(const char * route_switch) {
+    static const bool relaxed = [] {
+        const char * e = getenv("GGML_VK_RELAXED_NUMERICS");
         return e != nullptr && atoi(e) != 0;
     }();
+    const char * e = getenv(route_switch);
+    return e != nullptr ? atoi(e) != 0 : relaxed;
+}
+
+// The shader builds its operands in RADV's GFX11 WMMA register layout and needs full wave32 subgroups.
+// RADV RDNA3 runs Q8_0 at 9 to 48 columns on this WMMA mat-vec, where 16 columns share one weight fragment per tile;
+// GGML_VK_MMVQ_WMMA_WIDE=1 or GGML_VK_RELAXED_NUMERICS=1 turns the route on; unset or 0 keeps them on the previous routes.
+// With the f16 route on as well, it takes the shapes it covers and this route the rest.
+static bool ggml_vk_mmvq_wmma_wide_enabled() {
+    static const bool on = ggml_vk_relaxed_numerics_route_switch("GGML_VK_MMVQ_WMMA_WIDE");
     return on;
 }
 
@@ -3097,7 +3105,7 @@ static bool ggml_vk_dense_q8_0_wmma_device(const vk_device & device) {
 }
 
 // RADV RDNA3 runs Q8_0 mat-vecs of 9 to 48 columns on f16 16x16x16 WMMA (mul_mat_vecq_wmma_wide_f16.comp): src1 stays F32 and is rounded to f16
-// in the shader as the dense Q8_0 tile does, sixteen columns share each weight fragment. GGML_VK_MMVQ_WMMA_WIDE_F16=1 turns the route on; unset or 0 keeps these mat-vecs on the
+// in the shader as the dense Q8_0 tile does, sixteen columns share each weight fragment. GGML_VK_MMVQ_WMMA_WIDE_F16=1 or GGML_VK_RELAXED_NUMERICS=1 turns the route on; unset or 0 keeps these mat-vecs on the
 // q8_1 mat-vec and the dense tile.
 static constexpr uint32_t mmvq_wmma_wide_f16_min_cols = 9;
 static constexpr uint32_t mmvq_wmma_wide_f16_min_rows = 512;
@@ -3108,10 +3116,7 @@ static constexpr uint32_t mmvq_wmma_wide_f16_k_multiple = 64; // one unit of the
 static constexpr uint32_t mmvq_wmma_wide_f16_hc_up_rows = 8192;
 static constexpr uint32_t mmvq_wmma_wide_f16_hc_up_k = 256;
 static bool ggml_vk_mmvq_wmma_wide_f16_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE_F16");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool on = ggml_vk_relaxed_numerics_route_switch("GGML_VK_MMVQ_WMMA_WIDE_F16");
     return on;
 }
 
@@ -32048,6 +32053,12 @@ static uint64_t ggml_backend_vk_mmvq_wmma_wide_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->mmvq_wmma_wide_count.load(std::memory_order_relaxed);
 }
 
+// bit 0: the f16 route's switch resolves on, bit 1: the int8 route's; the device is not part of it
+static uint32_t ggml_backend_vk_mmvq_wmma_wide_switches(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return (ggml_vk_mmvq_wmma_wide_f16_enabled() ? 1u : 0u) | (ggml_vk_mmvq_wmma_wide_enabled() ? 2u : 0u);
+}
+
 // whether the device can run the wide WMMA mat-vec (the GGML_VK_MMVQ_WMMA_WIDE switch aside)
 static bool ggml_backend_vk_mmvq_wmma_wide_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -32837,6 +32848,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_f16_count") == 0) {
         return (void *) ggml_backend_vk_mmvq_wmma_wide_f16_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_switches") == 0) {
+        return (void *) ggml_backend_vk_mmvq_wmma_wide_switches;
     }
     if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_supported") == 0) {
         return (void *) ggml_backend_vk_mmvq_wmma_wide_supported;

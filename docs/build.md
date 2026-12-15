@@ -599,6 +599,16 @@ Finally, after finishing your build, you should be able to do something like thi
 # ggml_vulkan: Using Intel(R) Graphics (ADL GT2) | uma: 1 | fp16: 1 | warp size: 32
 ```
 
+### Opt-in relaxed numerics (RADV RDNA3)
+
+These switches are off by default. Each trades a small, measured KLD against the default routes for speed, and applies to Q8_0 mat-vecs of 9 to 48 columns on RADV RDNA3.
+
+- `GGML_VK_RELAXED_NUMERICS=1` turns on both routes below.
+- `GGML_VK_MMVQ_WMMA_WIDE=1` runs the mat-vecs on int8 WMMA with Q8_1 activations.
+- `GGML_VK_MMVQ_WMMA_WIDE_F16=1` runs them on f16 WMMA with f32 accumulation. It takes the shapes it covers (512 to 4095 rows and the 8192 x 256 shape) when both routes are on.
+
+A route's own switch wins over `GGML_VK_RELAXED_NUMERICS` when it is set: `GGML_VK_RELAXED_NUMERICS=1 GGML_VK_MMVQ_WMMA_WIDE=0` leaves the int8 route off.
+
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.

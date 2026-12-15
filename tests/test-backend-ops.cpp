@@ -26316,6 +26316,15 @@ static void add_mul_mat_strided_vec4_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
+// A route's own switch wins when it is set; otherwise GGML_VK_RELAXED_NUMERICS decides.
+static bool vk_route_switch_on(const char * route_switch) {
+    const char * e = getenv(route_switch);
+    if (e == nullptr) {
+        e = getenv("GGML_VK_RELAXED_NUMERICS");
+    }
+    return e != nullptr && atoi(e) != 0;
+}
+
 // Whether a switched-on wide WMMA mat-vec route (f16 or int8) takes this Q8_0 shape from the dense tile.
 struct wmma_wide_route_hooks {
     const char * env_switch;
@@ -26330,10 +26339,9 @@ static constexpr wmma_wide_route_hooks wmma_wide_route_hook_table[] = {
 
 static bool wmma_wide_route_takes(ggml_backend_t backend, const wmma_wide_route_hooks & hooks, int64_t m, int64_t n, int64_t k) {
     using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
-    const char * e = getenv(hooks.env_switch);
     auto supported = backend_proc<backend_supported_fn>(backend, hooks.supported);
     auto rule = backend_proc<rule_fn>(backend, hooks.rule);
-    return e != nullptr && atoi(e) != 0 && supported != nullptr && supported(backend) && rule != nullptr &&
+    return vk_route_switch_on(hooks.env_switch) && supported != nullptr && supported(backend) && rule != nullptr &&
            rule(backend, GGML_TYPE_Q8_0, (uint32_t) m, (uint32_t) n, (uint32_t) k);
 }
 
@@ -26896,7 +26904,7 @@ struct test_mul_mat_vec_float_route : public test_mul_mat {
 };
 
 // Q8_0 mat-vecs of 9 to 48 columns take the f16 wide WMMA pipelines of RADV RDNA3 from 512 to 4095 rows, and the hc_up shape (8192 x 256), for K of
-// at least 256 that is a multiple of 64, only when GGML_VK_MMVQ_WMMA_WIDE_F16=1. The bounds are written out here, not read from the route's rule.
+// at least 256 that is a multiple of 64, only when GGML_VK_MMVQ_WMMA_WIDE_F16=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0). The bounds are written out here, not read from the route's rule.
 // b_scale widens the activations toward the f16 range.
 struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
     using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
@@ -26933,10 +26941,7 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
         }
     }
 
-    static bool switch_on() {
-        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE_F16");
-        return e != nullptr && atoi(e) != 0;
-    }
+    static bool switch_on() { return vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16"); }
 
     bool inside_bounds() const {
         const bool rows = (m >= min_m && m < max_m_excl) || (m == hc_up_m && k == hc_up_k);
@@ -27104,7 +27109,7 @@ static void add_wmma_wide_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
 }
 
 // Q8_0 mat-vecs of 9 to 48 columns, at least 512 rows and K of at least 256 (a multiple of 64) take the int8 wide WMMA pipelines of RADV RDNA3
-// only when GGML_VK_MMVQ_WMMA_WIDE=1, and no other mat-vec does; a shape the f16 route takes (GGML_VK_MMVQ_WMMA_WIDE_F16=1) goes there instead.
+// only when GGML_VK_MMVQ_WMMA_WIDE=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0), and no other mat-vec does; a shape the f16 route takes (GGML_VK_MMVQ_WMMA_WIDE_F16=1) goes there instead.
 // The bounds are written out here, not read from the route's rule.
 struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
@@ -27124,10 +27129,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE"; }
 
-    static bool switch_on() {
-        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE");
-        return e != nullptr && atoi(e) != 0;
-    }
+    static bool switch_on() { return vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE"); }
 
     bool inside_bounds() const {
         return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k % k_multiple == 0;
@@ -27291,6 +27293,39 @@ static void add_wmma_wide_perf_cases(std::vector<std::unique_ptr<test_case>> & c
         }
     }
 }
+
+// The resolved switches of the two wide WMMA routes follow the environment: a route's own switch wins, GGML_VK_RELAXED_NUMERICS decides otherwise.
+struct test_vk_wmma_wide_switches : public test_case {
+    using switches_fn = uint32_t (*)(ggml_backend_t);
+    static constexpr uint32_t f16_bit = 1;
+    static constexpr uint32_t int8_bit = 2;
+
+    std::string vars() override { return "env"; }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "VK_WMMA_WIDE_SWITCHES"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        return ggml_add(ctx, a, b);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        auto resolved = backend_proc<switches_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_switches");
+        if (resolved == nullptr) {
+            return "missing switch hook";
+        }
+        const uint32_t expected = (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16") ? f16_bit : 0u) |
+                                  (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE") ? int8_bit : 0u);
+        if (resolved(backend) == expected) {
+            return {};
+        }
+        return "resolved route switches " + std::to_string(resolved(backend)) + ", environment says " + std::to_string(expected);
+    }
+};
 
 // the routes' edges in M and K, K tails, and rows that are not a multiple of 4 KB apart
 static constexpr small_m_mat_vec_shape float_route_edge_shapes[] = {
@@ -29614,6 +29649,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 3, 4, 8});
     add_float_route_cases(test_cases, float_route_edge_shapes, {1, 2, 3, 4, 8});
     add_wmma_wide_f16_cases(test_cases);
+    test_cases.emplace_back(new test_vk_wmma_wide_switches());
     add_wmma_wide_cases(test_cases);
     add_wmma_wide_head_cases(test_cases);
     // batched one-column mat-vecs with broadcast A: B starts at a batch offset (rotated F32, four-subgroup F16)
