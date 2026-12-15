@@ -832,6 +832,8 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int16_t  nsplit; // K slices (the tensor-API kernel): an argument, not a function constant, so that a new split
+                     // does not build a new pipeline (3-5 ms each, on the first prompt of a new length)
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {

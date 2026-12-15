@@ -3307,6 +3307,7 @@ static void ggml_metal_op_hc_mix_big_encode(ggml_metal_op_t ctx, int idx, ggml_m
             /*.ne1  =*/ (int32_t) T,
             /*.r2   =*/ 1,
             /*.r3   =*/ 1,
+            /*.nsplit =*/ (int16_t) nsplit,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -6483,6 +6484,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.r2   =*/ r2,
             /*.r3   =*/ r3,
+            /*.nsplit =*/ (int16_t) nsplit,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
