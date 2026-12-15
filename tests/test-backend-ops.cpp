@@ -26904,7 +26904,7 @@ struct test_mul_mat_vec_float_route : public test_mul_mat {
 };
 
 // Q8_0 mat-vecs of 9 to 48 columns take the f16 wide WMMA pipelines of RADV RDNA3 from 512 to 4095 rows, and the hc_up shape (8192 x 256), for K of
-// at least 256 that is a multiple of 64, only when GGML_VK_MMVQ_WMMA_WIDE_F16=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0). The bounds are written out here, not read from the route's rule.
+// from 256 to 4096 (or any larger one from 2048 rows) that is a multiple of 64, only when GGML_VK_MMVQ_WMMA_WIDE_F16=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0). The bounds are written out here, not read from the route's rule.
 // b_scale widens the activations toward the f16 range.
 struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
     using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
@@ -26913,6 +26913,8 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
     static constexpr int64_t min_m = 512;
     static constexpr int64_t max_m_excl = 4096;
     static constexpr int64_t min_k = 256;
+    static constexpr int64_t max_k = 4096;
+    static constexpr int64_t keep_k_min_m = 2048;
     static constexpr int64_t k_multiple = 64;
     static constexpr int64_t hc_up_m = 8192;
     static constexpr int64_t hc_up_k = 256;
@@ -26945,7 +26947,7 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
 
     bool inside_bounds() const {
         const bool rows = (m >= min_m && m < max_m_excl) || (m == hc_up_m && k == hc_up_k);
-        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && rows && k >= min_k && k % k_multiple == 0;
+        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && rows && k >= min_k && (k <= max_k || m >= keep_k_min_m) && k % k_multiple == 0;
     }
 
     bool takes_wide_route() const { return inside_bounds() && device_supported && switch_on(); }
@@ -27072,6 +27074,7 @@ static constexpr small_m_mat_vec_shape wmma_wide_f16_shapes[] = {
     {GGML_TYPE_Q8_0, 4096, 2048},  {GGML_TYPE_Q8_0, 64, 2048},   {GGML_TYPE_Q8_0, 128, 8192},  {GGML_TYPE_Q8_0, 260, 8192},
     {GGML_TYPE_Q8_0, 16384, 256},  {GGML_TYPE_Q6_K, 2048, 2048}, {GGML_TYPE_Q4_0, 4096, 2048}, {GGML_TYPE_Q8_0, 4096, 96},
     {GGML_TYPE_Q8_0, 4096, 160},   {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4095, 2048}, {GGML_TYPE_Q8_0, 4096, 192},
+    {GGML_TYPE_Q8_0, 1024, 5120},  {GGML_TYPE_Q8_0, 2048, 4160}, {GGML_TYPE_Q8_0, 2048, 6144}, {GGML_TYPE_Q8_0, 2047, 6144}, {GGML_TYPE_Q8_0, 2047, 4160}, {GGML_TYPE_Q8_0, 2032, 4160}, {GGML_TYPE_Q8_0, 4096, 4160}, {GGML_TYPE_Q8_0, 6144, 5120},
 };
 
 // columns on either side of the route's edges and of the 16-column tiles
@@ -27108,7 +27111,7 @@ static void add_wmma_wide_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
     }
 }
 
-// Q8_0 mat-vecs of 9 to 48 columns, at least 512 rows and K of at least 256 (a multiple of 64) take the int8 wide WMMA pipelines of RADV RDNA3
+// Q8_0 mat-vecs of 9 to 48 columns, at least 512 rows and K from 256 to 4096 (a multiple of 64) take the int8 wide WMMA pipelines of RADV RDNA3
 // only when GGML_VK_MMVQ_WMMA_WIDE=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0), and no other mat-vec does; a shape the f16 route takes (GGML_VK_MMVQ_WMMA_WIDE_F16=1) goes there instead.
 // The bounds are written out here, not read from the route's rule.
 struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
@@ -27117,6 +27120,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     static constexpr int64_t max_n = 48;
     static constexpr int64_t min_m = 512;
     static constexpr int64_t min_k = 256;
+    static constexpr int64_t max_k = 4096;
     static constexpr int64_t k_multiple = 64;
     bool vulkan = false;
     backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_count"};
@@ -27132,7 +27136,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     static bool switch_on() { return vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE"); }
 
     bool inside_bounds() const {
-        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k % k_multiple == 0;
+        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k <= max_k && k % k_multiple == 0;
     }
 
     bool f16_route_takes_shape(ggml_backend_t backend) const {
@@ -27258,7 +27262,8 @@ static constexpr int64_t wmma_wide_perf_widths[] = {1, 8, 9, 12, 16, 24, 32, 40,
 // off-route controls: other types, a K that is not a whole number of units, and rows and K one step under the bounds
 static constexpr small_m_mat_vec_shape wmma_wide_off_route_shapes[] = {
     {GGML_TYPE_Q4_0, 4096, 2048}, {GGML_TYPE_Q8_0, 4096, 96}, {GGML_TYPE_Q8_0, 4096, 160},
-    {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4096, 192},
+    {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4096, 192}, {GGML_TYPE_Q8_0, 1024, 5120}, {GGML_TYPE_Q8_0, 2048, 4160},
+    {GGML_TYPE_Q8_0, 2048, 6144}, {GGML_TYPE_Q8_0, 2047, 6144}, {GGML_TYPE_Q8_0, 2047, 4160}, {GGML_TYPE_Q8_0, 2032, 4160}, {GGML_TYPE_Q8_0, 4096, 4160}, {GGML_TYPE_Q8_0, 6144, 5120},
 };
 
 static void add_wmma_wide_cases(std::vector<std::unique_ptr<test_case>> & cases) {

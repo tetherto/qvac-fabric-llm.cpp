@@ -2722,6 +2722,8 @@ static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_min_cols = 9;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_max_cols = mul_mat_vecq_wmma_wide_max_cols;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_rows = 512;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_k = 256;
+// the shape rule was fitted on K <= 4096; Qwen3.8 Q8_0 (K 5120 and above) loses in-model
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_max_k = 4096;
 static constexpr uint32_t mmvq_wmma_rows = 16;
 static constexpr uint32_t mmvq_wmma_wg_size = 128; // four wave32 waves split K
 static constexpr uint32_t mmvq_wmma_subgroup_size = 32;
@@ -2760,7 +2762,8 @@ static bool ggml_vk_mmvq_wmma_wide_enabled() {
 static bool ggml_vk_mmvq_wmma_wide_rows_k(ggml_type type, uint32_t m, uint32_t k) {
     switch (type) {
         case GGML_TYPE_Q8_0:
-            return m >= radv_rdna3_mmvq_wmma_wide_q8_0_min_rows && k >= radv_rdna3_mmvq_wmma_wide_q8_0_min_k;
+            return m >= radv_rdna3_mmvq_wmma_wide_q8_0_min_rows && k >= radv_rdna3_mmvq_wmma_wide_q8_0_min_k &&
+                   k <= radv_rdna3_mmvq_wmma_wide_q8_0_max_k;
         default:
             return false;
     }
@@ -3111,6 +3114,8 @@ static constexpr uint32_t mmvq_wmma_wide_f16_min_cols = 9;
 static constexpr uint32_t mmvq_wmma_wide_f16_min_rows = 512;
 static constexpr uint32_t mmvq_wmma_wide_f16_max_rows_excl = 4096;
 static constexpr uint32_t mmvq_wmma_wide_f16_min_k = 256;
+static constexpr uint32_t mmvq_wmma_wide_f16_max_k = 4096; // the rule was fitted on K <= 4096
+static constexpr uint32_t mmvq_wmma_wide_f16_keep_k_rows = 2048; // from these rows K above 4096 stays routed: the ship lease measured WIN or TIE here
 static constexpr uint32_t mmvq_wmma_wide_f16_k_multiple = 64; // one unit of the shader is two Q8_0 blocks
 // the one shape from 4096 rows the route takes: the decode hc_up projection
 static constexpr uint32_t mmvq_wmma_wide_f16_hc_up_rows = 8192;
@@ -3127,7 +3132,8 @@ static bool ggml_vk_mmvq_wmma_wide_f16_rows(uint32_t m, uint32_t k) {
 
 static bool ggml_vk_mmvq_wmma_wide_f16_shape(ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
     return type == GGML_TYPE_Q8_0 && n >= mmvq_wmma_wide_f16_min_cols && n <= mul_mat_vecq_wmma_wide_max_cols &&
-           ggml_vk_mmvq_wmma_wide_f16_rows(m, k) && k >= mmvq_wmma_wide_f16_min_k && k % mmvq_wmma_wide_f16_k_multiple == 0;
+           ggml_vk_mmvq_wmma_wide_f16_rows(m, k) && k >= mmvq_wmma_wide_f16_min_k &&
+           (k <= mmvq_wmma_wide_f16_max_k || m >= mmvq_wmma_wide_f16_keep_k_rows) && k % mmvq_wmma_wide_f16_k_multiple == 0;
 }
 
 static bool ggml_vk_mmvq_wmma_wide_f16_device(const vk_device & device) {
