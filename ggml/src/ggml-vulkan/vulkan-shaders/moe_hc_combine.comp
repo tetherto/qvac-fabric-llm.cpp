@@ -84,21 +84,35 @@ layout(binding = EXTRA_BINDING + 2 * DEFER_POST, std430) readonly buffer SharedL
 layout(binding = 3, std430) readonly buffer Residual16 { uvec2 residual16[]; };
 layout(binding = 5, std430) writeonly buffer Hc16     { uvec2 hc16[]; };
 
+// The middle layers of Qwen4-35B use the same shape and storage for
+// both residuals. Specialize those passes so the loads, stores and
+// expert loop do not branch on the push constants for every vector.
+layout(constant_id = 0) const uint HC_FIXED_FLAGS = 0xffffffffu;
+const bool HC_FIXED = HC_FIXED_FLAGS != 0xffffffffu;
+
+uint residual_flags() {
+    return HC_FIXED ? HC_FIXED_FLAGS : p.res_flags;
+}
+
+uint stream_width4() {
+    return HC_FIXED ? 512u : p.width4;
+}
+
 vec4 read_residual(uint idx) {
-    if ((p.res_flags & 1u) == 0u) {
+    if ((residual_flags() & 1u) == 0u) {
         return residual[idx];
     }
     const uvec2 u = residual16[idx];
-    if ((p.res_flags & 4u) != 0u) {
+    if ((residual_flags() & 4u) != 0u) {
         return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
     }
     return uintBitsToFloat(uvec4(u.x << 16, u.x & 0xffff0000u, u.y << 16, u.y & 0xffff0000u));
 }
 
 void write_residual(uint idx, vec4 x) {
-    if ((p.res_flags & 2u) == 0u) {
+    if ((residual_flags() & 2u) == 0u) {
         hc[idx] = x;
-    } else if ((p.res_flags & 4u) != 0u) {
+    } else if ((residual_flags() & 4u) != 0u) {
         hc16[idx] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
     } else {
         // Round to nearest with ties to even, as in fp32_to_bf16.
@@ -112,9 +126,9 @@ void write_residual(uint idx, vec4 x) {
 vec4 sum_experts(uint first, uint col, uint count) {
     precise vec4 sum = vec4(0.0);
     [[unroll]] for (uint k = 0; k < count; ++k) {
-        const uvec2 halves = slots[(first + k) * p.width4 + col];
+        const uvec2 halves = slots[(first + k) * stream_width4() + col];
         const vec4 value = vec4(unpackHalf2x16(halves.x), unpackHalf2x16(halves.y));
-        const float w = p.has_router != 0 ? router[first + k] : 1.0;
+        const float w = HC_FIXED || p.has_router != 0 ? router[first + k] : 1.0;
         sum = fma(value, vec4(w), sum);
     }
     return sum;
@@ -123,7 +137,8 @@ vec4 sum_experts(uint first, uint col, uint count) {
 void main() {
     const uint t = gl_WorkGroupID.x;
     const uint lane = gl_LocalInvocationID.x;
-    const uint first = t * p.used;
+    const uint used = HC_FIXED ? 8u : p.used;
+    const uint first = t * used;
     const vec4 post_w = post[t];
 #if DEFER_POST
     const vec4 attn_w = attn_post[t];
@@ -137,18 +152,18 @@ void main() {
     vec4 block_out[HC_CHUNKS];
     [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
         const uint col = HC_LANES * c + lane;
-        if (col < p.width4) {
-            const vec4 sum = p.used == 8 ? sum_experts(first, col, 8) : sum_experts(first, col, p.used);
+        if (col < stream_width4()) {
+            const vec4 sum = used == 8 ? sum_experts(first, col, 8) : sum_experts(first, col, used);
 #if SHARED_GATE
             // The standalone MUL rounds to F32 before ADD reads its output.
-            precise vec4 product = gate * shared_ff[t * p.width4 + col];
+            precise vec4 product = gate * shared_ff[t * stream_width4() + col];
             block_out[c] = sum + product;
 #else
-            block_out[c] = sum + shared_ff[t * p.width4 + col]; // already gated by the graph
+            block_out[c] = sum + shared_ff[t * stream_width4() + col]; // already gated by the graph
 #endif
         }
     }
-    if (p.reuse_slots != 0) {
+    if (!HC_FIXED && p.reuse_slots != 0) {
         // All packed reads for this token must finish before any lane overwrites them.
         memoryBarrierBuffer();
         barrier();
@@ -160,12 +175,12 @@ void main() {
 #endif
     [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
         const uint col = HC_LANES * c + lane;
-        if (col < p.width4) {
+        if (col < stream_width4()) {
 #if DEFER_POST
-            const vec4 attn = attn_block[t * p.width4 + col];
+            const vec4 attn = attn_block[t * stream_width4() + col];
 #endif
             [[unroll]] for (uint s = 0; s < 4; ++s) {
-                const uint idx = (t * 4 + s) * p.width4 + col;
+                const uint idx = (t * 4 + s) * stream_width4() + col;
 #if DEFER_POST
                 const vec4 r = read_residual(idx);
                 const vec4 prior = vec4(replay_post(attn.x, attn_w[s], r.x), replay_post(attn.y, attn_w[s], r.y),
@@ -211,7 +226,7 @@ void main() {
     [[unroll]] for (uint wave = 0; wave < HC_LANES / 32; ++wave) {
         total += wave_sums[wave];
     }
-    const vec4 scale = inversesqrt(total / float(4 * p.width4) + p.eps);
+    const vec4 scale = inversesqrt(total / float(4 * stream_width4()) + p.eps);
     [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
         const uint col = HC_LANES * c + lane;
 #if HC_PRODUCER_Q8
@@ -223,9 +238,9 @@ void main() {
 #if NORM_Q8
             // The Q8 tiles written below are the only normalized output.
 #elif NORM_F16
-            norm[(t * 4 + s) * p.width4 + col] = f16vec4(a);
+            norm[(t * 4 + s) * stream_width4() + col] = f16vec4(a);
 #else
-            norm[(t * 4 + s) * p.width4 + col] = a;
+            norm[(t * 4 + s) * stream_width4() + col] = a;
 #endif
             hc_producer_add(a, t, s, col, dots);
         }
@@ -235,9 +250,9 @@ void main() {
         hc_producer_finish(t, c, lane / 32u, dots);
 #endif
 #else
-        if (col < p.width4) {
+        if (col < stream_width4()) {
             [[unroll]] for (uint s = 0; s < 4; ++s) {
-                norm[(t * 4 + s) * p.width4 + col] = (scale[s] * values[c][s]) * gamma[s * p.gamma_stride + col];
+                norm[(t * 4 + s) * stream_width4() + col] = (scale[s] * values[c][s]) * gamma[s * p.gamma_stride + col];
             }
         }
 #endif

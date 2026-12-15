@@ -2969,6 +2969,15 @@ static bool ggml_vk_hc_shared_gate_enabled() {
     return enabled;
 }
 
+// Flags for the two HC shaders. BF16 is a storage format here. The post,
+// the four reductions and all weighted sums retain their F32 arithmetic.
+static constexpr uint32_t hc_read_packed  = 1u;
+static constexpr uint32_t hc_write_packed = 2u;
+static constexpr uint32_t hc_packed_f16   = 4u;
+
+static constexpr uint32_t hc_packed_pair = hc_read_packed | hc_write_packed;
+static constexpr uint32_t hc_pair_formats[] = {0u, hc_packed_pair, hc_packed_pair | hc_packed_f16};
+
 static unsigned ggml_vk_hc_post_mask(bool defer, bool gate) {
     return unsigned(defer) | (unsigned(gate) << 1);
 }
@@ -4475,6 +4484,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 ggml_vk_create_pipeline(device, ggml_vk_moe_hc_pipeline(device, mask, kind), name, size, data, "main",
                                         count, sizeof(vk_moe_hc_combine_push_constants), {1, 1, 1}, {}, 1, false,
                                         kind != 0, kind ? wmma_subgroup_size : 0);
+                // Only the Q8 producer with private norm, deferred post and shared gate.
+                if (kind == 3 && mask == 3 && ggml_vk_is_gfx1151(device) && ggml_vk_is_radv_gfx11(device)) {
+                    for (size_t i = 0; i < std::size(hc_pair_formats); ++i) {
+                        ggml_vk_create_pipeline(device, device->pipeline_moe_hc_2048[i], name, size, data, "main",
+                                                count, sizeof(vk_moe_hc_combine_push_constants), {1, 1, 1},
+                                                {hc_pair_formats[i]}, 1, false, true, wmma_subgroup_size);
+                    }
+                }
             }
         };
 #define CREATE_HC_VARIANTS(name, kind) \
@@ -13284,12 +13301,6 @@ static vk_pipeline & ggml_vk_select_moe_hc_pipeline(const ggml_backend_vk_contex
     return ggml_vk_moe_hc_pipeline(ctx->device, mask, norm);
 }
 
-// Flags for the two HC shaders. BF16 is a storage format here. The post,
-// the four reductions and all weighted sums retain their F32 arithmetic.
-static constexpr uint32_t hc_read_packed  = 1u;
-static constexpr uint32_t hc_write_packed = 2u;
-static constexpr uint32_t hc_packed_f16   = 4u;
-
 static vk_subbuffer ggml_vk_hc_residual_buffer(const ggml_backend_vk_context * ctx, const ggml_tensor * hc) {
     return { ctx->hc_residual_buffer, 0, ggml_nbytes(hc) / 2 };
 }
@@ -13364,7 +13375,7 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
     const auto & weights = router ? b[1] : b[2]; // unused binding when adding unweighted slots
     const std::array<uint32_t, 3> groups{ uint32_t(slots->ne[2]), 1, 1 };
     vk_hc_side_plan plan{};
-    auto & pipeline = ggml_vk_select_moe_hc_pipeline(ctx, graph, mul_idx, hc, norm_mul != nullptr, mask, plan);
+    auto pipeline = ggml_vk_select_moe_hc_pipeline(ctx, graph, mul_idx, hc, norm_mul != nullptr, mask, plan);
     vk_hc_side side{};
     if (plan.down) {
         ggml_vk_prepare_hc_side(ctx, subctx, plan, side);
@@ -13385,6 +13396,16 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
     }
     if (logit) {
         infos[n++] = ggml_vk_tensor_range(ctx, logit);
+    }
+    if (mask == 3 && pipeline == ctx->device->pipeline_moe_hc_extended[2][3] &&
+        width4 == 512 && slots->ne[1] == 8 && router && !pc.reuse_slots) {
+        // First and last packed layers cross formats. They keep the general pipeline.
+        for (size_t i = 0; i < std::size(hc_pair_formats); ++i) {
+            if (residual_flags == hc_pair_formats[i] && ctx->device->pipeline_moe_hc_2048[i]) {
+                pipeline = ctx->device->pipeline_moe_hc_2048[i];
+                break;
+            }
+        }
     }
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline_bindings(ctx, subctx, pipeline, {n, infos}, pc, groups);

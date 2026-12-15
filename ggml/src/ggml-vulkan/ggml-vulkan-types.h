@@ -1318,6 +1318,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_moe_hc_combine[2]; // HC only / HC + weighted RMS norm
     // [mask - 1: defer=1, gate=2][bare / norm / norm+Q8 / norm+Q8+F16]
     vk_pipeline pipeline_moe_hc_extended[3][4];
+    vk_pipeline pipeline_moe_hc_2048[3]; // same input/output storage, F32, BF16 or F16
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
