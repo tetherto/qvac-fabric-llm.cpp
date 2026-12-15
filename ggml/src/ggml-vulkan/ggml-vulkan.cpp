@@ -11648,9 +11648,12 @@ static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subct
     return true;
 }
 
-// Cache immutable descriptors only. A write invalidates earlier packs.
-static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
-                                    const vk_subbuffer & x, vk_mmvq_tile_cache & cache, vk_pipeline & pack, uint32_t elements) {
+// Each immutable layout has its own cache. A write invalidates earlier
+// packs. Bound the packed size, which may exceed the original tensor size.
+template<typename T>
+static vk_buffer ggml_vk_weight_tiles(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
+                                      const vk_subbuffer & x, vk_weight_tile_cache & cache, vk_pipeline & pack,
+                                      uint32_t elements, const T & pc, size_t bytes) {
     if (!weight->buffer || !ggml_backend_buffer_is_vk(weight->buffer) ||
         ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         (weight->flags & GGML_TENSOR_FLAG_PARAM) != 0 || ggml_vk_bf16_write_pending(ctx, weight->buffer)) {
@@ -11662,27 +11665,23 @@ static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & 
     const vk_bf16_weight_key range { buf, vk_tensor_offset(weight) + weight->view_offs, size };
     const auto key = std::make_pair(range, uint32_t(weight->ne[0]));
     const uint64_t epoch = buf->bf16_epoch.load(std::memory_order_relaxed);
-    const vk_mmvq_tile_push_constants pc { uint32_t(weight->ne[0] / 256), uint32_t(weight->ne[1]) };
     auto it = cache.weights.find(key);
     if (it == cache.weights.end() || it->second.epoch != epoch) {
         if (it == cache.weights.end()) {
-            // Bound extra VRAM even when large models have many eligible matrices.
-            const bool q8 = &cache == &ctx->q8_0_tiles;
-            const size_t max_bytes = (q8 ? 1536u : 192u) * 1024 * 1024;
-            if (cache.weights.size() >= (q8 ? 256u : 128u) || cache.bytes + size > max_bytes) {
+            if (cache.weights.size() >= cache.max_entries || bytes > cache.max_bytes - cache.bytes) {
                 return nullptr;
             }
             vk_buffer tiles;
             try {
-                tiles = ggml_vk_create_buffer_device(ctx->device, size);
+                tiles = ggml_vk_create_buffer_device(ctx->device, bytes);
             } catch (const vk::SystemError &) {
                 return nullptr;
             }
             if (!tiles) {
                 return nullptr;
             }
-            it = cache.weights.emplace(key, vk_mmvq_tiles { tiles, epoch }).first;
-            cache.bytes += size;
+            it = cache.weights.emplace(key, vk_weight_tiles { tiles, epoch }).first;
+            cache.bytes += bytes;
         } else {
             // The upload invalidated the old contents. Finish all readers
             // before repacking into the existing allocation.
@@ -11690,11 +11689,17 @@ static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & 
             it->second.epoch = epoch;
         }
         ggml_pipeline_request_descriptor_sets(ctx, pack, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pack, { x, vk_subbuffer { it->second.tiles, 0, size } },
+        ggml_vk_dispatch_pipeline(ctx, subctx, pack, { x, vk_subbuffer { it->second.tiles, 0, bytes } },
                                   pc, { elements, 1, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
     }
     return it->second.tiles;
+}
+
+static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
+                                    const vk_subbuffer & x, vk_weight_tile_cache & cache, vk_pipeline & pack, uint32_t elements) {
+    const vk_mmvq_tile_push_constants pc { uint32_t(weight->ne[0] / 256), uint32_t(weight->ne[1]) };
+    return ggml_vk_weight_tiles(ctx, subctx, weight, x, cache, pack, elements, pc, ggml_nbytes(weight));
 }
 
 static bool ggml_vk_mmvq_q4_k_tile(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
@@ -13409,11 +13414,23 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
     const vk_ssm_in_conv_push_constants pc {
         uint32_t(mm->ne[0]), uint32_t(mm->ne[1]), uint32_t(x->ne[0]), uint32_t(w->ne[1]), ctx->ssm_in_conv_tail_from
     };
-    // On Strix Halo the Qwen4 input projection can reuse a 48 MiB staging
-    // buffer across all recurrent layers. Short prompts have too few column
-    // tiles to pay for a separate pass over the weights.
-    const bool stage = l2 && ctx->device->pipeline_ssm_in_conv_l2_packed && pc.k == 2048 && pc.m == 12288 && pc.n >= 3072;
-    const size_t weight_bytes = stage ? size_t(pc.k) * pc.m * sizeof(ggml_fp16_t) : 0;
+    // Mode 2 retains F16 tiles for repeated prefill. If the weight is
+    // mutable or the cache is full, keep using the shared 48 MiB scratch
+    // buffer for long prompts and the inline decoder for shorter ones.
+    static const bool keep = [] {
+        const char * value = getenv("GGML_VK_SSM_IN_CONV_PACK");
+        return value && atoi(value) == 2;
+    }();
+    vk_subbuffer weights = ggml_vk_tensor_subbuffer(ctx, mm->src[0]);
+    vk_buffer cached;
+    const bool eligible = l2 && ctx->device->pipeline_ssm_in_conv_l2_packed && pc.k == 2048 && pc.m == 12288;
+    const size_t packed_bytes = size_t(pc.k) * pc.m * sizeof(ggml_fp16_t);
+    if (eligible && keep && pc.n >= 512) {
+        cached = ggml_vk_weight_tiles(ctx, subctx, mm->src[0], weights, ctx->ssm_tiles,
+                                      ctx->device->pipeline_ssm_in_conv_pack, pc.m * (pc.k / 64), pc, packed_bytes);
+    }
+    const bool stage = eligible && !cached && pc.n >= 3072;
+    const size_t weight_bytes = stage ? packed_bytes : 0;
     const size_t bytes = ggml_nelements(x) * sizeof(ggml_fp16_t);
     if (ctx->prealloc_size_y < bytes || ctx->prealloc_size_x < weight_bytes) {
         ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, bytes);
@@ -13423,8 +13440,9 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
     if (ctx->prealloc_y_need_sync || (stage && ctx->prealloc_x_need_sync)) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
-    vk_subbuffer weights = ggml_vk_tensor_subbuffer(ctx, mm->src[0]);
-    if (stage) {
+    if (cached) {
+        weights = { cached, 0, packed_bytes };
+    } else if (stage) {
         vk_pipeline & pre = ctx->device->pipeline_ssm_in_conv_pack;
         const vk_subbuffer tiles {ctx->prealloc_x, 0, weight_bytes};
         ggml_pipeline_request_descriptor_sets(ctx, pre, 1);
@@ -13440,8 +13458,8 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
 
     const vk_subbuffer raw = ggml_vk_tensor_subbuffer(ctx, mm), taps = ggml_vk_tensor_subbuffer(ctx, w);
     const vk_subbuffer silu = ggml_vk_tensor_subbuffer(ctx, out);
-    vk_pipeline & gemm = stage ? ctx->device->pipeline_ssm_in_conv_l2_packed :
-                         l2    ? ctx->device->pipeline_ssm_in_conv_l2 : ctx->device->pipeline_ssm_in_conv;
+    vk_pipeline & gemm = cached || stage ? ctx->device->pipeline_ssm_in_conv_l2_packed :
+                         l2              ? ctx->device->pipeline_ssm_in_conv_l2 : ctx->device->pipeline_ssm_in_conv;
     vk_pipeline & edge = l2 ? ctx->device->pipeline_ssm_in_conv_boundary_l2 : ctx->device->pipeline_ssm_in_conv_boundary;
     vk::DescriptorBufferInfo main_buf[8] = {weights, half, taps, raw, silu, ggml_vk_tensor_subbuffer(ctx, cc)};
     vk::DescriptorBufferInfo edge_buf[6] = {raw, taps, ggml_vk_tensor_subbuffer(ctx, cc->src[0]), silu};
@@ -23327,11 +23345,12 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
             ggml_vk_destroy_buffer(head.buffer);
         }
     }
-    for (auto * cache : { &ctx->q4_k_tiles, &ctx->q8_0_tiles, &ctx->hc_up_tiles }) {
+    for (auto * cache : { &ctx->q4_k_tiles, &ctx->q8_0_tiles, &ctx->hc_up_tiles, &ctx->ssm_tiles }) {
         for (auto & entry : cache->weights) {
             ggml_vk_destroy_buffer(entry.second.tiles);
         }
         cache->weights.clear();
+        cache->bytes = 0;
     }
     ggml_vk_destroy_buffer(ctx->mmid_groups);
     ggml_vk_destroy_buffer(ctx->bf16_exp_slots);

@@ -12267,8 +12267,10 @@ struct test_ssm_in_conv : public test_case {
         return misaligned && misalign_bytes % binding_alignment(backend) != 0;
     }
 
+    ggml_context * weight_ctx = nullptr;
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        w = ggml_new_tensor_2d(weight_ctx ? weight_ctx : ctx, GGML_TYPE_Q8_0, k, m);
         x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         if (misaligned) {
             ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (h + 1) * c + 1);
@@ -12515,6 +12517,56 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         conv.count.sample(backend);
         error = test_vk_glue_fusion::check_outputs(backend);
         return error.empty() ? check_parent() : error;
+    }
+};
+
+// A real WEIGHTS allocation lets the Strix Halo path reuse packed tiles.
+// Verify both a second evaluation and a write to that same allocation.
+struct test_ssm_in_conv_cached : test_ssm_in_conv_l2 {
+    test_ssm_in_conv_cached() : test_ssm_in_conv_l2(513, false, 16, 32, 2048) {}
+
+    bool use_weight_context() override { return true; }
+    bool use_weight_context_sentinels() override { return false; }
+
+    using test_ssm_in_conv_l2::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
+        conv.weight_ctx = weights;
+        return test_ssm_in_conv_l2::build_graph(ctx);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // The base case initializes both contexts together.
+        if (ctx != conv.weight_ctx) {
+            test_ssm_in_conv_l2::initialize_tensors(ctx);
+        }
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        auto error = test_ssm_in_conv_l2::check_outputs(backend);
+        if (!error.empty() || !expected_fusion_delta()) {
+            return error;
+        }
+        const auto original = snapshot(z);
+        const auto run = [&]() {
+            reset_for_replay({});
+            return ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+        };
+        if (!run() || snapshot(z) != original) {
+            return "SSM projection changed on reuse";
+        }
+
+        // The first Z channel follows Q, K and V in the projection.
+        const std::vector<uint8_t> zero(conv.w->nb[1], 0);
+        ggml_backend_tensor_set(conv.w, zero.data(), conv.c * conv.w->nb[1], zero.size());
+        if (!run() || snapshot(z) == original) {
+            return "SSM projection reused stale weights";
+        }
+        std::vector<float> first(conv.n);
+        ggml_backend_tensor_get_2d(z, first.data(), 0, sizeof(float), conv.n, z->nb[1], sizeof(float));
+        if (std::any_of(first.begin(), first.end(), [](float x) { return x != 0.0f; })) {
+            return "SSM zero weight row produced a nonzero output";
+        }
+        return test_vk_glue_fusion::check_outputs(backend);
     }
 };
 
@@ -32925,6 +32977,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     const char * require_ssm = getenv("GGML_TEST_VK_REQUIRE_SSM_IN_CONV");
     if (require_ssm && atoi(require_ssm)) {
         test_cases.emplace_back(new test_ssm_in_conv_l2(3073, false, 16, 32, 2048));
+        const char * pack = getenv("GGML_VK_SSM_IN_CONV_PACK");
+        if (pack && atoi(pack) == 2) {
+            test_cases.emplace_back(new test_ssm_in_conv_cached());
+        }
     }
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));

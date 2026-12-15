@@ -1914,14 +1914,18 @@ inline uint64_t ggml_vk_next_bf16_epoch() {
     return source.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-struct vk_mmvq_tiles {
+struct vk_weight_tiles {
     vk_buffer tiles;
     uint64_t epoch;
 };
 
 // Different row widths need different layouts even for the same byte range.
-struct vk_mmvq_tile_cache {
-    std::map<std::pair<vk_bf16_weight_key, uint32_t>, vk_mmvq_tiles> weights;
+struct vk_weight_tile_cache {
+    vk_weight_tile_cache(size_t entries, size_t mib) : max_entries(entries), max_bytes(mib * 1024 * 1024) {}
+
+    size_t max_entries;
+    size_t max_bytes;
+    std::map<std::pair<vk_bf16_weight_key, uint32_t>, vk_weight_tiles> weights;
     size_t bytes = 0;
 };
 
@@ -1998,9 +2002,10 @@ struct ggml_backend_vk_context {
     std::map<vk_bf16_weight_key, vk_bf16_weight_slot> bf16_weight_slots;
 
     // Per-context packed weights use the same buffer write tracker.
-    vk_mmvq_tile_cache q4_k_tiles;
-    vk_mmvq_tile_cache q8_0_tiles;
-    vk_mmvq_tile_cache hc_up_tiles;
+    vk_weight_tile_cache q4_k_tiles  { 128,  192 };
+    vk_weight_tile_cache q8_0_tiles  { 256, 1536 };
+    vk_weight_tile_cache hc_up_tiles { 128,  192 };
+    vk_weight_tile_cache ssm_tiles   {  32, 1536 };
 
     struct {
         vk_buffer buffer;
