@@ -508,17 +508,67 @@ struct ggml_mem_range {
     ggml_mem_range_type pt;
 };
 
+// the ranges are chained by buffer id in an open-addressing table, so a check visits only the ranges of its own buffer
+// (two ranges in different buffers never intersect), and a source range none of whose buffer's ranges is a destination
+// passes at once. A linear scan over all the ranges cost ~5 ms of host time each time a prefill graph of a new size was
+// reordered (ggml_graph_optimize, Qwen4-35B-A3B on an M5 Ultra), and it also runs for the barriers of every graph
 struct ggml_mem_ranges {
     std::vector<ggml_mem_range> ranges;
+    std::vector<int32_t>        next; // the previous range of the same buffer, -1 for none
+
+    // the table: slots live in the current generation only, so a reset clears it in O(1)
+    std::vector<uint64_t> tkey;
+    std::vector<int32_t>  thead;  // the last range of the buffer
+    std::vector<int32_t>  tn_dst; // its destination ranges
+    std::vector<uint32_t> tgen;
+    uint32_t              gen = 1;
 
     int debug = 0;
 };
+
+static size_t ggml_mem_ranges_slot(const ggml_mem_ranges * mrs, uint64_t pb) {
+    const size_t mask = mrs->tkey.size() - 1;
+    uint64_t x = pb * 0x9E3779B97F4A7C15ull;
+    size_t   h = (size_t) (x ^ (x >> 32)) & mask;
+    while (mrs->tgen[h] == mrs->gen && mrs->tkey[h] != pb) {
+        h = (h + 1) & mask;
+    }
+    return h;
+}
+
+static void ggml_mem_ranges_table_insert(ggml_mem_ranges * mrs, int32_t i) {
+    const ggml_mem_range & mr = mrs->ranges[i];
+    const size_t h = ggml_mem_ranges_slot(mrs, mr.pb);
+    if (mrs->tgen[h] != mrs->gen) {
+        mrs->tgen  [h] = mrs->gen;
+        mrs->tkey  [h] = mr.pb;
+        mrs->thead [h] = -1;
+        mrs->tn_dst[h] = 0;
+    }
+    mrs->next[i]   = mrs->thead[h];
+    mrs->thead[h]  = i;
+    mrs->tn_dst[h] += mr.pt == MEM_RANGE_TYPE_DST;
+}
+
+static void ggml_mem_ranges_table_resize(ggml_mem_ranges * mrs, size_t n_slots) {
+    mrs->tkey  .assign(n_slots, 0);
+    mrs->thead .assign(n_slots, -1);
+    mrs->tn_dst.assign(n_slots, 0);
+    mrs->tgen  .assign(n_slots, 0);
+    mrs->gen = 1;
+    for (int32_t i = 0; i < (int32_t) mrs->ranges.size(); ++i) {
+        ggml_mem_ranges_table_insert(mrs, i);
+    }
+}
 
 ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
     auto * res = new ggml_mem_ranges;
 
     res->ranges.reserve(256);
+    res->next.reserve(256);
     res->debug = debug;
+
+    ggml_mem_ranges_table_resize(res, 512);
 
     return res;
 }
@@ -529,10 +579,22 @@ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs) {
 
 void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs) {
     mrs->ranges.clear();
+    mrs->next.clear();
+    if (++mrs->gen == 0) {
+        ggml_mem_ranges_table_resize(mrs, mrs->tkey.size());
+    }
 }
 
 static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     mrs->ranges.push_back(mr);
+    mrs->next.push_back(-1);
+
+    // at most half full (one slot per buffer at most, so the ranges bound the buffers)
+    if (2*mrs->ranges.size() > mrs->tkey.size()) {
+        ggml_mem_ranges_table_resize(mrs, 2*mrs->tkey.size());
+    } else {
+        ggml_mem_ranges_table_insert(mrs, (int32_t) mrs->ranges.size() - 1);
+    }
 
     return true;
 }
@@ -614,13 +676,19 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
 }
 
 static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
-    for (size_t i = 0; i < mrs->ranges.size(); i++) {
-        const auto & cmp = mrs->ranges[i];
+    // two memory ranges cannot intersect if they are in different buffers
+    const size_t h = ggml_mem_ranges_slot(mrs, mr.pb);
+    if (mrs->tgen[h] != mrs->gen) {
+        return true;
+    }
 
-        // two memory ranges cannot intersect if they are in different buffers
-        if (mr.pb != cmp.pb) {
-            continue;
-        }
+    // intersecting source ranges are allowed
+    if (mr.pt == MEM_RANGE_TYPE_SRC && mrs->tn_dst[h] == 0) {
+        return true;
+    }
+
+    for (int32_t i = mrs->thead[h]; i >= 0; i = mrs->next[i]) {
+        const auto & cmp = mrs->ranges[i];
 
         // intersecting source ranges are allowed
         if (mr.pt == MEM_RANGE_TYPE_SRC && cmp.pt == MEM_RANGE_TYPE_SRC) {
@@ -755,73 +823,55 @@ static bool ggml_metal_graph_optimize_has_pending_partner(
 }
 
 static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf, const std::vector<node_info> & nodes) {
-    // helper to add node src and dst ranges
-    const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        // only external sources matter: sources produced by the fused group are internal
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
+    const int n = nodes.size();
+
+    // the memory ranges of each node, computed once (a node is checked against up to N_FORWARD windows): its external
+    // sources (sources produced by the fused group are internal), then its destinations (all fused tensors are
+    // produced by the fused kernel). Ranges of node i: [r_off[i], r_off[i] + r_nsrc[i]) sources, then up to r_off[i + 1]
+    std::vector<ggml_mem_range> r_all;
+    std::vector<int32_t>        r_off(n + 1, 0);
+    std::vector<int32_t>        r_nsrc(n, 0);
+    r_all.reserve(6*n);
+    for (int i = 0; i < n; i++) {
+        const node_info & node = nodes[i];
+        r_off[i] = (int32_t) r_all.size();
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * src = node.node->src[s];
             if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_add_src(mrs, src)) {
-                    return false;
-                }
+                r_all.push_back(ggml_mem_range_from_tensor_src(src));
             }
         }
-
         for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                const ggml_tensor * src = fused->src[s];
                 if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_add_src(mrs, src)) {
-                        return false;
-                    }
+                    r_all.push_back(ggml_mem_range_from_tensor_src(src));
                 }
             }
         }
-
-        // all fused tensors are produced by the fused kernel
-        if (!ggml_mem_ranges_add_dst(mrs, node.node)) {
-            return false;
-        }
+        r_nsrc[i] = (int32_t) r_all.size() - r_off[i];
+        r_all.push_back(ggml_mem_range_from_tensor_dst(node.node));
         for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_add_dst(mrs, fused)) {
-                return false;
-            }
+            r_all.push_back(ggml_mem_range_from_tensor_dst(fused));
         }
+    }
+    r_off[n] = (int32_t) r_all.size();
 
+    // helper to add node src and dst ranges
+    const auto & h_add = [&](ggml_mem_ranges_t mrs, int i) {
+        for (int32_t r = r_off[i]; r < r_off[i + 1]; r++) {
+            ggml_mem_ranges_add(mrs, r_all[r]);
+        }
         return true;
     };
 
     // helper to check if a node can run concurrently with the existing set of nodes
-    const auto & h_check = [](ggml_mem_ranges_t mrs, const node_info & node) {
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            const ggml_tensor * src = node.node->src[i];
-            if (src && !node.is_output(src)) {
-                if (!ggml_mem_ranges_check_src(mrs, src)) {
-                    return false;
-                }
-            }
-        }
-
-        for (const auto * fused : node.fused) {
-            for (int i = 0; i < GGML_MAX_SRC; i++) {
-                const ggml_tensor * src = fused->src[i];
-                if (src && !node.is_output(src)) {
-                    if (!ggml_mem_ranges_check_src(mrs, src)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        if (!ggml_mem_ranges_check_dst(mrs, node.node)) {
-            return false;
-        }
-        for (const auto * fused : node.fused) {
-            if (!ggml_mem_ranges_check_dst(mrs, fused)) {
+    const auto & h_check = [&](ggml_mem_ranges_t mrs, int i) {
+        for (int32_t r = r_off[i]; r < r_off[i + 1]; r++) {
+            if (!ggml_mem_ranges_check(mrs, r_all[r])) {
                 return false;
             }
         }
-
         return true;
     };
 
@@ -864,8 +914,6 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
         }
     };
 
-    const int n = nodes.size();
-
     std::vector<int> res;
     res.reserve(n);
 
@@ -888,13 +936,13 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
         // but before we do that, look forward for some other nodes that can be added to the concurrent set mrs0
         //
         // note: we can always add empty nodes to the concurrent set as they don't read nor write anything
-        if (!node0.is_empty() && !h_check(mrs0, node0)) {
+        if (!node0.is_empty() && !h_check(mrs0, i0)) {
             // this will hold the set of memory ranges from the nodes that haven't been processed yet
             // if a node is not concurrent with this set, we cannot reorder it
             ggml_mem_ranges_reset(mrs1);
 
             // initialize it with the current node
-            h_add(mrs1, node0);
+            h_add(mrs1, i0);
 
             // that many nodes forward to search for a concurrent node
             constexpr int N_FORWARD = 64;
@@ -917,17 +965,17 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
                 //   + empty or concurrent with all nodes in the existing concurrent set (mrs0)
                 //   + concurrent with all nodes prior to it that haven't been processed yet (mrs1)
                 //   + not the head of a fusion with the next pending unit
-                if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1) &&
+                if ((is_empty || h_check(mrs0, i1)) && h_check(mrs1, i1) &&
                         !ggml_metal_graph_optimize_has_pending_partner(gf, nodes, used, i1)) {
                     // add the node to the existing concurrent set (i.e. reorder it for early execution)
-                    h_add(mrs0, node1);
+                    h_add(mrs0, i1);
                     res.push_back(i1);
 
                     // mark as used, so we skip re-processing it later
                     used[i1] = true;
                 } else {
                     // expand the set of nodes that haven't been processed yet
-                    h_add(mrs1, node1);
+                    h_add(mrs1, i1);
                 }
             }
 
@@ -937,7 +985,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
 
         // expand the concurrent set with the current node
         {
-            h_add(mrs0, node0);
+            h_add(mrs0, i0);
             res.push_back(i0);
         }
     }
