@@ -24,12 +24,12 @@ static __device__ __forceinline__ float rope_flux_load(const char * base, const 
 }
 
 static __device__ __forceinline__ size_t rope_flux_x_offset(
-        const int pair, const int token, const int batch_head, const int n_head, const rope_flux_strides & strides) {
+        const int channel, const int token, const int batch_head, const int n_head, const rope_flux_strides & strides) {
     return (batch_head / n_head) * strides.x[3] + token * strides.x[2] +
-        (batch_head % n_head) * strides.x[1] + (2 * pair) * strides.x[0];
+        (batch_head % n_head) * strides.x[1] + channel * strides.x[0];
 }
 
-template <bool has_pe>
+template <bool has_pe, bool split_half = false>
 static __global__ void rope_flux_f32(
         const char * x, const char * pe, float * dst,
         const int d_head, const int n_head, const int length,
@@ -43,19 +43,23 @@ static __global__ void rope_flux_f32(
     const int    pair       = i % half_head;
     const int    token      = (i / half_head) % length;
     const int    batch_head = i / (half_head * length);
-    const size_t offset     = rope_flux_x_offset(pair, token, batch_head, n_head, strides);
+    const int    d0         = split_half ? pair : 2 * pair;
+    const int    d1         = split_half ? pair + half_head : 2 * pair + 1;
+    const int    out0       = (i / half_head) * d_head + d0;
+    const int    out1       = (i / half_head) * d_head + d1;
+    const size_t offset     = rope_flux_x_offset(d0, token, batch_head, n_head, strides);
     const float  even       = rope_flux_load(x, offset);
-    const float  odd        = rope_flux_load(x, offset + strides.x[0]);
+    const float  odd        = rope_flux_load(x, offset + (d1 - d0) * strides.x[0]);
 
     if constexpr (!has_pe) {
-        dst[2 * i]     = even;
-        dst[2 * i + 1] = odd;
+        dst[out0] = even;
+        dst[out1] = odd;
         return;
     }
 
     const char * p = pe + token * strides.pe[3] + pair * strides.pe[2];
-    dst[2 * i]     = rope_flux_dot_uncontracted(even, rope_flux_load(p, 0),             odd, rope_flux_load(p, strides.pe[0]));
-    dst[2 * i + 1] = rope_flux_dot_uncontracted(even, rope_flux_load(p, strides.pe[1]), odd, rope_flux_load(p, strides.pe[0] + strides.pe[1]));
+    dst[out0] = rope_flux_dot_uncontracted(even, rope_flux_load(p, 0),             odd, rope_flux_load(p, strides.pe[0]));
+    dst[out1] = rope_flux_dot_uncontracted(even, rope_flux_load(p, strides.pe[1]), odd, rope_flux_load(p, strides.pe[0] + strides.pe[1]));
 }
 
 static rope_flux_strides rope_flux_make_strides(const ggml_tensor * x, const ggml_tensor * pe) {
@@ -82,6 +86,16 @@ void ggml_cuda_op_rope_flux(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     float *                 dst_data = static_cast<float *>(dst->data);
     cudaStream_t            stream   = ctx.stream();
 
+    if (dst->op_params[0] != 0) {
+        if (pe) {
+            rope_flux_f32<true, true><<<blocks, CUDA_ROPE_BLOCK_SIZE, 0, stream>>>(
+                x_data, static_cast<const char *>(pe->data), dst_data, x->ne[0], x->ne[1], x->ne[2], pairs, strides);
+        } else {
+            rope_flux_f32<false, true><<<blocks, CUDA_ROPE_BLOCK_SIZE, 0, stream>>>(
+                x_data, nullptr, dst_data, x->ne[0], x->ne[1], x->ne[2], pairs, strides);
+        }
+        return;
+    }
     if (pe) {
         rope_flux_f32<true><<<blocks, CUDA_ROPE_BLOCK_SIZE, 0, stream>>>(
             x_data, static_cast<const char *>(pe->data), dst_data, x->ne[0], x->ne[1], x->ne[2], pairs, strides);

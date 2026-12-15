@@ -32,6 +32,7 @@ missing-union-attribute = "ignore"
 include = [
     "./examples/embedding-coreml/export_coreml.py",
     "./src/llama-coreml-ffn-templates/make_template.py",
+    "./tools/mtmd/export_qwen3tts_coreml.py",
 ]
 
 [overrides.rules]

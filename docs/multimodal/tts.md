@@ -18,8 +18,11 @@ The sections below list the params supported by each model, with `llama-tts` exa
 ## Qwen3-TTS
 
 Available params:
-- `--tts-lang` can be `zh`, `en`, `de`, `it`, `pt`, `es`, `ja`, `ko`, `fr`, `ru` (default: `en`)
-- `--tts-speaker-file` should point to a speaker reference audio file (wav, mp3)
+- `--tts-lang` accepts `auto`, `zh`, `en`, `de`, `it`, `pt`, `es`, `ja`, `ko`, `fr`, `ru` (default: `en`). With `auto` or `zh`, Eric and Dylan use their checkpoint's regional dialects.
+- Base uses `--tts-speaker-file` for voice cloning from a reference WAV or MP3. Add `--tts-speaker-text` with its transcript to condition on both the speaker embedding and the audio codes.
+- CustomVoice uses `--tts-voice` to select a named preset. The 1.7B checkpoint also accepts optional `--tts-instruct` delivery instructions.
+- VoiceDesign uses `--tts-instruct` to describe the voice to generate.
+- `--tts-interleave-text` feeds one pending text token per audio frame, after prefilling the first text token. The default feeds the full utterance before audio generation. Either method can emit audio incrementally.
 
 Example usage:
 
@@ -30,6 +33,19 @@ llama-tts -hf ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF \
     --tts-speaker-file speaker.mp3 \
     --output out.wav
 ```
+
+Convert a CustomVoice or VoiceDesign checkpoint with its `speech_tokenizer/` directory. Use the generated backbone and projector together:
+
+```sh
+python convert_hf_to_gguf.py Qwen3-TTS-12Hz-1.7B-CustomVoice --outtype f16 --outfile qwen3-custom.gguf
+python convert_hf_to_gguf.py Qwen3-TTS-12Hz-1.7B-CustomVoice --mmproj --outtype q8_0 --outfile qwen3-custom-mmproj.gguf
+llama-tts -m qwen3-custom.gguf -mm qwen3-custom-mmproj.gguf \
+    -p "Hello world." --tts-voice Ryan --tts-instruct "Speak softly." --output out.wav
+```
+
+For transcript-conditioned Base voice cloning, provide a clip of 30 seconds or less and use a projector with the upstream Qwen3-TTS reference tokenizer. Reconvert Fabric projectors exported with the earlier reference tensor layout to use transcript-conditioned cloning. `--qwen3tts-x-vector-only` omits those weights for smaller speaker-embedding-only deployments. Existing Base projectors still support speaker-embedding cloning.
+
+On Apple devices, see the [Core ML code predictor](../coreml-qwen3-tts.md) for ANE configuration and profiling.
 
 ## Pocket TTS
 

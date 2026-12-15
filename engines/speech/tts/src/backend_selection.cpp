@@ -53,6 +53,7 @@ constexpr const char * VULKAN_BACKEND_NAME = "Vulkan";
 constexpr const char * CPU_BACKEND_NAME = "CPU";
 constexpr const char * BACKEND_REQUEST_AUTO = "auto";
 constexpr const char * BACKEND_REQUEST_CPU = "cpu";
+constexpr const char * BACKEND_REQUEST_VULKAN = "vulkan";
 constexpr const char * BACKEND_REQUEST_OPENCL = "opencl";
 constexpr const char * BACKEND_REQUEST_WEBGPU = "webgpu";
 constexpr const char * BACKEND_REQUEST_HEXAGON = "hexagon";
@@ -241,6 +242,7 @@ bool backend_request_matches(const std::string & requested,
         return reg_name && std::strcmp(reg_name, CPU_BACKEND_NAME) == 0;
     }
     if (requested == BACKEND_REQUEST_OPENCL) return reg_name_is_opencl(reg_name);
+    if (requested == BACKEND_REQUEST_VULKAN) return reg_name_is_vulkan(reg_name);
     if (requested == BACKEND_REQUEST_WEBGPU) return reg_name_is_webgpu(reg_name);
     if (requested == BACKEND_REQUEST_HEXAGON) {
         return reg_name_is_hexagon(reg_name) && device_name &&

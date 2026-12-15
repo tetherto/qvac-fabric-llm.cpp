@@ -372,6 +372,12 @@ public:
     std::unique_ptr<StreamSession> stream_start(const StreamingOptions & opts,
                                                 StreamingCallback on_segment);
 
+    // Zero keeps the 20-second automatic-language probe; positive values up to
+    // 20000 ms trade language evidence for latency. Explicit languages bypass it.
+    std::unique_ptr<StreamSession> stream_start(const StreamingOptions & opts,
+                                                StreamingCallback on_segment,
+                                                int auto_language_gate_ms);
+
     // Diarization (Sortformer models only). Throws if loaded GGUF
     // is a transcription model.
     DiarizationResult diarize(const std::string & wav_path,

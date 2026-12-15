@@ -702,14 +702,42 @@ bool load_supertonic_gguf_metadata_only(const std::string & path,
                                         supertonic_fit_load_measure & out,
                                         const std::string & backend = {});
 
+// Bytes ggml_gallocr would reserve for `gf` on the model's backend, through
+// the size-only reserve: nothing is allocated.
+size_t supertonic_measure_graph_arena(const supertonic_model & model, ggml_cgraph * gf);
+
+// Bytes ggml_backend_alloc_ctx_tensors would allocate for the tensors of
+// `ctx` on the model's backend, without allocating them. The tensors are then
+// marked externally allocated, so a graph priced over them leaves them out of
+// its arena the way a real input buffer does; their data must never be read
+// or written after.
+size_t supertonic_measure_ctx_tensors(const supertonic_model & model, ggml_context * ctx);
+
+// Frees a graph cache built for a measure on every exit, a builder that throws
+// part way through included. The cache's free function must accept a
+// half-built cache.
+template <typename Cache>
+class supertonic_measure_cache {
+public:
+    using free_fn = void (*)(Cache &);
+    explicit supertonic_measure_cache(free_fn free_cache) : free_cache_(free_cache) {}
+    ~supertonic_measure_cache() { free_cache_(cache); }
+    supertonic_measure_cache(const supertonic_measure_cache &) = delete;
+    supertonic_measure_cache & operator=(const supertonic_measure_cache &) = delete;
+
+    Cache cache;
+
+private:
+    free_fn free_cache_;
+};
+
 // Size-only pricing of the per-stage thread_local graph-cache arenas at the
-// given shapes -- the SAME one-graph builders the runtime dispatches off the
-// CPU backend (text encoder / duration / CFM loop), reserved through ggml's
-// size-only APIs; nothing is allocated and nothing runs.  Every one of these
-// caches stays resident once its stage has run, so a projection SUMS them.
-// GPU (non-CPU-kernel) dispatch paths only: the CPU multi-cache paths and the
-// env-disabled one-graph fallbacks are not modelled -- each measure refuses
-// them with a "not modelled" error (the fitter maps that to
+// given shapes, through the builders of the route the runtime dispatches: the
+// one-graph caches off the CPU kernels, and the per-island and per-step
+// multi-cache sets on them (model_prefers_cpu_kernels). Nothing is allocated
+// and nothing runs. Every one of these caches stays resident once its stage
+// has run, so a projection SUMS them. A route a measure does not model is
+// refused with a "not modelled" error (the fitter maps that to
 // compute-path-not-supported; see fit.h).
 bool supertonic_fit_measure_text_encoder(const supertonic_model & m, int L,
                                          uint64_t & bytes, std::string * error);
@@ -717,6 +745,11 @@ bool supertonic_fit_measure_duration(const supertonic_model & m, int L,
                                      uint64_t & bytes, std::string * error);
 bool supertonic_fit_measure_vector(const supertonic_model & m, int L, int text_len,
                                    int total_steps, uint64_t & bytes, std::string * error);
+// Peak host scratch of one vector-estimator step at latent length L: the
+// [L, 512] vectors the per-step route on the CPU kernels keeps on the host
+// between its islands. 0 off the CPU kernels, where the loop graph keeps every
+// step on the backend.
+uint64_t supertonic_fit_vector_host_bytes(const supertonic_model & m, int L);
 // The vocoder dual-paths through the [backend, CPU-last] scheduler when the
 // backend cannot run some op; its CPU portion lands in host_bytes.
 bool supertonic_fit_measure_vocoder(const supertonic_model & m, int latent_len,

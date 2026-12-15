@@ -4,16 +4,13 @@ Native C++17/ggml speech synthesis, voice cloning, sound-effect generation,
 and post-synthesis enhancement for the QVAC speech stack. There is no Python, PyTorch, or ONNX
 Runtime dependency after models have been converted to GGUF.
 
-This package exposes seven public synthesis engine APIs covering eight synthesis
-families and ten model lines: Chatterbox Turbo, Chatterbox Multilingual,
+This package exposes public synthesis engine APIs for Chatterbox Turbo, Chatterbox Multilingual,
 Supertonic 1, 2, and 3, Parler-TTS, CosyVoice3, Audio8, Pocket TTS, and MOSS
-Delay. MOSS-SoundEffect adds a separate text-to-sound-effects API
+Delay. The [Qwen3-TTS engine](docs/qwen3-tts.md) is available in builds with
+`TTS_CPP_QWEN3_TTS=ON`. MOSS-SoundEffect adds a separate text-to-sound-effects API
 (`moss/sound_effect.h`), MOSS-Speech a speech-to-speech API
 (`moss/speech.h`), and LavaSR is a speech-enhancement pipeline; none of the
-three is a TTS synthesizer. The API
-count follows the installed public headers under `include/tts-cpp/`; the two
-Chatterbox families share one engine API, while the Supertonic generations
-share another.
+three is a TTS synthesizer.
 
 Pocket TTS runs on CPU or opt-in Metal, CUDA, Vulkan or OpenCL; cloning requires encoder-enabled weights. MOSS Delay
 and MOSS-TTSD are validated end to end on CPU/Metal and on the
@@ -213,6 +210,12 @@ Hebrew, Russian, Chinese and Hindi need external preprocessing. See
 
 Backend selection and model-specific validation are documented in
 [docs/backends.md](docs/backends.md) and [docs/testing.md](docs/testing.md).
+An explicit `backend = "vulkan"` request selects the first available Vulkan
+device and fails if none is available. Engines that accept exact device names
+can use a name such as `Vulkan1` to select a particular adapter. Pocket accepts
+the `vulkan` registry selector, not exact names such as `Vulkan1`.
+The build must enable `GGML_VULKAN`;
+a positive GPU-layer setting alone cannot add a missing backend.
 Cross-platform CI selects affected engines and caches Windows compiler outputs;
 see the [CI guide](../docs/CI.md).
 The test guide includes a model-free matched WAV/mel fixture generator,
@@ -265,6 +268,7 @@ one stage at a time; see [stage profiling](docs/cosyvoice3.md#stage-profiling).
 | CosyVoice3 | [docs/cosyvoice3.md](docs/cosyvoice3.md) |
 | Audio8 | [docs/audio8.md](docs/audio8.md) |
 | Pocket TTS | [docs/pocket-tts.md](docs/pocket-tts.md) |
+| Qwen3-TTS | [docs/qwen3-tts.md](docs/qwen3-tts.md) |
 | MOSS Delay, MOSS-SoundEffect, and MOSS-Speech | [docs/moss.md](docs/moss.md) |
 | LavaSR enhancement | [docs/lavasr.md](docs/lavasr.md) |
 | Build paths and repository layout | [docs/build.md](docs/build.md) |

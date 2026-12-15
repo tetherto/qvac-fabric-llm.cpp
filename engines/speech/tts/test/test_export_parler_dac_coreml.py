@@ -11,6 +11,8 @@ the property that lets the engine serve every length and the last window with
 one fixed-shape graph. Requires torch; skips without it.
 """
 import importlib.util
+import json
+import math
 import pathlib
 import unittest
 
@@ -223,6 +225,25 @@ class SidecarStemTest(unittest.TestCase):
         self.assertEqual(exp.sidecar_stem("models/parler-mini-v1-q8_0.gguf"), "parler-mini-v1-dac")
         self.assertEqual(exp.sidecar_stem("parler-indic-f32.gguf"), "parler-indic-dac")
         self.assertEqual(exp.sidecar_stem("parler-mini-v1.gguf"), "parler-mini-v1-dac")
+
+
+class MemoryChargeTest(unittest.TestCase):
+    def test_charges_cover_observed_phases(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        template = json.loads((root / "coreml-templates/parler-dac-w128/template.json").read_text())
+        evidence = json.loads((root / "docs/history/parler-dac-memory-20261204.json").read_text())
+        memory = template["memory"]
+        function = template["functions"][0]
+        io = function["inputs"] + function["outputs"]
+        self.assertTrue(all(tensor["dtype"] == "fp16" for tensor in io))
+        io_bytes = sum(math.prod(tensor["shape"]) * 2 for tensor in io)
+        resident = memory["runtime_weight_bytes"] + 2 * io_bytes + memory["workspace_bytes"]
+        margin = 1.25
+        for report in evidence["reports"]:
+            with self.subTest(phase="load", measured=report["load_warm"]):
+                self.assertGreaterEqual(memory["load_peak_bytes"]["all"], math.ceil(report["load_warm"] * margin))
+            with self.subTest(phase="resident", measured=report["steady"]):
+                self.assertGreaterEqual(resident, math.ceil(report["steady"] * margin))
 
 
 if __name__ == "__main__":

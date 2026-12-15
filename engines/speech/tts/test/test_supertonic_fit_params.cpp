@@ -15,9 +15,9 @@
 //     builders hardcode the real channel plans, so stage-arena parity still
 //     needs a fixture; this mode pins weight-sizing parity (buffer_w +
 //     the GPU pre-transpose extra buffer, byte for byte vs a real load) and
-//     the refusal paths (CPU pointwise-path refusal, invalid arguments,
-//     unreadable model, oversized workload, and Error -- never a guessed
-//     FITS -- when a stage measure cannot run).
+//     the refusal paths (invalid arguments, unreadable model, oversized
+//     workload, and Error -- never a guessed FITS -- when a stage measure
+//     cannot run).
 //
 //   * With arguments <supertonic.gguf> [n_gpu_layers]: the full gates on a
 //     real fixture.
@@ -26,17 +26,21 @@
 //   1. projected weight bytes (buffer_w + buffer_w_extra) == the buffers a
 //      real load allocates, byte for byte -- including the per-tensor
 //      storage-type decisions and the GPU pre-transpose roster;
-//   2. every stage measure (text encoder cache set / duration / vector
-//      estimator loop graph / vocoder) == the real reservation of the same
-//      graphs (the parity probes), byte for byte on the direct path;
+//   2. every stage measure (text encoder / duration / vector estimator /
+//      vocoder) == the real reservation of the same graphs (the parity
+//      probes), byte for byte on the direct path, on whichever route the
+//      build dispatches: the fused graphs, or the CPU Accelerate/CBLAS
+//      pointwise multi-cache sets with their input scratchpads; and a
+//      duration and vector-estimator measures that fail on a GGUF missing a
+//      host-read weight;
 //   3. fit_params end-to-end: quadratic growth with text_tokens (the relpos
-//      masks), growth with audio_seconds, the CPU pointwise-path refusal
-//      (compute-path-not-supported -- never a guessed FITS), near-INT_MAX
-//      rejection, and Error (never Success) on unreadable models.
+//      masks), growth with audio_seconds, an explicit CPU request, the CPU
+//      kernels' per-step host vectors growing with the latent length,
+//      near-INT_MAX rejection, and Error (never Success) on unreadable
+//      models.
 //
-// The vector-estimator gates require the fused graph path: a GPU or a CPU
-// build without Accelerate/CBLAS pointwise kernels. The CPU pointwise
-// multi-cache path is refused by design, so those builds check the refusal.
+// SUPERTONIC_DISABLE_DURATION_ONE_GRAPH is read once per process, so the
+// hybrid duration route off the CPU kernels runs as its own registered test.
 //
 // Exit 0 on success; non-zero with a FAIL line per broken invariant.
 
@@ -52,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -291,28 +296,22 @@ void run_synthetic_gates() {
     fopts.audio_seconds   = 4.0f;
     {
         // The synthetic has no stage graph tensors, so a full projection can
-        // never complete: Error always, FITS never. On the CPU pointwise
-        // path the refusal fires first; on a fused path the stage measure fails.
+        // never complete: the stage measure fails, Error always, FITS never.
         const tts_cpp::FitResult fr = tts_cpp::supertonic::fit_params(fopts);
-        expect(fr.status == tts_cpp::FitStatus::Error,
-               "synthetic partial model was not Error (" + fr.reason + ")");
-        expect(fr.reason == "compute-path-not-supported" ||
+        expect(fr.status == tts_cpp::FitStatus::Error &&
                    fr.reason == "measurement-failed",
-               "synthetic partial model: unexpected reason (" + fr.reason + ")");
+               "synthetic partial model was not measurement-failed (" + fr.reason + ")");
     }
     {
-        // CPU is not synonymous with the unmodelled pointwise path. Without
-        // Accelerate/CBLAS the fused graph path reaches the missing stage
-        // tensors, so it must fail measurement rather than refuse dispatch.
+        // Both CPU routes (fused, and pointwise with Accelerate/CBLAS) reach
+        // the missing stage tensors, so they fail measurement.
         tts_cpp::supertonic::FitOptions cpu = fopts;
         cpu.n_gpu_layers = 0;
         const tts_cpp::FitResult fr = tts_cpp::supertonic::fit_params(cpu);
-        const std::string expected_reason = cpu_pointwise_accel_compiled()
-            ? "compute-path-not-supported" : "measurement-failed";
         expect(fr.device_is_cpu, "synthetic explicit CPU request selected a non-CPU device");
         expect(fr.status == tts_cpp::FitStatus::Error &&
-                   !fr.fits && fr.reason == expected_reason,
-               "synthetic CPU request: expected " + expected_reason + ", got " + fr.reason);
+                   !fr.fits && fr.reason == "measurement-failed",
+               "synthetic CPU request was not measurement-failed (" + fr.reason + ")");
     }
     {
         tts_cpp::supertonic::FitOptions huge = fopts;
@@ -388,6 +387,8 @@ void run_gates(const std::string & path, int n_gpu_layers) {
         return;
     }
     const bool cpu_pointwise_path = model_prefers_cpu_kernels(real);
+    const bool cpu_backend = tts_cpp::detail::backend_is_cpu(real.backend);
+    const supertonic_hparams hp = real.hparams;
 
     // 1. Weight parity, byte for byte, per buffer.
     expect(real.buffer_w != nullptr, "real load produced no weight buffer");
@@ -424,11 +425,57 @@ void run_gates(const std::string & path, int n_gpu_layers) {
             fail("duration measure failed: " + error);
         } else if (!supertonic_fit_parity_probe_duration(real, L + 1, probe, &error)) {
             fail("duration probe failed: " + error);
-        } else if (probe > 0) {
-            expect_eq(meas, probe, "duration cache parity");
+        } else {
+            // The CPU backend always allocates on the direct path, so a zero
+            // there is a route the probe failed to build.
+            if (cpu_backend) expect(probe > 0, "duration probe sized nothing on the CPU");
+            if (probe > 0) expect_eq(meas, probe, "duration cache parity");
         }
     }
+    // A weight only the host reads must still fail the measure when the GGUF
+    // lacks it, on whichever route runs.
+    const auto expect_missing_fails = [&](const std::string & name, const char * stage,
+                                          const std::function<bool(std::string *)> & measure) {
+        auto it = mm.source_tensors.find(name);
+        if (it == mm.source_tensors.end()) {
+            fail("fixture has no " + name);
+            return;
+        }
+        ggml_tensor * saved = it->second;
+        mm.source_tensors.erase(it);
+        std::string missing_error;
+        expect(!measure(&missing_error) && missing_error.find(name) != std::string::npos,
+               std::string(stage) + " measure accepted a GGUF without " + name +
+                   " (" + missing_error + ")");
+        mm.source_tensors.emplace(name, saved);
+    };
+    const auto duration_measure = [&](std::string * err) {
+        uint64_t meas = 0;
+        return supertonic_fit_measure_duration(mm, L + 1, meas, err);
+    };
+    for (const char * name : {"duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.emb_rel_k",
+                              "duration:tts.dp.sentence_encoder.text_embedder.char_embedder.weight",
+                              "duration:tts.dp.sentence_encoder.sentence_token"}) {
+        expect_missing_fails(name, "duration", duration_measure);
+    }
+    const auto vector_measure = [&](std::string * err) {
+        uint64_t meas = 0;
+        return supertonic_fit_measure_vector(mm, latent_len, L, steps, meas, err);
+    };
+    std::vector<std::string> vector_host_reads = {
+        "vector_estimator:tts.ttl.vector_field.time_encoder.mlp.0.linear.weight",
+        "vector_estimator:/Expand_output_0",
+    };
+    if (mm.hparams.cfg_enabled()) {
+        vector_host_reads.push_back("vector_estimator:tts.ttl.uncond_masker.text_special_token");
+    }
     if (!cpu_pointwise_path) {
+        vector_host_reads.push_back("vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.theta");
+    }
+    for (const std::string & name : vector_host_reads) {
+        expect_missing_fails(name, "vector estimator", vector_measure);
+    }
+    {
         uint64_t meas = 0, probe = 0;
         if (!supertonic_fit_measure_vector(mm, latent_len, L, steps, meas, &error)) {
             fail("vector estimator measure failed: " + error);
@@ -436,18 +483,15 @@ void run_gates(const std::string & path, int n_gpu_layers) {
                                                        probe, &error)) {
             fail("vector estimator probe failed: " + error);
         } else if (probe > 0) {
-            expect_eq(meas, probe, "vector estimator loop-graph parity");
+            expect_eq(meas, probe, "vector estimator parity");
         }
-    } else {
-        uint64_t meas = 0;
-        expect(!supertonic_fit_measure_vector(mm, latent_len, L, steps, meas, &error),
-               "CPU vector-estimator path was not refused by the measure");
     }
-    // CFG arena delta (supertonic3 only): the [C, T] CFM loop batches
-    // cond | uncond along time (batch=2), so the loop arena on a CFG model
-    // must strictly exceed the same shapes priced with CFG off.  Pins the
-    // CFG multiplier's presence and sign directly on the metadata model,
-    // independent of which other fixture lanes are registered.
+    // CFG arena delta (supertonic3, loop-graph route only): the [C, T] CFM
+    // loop batches cond | uncond along time (batch=2), so the loop arena on a
+    // CFG model must strictly exceed the same shapes priced with CFG off.
+    // Pins the CFG multiplier's presence and sign directly on the metadata
+    // model, independent of which other fixture lanes are registered. The
+    // pointwise route runs both passes through one cache set.
     if (!cpu_pointwise_path && mm.hparams.cfg_enabled()) {
         uint64_t cfg_bytes = 0, nocfg_bytes = 0;
         if (!supertonic_fit_measure_vector(mm, latent_len, L, steps, cfg_bytes, &error)) {
@@ -489,12 +533,7 @@ void run_gates(const std::string & path, int n_gpu_layers) {
     fopts.audio_seconds   = 4.0f;
 
     const tts_cpp::FitResult fit = tts_cpp::supertonic::fit_params(fopts);
-    if (cpu_pointwise_path) {
-        // The CPU pointwise multi-cache path is not modelled yet.
-        expect(fit.status == tts_cpp::FitStatus::Error &&
-                   fit.reason == "compute-path-not-supported",
-               "CPU pointwise projection was not refused (" + fit.reason + ")");
-    } else {
+    {
         expect(fit.status != tts_cpp::FitStatus::Error,
                "fit_params returned Error (" + fit.reason + ") for a readable model");
         expect(fit.device.weights_bytes > 0,       "projected weights_bytes == 0");
@@ -518,24 +557,43 @@ void run_gates(const std::string & path, int n_gpu_layers) {
                "projection did not grow with audio_seconds");
     }
 
-    // An explicit CPU request must follow the same dispatch contract even
-    // when the fixture gates above ran on a GPU.
+    // An explicit CPU request projects on its own route even when the
+    // fixture gates above ran on a GPU.
     {
         tts_cpp::supertonic::FitOptions cpu = fopts;
         cpu.n_gpu_layers = 0;
         const tts_cpp::FitResult fr = tts_cpp::supertonic::fit_params(cpu);
         expect(fr.device_is_cpu, "explicit CPU request selected a non-CPU device");
-        if (cpu_pointwise_accel_compiled()) {
-            expect(fr.status == tts_cpp::FitStatus::Error &&
-                       !fr.fits && fr.reason == "compute-path-not-supported",
-                   "CPU pointwise request was not refused (" + fr.reason + ")");
-        } else {
-            expect(fr.status != tts_cpp::FitStatus::Error,
-                   "fused CPU projection failed for a readable model (" + fr.reason + ")");
-            expect(fr.device.weights_bytes > 0 && fr.device.lm_compute_bytes > 0 &&
-                       fr.device.codec_compute_bytes > 0 && fr.host_bytes > 0,
-                   "fused CPU projection omitted memory allocations");
-        }
+        expect(fr.status != tts_cpp::FitStatus::Error,
+               "CPU projection failed for a readable model (" + fr.reason + ")");
+        expect(fr.device.weights_bytes > 0 && fr.device.lm_compute_bytes > 0 &&
+                   fr.device.codec_compute_bytes > 0 && fr.host_bytes > 0,
+               "CPU projection omitted memory allocations");
+    }
+
+    // On the CPU kernels the vector estimator keeps 21 [latent_len, 512] f32
+    // vectors on the host at its peak. At these lengths the synthesis working
+    // set outweighs the load transient, so the host total grows by at least
+    // the difference of that term.
+    if (cpu_pointwise_accel_compiled()) {
+        const auto latent = [&](float seconds) {
+            const uint64_t chunk = (uint64_t) hp.base_chunk_size * hp.ttl_chunk_compress_factor;
+            const uint64_t wav = (uint64_t) ((double) seconds * hp.sample_rate);
+            return (wav + chunk - 1) / chunk;
+        };
+        tts_cpp::supertonic::FitOptions shorter = fopts, longer = fopts;
+        shorter.n_gpu_layers = longer.n_gpu_layers = 0;
+        shorter.audio_seconds = 600.0f;
+        longer.audio_seconds  = 1200.0f;
+        const tts_cpp::FitResult a = tts_cpp::supertonic::fit_params(shorter);
+        const tts_cpp::FitResult b = tts_cpp::supertonic::fit_params(longer);
+        const uint64_t floor = 21ull * 512 * sizeof(float) *
+                               (latent(longer.audio_seconds) - latent(shorter.audio_seconds));
+        expect(a.status != tts_cpp::FitStatus::Error && b.status != tts_cpp::FitStatus::Error,
+               "long CPU projections failed (" + a.reason + ", " + b.reason + ")");
+        expect(b.host_bytes >= a.host_bytes && b.host_bytes - a.host_bytes >= floor,
+               "CPU host bytes grew by " + std::to_string(b.host_bytes - a.host_bytes) +
+                   " for latent growth needing at least " + std::to_string(floor));
     }
 
     // Strict workload / argument rejection.

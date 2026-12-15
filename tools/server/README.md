@@ -307,6 +307,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-ngram-min-hits N` | the argument has been removed. use the respective --spec-ngram-*-min-hits |
 | `--tts-lang FNAME` | language (ISO 639-1) for audio generation<br/>see docs/multimodal/tts.md for per-model usage notes |
 | `--tts-voice VOICE` | voice for audio generation (model-dependent)<br/>see docs/multimodal/tts.md for per-model usage notes |
+| `--tts-instruct TEXT` | default voice description or delivery instructions for models that support them |
+| `--tts-interleave-text` | add text tokens one per audio frame instead of prefilling all text (Qwen3-TTS) |
 | `--embd-gemma-default` | use default EmbeddingGemma model (note: can download weights from the internet) |
 | `--fim-qwen-1.5b-default` | use default Qwen 2.5 Coder 1.5B (note: can download weights from the internet) |
 | `--fim-qwen-3b-default` | use default Qwen 2.5 Coder 3B (note: can download weights from the internet) |
@@ -876,7 +878,13 @@ Returns raw audio bytes (`audio/wav` by default) rather than JSON. For the list 
 
 `voice`: Voice for the utterance, one of the `voices` listed by `GET /props` (model-dependent, e.g. `female` or `male` for LFM3-Audio). Optional: a model with predefined voices speaks with the first of them when neither `voice` nor `speaker_ref` is given. It rejects any other name, and a predefined voice cannot be combined with `speaker_ref`.
 
+`instructions`: Optional delivery instructions for Qwen3-TTS 1.7B CustomVoice. Qwen3-TTS VoiceDesign requires a description here or a default supplied via `--tts-instruct`.
+
+`interleave_text`: Qwen3-TTS can feed one pending text token per audio frame instead of prefilling the full utterance. Applies independently of `stream`. Defaults to `false` unless `--tts-interleave-text` is set.
+
 `speaker_ref_b64`: Base64-encoded reference audio to clone the speaker's voice. Optional. Alternatively, upload the reference audio as a `speaker_ref` file field via `multipart/form-data` (see example below) - if both are provided, the uploaded file takes precedence. Rejected when the model has no voice encoder (e.g. Pocket TTS without voice cloning).
+
+`speaker_ref_text`: Transcript of `speaker_ref` or `speaker_ref_b64` for Qwen3-TTS Base in-context voice cloning. Requires a clip of 30 seconds or less and a Base projector with the upstream reference tokenizer. `speaker_text` is accepted as an alias.
 
 `top_k`, `top_p`: Sampling params for both the backbone sampler and the acoustic code predictor. Optional, `0` or absent keeps the server `--top-k`/`--top-p` for the backbone and the model defaults for the code predictor.
 
@@ -1686,7 +1694,7 @@ Generates speech from text, for models that can generate audio. The request is c
 
 `speed`: Speaking speed, see `speed` in `/tts`. Only models that support it accept a value other than `1.0`. `loudness` of `/tts` can be used as well.
 
-`instructions`: Ignored.
+`instructions`: Same as `/tts`. Models without voice instruction support ignore it.
 
 *Examples:*
 
@@ -2136,6 +2144,8 @@ llama-server --models-preset ./my-models.ini
 Each section in the file defines a new preset. Keys within a section correspond to command-line arguments (without leading dashes). For example, the argument `--n-gpu-layers 123` is written as `n-gpu-layers = 123`.
 
 Short argument forms (e.g., `c`, `ngl`) and environment variable names (e.g., `LLAMA_ARG_N_GPU_LAYERS`) are also supported as keys.
+
+For an option with both `--<x>` and `--no-<x>` forms, a negated key disables it when its value is true (`true`, `1`, `on`, `enabled`) and enables it when false (`false`, `0`, `off`, `disabled`); any other value is an error. A negated key is a negated argument without leading dashes, or the option's environment variable with `LLAMA_ARG_` replaced by `LLAMA_ARG_NO_`: for `--slots` (env `LLAMA_ARG_ENDPOINT_SLOTS`), `no-slots` or `LLAMA_ARG_NO_ENDPOINT_SLOTS`. Options without an environment variable have only the argument form. As an environment variable, the `LLAMA_ARG_NO_` name disables such an option whatever its value.
 
 Example:
 
