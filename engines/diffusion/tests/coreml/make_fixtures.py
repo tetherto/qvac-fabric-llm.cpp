@@ -11,6 +11,16 @@ They have the I/O of the real sidecars but a few ops each, with outputs test_cor
          latent [1, C, H, W], timesteps [1, 1, 1, 1], context [1, 1, T, D]); flux_chunks/ computes it in two chunks
          that pass an fp16 tensor between them; flux_multi/ is flux_chunks/ as a multifunction model with functions
          flux_128x128 (latent 8x8) and flux_256x128 (latent 16 wide, 8 high)
+  qwen:  Qwen-Image-2.1 cached-prefix step with one layer of prefix K/V:
+         output = reshape(0.5 * latent + c, [1, 64, h * w]) with c = 0.001 * timesteps + 0.001 * sum(prefix_k_0)
+         + 0.002 * sum(prefix_v_0) + 0.01 * sum(rope_cos) - 0.01 * sum(rope_sin); latent h and w take 1..4, rope
+         tokens 1..16, prefix lengths 1..8. qwen_wide_prefix/ declares a 16-head, 256-wide prefix_k_0;
+         qwen_transposed/ is fixed to a 2x3 latent and a 4-token prefix and returns [1, 64, 3, 2]
+         qwen_joint/ also takes a new prefix (context, ref_tokens, prefix_index, prefix_mask, prefix_rope_cos and
+         prefix_rope_sin, key_bias) and adds 0.001 * sum(context) + 0.002 * sum(ref_tokens) + 0.0001 * sum(prefix_index)
+         + 0.001 * sum(prefix_mask) + 0.01 * sum(prefix_rope_cos) - 0.01 * sum(prefix_rope_sin) + 1e-7 * sum(key_bias)
+         to c; it returns new_k_0 = prefix_rope_cos repeated to [1, 32, P, 128] and new_v_0 = new_k_0 as [1, P, 32, 128];
+         qwen_joint_fp32_kv/ returns them in FP32; both record the source checkpoint "fixture-checkpoint"
   tae:   image = nearest 8x upsampling of latent channels 0..2 (tae_x16: 16x, the scale of TAEF2); tae_multi is tae
          as a multifunction model with functions for 8x8 and 16x8 latents
 
@@ -27,7 +37,7 @@ from pathlib import Path
 import coremltools as ct
 import numpy as np
 from coremltools.converters.mil import Builder as mb
-from coremltools.converters.mil.mil import types
+from coremltools.converters.mil.mil import get_new_symbol, types
 
 C, H, W = 4, 8, 8  # latent
 T, D = 5, 6  # text tokens, embedding width; T != D so a transposed context gives a different result
@@ -152,6 +162,128 @@ def flux_chunks(h=H, w=W):
                        minimum_deployment_target=ct.target.iOS17) for p in (chunk1, chunk2)]
 
 
+QWEN_CHANNELS, QWEN_HEADS, QWEN_HEAD_DIM = 64, 32, 128
+QWEN_MAX_LATENT, QWEN_MAX_PREFIX = 4, 8
+
+
+def qwen(kind="flexible"):
+    """kind: "flexible", "wide_prefix" (16 heads of 256) or "transposed" (fixed 2x3 latent, output [1, 64, 3, 2])."""
+    flexible = kind != "transposed"
+    heads, head_dim = (16, 256) if kind == "wide_prefix" else (QWEN_HEADS, QWEN_HEAD_DIM)
+    h, w = (get_new_symbol(), get_new_symbol()) if flexible else (2, 3)
+    tokens = get_new_symbol() if flexible else 6
+    prefix = get_new_symbol() if flexible else 4
+    shapes = {
+        "latent": ((1, QWEN_CHANNELS, h, w), types.fp32),
+        "timesteps": ((1,), types.fp32),
+        "rope_cos": ((1, 1, tokens, QWEN_HEAD_DIM // 2), types.fp32),
+        "rope_sin": ((1, 1, tokens, QWEN_HEAD_DIM // 2), types.fp32),
+        "prefix_k_0": ((1, heads, prefix, head_dim), types.fp16),
+        "prefix_v_0": ((1, prefix, heads, head_dim), types.fp16),
+    }
+
+    @mb.program(input_specs=[mb.TensorSpec(*spec) for spec in shapes.values()], opset_version=ct.target.iOS17)
+    def prog(latent, timesteps, rope_cos, rope_sin, prefix_k_0, prefix_v_0):
+        def total(x, scale):
+            x = mb.cast(x=x, dtype="fp32") if x.dtype == types.fp16 else x
+            return mb.mul(x=mb.reduce_sum(x=x, keep_dims=False), y=np.float32(scale))
+
+        c = mb.add(x=mb.mul(x=mb.reduce_sum(x=timesteps, keep_dims=False), y=np.float32(0.001)),
+                   y=mb.add(x=mb.add(x=total(prefix_k_0, 0.001), y=total(prefix_v_0, 0.002)),
+                            y=mb.add(x=total(rope_cos, 0.01), y=total(rope_sin, -0.01))))
+        x = mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c)
+        if flexible:
+            return mb.reshape(x=x, shape=[1, QWEN_CHANNELS, -1], name="output")
+        return mb.transpose(x=x, perm=[0, 1, 3, 2], name="output")
+
+    inputs = None
+    if flexible:
+        latent_dim = lambda: ct.RangeDim(1, QWEN_MAX_LATENT, default=2)
+        prefix_dim = lambda: ct.RangeDim(1, QWEN_MAX_PREFIX, default=4)
+        token_dim = ct.RangeDim(1, QWEN_MAX_LATENT * QWEN_MAX_LATENT, default=4)
+        dims = {
+            "latent": (1, QWEN_CHANNELS, latent_dim(), latent_dim()),
+            "timesteps": (1,),
+            "rope_cos": (1, 1, token_dim, QWEN_HEAD_DIM // 2),
+            "rope_sin": (1, 1, token_dim, QWEN_HEAD_DIM // 2),
+            "prefix_k_0": (1, heads, prefix_dim(), head_dim),
+            "prefix_v_0": (1, prefix_dim(), heads, head_dim),
+        }
+        inputs = [ct.TensorType(name=name, shape=ct.Shape(dims[name]),
+                                dtype=np.float16 if name.startswith("prefix") else np.float32) for name in dims]
+    return ct.convert(prog, convert_to="mlprogram", inputs=inputs, compute_precision=ct.precision.FLOAT32,
+                      minimum_deployment_target=ct.target.iOS17)
+
+
+def qwen_joint(kv_dtype="fp16"):
+    """The Qwen fixture that also computes a new prefix's K/V (see the module docstring); kv_dtype "fp32" returns
+    them in FP32, which the engine refuses to cache."""
+    h, w, tokens, cached, new, text, refs, keys = (get_new_symbol() for _ in range(8))
+    shapes = {
+        "latent": ((1, QWEN_CHANNELS, h, w), types.fp32),
+        "timesteps": ((1,), types.fp32),
+        "rope_cos": ((1, 1, tokens, QWEN_HEAD_DIM // 2), types.fp32),
+        "rope_sin": ((1, 1, tokens, QWEN_HEAD_DIM // 2), types.fp32),
+        "context": ((1, text, QWEN_HEADS * QWEN_HEAD_DIM), types.fp32),
+        "ref_tokens": ((1, refs, QWEN_CHANNELS), types.fp32),
+        "prefix_index": ((new,), types.int32),
+        "prefix_mask": ((1, 1, new, new), types.fp16),
+        "prefix_rope_cos": ((1, 1, new, QWEN_HEAD_DIM // 2), types.fp32),
+        "prefix_rope_sin": ((1, 1, new, QWEN_HEAD_DIM // 2), types.fp32),
+        "key_bias": ((1, 1, 1, keys), types.fp16),
+        "prefix_k_0": ((1, QWEN_HEADS, cached, QWEN_HEAD_DIM), types.fp16),
+        "prefix_v_0": ((1, cached, QWEN_HEADS, QWEN_HEAD_DIM), types.fp16),
+    }
+
+    @mb.program(input_specs=[mb.TensorSpec(*spec) for spec in shapes.values()], opset_version=ct.target.iOS17)
+    def prog(latent, timesteps, rope_cos, rope_sin, context, ref_tokens, prefix_index, prefix_mask, prefix_rope_cos,
+             prefix_rope_sin, key_bias, prefix_k_0, prefix_v_0):
+        def total(x, scale):
+            x = mb.cast(x=x, dtype="fp32") if x.dtype != types.fp32 else x
+            return mb.mul(x=mb.reduce_sum(x=x, keep_dims=False), y=np.float32(scale))
+
+        terms = [total(timesteps, 0.001), total(prefix_k_0, 0.001), total(prefix_v_0, 0.002), total(rope_cos, 0.01),
+                 total(rope_sin, -0.01), total(context, 0.001), total(ref_tokens, 0.002), total(prefix_index, 0.0001),
+                 total(prefix_mask, 0.001), total(prefix_rope_cos, 0.01), total(prefix_rope_sin, -0.01),
+                 total(key_bias, 1e-7)]
+        c = terms[0]
+        for term in terms[1:]:
+            c = mb.add(x=c, y=term)
+        output = mb.reshape(x=mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c), shape=[1, QWEN_CHANNELS, -1],
+                            name="output")
+        k = mb.tile(x=mb.concat(values=[prefix_rope_cos, prefix_rope_cos], axis=-1), reps=[1, QWEN_HEADS, 1, 1])
+        k = mb.cast(x=k, dtype=kv_dtype, name="new_k_0")
+        v = mb.transpose(x=k, perm=[0, 2, 1, 3], name="new_v_0")
+        return output, k, v
+
+    small = lambda default=2: ct.RangeDim(1, QWEN_MAX_PREFIX, default=default)
+    new_dim, cached_dim = small(), small()
+    latent_dim = lambda: ct.RangeDim(1, QWEN_MAX_LATENT, default=2)
+    token_dim = ct.RangeDim(1, QWEN_MAX_LATENT * QWEN_MAX_LATENT, default=4)
+    dims = {
+        "latent": (1, QWEN_CHANNELS, latent_dim(), latent_dim()),
+        "timesteps": (1,),
+        "rope_cos": (1, 1, token_dim, QWEN_HEAD_DIM // 2),
+        "rope_sin": (1, 1, token_dim, QWEN_HEAD_DIM // 2),
+        "context": (1, small(), QWEN_HEADS * QWEN_HEAD_DIM),
+        "ref_tokens": (1, small(1), QWEN_CHANNELS),
+        "prefix_index": (new_dim,),
+        "prefix_mask": (1, 1, new_dim, new_dim),
+        "prefix_rope_cos": (1, 1, new_dim, QWEN_HEAD_DIM // 2),
+        "prefix_rope_sin": (1, 1, new_dim, QWEN_HEAD_DIM // 2),
+        "key_bias": (1, 1, 1, ct.RangeDim(2, 2 * QWEN_MAX_PREFIX, default=4)),
+        "prefix_k_0": (1, QWEN_HEADS, cached_dim, QWEN_HEAD_DIM),
+        "prefix_v_0": (1, cached_dim, QWEN_HEADS, QWEN_HEAD_DIM),
+    }
+    dtypes = {"prefix_index": np.int32, "prefix_mask": np.float16, "key_bias": np.float16,
+              "prefix_k_0": np.float16, "prefix_v_0": np.float16}
+    inputs = [ct.TensorType(name=name, shape=ct.Shape(dims[name]), dtype=dtypes.get(name, np.float32)) for name in dims]
+    model = ct.convert(prog, convert_to="mlprogram", inputs=inputs, compute_precision=ct.precision.FLOAT32,
+                       minimum_deployment_target=ct.target.iOS17)
+    model.user_defined_metadata["qwen21.source_sha256"] = "fixture-checkpoint"
+    return model
+
+
 def tae(scale, h=H, w=W):
     @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp32)], opset_version=ct.target.iOS17)
     def prog(latent):
@@ -201,6 +333,11 @@ def main():
     fixtures["flux_mismatched_chunks/chunk2.mlpackage"] = multi[1][1]
     for i in range(2):
         fixtures[f"flux_multi/chunk{i + 1}.mlpackage"] = {name: chunks[i] for name, chunks in zip(sizes, multi)}
+    fixtures["qwen/chunk1.mlpackage"] = qwen()
+    fixtures["qwen_wide_prefix/chunk1.mlpackage"] = qwen("wide_prefix")
+    fixtures["qwen_transposed/chunk1.mlpackage"] = qwen("transposed")
+    fixtures["qwen_joint/chunk1.mlpackage"] = qwen_joint()
+    fixtures["qwen_joint_fp32_kv/chunk1.mlpackage"] = qwen_joint("fp32")
     fixtures["tae_multi.mlpackage"] = {"tae_64x64": tae(8), "tae_128x64": tae(8, H, 2 * W)}
     for name, model in fixtures.items():
         (out / name).parent.mkdir(parents=True, exist_ok=True)

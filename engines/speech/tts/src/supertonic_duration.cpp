@@ -708,6 +708,66 @@ bool supertonic_duration_forward_cpu(const supertonic_model & model,
     }
 }
 
+// Graph-build half of the hybrid sentence encoder's cached graph, shared with
+// the memory-fit measure. When `measure` is non-null the arena is sized
+// instead of allocated.
+static void build_duration_graph_cache(duration_graph_cache & cache,
+                                       const supertonic_model & model,
+                                       int L,
+                                       size_t * measure) {
+    const int C = kDurationChannels;
+    free_duration_graph_cache(cache);
+    cache.model = &model;
+    cache.generation_id = model.generation_id;
+    cache.L = L;
+
+    constexpr int MAX_NODES = 512;
+    const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
+                            ggml_graph_overhead_custom(MAX_NODES, false);
+    cache.buf.assign(buf_size, 0);
+    ggml_init_params gp = { buf_size, cache.buf.data(), true };
+    cache.ctx = ggml_init(gp);
+    cache.gf = ggml_new_graph_custom(cache.ctx, MAX_NODES, false);
+
+    cache.in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, L, C);
+    ggml_set_name(cache.in, "duration_embed"); ggml_set_input(cache.in);
+    ggml_tensor * y = cache.in;
+    for (int i = 0; i < 6; ++i) {
+        const std::string p = "duration:tts.dp.sentence_encoder.convnext.convnext." + std::to_string(i);
+        y = duration_convnext_ggml(cache.ctx, model, p, y);
+        const std::string name = "duration_convnext" + std::to_string(i);
+        ggml_set_name(y, name.c_str()); ggml_set_output(y);
+        ggml_build_forward_expand(cache.gf, y);
+    }
+    ggml_tensor * q = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_q.weight"), y, 1, 0, 1);
+    q = ggml_add(cache.ctx, q, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_q.bias"), q));
+    ggml_set_name(q, "duration_attn0_q"); ggml_set_output(q); ggml_build_forward_expand(cache.gf, q);
+    ggml_tensor * k = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_k.weight"), y, 1, 0, 1);
+    k = ggml_add(cache.ctx, k, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_k.bias"), k));
+    ggml_set_name(k, "duration_attn0_k"); ggml_set_output(k); ggml_build_forward_expand(cache.gf, k);
+    ggml_tensor * v = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_v.weight"), y, 1, 0, 1);
+    v = ggml_add(cache.ctx, v, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_v.bias"), v));
+    ggml_set_name(v, "duration_attn0_v"); ggml_set_output(v); ggml_build_forward_expand(cache.gf, v);
+
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(model, cache.gf);
+        return;
+    }
+    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
+    if (!cache.allocr) {
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_new duration failed");
+    }
+    if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
+        ggml_gallocr_free(cache.allocr);
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_reserve duration failed");
+    }
+    ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
+}
+
 static bool duration_sentence_proj_ggml_impl(const supertonic_model & model,
                                              const int64_t * text_ids,
                                              int text_len,
@@ -827,52 +887,7 @@ static bool duration_sentence_proj_ggml_impl(const supertonic_model & model,
             [&]() { free_duration_graph_cache(cache); });
         if (cache.model != &model || cache.generation_id != model.generation_id ||
             cache.L != L) {
-            free_duration_graph_cache(cache);
-            cache.model = &model;
-            cache.generation_id = model.generation_id;
-            cache.L = L;
-
-            constexpr int MAX_NODES = 512;
-            const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
-                                    ggml_graph_overhead_custom(MAX_NODES, false);
-            cache.buf.assign(buf_size, 0);
-            ggml_init_params gp = { buf_size, cache.buf.data(), true };
-            cache.ctx = ggml_init(gp);
-            cache.gf = ggml_new_graph_custom(cache.ctx, MAX_NODES, false);
-
-            cache.in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, L, C);
-            ggml_set_name(cache.in, "duration_embed"); ggml_set_input(cache.in);
-            ggml_tensor * y = cache.in;
-            for (int i = 0; i < 6; ++i) {
-                const std::string p = "duration:tts.dp.sentence_encoder.convnext.convnext." + std::to_string(i);
-                y = duration_convnext_ggml(cache.ctx, model, p, y);
-                const std::string name = "duration_convnext" + std::to_string(i);
-                ggml_set_name(y, name.c_str()); ggml_set_output(y);
-                ggml_build_forward_expand(cache.gf, y);
-            }
-            ggml_tensor * q = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_q.weight"), y, 1, 0, 1);
-            q = ggml_add(cache.ctx, q, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_q.bias"), q));
-            ggml_set_name(q, "duration_attn0_q"); ggml_set_output(q); ggml_build_forward_expand(cache.gf, q);
-            ggml_tensor * k = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_k.weight"), y, 1, 0, 1);
-            k = ggml_add(cache.ctx, k, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_k.bias"), k));
-            ggml_set_name(k, "duration_attn0_k"); ggml_set_output(k); ggml_build_forward_expand(cache.gf, k);
-            ggml_tensor * v = conv1d_f32(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_v.weight"), y, 1, 0, 1);
-            v = ggml_add(cache.ctx, v, repeat_like(cache.ctx, require_source_tensor(model, "duration:tts.dp.sentence_encoder.attn_encoder.attn_layers.0.conv_v.bias"), v));
-            ggml_set_name(v, "duration_attn0_v"); ggml_set_output(v); ggml_build_forward_expand(cache.gf, v);
-
-            cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
-            if (!cache.allocr) {
-                ggml_free(cache.ctx);
-                cache = {};
-                throw std::runtime_error("ggml_gallocr_new duration failed");
-            }
-            if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
-                ggml_gallocr_free(cache.allocr);
-                ggml_free(cache.ctx);
-                cache = {};
-                throw std::runtime_error("ggml_gallocr_reserve duration failed");
-            }
-            ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
+            build_duration_graph_cache(cache, model, L, /*measure=*/nullptr);
         }
         ggml_cgraph * gf = cache.gf;
 
@@ -1104,32 +1119,67 @@ void release_duration_thread_local_caches() {
 
 // ---- memory-fit measure (supertonic_internal.h) -----------------------------
 // Sizes the duration stage's resident arena at sentence length L (= text_len
-// + 1) on the non-CPU dispatch path -- the ONE-GRAPH sentence encoder
-// (embedding + convnext chain + attn encoder + sentence projection in a single
-// graph compute), through the exact builder the runtime uses
-// (supertonic_duration_forward_one_graph_ggml), so the priced graph is the
-// executed graph by construction.  In measure mode (real_alloc=false, the fit
-// path) nothing is allocated and nothing runs; the parity probe
-// (real_alloc=true, test-only) builds + allocates the same graph for real to
-// anchor the size.  The hybrid fallback (one-graph disabled by env) is not
-// modelled; the caller must refuse it rather than misprice it.
+// + 1) on the route supertonic_duration_forward_ggml takes: the one-graph
+// sentence encoder, or the hybrid's cached convnext + QKV graph. Both go
+// through the builder the runtime uses, so the priced graph is the executed
+// graph by construction. In measure mode (real_alloc=false, the fit path)
+// nothing is allocated and nothing runs; the parity probe (real_alloc=true,
+// test-only) builds + allocates the same graph for real to anchor the size.
+//
+// The graphs do not touch the weights the host reads by name: the predictor
+// MLP on both routes, and on the hybrid the embedding table and sentence token
+// it builds the graph input from, the relative-position attention, the norms,
+// the FFNs and the sentence projection. Their presence is checked here so a
+// GGUF missing one fails the measure instead of the synthesis.
+static void require_duration_host_weights(const supertonic_model & m, bool hybrid) {
+    const std::string predictor(kDurationPredictorPrefix);
+    for (const char * name : {".layers.0.weight", ".layers.0.bias", ".activation.weight",
+                              ".layers.1.weight", ".layers.1.bias"}) {
+        require_source_tensor(m, predictor + name);
+    }
+    if (!hybrid) return;
+    require_source_tensor(m, std::string(kDurationEncoderPrefix) + ".text_embedder.char_embedder.weight");
+    require_source_tensor(m, std::string(kDurationEncoderPrefix) + ".sentence_token");
+    const std::string encoder = "duration:tts.dp.sentence_encoder.attn_encoder.";
+    for (int idx = 0; idx < 2; ++idx) {
+        const std::string i = std::to_string(idx);
+        const std::string attn = encoder + "attn_layers." + i;
+        for (const char * name : {".emb_rel_k", ".emb_rel_v", ".conv_o.weight", ".conv_o.bias"}) {
+            require_source_tensor(m, attn + name);
+        }
+        const std::string ffn = encoder + "ffn_layers." + i;
+        for (const char * name : {".conv_1.weight", ".conv_1.bias", ".conv_2.weight", ".conv_2.bias"}) {
+            require_source_tensor(m, ffn + name);
+        }
+        for (const char * norm : {"norm_layers_1.", "norm_layers_2."}) {
+            require_source_tensor(m, encoder + norm + i + ".norm.weight");
+            require_source_tensor(m, encoder + norm + i + ".norm.bias");
+        }
+    }
+    const std::string attn1 = encoder + "attn_layers.1";
+    for (const char * name : {".conv_q.weight", ".conv_q.bias", ".conv_k.weight", ".conv_k.bias",
+                              ".conv_v.weight", ".conv_v.bias"}) {
+        require_source_tensor(m, attn1 + name);
+    }
+    require_source_tensor(m, "duration:tts.dp.sentence_encoder.proj_out.net.weight");
+}
+
 static bool duration_fit_impl(const supertonic_model & m, int L,
                               uint64_t & bytes, std::string * error, bool real_alloc) {
     bytes = 0;
-    if (std::getenv("SUPERTONIC_DISABLE_DURATION_ONE_GRAPH") != nullptr) {
-        if (error) {
-            *error = "duration dispatch path not modelled "
-                     "(one-graph disabled by env)";
-        }
-        return false;
-    }
     try {
         supertonic_op_dispatch_scope dispatch(m);
-        duration_one_graph_cache cache;
         size_t sz = 0;
-        build_duration_one_graph(cache, m, /*text_len=*/L - 1, real_alloc ? nullptr : &sz);
-        if (real_alloc && cache.allocr) sz = ggml_gallocr_get_buffer_size(cache.allocr, 0);
-        free_duration_one_graph_cache(cache);
+        require_duration_host_weights(m, /*hybrid=*/!use_duration_one_graph(m));
+        if (use_duration_one_graph(m)) {
+            supertonic_measure_cache<duration_one_graph_cache> scope(free_duration_one_graph_cache);
+            build_duration_one_graph(scope.cache, m, /*text_len=*/L - 1, real_alloc ? nullptr : &sz);
+            if (real_alloc && scope.cache.allocr) sz = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
+        } else {
+            supertonic_measure_cache<duration_graph_cache> scope(free_duration_graph_cache);
+            build_duration_graph_cache(scope.cache, m, L, real_alloc ? nullptr : &sz);
+            if (real_alloc && scope.cache.allocr) sz = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
+        }
         bytes = sz;
         return true;
     } catch (const std::exception & e) {
