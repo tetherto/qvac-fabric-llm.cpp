@@ -30310,7 +30310,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (int m : {8192, 12288}) {
-        for (int n : {6, 7, 8}) {
+        for (int n : {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 2048,
                                                     {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
         }

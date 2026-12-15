@@ -1101,6 +1101,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_draft_head_pack, pipeline_draft_head_act, pipeline_draft_head[2];
     vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
+    vk_pipeline pipeline_mmvq_q8_0_pack, pipeline_mmvq_q8_0_tile[2];
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
@@ -1995,6 +1996,7 @@ struct ggml_backend_vk_context {
 
     // Per-context packed weights use the same buffer write tracker.
     vk_mmvq_tile_cache q4_k_tiles;
+    vk_mmvq_tile_cache q8_0_tiles;
     vk_mmvq_tile_cache hc_up_tiles;
 
     struct {

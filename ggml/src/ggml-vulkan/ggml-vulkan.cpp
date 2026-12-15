@@ -5739,6 +5739,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    // A second, larger optional cache for 9-16 simultaneous verification tokens.
+    const char * tile_q8 = getenv("GGML_VK_MMVQ_Q8_0_PACK");
+    if (tile_q8 && atoi(tile_q8) != 0 && ggml_vk_is_gfx1151(device) && ggml_vk_mmvq_wide_device(device) &&
+        ggml_vk_mmvq_wmma_device(device) && device->subgroup_shuffle &&
+        device->properties.limits.maxComputeSharedMemorySize >= 8192 &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
+        ggml_vk_create_pipeline(device, device->pipeline_mmvq_q8_0_pack, "mmvq_q8_0_pack",
+                                mmvq_q8_0_pack_len, mmvq_q8_0_pack_data, "main", 2,
+                                sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
+        for (uint32_t k = 0; k < 2; ++k) {
+            ggml_vk_create_pipeline(device, device->pipeline_mmvq_q8_0_tile[k], "mmvq_q8_0_tile",
+                                    mmvq_q8_0_tile_cm1_len, mmvq_q8_0_tile_cm1_data, "main", 3,
+                                    2 * sizeof(uint32_t), {16, 1, 1}, {64u << k}, 1, false, true, 32);
+        }
+    }
+
     // Optional prepack for eight-token drafts. Register layout follows the
     // int8 WMMA mat-vec. Limit this path to the measured Strix Halo device.
     const char * tile_q4 = getenv("GGML_VK_MMVQ_Q4_K_PACK");
@@ -11427,11 +11444,29 @@ static bool ggml_vk_mmvq_wmma_wide_f16_cols(ggml_backend_vk_context * ctx, const
            ggml_vk_dim01_contiguous(src0) && ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_F32, dst->ne[1], src0->ne[1], src0->ne[0]) != nullptr;
 }
 
+// Packed 16-row Q8_0 weights. This is also the gate for routing large
+// input projections through Q8_1 activations instead of dense matmul.
+static bool ggml_vk_mmvq_q8_0_pack(ggml_backend_vk_context * ctx, const ggml_tensor * w,
+                                   const ggml_tensor * x, const ggml_tensor * dst) {
+    if (!ctx->device->pipeline_mmvq_q8_0_pack || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+        x->ne[1] < 9 || x->ne[1] > 16) {
+        return false;
+    }
+    const int64_t k = w->ne[0];
+    const int64_t m = w->ne[1];
+    return ((k == 2048 && (m == 512 || m == 8192 || m == 12288)) || (k == 4096 && m == 2048)) &&
+           ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
+           ggml_is_contiguous(dst) && w->buffer && ggml_backend_buffer_is_vk(w->buffer) &&
+           ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           (w->flags & GGML_TENSOR_FLAG_PARAM) == 0 && ggml_vk_tensor_buffer_offset(ctx, w) % 2 == 0;
+}
+
 // Must match the quantize_y choice in ggml_vk_mul_mat_vec_q_f16 for every column count it allows.
 static uint32_t ggml_vk_mul_mat_vec_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const uint32_t m = src0->ne[1];
     const uint32_t k = src0->ne[0];
-    const bool wide = ggml_vk_mmvq_wide(ctx->device, src0->type, m) && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+    const bool wide = (ggml_vk_mmvq_wide(ctx->device, src0->type, m) || ggml_vk_mmvq_q8_0_pack(ctx, src0, src1, dst)) &&
+                      src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
                       src1->ne[0] % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) &&
                       ggml_vk_should_use_mmvq(ctx->device, m, mul_mat_vecq_max_cols, k, src0->type) &&
                       ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, mul_mat_vecq_max_cols, m, k) != nullptr;
@@ -11602,7 +11637,9 @@ static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & 
     if (it == cache.weights.end() || it->second.epoch != epoch) {
         if (it == cache.weights.end()) {
             // Bound extra VRAM even when large models have many eligible matrices.
-            if (cache.weights.size() >= 128 || cache.bytes + size > 192 * 1024 * 1024) {
+            const bool q8 = &cache == &ctx->q8_0_tiles;
+            const size_t max_bytes = (q8 ? 1536u : 192u) * 1024 * 1024;
+            if (cache.weights.size() >= (q8 ? 256u : 128u) || cache.bytes + size > max_bytes) {
                 return nullptr;
             }
             vk_buffer tiles;
@@ -11962,6 +11999,22 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             0, 0, (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
         };
         if (ggml_vk_dispatch_hc_up_pre_vec(ctx, subctx, cgraph, node_idx, dmmv, quantize_y, d_X, d_Y, mat_vec)) {
+            ctx->prealloc_y_need_sync = true;
+            return;
+        }
+    }
+
+    if (quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 && !swap_inputs && !transpose_d &&
+        !swiglu && !epilogue_ops && ggml_vk_mmvq_q8_0_pack(ctx, src0, src1, dst)) {
+        const vk_buffer packed = ggml_vk_mmvq_tiles(ctx, subctx, src0, d_X, ctx->q8_0_tiles,
+                                                    ctx->device->pipeline_mmvq_q8_0_pack, uint32_t(ne00 * ne01 / 4));
+        if (packed) {
+            vk_pipeline & pipe = ctx->device->pipeline_mmvq_q8_0_tile[ne00 == 2048 ? 0 : 1];
+            ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+            const std::array<uint32_t, 2> pc { uint32_t(ne11), uint32_t(ne01) };
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipe,
+                                      { vk_subbuffer { packed, 0, ggml_nbytes(src0) }, d_Y, d_Out },
+                                      pc, { uint32_t(ne01), 1, 1 });
             ctx->prealloc_y_need_sync = true;
             return;
         }
@@ -23188,7 +23241,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
             ggml_vk_destroy_buffer(head.buffer);
         }
     }
-    for (auto * cache : { &ctx->q4_k_tiles, &ctx->hc_up_tiles }) {
+    for (auto * cache : { &ctx->q4_k_tiles, &ctx->q8_0_tiles, &ctx->hc_up_tiles }) {
         for (auto & entry : cache->weights) {
             ggml_vk_destroy_buffer(entry.second.tiles);
         }

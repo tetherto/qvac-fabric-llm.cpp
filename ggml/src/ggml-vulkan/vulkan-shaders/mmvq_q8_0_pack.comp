@@ -1,0 +1,31 @@
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "types.glsl"
+
+// Reorder 16 rows of Q8_0 by K32 block. Each half of a 16x32 tile
+// occupies 16 consecutive 128-bit vectors. All 16 original FP16 scales
+// follow the data. The packed copy occupies the same space as the source.
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) readonly buffer W { block_q8_0_packed16 src[]; };
+layout(binding = 1, std430) writeonly buffer D { int dst[]; };
+
+layout(push_constant) uniform P { uint blocks; uint rows; } p;
+
+void main() {
+    const uint tile = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint blocks = p.blocks * 8; // push constant counts K256 blocks
+    const uint first = (tile / blocks) * 16;
+    const uint ib = tile % blocks;
+    const uint row = (lane / 4) % 16;
+    const uint q = (lane / 64) * 8 + (lane % 4) * 2;
+    const uint b = (first + row) * blocks + ib;
+    dst[tile * 136 + lane] = pack32(i16vec2(src[b].qs[q], src[b].qs[q + 1]));
+    if (lane < 8) {
+        const uint off = (first + 2 * lane) * blocks + ib;
+        dst[tile * 136 + 128 + lane] = int(packHalf2x16(vec2(src[off].d, src[off + blocks].d)));
+    }
+}
