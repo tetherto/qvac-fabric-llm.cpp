@@ -4141,9 +4141,10 @@ struct test_set : public test_case {
     const std::array<int64_t, 4> ne;
     const int dim;
     const bool inplace;
+    const bool at_end; // the region ends at the end of dst
 
     std::string vars() override {
-        return VARS_TO_STR5(type_src, type_dst, ne, dim, inplace);
+        return VARS_TO_STR6(type_src, type_dst, ne, dim, inplace, at_end);
     }
 
     size_t op_size(ggml_tensor * t) override {
@@ -4151,8 +4152,8 @@ struct test_set : public test_case {
     }
 
     test_set(ggml_type type_src = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {6, 5, 4, 3}, int dim = 1, bool inplace = false)
-        : type_src(type_src), type_dst(type_dst), ne(ne), dim(dim), inplace(inplace) {}
+            std::array<int64_t, 4> ne = {6, 5, 4, 3}, int dim = 1, bool inplace = false, bool at_end = false)
+        : type_src(type_src), type_dst(type_dst), ne(ne), dim(dim), inplace(inplace), at_end(at_end) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * src = ggml_new_tensor(ctx, type_src, 4, ne.data());
@@ -4169,7 +4170,7 @@ struct test_set : public test_case {
 
         size_t offset = 0;
         for (int i = 0; i < dim; ++i) {
-            offset += ((ne_dst[i] - ne[i])/2)*dst->nb[i];
+            offset += (at_end ? ne_dst[i] - ne[i] : (ne_dst[i] - ne[i])/2)*dst->nb[i];
         }
         ggml_tensor * out;
         if (inplace) {
@@ -17356,6 +17357,34 @@ struct test_sum_rows : public test_case {
     }
 };
 
+// GGML_OP_SUM and GGML_OP_SUM_ROWS of a contiguous view that starts one element into its buffer,
+// so its rows are F32 aligned but not float4 aligned
+struct test_sum_view_offset : public test_case {
+    const ggml_op op;
+    const int64_t ne0;
+    const int64_t ne1;
+
+    std::string vars() override {
+        return std::string("op=") + ggml_op_name(op) + "," + VARS_TO_STR2(ne0, ne1);
+    }
+
+    test_sum_view_offset(ggml_op op = GGML_OP_SUM, int64_t ne0 = 64, int64_t ne1 = 3)
+        : op(op), ne0(ne0), ne1(ne1) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * buf = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0*ne1 + 1);
+        ggml_set_name(buf, "buf");
+
+        ggml_tensor * a = ggml_view_2d(ctx, buf, ne0, ne1, ne0*buf->nb[0], buf->nb[0]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = op == GGML_OP_SUM ? ggml_sum(ctx, a) : ggml_sum_rows(ctx, a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_MEAN
 struct test_mean : public test_case {
     const ggml_type type;
@@ -21948,6 +21977,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
         test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, false));
         test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, true));
+        test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, true, true));
     }
 
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
@@ -23862,8 +23892,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t n : {1, 2, 32}) {
             for (int64_t part : {0, 2}) {
-                test_cases.emplace_back(new test_mul_mat_weight_part(type_a, 512, n, 1024, 3, part, false));
-                test_cases.emplace_back(new test_mul_mat_weight_part(type_a, 512, n, 1024, 3, part, true));
+                // 500 rows end in a partial row group
+                for (int64_t m : {512, 500}) {
+                    test_cases.emplace_back(new test_mul_mat_weight_part(type_a, m, n, 1024, 3, part, false));
+                    test_cases.emplace_back(new test_mul_mat_weight_part(type_a, m, n, 1024, 3, part, true));
+                }
             }
         }
     }
@@ -25018,6 +25051,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sum_rows());
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, false));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, false, true));
+    for (ggml_op op : {GGML_OP_SUM, GGML_OP_SUM_ROWS}) {
+        test_cases.emplace_back(new test_sum_view_offset(op, 64, 3));
+        test_cases.emplace_back(new test_sum_view_offset(op, 4096, 1));
+    }
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, true));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 16, 5, 6, 3 }, true, false));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 16, 5, 6, 3 }, false, true));

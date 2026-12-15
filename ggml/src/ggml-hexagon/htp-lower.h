@@ -18,6 +18,7 @@ ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t);
 
 ggml_tensor htp_set_region(const struct ggml_tensor * op);
 bool        htp_set_is_inplace(const struct ggml_tensor * op);
+bool        htp_set_fits(const struct ggml_tensor * op);
 
 bool htp_dsv4_hc_pre_can_collapse(const struct ggml_tensor * x, const struct ggml_tensor * weights, const struct ggml_tensor * dst);
 void htp_dsv4_hc_pre_collapse_tensors(const struct ggml_tensor * x, const struct ggml_tensor * weights, const struct ggml_tensor * dst,

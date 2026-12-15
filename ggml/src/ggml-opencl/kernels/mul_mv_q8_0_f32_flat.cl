@@ -81,28 +81,30 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
     global float * y  = (global float *) (src1 + offset_src1);
 
     // pointers to src0 rows
-    ulong offset_src0_base = offset0 + first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03;
+    ulong offset_src0_base = offset0 + (i12/r2)*nb02 + (i13/r3)*nb03;
+    // rows past ne01 read the last row, their results are not stored
+    const int last_row = ne01 - 1;
 
     global char * ax0, * ax1, * ax2, * ax3;
     global half * ad0, * ad1, * ad2, * ad3;
     ulong offset_src0;
 
-    offset_src0 = offset_src0_base + 0*nb01;
+    offset_src0 = offset_src0_base + min(first_row + 0, last_row)*nb01;
     offset_src0 = offset_src0/34;
     ax0 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
     ad0 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
 
-    offset_src0 = offset_src0_base + 1*nb01;
+    offset_src0 = offset_src0_base + min(first_row + 1, last_row)*nb01;
     offset_src0 = offset_src0/34;
     ax1 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
     ad1 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
 
-    offset_src0 = offset_src0_base + 2*nb01;
+    offset_src0 = offset_src0_base + min(first_row + 2, last_row)*nb01;
     offset_src0 = offset_src0/34;
     ax2 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
     ad2 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
 
-    offset_src0 = offset_src0_base + 3*nb01;
+    offset_src0 = offset_src0_base + min(first_row + 3, last_row)*nb01;
     offset_src0 = offset_src0/34;
     ax3 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
     ad3 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));

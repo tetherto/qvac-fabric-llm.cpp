@@ -88,6 +88,28 @@ bool htp_set_is_inplace(const struct ggml_tensor * op) {
     return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
 }
 
+static bool htp_span_extend(uint64_t * end, int64_t ne, uint64_t nb) {
+    uint64_t span = 0;
+    return ne > 0 && !__builtin_mul_overflow((uint64_t) (ne - 1), nb, &span) && !__builtin_add_overflow(*end, span, end);
+}
+
+static bool htp_region_span_extend(const ggml_tensor & region, uint64_t * end) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (!htp_span_extend(end, region.ne[i], region.nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// every byte SET writes, from its offset to the end of its last element, lies inside dst
+bool htp_set_fits(const struct ggml_tensor * op) {
+    const ggml_tensor region = htp_set_region(op);
+    uint64_t end = (uint64_t) (uint32_t) ggml_get_op_params_i32(op, 3);
+    return ggml_get_op_params_i32(op, 3) >= 0 && !__builtin_add_overflow(end, (uint64_t) region.nb[0], &end) &&
+           htp_region_span_extend(region, &end) && end <= ggml_nbytes(op);
+}
+
 // Collapse contiguous dims of elementwise ops so that rows fill at least one HVX vector
 static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, size_t elem_size, uint32_t n_hvx) {
     for (size_t t = 0; t < n_tensors; t++) {

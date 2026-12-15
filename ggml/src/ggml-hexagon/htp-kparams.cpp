@@ -7108,7 +7108,7 @@ bool htp_kparams_solve(
         case HTP_OP_CPY:
         case HTP_OP_CPY_FENCE:
             if (op->op == GGML_OP_SET) {
-                if (!htp_set_is_inplace(op)) {
+                if (!htp_set_is_inplace(op) || !htp_set_fits(op)) {
                     return false;
                 }
                 const ggml_tensor region = htp_set_region(op);
