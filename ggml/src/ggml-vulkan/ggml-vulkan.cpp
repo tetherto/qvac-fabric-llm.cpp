@@ -5772,10 +5772,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (ggml_vk_is_gfx1151(device) && device->integer_dot_product && device->subgroup_basic &&
         device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_require_full_support &&
         device->subgroup_size == 64 && (!q8_0_8 || atoi(q8_0_8) != 0)) {
-        for (uint32_t cols : {7u, 8u}) {
-            ggml_vk_create_pipeline(device, device->pipeline_mmvq_q8_0_8[cols - 7], cols == 7 ? "mmvq_q8_0_7" : "mmvq_q8_0_8",
-                                    mmvq_q8_0_8_len, mmvq_q8_0_8_data, "main", 3,
-                                    sizeof(uint32_t), {1, 1, 1}, {cols}, 1, true, true, 64);
+        for (uint32_t k = 0; k < 3; ++k) {
+            for (uint32_t cols = 5; cols <= 8; ++cols) {
+                ggml_vk_create_pipeline(device, device->pipeline_mmvq_q8_0_8[k][cols - 5], "mmvq_q8_0_8",
+                                        mmvq_q8_0_8_len, mmvq_q8_0_8_data, "main", 3,
+                                        2 * sizeof(uint32_t), {1, 1, 1}, {cols, 2u << k}, 1, true, true, 64);
+            }
         }
     }
 
@@ -11965,17 +11967,24 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    // Seven- and eight-column verification of Qwen4 projections. Read the
-    // original Q8_0 blocks directly, including their 16-bit row alignment.
-    if ((ne11 == 7 || ne11 == 8) && ctx->device->pipeline_mmvq_q8_0_8[ne11 - 7] &&
+    // These Strix Halo verification projections all use Q8_1 activations.
+    // Keep the large input projections on the matrix path above eight
+    // columns. For the smaller projections use two adjacent waves per row.
+    const bool q8_single = (ne11 == 7 || ne11 == 8) && ne00 == 2048 && (ne01 == 8192 || ne01 == 12288);
+    const bool q8_pair = ne11 >= 9 && ne11 <= 16 &&
+                         ((ne00 == 2048 && ne01 == 512) || (ne00 == 4096 && ne01 == 2048) || (ne00 == 8192 && ne01 == 260));
+    if ((q8_single || q8_pair) && ctx->device->pipeline_mmvq_q8_0_8[0][0] &&
         quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&
-        !swap_inputs && !transpose_d && !swiglu && !epilogue_ops && ne00 == 2048 && (ne01 == 8192 || ne01 == 12288) &&
+        !swap_inputs && !transpose_d && !swiglu && !epilogue_ops &&
         src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
-        vk_pipeline & pipe = ctx->device->pipeline_mmvq_q8_0_8[ne11 - 7];
+        const uint32_t k = ne00 == 2048 ? 0 : ne00 == 4096 ? 1 : 2;
+        const uint32_t cols = q8_pair ? (ne11 + 1) / 2 : ne11;
+        vk_pipeline & pipe = ctx->device->pipeline_mmvq_q8_0_8[k][cols - 5];
         ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
-        const std::array<uint32_t, 1> pc { uint32_t(ne01) };
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { d_X, d_Y, d_Out }, pc, { uint32_t(ne01), 1, 1 });
+        const std::array<uint32_t, 2> pc { uint32_t(ne01), uint32_t(ne11) };
+        const uint32_t groups = uint32_t(ne01) * (q8_pair ? 2 : 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { d_X, d_Y, d_Out }, pc, { groups, 1, 1 });
         ctx->prealloc_y_need_sync = true;
         return;
     }

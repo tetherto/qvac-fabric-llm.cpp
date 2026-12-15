@@ -30303,6 +30303,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // Full-width Qwen4 verification and the adjacent general mat-vec path.
+    for (auto [m, k] : std::vector<std::pair<int, int>>{{512, 2048}, {2048, 4096}, {260, 8192}}) {
+        for (int n : {8, 9, 10, 11, 12, 13, 14, 15, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k,
+                                                    {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+    }
     for (int m : {8192, 12288}) {
         for (int n : {6, 7, 8}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 2048,
