@@ -627,6 +627,38 @@ section below shows what the seams cost on single-language speech (nothing to
 0.6 %) and why this recording exaggerates it: every seam that lands near the
 French sentence at a language switch can flip it.
 
+### TranscribePsy2 on the Apple Neural Engine (2026-12)
+
+Both TranscribePsy2 sizes with the
+[fixed-window Neural Engine encoder and TDT decoder sidecars](models.md#transcribepsy2-on-core-ml)
+(6-bit encoder, 15 s windows with 16 frames of seam context) against the same
+q8_0 GGUF on ggml, on a Mac mini M4 (macOS 15.3, default threads). Times are
+the median of three `--bench` runs after one warm-up on `abcba.wav` (160.6 s)
+and `jfk.wav` (11.0 s); the decoder stays on the sequential CPU decoder, the
+desktop policy:
+
+| Model | Path | Encoder, 160.6 s | Total, 160.6 s | RTF | Total, 11.0 s |
+|---|---|--:|--:|--:|--:|
+| TranscribePsy2-0.6B q8_0 | ggml CPU | 6801 ms | 6931 ms | 0.043 | 245 ms |
+| TranscribePsy2-0.6B q8_0 | ggml Metal | 1786 ms | 1994 ms | 0.012 | 91 ms |
+| TranscribePsy2-0.6B q8_0 | Neural Engine encoder, 13 windows | 351 ms | 487 ms | 0.0030 | 35 ms |
+| TranscribePsy2-250M-EU-sub q8_0 | ggml CPU | 5324 ms | 5423 ms | 0.034 | 151 ms |
+| TranscribePsy2-250M-EU-sub q8_0 | ggml Metal | 1090 ms | 1255 ms | 0.0078 | 53 ms |
+| TranscribePsy2-250M-EU-sub q8_0 | Neural Engine encoder, 13 windows | 191 ms | 295 ms | 0.0018 | 20 ms |
+
+Agreement with the model's own ggml transcript (60 s windows), words compared
+without punctuation, on `jfk.wav`, `sample-16k.wav` (20 s), `abcba.wav` and
+`abcdba.wav` (191 s): 250M-EU-sub matches on all four at q8_0 and q4_0-imat;
+0.6B matches on three and differs by two substituted words of 410 on
+`abcdba.wav`, at either quantization. A push stream on the sidecars
+(2 s chunks) writes the words of the ggml push stream. On a Mac Studio M3 Ultra
+the same sidecars give the same transcripts and 362 ms (0.6B) and 197 ms (250M)
+of encoder time for the 160.6 s clip.
+
+The encoder-less 0.6B GGUF with its sidecars peaks at 434 MB of memory
+footprint on that clip against 1.68 GB for the q8_0 GGUF on ggml (`/usr/bin/time -l`,
+M3 Ultra).
+
 ### TDT decoder memory on the Neural Engine path (Mac Studio M3 Ultra, 2026-10-27)
 
 TranscribePsy's Core ML distribution on a Mac Studio M3 Ultra (macOS 26.7, two

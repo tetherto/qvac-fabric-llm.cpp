@@ -585,7 +585,13 @@ void project_nemotron_diarization(const ParakeetCtcModel & model, const GgufLoad
 
 }  // namespace
 
-FitResult fit_params(const FitOptions & opts) {
+static FitOptions with_clean_mode_on_ggml(FitOptions opts) {
+    if (opts.clean_mode) opts.coreml.use = CoremlOptions::Use::off;
+    return opts;
+}
+
+FitResult fit_params(const FitOptions & requested) {
+    const FitOptions opts = with_clean_mode_on_ggml(requested);
     FitResult r;
 
     if (opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f)) {
@@ -603,7 +609,7 @@ FitResult fit_params(const FitOptions & opts) {
     {
         const int rc = load_from_gguf_metadata_only(
             opts.model_gguf_path, model, opts.n_threads, opts.n_gpu_layers,
-            opts.verbose, lm, opts.backend);
+            opts.verbose, lm, opts.backend, opts.clean_mode);
         // 10: no CPU backend registered at all; 11: the explicit backend is
         // unavailable or failed to initialize.
         if (rc == 10 || rc == 11) {

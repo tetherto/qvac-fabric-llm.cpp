@@ -13,17 +13,27 @@ namespace {
 constexpr std::array<const char *, 11> kQuantTags = {
     "f32", "f16", "bf16", "q8_0", "q5_0", "q4_0", "q6_k", "q5_k", "q4_k", "mxfp4", "nvfp4",
 };
+constexpr std::array<const char *, 1> kQuantQualifiers = {"imat"};
 constexpr const char * kDiarizerInfix = "-diarizer-";
 constexpr const char * kSidecarExtension = ".mlmodelc";
 constexpr int kDecimalBase = 10;
 
-bool is_quant_tag(const std::string & token) {
-    for (const char * tag : kQuantTags) {
-        if (token == tag) {
+template <std::size_t N>
+bool contains_token(const std::array<const char *, N> & tokens, const std::string & token) {
+    for (const char * candidate : tokens) {
+        if (token == candidate) {
             return true;
         }
     }
     return false;
+}
+
+bool is_quant_tag(const std::string & token) {
+    return contains_token(kQuantTags, token);
+}
+
+bool is_quant_qualifier(const std::string & token) {
+    return contains_token(kQuantQualifiers, token);
 }
 
 std::size_t basename_separator(const std::string & path, std::size_t slash) {
@@ -37,6 +47,21 @@ std::size_t basename_separator(const std::string & path, std::size_t slash) {
     return sep;
 }
 
+std::string without_trailing_token(const std::string & path, std::size_t slash,
+                                   bool (*matches)(const std::string &)) {
+    const std::size_t sep = basename_separator(path, slash);
+    if (sep == std::string::npos || !matches(path.substr(sep + 1))) {
+        return path;
+    }
+    return path.substr(0, sep);
+}
+
+std::string without_quant_suffix(const std::string & path, std::size_t slash) {
+    const std::string unqualified = without_trailing_token(path, slash, is_quant_qualifier);
+    const std::string base = without_trailing_token(unqualified, slash, is_quant_tag);
+    return base.size() < unqualified.size() ? base : path;
+}
+
 }  // namespace
 
 static std::string coreml_sidecar_base(const std::string & gguf_path) {
@@ -48,12 +73,7 @@ static std::string coreml_sidecar_base(const std::string & gguf_path) {
         path.erase(dot);
     }
 
-    const std::size_t sep = basename_separator(path, slash);
-    if (sep != std::string::npos && is_quant_tag(path.substr(sep + 1))) {
-        path.erase(sep);
-    }
-
-    return path;
+    return without_quant_suffix(path, slash);
 }
 
 std::string coreml_encoder_sidecar_path(const std::string & gguf_path) {

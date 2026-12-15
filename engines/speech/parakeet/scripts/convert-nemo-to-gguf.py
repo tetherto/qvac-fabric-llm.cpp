@@ -98,6 +98,9 @@ src/parakeet_sortformer.h for the consumer structs):
     nemotron.predict.*                                                [Nemotron only]
     nemotron.joint.*                                                  [Nemotron only]
     nemotron.prompt.proj.{0,2}.{weight,bias}                          [Nemotron only]
+    clean.blk.{i}.{site}.{down,up}    low-rank pairs of the adapted
+                                      encoder matrices               [--clean-mode embed]
+    clean.tdt.predict.lstm.0.b_ih, clean.tdt.joint.pred.bias          [--clean-mode embed]
     sortformer.encoder_proj.{weight,bias}                            [Sortformer only]
     sortformer.transformer.blk.{i}.* (18 blocks)                     [Sortformer only]
     sortformer.head.{weight,bias}                                    [Sortformer only]
@@ -114,6 +117,7 @@ import gguf
 import numpy as np
 import torch
 import yaml
+import clean_mode
 from converter_args import parse_args
 
 
@@ -1006,6 +1010,18 @@ def write_long_form_hint(writer, hop_length: int, sample_rate: int, cfg: dict,
     writer.add_uint32("parakeet.long_form.context_frames", context_frames)
 
 
+MIN_PUSH_CHUNK_KEY = "parakeet.streaming.min_push_chunk_ms"
+
+
+def write_min_push_chunk(writer, min_push_chunk_ms):
+    """The shortest push-stream chunk an offline TDT model was validated with."""
+    if min_push_chunk_ms is None:
+        return
+    if min_push_chunk_ms <= 0:
+        raise ValueError("--min-push-chunk-ms must be positive")
+    writer.add_uint32(MIN_PUSH_CHUNK_KEY, min_push_chunk_ms)
+
+
 def write_provenance(writer, model_type: str, description=None, model_variant=""):
     """general.description plus the per-family license keys.
 
@@ -1088,11 +1104,31 @@ def load_transcribepsy_eu_weights(cfg, model_type, eu_adapters, eu_gate):
     return layers, adapters, gate, rank, tap, attn_dim, hidden, threshold
 
 
+def resolve_clean_mode(cfg: dict, sd: dict, model_type: str, mode: str):
+    """The state dict to convert and the Clean Mode adapter to embed, if any.
+
+    `omit` drops the adapter, `fold` adds it into the weights, and `embed`
+    keeps the verbatim weights and returns the adapter for the GGUF.
+    """
+    base, adapter = clean_mode.split_clean_mode(sd)
+    if mode == "omit":
+        return base, None
+    if not adapter:
+        raise ValueError("--clean-mode needs a checkpoint with clean_mode.* tensors")
+    if model_type != "tdt":
+        raise ValueError("Clean Mode requires a TDT checkpoint")
+    if mode == "fold":
+        return clean_mode.fold_clean_mode(base, adapter, cfg), None
+    return base, adapter
+
+
 def write_gguf(out: Path, ckpt: Path, cfg: dict, sd: dict, tok_bytes: bytes,
                multilingual_tok: dict, quant: str, head: str = "auto",
                description=None, long_form_window_sec=None, long_form_overlap=None,
-               writer_factory=None, eu_adapters=None, eu_gate=None):
+               writer_factory=None, eu_adapters=None, eu_gate=None,
+               clean_mode_choice="omit", min_push_chunk_ms=None):
     model_type = detect_model_type(cfg, head)
+    sd, clean_adapter = resolve_clean_mode(cfg, sd, model_type, clean_mode_choice)
     if (eu_adapters is None) != (eu_gate is None):
         raise ValueError("TranscribePsy EU requires both adapters and gate")
     eu_weights = (load_transcribepsy_eu_weights(cfg, model_type, eu_adapters, eu_gate)
@@ -1148,6 +1184,7 @@ def write_gguf(out: Path, ckpt: Path, cfg: dict, sd: dict, tok_bytes: bytes,
     writer.add_name(model_name)
     write_provenance(writer, model_type, description, model_variant)
     write_long_form_hint(writer, hop_length, sample_rate, cfg, long_form_window_sec, long_form_overlap)
+    write_min_push_chunk(writer, min_push_chunk_ms)
     writer.add_file_type(FILE_TYPE_MAP[quant])
 
     writer.add_string("parakeet.model.type", model_type)
@@ -1318,6 +1355,9 @@ def write_gguf(out: Path, ckpt: Path, cfg: dict, sd: dict, tok_bytes: bytes,
             arr = arr.squeeze(-1)
         writer.add_tensor(name, arr.astype(np.float16, copy=False))
 
+    def add_float(name: str, t: torch.Tensor):
+        writer.add_tensor(name, as_np(t, np.float32).astype(fallback_dtype, copy=False))
+
     def try_bias(name: str, key: str):
         if key in sd:
             add_f32(name, sd[key])
@@ -1413,6 +1453,10 @@ def write_gguf(out: Path, ckpt: Path, cfg: dict, sd: dict, tok_bytes: bytes,
                 add_f32(f"eu.{p}.{part}.bias", adapters[f"{p}.{part}.bias"])
         for name, tensor in gate.items():
             writer.add_tensor(f"eu.gate.{name}", as_np(tensor, np.float32))
+
+    if clean_adapter is not None:
+        n_pairs = clean_mode.write_clean_mode(writer, sd, clean_adapter, cfg, add_float, add_f32)
+        print(f"[convert] clean mode: {n_pairs} low-rank pairs embedded", file=sys.stderr)
 
     if model_type == "ctc":
         dec_w, dec_b = resolve_ctc_head_tensors(sd)
@@ -1532,6 +1576,8 @@ def main():
         args.head, args.description,
         args.long_form_window_sec, args.long_form_overlap,
         eu_adapters=args.eu_adapters, eu_gate=args.eu_gate,
+        clean_mode_choice=args.clean_mode,
+        min_push_chunk_ms=args.min_push_chunk_ms,
     )
 
 
