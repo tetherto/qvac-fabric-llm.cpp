@@ -5820,6 +5820,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->subgroup_size == 64 && device->subgroup_max_size >= 64 &&
         device->properties.limits.maxPerStageDescriptorStorageBuffers >= 9 &&
         device->properties.limits.maxDescriptorSetStorageBuffers >= 9) {
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_gates, "ssm_gates", ssm_gates_len, ssm_gates_data,
+                                "main", 7, 2 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
         ggml_vk_create_pipeline(device, device->pipeline_ffn_router, "ffn_router", ffn_router_len, ffn_router_data,
                                 "main", 9, sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
     }
@@ -13502,6 +13504,23 @@ static bool ggml_vk_can_fuse_ffn_router(ggml_backend_vk_context * ctx, const ggm
         }
     }
     return true;
+}
+
+static void ggml_vk_ssm_gates(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
+    ggml_tensor ** n = graph->nodes + i;
+    const ggml_tensor * ba = n[0], * dt = n[4]->src[1], * a = n[6]->src[1];
+    auto & pipe = ctx->device->pipeline_ssm_gates;
+    const std::array<uint32_t, 2> offsets = {
+        uint32_t(get_misalign_bytes(ctx, dt) / sizeof(float)),
+        uint32_t(get_misalign_bytes(ctx, a) / sizeof(float)),
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipe, {
+        ggml_vk_tensor_subbuffer(ctx, ba->src[0]), ggml_vk_tensor_subbuffer(ctx, ba->src[1]),
+        ggml_vk_tensor_subbuffer(ctx, dt, true), ggml_vk_tensor_subbuffer(ctx, a, true),
+        ggml_vk_tensor_subbuffer(ctx, ba), ggml_vk_tensor_subbuffer(ctx, n[3]), ggml_vk_tensor_subbuffer(ctx, n[6]),
+    }, offsets, { 64, 1, 1 });
+    ctx->ssm_gates_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void ggml_vk_ffn_router(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * g, int i) {
@@ -23263,6 +23282,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_hc_down_act(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
+        if (ctx->fused_ssm_gates) {
+            ggml_vk_ssm_gates(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->fused_ffn_router) {
             ggml_vk_ffn_router(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -25919,6 +25942,51 @@ static bool ggml_vk_can_fuse_merged_gates(const ggml_backend_vk_context * ctx, c
     }
     return CEIL_DIV(mul->ne[0], 32) <= limits.maxComputeWorkGroupCount[0] && ggml_nrows(mul) <= limits.maxComputeWorkGroupCount[1] &&
            !ggml_vk_fusion_reads_overlap(ctx, sig, { ba, dt, a, mul }) && !ggml_vk_fusion_reads_overlap(ctx, mul, { ba, dt, a });
+}
+
+// Single-token Qwen4 projects the packed beta and alpha rows from one vector.
+static bool ggml_vk_is_ssm_gate_projection(const ggml_tensor * ba) {
+    return ba->op == GGML_OP_MUL_MAT && ba->type == GGML_TYPE_F32 && !ba->view_src &&
+           ba->ne[0] == 64 && ggml_is_vector(ba) && ba->src[0]->type == GGML_TYPE_Q8_0 &&
+           ggml_is_matrix(ba->src[0]) && ba->src[0]->ne[0] == 2048 && ba->src[0]->ne[1] == 64 &&
+           ba->src[1]->type == GGML_TYPE_F32 && ggml_is_vector(ba->src[1]) && ba->src[1]->ne[0] == 2048;
+}
+
+static bool ggml_vk_can_fuse_ssm_gates(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    ggml_tensor ** n = graph->nodes + i;
+    const ggml_tensor * ba = n[0];
+    if (!ctx->device->pipeline_ssm_gates || i + 6 >= graph->n_nodes || !ggml_vk_is_ssm_gate_projection(ba)) {
+        return false;
+    }
+    const char * sw = getenv("GGML_VK_FUSE_SSM_GATES");
+    if ((sw && atoi(sw) == 0) || ggml_vk_mmvq_reads_q8(ctx, ba) ||
+        !ggml_vk_can_fuse_merged_gates(ctx, graph, i + 3) || n[3]->src[0] != n[1] || n[4]->src[0] != n[2] ||
+        n[1]->view_src != ba) {
+        return false;
+    }
+    for (int k = 0; k < 7; ++k) {
+        if (ctx->skip_node[i + k] || (k != 1 && k != 2 && !(n[k]->flags & GGML_TENSOR_FLAG_COMPUTE))) {
+            return false;
+        }
+    }
+    const auto & limits = ctx->device->properties.limits;
+    for (const ggml_tensor * t : { ba->src[0], ba->src[1], n[0], n[3], n[6] }) {
+        if (!t->buffer || !t->data || !ggml_is_contiguous(t) || get_misalign_bytes(ctx, t) != 0 ||
+            ggml_nbytes(t) > limits.maxStorageBufferRange) {
+            return false;
+        }
+    }
+    // The merged-gates check already excluded overlaps between its outputs and
+    // the projection, bias and scale. The new writer must also preserve the latter.
+    if (ggml_vk_fusion_reads_overlap(ctx, ba, { n[4]->src[1], n[6]->src[1] })) {
+        return false;
+    }
+    for (const ggml_tensor * out : { n[0], n[3], n[6] }) {
+        if (ggml_vk_fusion_reads_overlap(ctx, out, { ba->src[0], ba->src[1] })) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Check the route using the actual graph allocation the writer will target (the optional fused MUL).
@@ -28935,6 +29003,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_ssm_conv_silu_state = false;
         ctx->fused_ssm_in_conv = false;
         ctx->fused_ffn_router = false;
+        ctx->fused_ssm_gates = false;
         ctx->fused_gdn_l2 = false;
         ctx->moe_hc_write_slots = false;
         ctx->hc_deferred_post = nullptr;
@@ -28988,6 +29057,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ssm_in_conv = true;
                 ctx->fused_ops_write_mask = (1 << 0) | (1 << 2);
                 fusion_string = "SSM_DEFERRED";
+            } else if (ggml_vk_can_fuse_ssm_gates(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 6;
+                ctx->fused_ssm_gates = true;
+                ctx->fused_ops_write_mask = (1 << 0) | (1 << 3) | (1 << 6);
+                fusion_string = "SSM_GATES";
             } else if (ggml_vk_can_fuse_ffn_router(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 3;
                 ctx->fused_ffn_router = true;
@@ -29384,7 +29458,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // (their state may be the cache rows they rewrite); the MoE consumer checks its physical inputs.
         if (ctx->num_additional_fused_ops && ctx->fused_gdn_cache == nullptr && ctx->routed_pair_output != GGML_TYPE_F16 &&
             !ctx->fused_ssm_conv_silu_state && !ctx->fused_ssm_in_conv && !ctx->fused_ffn_router &&
-            ctx->moe_hc.hc != i &&
+            !ctx->fused_ssm_gates && ctx->moe_hc.hc != i &&
             hc_writer != i && ctx->moe_gate_add.first != i) {
             // There are up to two output nodes - topk_moe has two.
             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
@@ -29881,6 +29955,56 @@ static void ggml_vk_order_merged_gates(ggml_cgraph * graph, const ggml_backend_g
                 for (ggml_tensor * n : { alpha->view_src, add->src[1], mul->src[1], sig }) {
                     params->add_alloc_dep(params->user_data, n, mul);
                 }
+            }
+            break;
+        }
+    }
+}
+
+// Pull the two views and the existing merged-gates block forward to the
+// projection. Leave the original order intact if a crossed op supplies an
+// input or could modify one through a view.
+template <typename IsSrcOf>
+static void ggml_vk_order_ssm_gates(ggml_cgraph * graph, const ggml_backend_graph_optimize_params * params, IsSrcOf is_src_of) {
+    for (int i = 0; i + 6 < graph->n_nodes; ++i) {
+        ggml_tensor ** start = graph->nodes + i;
+        ggml_tensor * ba = start[0];
+        if (!ggml_vk_is_ssm_gate_projection(ba)) {
+            continue;
+        }
+        const int limit = std::min(i + 64, graph->n_nodes - 3);
+        for (int s = i + 1; s < limit; ++s) {
+            ggml_tensor ** gates = graph->nodes + s;
+            if (gates[0]->op != GGML_OP_UNARY || gates[0]->src[0]->view_src != ba ||
+                !ggml_vk_merged_gates_nodes_ok(graph, { s, s + 1, s + 2, s + 3 })) {
+                continue;
+            }
+            ggml_tensor * block[] = { gates[0]->src[0], gates[1]->src[0], gates[0], gates[1], gates[2], gates[3] };
+            ggml_tensor ** end = gates + 4;
+            const auto ready = [&](ggml_tensor * node) {
+                for (ggml_tensor ** p = start + 1; p < end; ++p) {
+                    if (*p == node) {
+                        return true;
+                    }
+                    if (std::find(block, block + 6, *p) == block + 6 && is_src_of(node, *p)) {
+                        return false;
+                    }
+                }
+                return false;
+            };
+            if (!std::all_of(block, block + 6, ready)) {
+                break;
+            }
+            ggml_tensor ** next = start + 1;
+            for (ggml_tensor * node : block) {
+                ggml_tensor ** at = std::find(next, end, node);
+                std::rotate(next, at, at + 1);
+                ++next;
+            }
+            if (params && params->add_alloc_dep) {
+                // The other inputs and outputs are already protected by order_merged_gates.
+                params->add_alloc_dep(params->user_data, ba->src[0], block[5]);
+                params->add_alloc_dep(params->user_data, ba->src[1], block[5]);
             }
             break;
         }
@@ -31220,6 +31344,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     ordered.nodes = new_order.data();
     if (!ctx->device->disable_fusion) {
         ggml_vk_order_merged_gates(&ordered, params, is_src_of);
+        if (ctx->device->pipeline_ssm_gates) {
+            ggml_vk_order_ssm_gates(&ordered, params, is_src_of);
+        }
     }
     if (ctx->device->disable_fusion || !hc_act ||
         !ggml_vk_pack_hc_act(&ordered, ctx->device->pipeline_hc_down_act != nullptr, params, graph->nodes)) {
@@ -33781,6 +33908,18 @@ static bool ggml_backend_vk_hc_act_supported(ggml_backend_t backend) {
     return !ctx->device->disable_fusion && !ctx->device->disable_graph_optimize;
 }
 
+static bool ggml_backend_vk_ssm_gates_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    return dev->pipeline_ssm_gates && dev->mmvq_mode != 1 && !dev->disable_fusion && ggml_vk_is_radv_gfx11(dev);
+}
+
+static uint64_t ggml_backend_vk_ssm_gates_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return ctx->ssm_gates_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_ffn_router_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
@@ -34398,6 +34537,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_act_supported") == 0) {
         return (void *) ggml_backend_vk_hc_act_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_ssm_gates_supported") == 0) {
+        return (void *) ggml_backend_vk_ssm_gates_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_ssm_gates_count") == 0) {
+        return (void *) ggml_backend_vk_ssm_gates_count;
     }
     if (strcmp(name, "ggml_backend_vk_ffn_router_supported") == 0) {
         return (void *) ggml_backend_vk_ffn_router_supported;

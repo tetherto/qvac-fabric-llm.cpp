@@ -1108,6 +1108,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_down_act;
     vk_pipeline pipeline_ffn_router;
+    vk_pipeline pipeline_ssm_gates;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
     vk_pipeline pipeline_mmvq_id_q45_k[2];
@@ -2074,6 +2075,7 @@ struct ggml_backend_vk_context {
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_ffn_router {};
+    bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
     bool fused_sigmoid_gated_norm {};
@@ -2249,6 +2251,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> hc_down_act_fusion_count {};
     std::atomic<uint64_t> ffn_router_count {};
+    std::atomic<uint64_t> ssm_gates_count {};
     std::atomic<uint64_t> quantize_dispatch_count {};
     std::atomic<uint64_t> hc_q8_fold_norm_count {};
     std::atomic<uint64_t> hc_q8_fold_act_count {};

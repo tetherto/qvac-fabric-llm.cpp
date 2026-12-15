@@ -1,0 +1,46 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "types.glsl"
+#include "hc_decode.glsl"
+
+// Each subgroup computes a complete row of the 64 x 2048 projection.
+// The beta and decay gates are independent once that row has been reduced.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Weights { block_q8_0_packed16 w[]; };
+layout(binding = 1, std430) readonly buffer Input { vec4 x[]; };
+layout(binding = 2, std430) readonly buffer Bias { float dt[]; };
+layout(binding = 3, std430) readonly buffer Scale { float a[]; };
+layout(binding = 4, std430) writeonly buffer Projection { float ba[]; };
+layout(binding = 5, std430) writeonly buffer Beta { float beta[]; };
+layout(binding = 6, std430) writeonly buffer Decay { float decay[]; };
+layout(push_constant) uniform Params { uint dt_offset, a_offset; } p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    float sum = 0.0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint k = 64 * j + lane;
+        const uint b = row * 64 + k / 4;
+        const uint i = k % 4 * 4;
+        const ivec2 q = ivec2(pack32(i16vec2(w[b].qs[i], w[b].qs[i + 1])),
+                              pack32(i16vec2(w[b].qs[i + 2], w[b].qs[i + 3])));
+        sum = fma(hc_dot8(q, x[2 * k], x[2 * k + 1]), float(w[b].d), sum);
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0) {
+        ba[row] = sum;
+        if (row < 32) {
+            beta[row] = 1.0 / (1.0 + exp(-sum));
+        } else {
+            const uint h = row - 32;
+            precise float z = sum + dt[p.dt_offset + h];
+            const float sp = z > 20.0 ? z : log(1.0 + exp(z));
+            decay[h] = sp * a[p.a_offset + h];
+        }
+    }
+}
