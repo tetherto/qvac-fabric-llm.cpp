@@ -1135,7 +1135,8 @@ int qvac_fabric_server_submit_cooperative(qvac_fabric_server * server, uint64_t 
             json_value(body, "qvac_prefill", false)) {
             throw std::invalid_argument("the cooperative proof accepts text generation without named caches");
         }
-        body["cache_prompt"] = false;
+        // Reuse anonymous prompt prefixes in the live slots without named caches.
+        body["cache_prompt"] = server->share_cache;
         qvac_fabric_server::cooperative_job job;
         bool tool_definitions_dropped = false;
         job.reader = server->routes->qvac_submit_chat(request(body, [] { return false; }), job.reasoning_prefix,
@@ -1180,8 +1181,10 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
             const auto finish = [&] {
                 emit("JobEnded", json{
                     {"TTFT", stats.ttft_ms}, {"TPS", stats.tokens_per_second},
-                    {"ppTPS", stats.prompt_tokens_per_second}, {"CacheTokens", 0},
+                    {"ppTPS", stats.prompt_tokens_per_second},
+                    {"CacheTokens", server->share_cache ? stats.cached_tokens : 0},
                     {"promptTokens", stats.prompt_tokens}, {"generatedTokens", stats.generated_tokens},
+                    {"avgConcurrentSeq", stats.avg_concurrent_seq},
                     {"toolDefinitionsDropped", stats.tool_definitions_dropped},
                     {"backendDevice", stats.backend_device}, {"stopReason", stats.stop_reason}
                 }.dump());
@@ -1207,6 +1210,7 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
                     break;
                 }
                 stats.generated_tokens = json_value(data, "tokens_predicted", int64_t(0));
+                stats.cached_tokens = json_value(data, "tokens_cached", stats.cached_tokens);
                 if (data.contains("tokens_evaluated")) {
                     stats.prompt_tokens = json_value(data, "tokens_evaluated", int64_t(0)) -
                                           json_value(data, "prompt_tokens_cached", int64_t(0));
@@ -1216,6 +1220,7 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
                     stats.prompt_tokens = json_value(timing, "prompt_n", stats.prompt_tokens);
                     stats.ttft_ms = json_value(timing, "qvac_prompt_ms", 0.0);
                     stats.tokens_per_second = json_value(timing, "predicted_per_second", 0.0);
+                    stats.avg_concurrent_seq = json_value(timing, "avg_concurrent_seq", 1.0);
                     stats.prompt_tokens_per_second = stats.ttft_ms > 0
                         ? 1000.0 * stats.prompt_tokens / stats.ttft_ms
                         : json_value(timing, "prompt_per_second", 0.0);
