@@ -16,12 +16,14 @@ public:
     explicit ResponseFilter(std::function<bool(const std::string &)> output, std::size_t maximum_tool_bytes = 0)
         : output_(std::move(output)), maximum_tool_bytes_(maximum_tool_bytes) {}
 
+    int visible_tokens() const noexcept { return visible_tokens_; }
     bool reasoning_pending() const noexcept { return closing_ == think_end; }
     ToolFrame tool_frame() const noexcept { return tool_frame_; }
     const std::string & tool_payload() const noexcept { return tool_payload_; }
 
     bool consume(const std::string & text) {
         if (stopped_) return false;
+        emitted_this_token_ = false;
         pending_ += text;
         while (!pending_.empty()) {
             if (!closing_.empty()) {
@@ -111,6 +113,10 @@ private:
     }
 
     bool emit(const std::string & text) {
+        if (!emitted_this_token_) {
+            ++visible_tokens_;
+            emitted_this_token_ = true;
+        }
         if (output_ && !output_(text)) stopped_ = true;
         return !stopped_;
     }
@@ -130,6 +136,8 @@ private:
     std::string tool_payload_;
     ToolFrame tool_frame_ = ToolFrame::none;
     bool stopped_ = false;
+    bool emitted_this_token_ = false;
+    int visible_tokens_ = 0;
 };
 
 } // namespace qvac::conversation::detail

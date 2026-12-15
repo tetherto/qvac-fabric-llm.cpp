@@ -51,6 +51,8 @@ bool TurnDetector::push(const float * samples, std::size_t count, bool hold_cand
         }
         return false;
     }
+    // Keep the endpoint while waiting for a score, but let new speech reopen it.
+    if (hold_candidate && started_ && !voiced && silence_samples_ >= samples_for_ms(options_.silence_ms)) return true;
     started_ = true;
     const auto capacity = samples_for_ms(options_.maximum_utterance_ms);
     const auto accepted = std::min(count, capacity - audio_.size());

@@ -57,7 +57,6 @@ private:
     std::size_t interruption_quiet_samples_ = 0;
     std::size_t response_playback_sequence_ = 0;
     bool overlap_candidate_ = false;
-    bool overlap_completed_ = false;
     AudioClock::time_point voiced_onset_;
     AudioClock::time_point last_voiced_;
     std::size_t streamed_samples_ = 0;

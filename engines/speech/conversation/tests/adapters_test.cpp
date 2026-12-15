@@ -367,16 +367,18 @@ void test_qwen4_reasoning_and_tool_reply_limit(const std::string & path) {
     config.reasoning_tokens = 24;
     config.tool_max_tokens = 128;
     int calls = 0;
+    int pieces = 0;
+    int pieces_before_call = 0;
     config.tools.push_back({"lookup_order", "Call this tool to learn an order's status.",
         R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
         [&](std::string_view, Cancellation &) {
             ++calls;
+            pieces_before_call = pieces;
             return "Order QV-742 was delivered to Lisbon.";
         }});
     auto model = make_language_model(config);
     Cancellation cancellation;
     std::string reply;
-    int pieces = 0;
     const TokenCallback emit = [&](const std::string & text) {
         ++pieces;
         reply += text;
@@ -389,11 +391,21 @@ void test_qwen4_reasoning_and_tool_reply_limit(const std::string & path) {
             "A tool-enabled plain reply exceeded its visible token limit or exposed reasoning");
 
     reply.clear();
+    pieces = 0;
     model->generate_turn({{"system", "For order lookups, call lookup_order immediately. Answer with the destination only."},
                           {"user", "Use lookup_order for order QV-742. Where was it delivered?"}},
                          emit, cancellation);
     require(calls == 1 && reply.find("Lisbon") != std::string::npos && reply.find("<think>") == std::string::npos,
             "Private reasoning or the small visible budget prevented a valid tool call and follow-up");
+
+    reply.clear();
+    pieces = 0;
+    model->generate_turn({{"system", "Say 'Checking now.' as visible text before calling lookup_order. "
+                                     "After the tool result, count from one to fifty in English."},
+                          {"user", "Check order QV-742 using the tool. Say 'Checking now.' before invoking it."}},
+                         emit, cancellation);
+    require(calls == 2 && pieces_before_call > 0 && pieces > pieces_before_call && pieces <= config.max_tokens,
+            "Tool preamble and follow-up did not share the same visible reply limit: " + reply);
 }
 
 void test_supertonic_model(const std::string & path) {

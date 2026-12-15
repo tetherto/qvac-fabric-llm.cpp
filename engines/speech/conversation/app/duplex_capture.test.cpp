@@ -141,6 +141,37 @@ void test_learned_barge_in_accepts_a_short_candidate(int silence_ms) {
             "Learning-based interruption lost the user's next turn");
 }
 
+void test_learned_barge_in_keeps_speech_after_pending_endpoint() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 100;
+    bool accept = false;
+    options.playback_yield = [&](const float *, std::size_t, bool active) -> AmphionLiveDecision {
+        return active && accept ? AmphionLiveDecision{1.0f} : AmphionLiveDecision{};
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto onset = tone(0.15f, 200);
+    const auto resumed = tone(0.19f, 300);
+    const auto when_accepted = tone(0.20f, 350);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(onset.data(), onset.size(), capture_sample_rate);
+    feed(processor, onset, 8);
+    require(!feed(processor, quiet, 6).completed, "Capture finished before the learned score");
+    require(!processor.push(resumed.data(), resumed.size()).completed, "Resumed speech did not reopen the endpoint");
+    accept = true;
+    const auto cut = processor.push(when_accepted.data(), when_accepted.size());
+    require(cut.interrupted && cut.speech_started && !cut.completed, "A learned cut did not start streaming resumed speech");
+    const auto contains_resumed = [&](const std::vector<float> & audio) {
+        return std::search(audio.begin(), audio.end(), resumed.begin(), resumed.end()) != audio.end();
+    };
+    require(contains_resumed(cut.live_samples), "Streaming ASR missed speech resumed before the score");
+    const auto complete = feed(processor, quiet, 5);
+    require(complete.completed && contains_resumed(complete.samples), "Final capture missed speech resumed before the score");
+}
+
 void test_encoder_backlog_falls_back_to_duration() {
     constexpr int queued_frames = 3;
     constexpr int onset_frames = 10;
@@ -918,6 +949,7 @@ int main(int argc, char ** argv) {
         test_playback_barge_in();
         test_learned_barge_in_accepts_a_short_candidate(600);
         test_learned_barge_in_accepts_a_short_candidate(100);
+        test_learned_barge_in_keeps_speech_after_pending_endpoint();
         test_encoder_backlog_falls_back_to_duration();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
