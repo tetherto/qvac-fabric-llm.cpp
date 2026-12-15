@@ -47,6 +47,8 @@ For transcript-conditioned Base voice cloning, provide a clip of 30 seconds or l
 
 On Apple devices, see the [Core ML code predictor](../coreml-qwen3-tts.md) for ANE configuration and profiling.
 
+On Snapdragon Android devices, `-dev GPUOpenCL` or `-dev HTP0` selects the talker device and `--mmproj-device` the projector device. The [engine guide](../../engines/speech/tts/docs/qwen3-tts.md#run) lists measured configurations.
+
 ## Pocket TTS
 
 Available params:

@@ -34,6 +34,11 @@ On Linux, add `-DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON` for NVIDIA CUDA or
 requires the CUDA toolkit. Vulkan requires the Vulkan headers and loader,
 `glslc`, and SPIRV-Headers.
 
+For Android on Snapdragon, add `-DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON`
+for the Adreno GPU and `-DGGML_HEXAGON=ON` with the Hexagon SDK for the NPU.
+The Hexagon build also needs the `htp-v79` (or matching) DSP library on the
+device next to the other libraries, with `ADSP_LIBRARY_PATH` pointing to it.
+
 For a library-only mobile build, use the target's normal iOS toolchain, keep
 `BUILD_LLAMA=ON`, and disable the llama tools, common library, app, examples,
 server and tests. The Qwen3-TTS option includes libmtmd and uses the same GGML
@@ -96,12 +101,31 @@ speech.reference_audio_path = "speaker.wav";
 auto result = engine.synthesize("The morning train has arrived.", speech);
 ```
 
-Set `engine_options.backend` to `"CUDA0"` or `"Vulkan0"` to select a GPU
-explicitly. The talker, speaker encoder, code predictor, and waveform decoder
+Set `engine_options.backend` to `"CUDA0"`, `"Vulkan0"`, `"GPUOpenCL"` (Adreno)
+or `"HTP0"` (Hexagon NPU) to select a device explicitly. On Snapdragon both
+OpenCL and Hexagon report a GPU device, so set the name instead of relying on
+automatic selection. The talker, speaker encoder, code predictor, and waveform decoder
 use the selected GGML device, with CPU fallback for unsupported operations.
 `llama-tts --list-devices` shows the names in the current process. Vulkan
 and CUDA enumerate devices independently, so check the device description
 when more than one GPU is visible.
+
+On a Galaxy S25 (Snapdragon 8 Elite), 0.6B Base, F16 projector, 64 frames
+(5.12 s of audio), seed 42, 6 CPU threads, from a cool device:
+
+| Talker | Device | Generation | Vocoder | Audio / process time |
+| --- | --- | ---: | ---: | ---: |
+| F16 | CPU | 5.02 s | 3.98 s | 0.53x |
+| F16 | GPUOpenCL | 4.89 s | 3.80 s | 0.58x |
+| Q8_0 (Q8_0 projector) | GPUOpenCL | 6.87 s | 3.71 s | 0.47x |
+| F16 | HTP0 | 4.91 s | 1.65 s | 0.77x |
+| Q8_0 | HTP0 | 4.72 s | 1.90 s | 0.77x |
+
+With `llama-tts`, `-dev` selects the talker device and `--mmproj-device` the
+projector device. On Hexagon use the F16 projector: the NPU does not run parts
+of Q8_0 weights, so the Q8_0 code predictor head falls back to the CPU and is
+slower. The Hexagon code predictor scales its feed-forward input so that the
+intermediate values fit the NPU's F16 activations.
 
 The native engine limits reference audio to 30 seconds by default for both
 cloning modes. Set a positive value in
@@ -133,8 +157,8 @@ GGML backend. [Core ML export and verification](../../../../docs/coreml-qwen3-tt
 Enable `SPEECH_BUILD_TESTS` to build `test-qwen3tts-engine`. The integration
 test runs with `QWEN3_TTS_TEST_MODEL` and `QWEN3_TTS_TEST_MMPROJ` set to a
 matching GGUF pair. Set `QWEN3_TTS_TEST_REFERENCE` to a speaker reference WAV
-and `QWEN3_TTS_TEST_DEVICE=CUDA0` or `QWEN3_TTS_TEST_DEVICE=Vulkan0` to
-exercise a specific GPU. `QWEN3_TTS_TEST_GPU=1` enables automatic selection.
+and `QWEN3_TTS_TEST_DEVICE` to a device name such as `CUDA0`, `Vulkan0`,
+`GPUOpenCL` or `HTP0` to exercise a specific device. `QWEN3_TTS_TEST_GPU=1` enables automatic selection.
 Set `QWEN3_TTS_TEST_REFERENCE_TRANSCRIPT` to exercise transcript-conditioned
 cloning with a Base projector that contains the reference tokenizer.
 
