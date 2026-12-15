@@ -9,6 +9,10 @@ namespace qvac::conversation::detail {
 
 constexpr std::size_t maximum_tool_reply_bytes = 20 * 1024;
 
+common_chat_templates_inputs make_chat_inputs(const std::vector<Message> & messages,
+    const std::vector<common_chat_msg> & history, const std::vector<common_chat_tool> & definitions,
+    std::string_view recovery, bool reasoning, const std::string & assistant_prefix = {});
+
 inline void require_tool_support(const common_chat_templates * templates) {
     const auto caps = common_chat_templates_get_caps(templates);
     if (!caps.at("supports_tools").get<bool>() || !caps.at("supports_tool_calls").get<bool>()) {

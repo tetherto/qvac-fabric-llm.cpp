@@ -307,6 +307,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     data.thinking_start_tag = "<|channel>thought";
     // a tool call may start before the thought channel is closed; <channel|> stays first, the budget sampler forces it
     data.thinking_end_tags  = {"<channel|>", "<|tool_call>"};
+    data.tool_markers       = {"<|tool_call>", "<tool_call|>"};
 
     data.preserved_tokens = {
         "<|channel>",

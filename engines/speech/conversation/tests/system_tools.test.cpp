@@ -330,6 +330,25 @@ void check_tool_recovery(const char * fixture, std::initializer_list<const char 
 void test_recovery_suppresses_tool_markup() {
     check_tool_recovery(CONVERSATION_QWEN4_TEMPLATE, {"<tool", "_call>\n", "<function=write_document>\n", "</tool_call>"});
     check_tool_recovery(CONVERSATION_MISTRAL_TEMPLATE, {"[TOOL_", "CALLS]", "write_document[ARGS]{}"});
+    check_tool_recovery(CONVERSATION_GEMMA4_TEMPLATE, {"<|tool_", "call>", "call:write_document{}<tool_call|>"});
+}
+
+void test_listening_history_preserves_transcripts_in_alternating_template() {
+    const auto templates = load_template(CONVERSATION_MISTRAL_NEMO_TEMPLATE);
+    const std::vector<Message> history = {
+        {"system", "Respond briefly."},
+        {"user", "Earlier question."},
+        {"assistant", "Earlier answer."},
+        {"user", "Listening-only transcript."},
+        {"user", "Now please respond."},
+    };
+    const auto inputs = detail::make_chat_inputs(history, {}, {}, {}, false);
+    const auto chat = test_chat(templates.get(), inputs);
+    const auto prompt = chat.prompt().str();
+    require(prompt.find("[INST]Earlier question.[/INST]Earlier answer.") != std::string::npos,
+            "Render changed a completed user and assistant turn");
+    require(prompt.find("Listening-only transcript.\n\nNow please respond.[/INST]") != std::string::npos,
+            "Render dropped or reordered one of the adjacent user transcripts");
 }
 
 void test_buffered_tokens_share_the_visible_budget() {
@@ -589,6 +608,7 @@ int main() {
 #endif
         test_native_tool_markup();
         test_recovery_suppresses_tool_markup();
+        test_listening_history_preserves_transcripts_in_alternating_template();
         test_buffered_tokens_share_the_visible_budget();
         test_mistral_tool_markup();
         test_non_tool_template();
