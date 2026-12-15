@@ -1128,8 +1128,6 @@ void memory_schedule(const EngineOptions & bundle, const std::string & cache_dir
         for (size_t at = 0; at < latents.size(); at += batch)
             mimi.decode(std::vector<float>(latents.begin() + at, latents.begin() + std::min(latents.size(), at + batch)));
     };
-    ggml_unit();
-    ggml_unit();
     std::atomic<bool> stop{false};
     std::atomic<const pd::CoremlStages *> watched{nullptr};
     // Both stages' slot states, read from the status (idle and the like read
@@ -1149,8 +1147,17 @@ void memory_schedule(const EngineOptions & bundle, const std::string & cache_dir
     size_t footprint_failures = 0;
     std::atomic<int> steady_samples{0};
     std::vector<qm::AneSample> ane_samples;
-    uint64_t base = 0;
-    const bool base_ok = qm::phys_footprint(base);
+    // The baseline once the footprint settles under the ggml unit
+    // (qvac_coreml_memory::settle_baseline).
+    const qm::settled_baseline settled = qm::settle_baseline([&] {
+        ggml_unit();
+        return true;
+    });
+    std::printf("  baseline: %s\n", qm::settle_report(settled).c_str());
+    require(settled.status != qm::settle_status::never_settled,
+            "memory schedule: the footprint never settled (" + qm::settle_report(settled) + ")");
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == qm::settle_status::settled;
     std::thread sampler([&] {
         while (!stop.load()) {
             const auto now = phases(watched.load());
@@ -1265,13 +1272,15 @@ void memory_schedule(const EngineOptions & bundle, const std::string & cache_dir
     if (coreml_calls < 3 || ggml_calls < 1)
         failures.push_back("expected ggml calls while pending, then at least 3 Core ML calls (got " +
                            std::to_string(ggml_calls) + " and " + std::to_string(coreml_calls) + ")");
-    std::printf("  memory report: {\"chip\":\"%s\",\"base\":%llu,\"step_prepare\":%llu,\"step_load_warm\":%llu,"
-                "\"mimi_prepare\":%llu,\"mimi_load_warm\":%llu,\"steady\":%llu,\"total\":%llu,"
+    std::printf("  memory report: {\"chip\":\"%s\",\"base\":%llu,\"settle_ms\":%lld,\"settle_calls\":%zu,"
+                "\"step_prepare\":%llu,\"step_load_warm\":%llu,\"mimi_prepare\":%llu,\"mimi_load_warm\":%llu,"
+                "\"steady\":%llu,\"total\":%llu,"
                 "\"ane_compiler_before_load\":%llu,\"ane_compiler_growth\":%llu,\"ane_compiler_peak\":%llu,"
                 "\"ane_compiler_baseline\":\"%s\",\"samples\":%zu,\"ane_samples\":%zu,\"ggml_calls\":%d,"
                 "\"coreml_calls\":%d,\"seconds\":%.1f}\n",
-                host_chip().c_str(), (unsigned long long) base, (unsigned long long) m.step.prepare,
-                (unsigned long long) m.step.load_warm, (unsigned long long) m.mimi.prepare,
+                host_chip().c_str(), (unsigned long long) base, (long long) settled.waited.count(), settled.calls,
+                (unsigned long long) m.step.prepare, (unsigned long long) m.step.load_warm,
+                (unsigned long long) m.mimi.prepare,
                 (unsigned long long) m.mimi.load_warm, (unsigned long long) m.both.steady,
                 (unsigned long long) m.both.total, (unsigned long long) ane.before, (unsigned long long) ane.growth,
                 (unsigned long long) ane.peak, qm::ane_baseline_name(baseline), samples.size(), ane.loading_samples,
