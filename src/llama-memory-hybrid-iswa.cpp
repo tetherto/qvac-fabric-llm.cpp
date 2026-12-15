@@ -86,7 +86,12 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                if (unified && mem_recr->rs_ragged) {
+                    // sequences of different lengths share a ubatch (the attention cache takes any ubatch when unified)
+                    ubatch = balloc.split_ragged(n_ubatch);
+                } else {
+                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                }
             }
 
             if (ubatch.n_tokens == 0) {
@@ -134,6 +139,11 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
+}
+
+bool llama_memory_hybrid_iswa::get_ragged() const {
+    // see init_batch: the ragged split needs a unified attention cache
+    return mem_attn->get_base()->get_n_stream() == 1 && mem_recr->rs_ragged;
 }
 
 bool llama_memory_hybrid_iswa::get_can_shift() const {

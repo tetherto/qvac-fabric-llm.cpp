@@ -87,6 +87,7 @@ set(${TARGET}_HEADERS
     reasoning-budget.h
     sampling.h
     speculative.h
+    speculative-inject.h
     subproc.h
     trie.h
     unicode.h
