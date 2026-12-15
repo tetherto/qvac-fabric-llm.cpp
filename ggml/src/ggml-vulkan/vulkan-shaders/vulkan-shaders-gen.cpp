@@ -1828,6 +1828,7 @@ void process_shaders() {
     string_to_spv("ssm_scan_subgroup_f32", "ssm_scan.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_decode_l2", "ssm_decode_l2.comp", {});
     string_to_spv("ssm_conv_silu_state_f32", "ssm_conv_silu_state.comp", {});
     string_to_spv("dflash2_conv", "dflash2_conv.comp", {});
     string_to_spv("short_conv_f32", "short_conv.comp", {});

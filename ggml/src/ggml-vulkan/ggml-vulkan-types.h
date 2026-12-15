@@ -1378,6 +1378,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_ssm_conv_silu_state_f32;
+    vk_pipeline pipeline_ssm_decode_l2;
     vk_pipeline pipeline_dflash2_conv;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;

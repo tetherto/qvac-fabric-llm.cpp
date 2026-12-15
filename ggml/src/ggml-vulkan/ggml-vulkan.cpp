@@ -3084,9 +3084,16 @@ struct vk_ssm_in_conv_l2_push_constants {
     float rms_eps, post_scale;
 };
 
+struct vk_ssm_decode_l2_push_constants {
+    uint32_t qk_width;
+    float rms_eps, post_scale;
+};
+
 // Offsets after MM in the packed SSM_IN_CONV + two view/norm/scale chains.
 enum vk_gdn_l2_offset { L2_SILU = 5, L2_Q_VIEW, L2_Q_RMS, L2_Q_SCALE, L2_K_VIEW, L2_K_RMS, L2_K_SCALE };
 static constexpr int gdn_l2_head_dim = 128;
+static constexpr int decode_l2_q = L2_Q_SCALE - 3; // decode starts at CONCAT, three nodes after MM
+static constexpr int decode_l2_k = L2_K_SCALE - 3;
 
 static bool ggml_vk_ssm_in_conv_enabled() {
     static const bool on = [] {
@@ -4851,6 +4858,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2_packed, "ssm_in_conv_l2_packed",
                                                 ssm_in_conv_l2_packed_cm1_len, ssm_in_conv_l2_packed_cm1_data, "main", 8,
                                                 sizeof(vk_ssm_in_conv_l2_push_constants), {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
+                    }
+                    if (ggml_vk_is_gfx1151(device) && device->subgroup_size == 64 &&
+                        device->subgroup_size_control && device->subgroup_max_size >= 64) {
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_decode_l2, "ssm_decode_l2", ssm_decode_l2_len,
+                                                ssm_decode_l2_data, "main", 6, sizeof(vk_ssm_decode_l2_push_constants),
+                                                {gdn_l2_head_dim, 1, 1}, {}, 1, false, true, 64);
                     }
                     const char * deferred = getenv("GGML_VK_FUSE_SSM_DEFERRED");
                     if (ggml_vk_is_gfx1151(device) && (!deferred || atoi(deferred) != 0)) {
@@ -19180,6 +19193,21 @@ static void ggml_vk_ssm_conv_silu_state(ggml_backend_vk_context * ctx, vk_contex
     const ggml_tensor * tr    = graph->nodes[i]->src[1];
     const ggml_tensor * w     = graph->nodes[i + 1]->src[1];
     const ggml_tensor * out   = graph->nodes[i + 2];
+    if (ctx->fused_gdn_l2) {
+        const auto * q = graph->nodes[i + decode_l2_q], * k = graph->nodes[i + decode_l2_k];
+        const vk_ssm_decode_l2_push_constants pc{
+            uint32_t(q->ne[0] * q->ne[1]), ggml_get_op_params_f32(q->src[0], 0), ggml_get_op_params_f32(q, 0)
+        };
+        auto & pipe = ctx->device->pipeline_ssm_decode_l2;
+        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe,
+            { ggml_vk_tensor_subbuffer(ctx, tr), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, state),
+              ggml_vk_tensor_subbuffer(ctx, out), ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k) },
+            pc, { uint32_t(tr->ne[1]), 1, 1 });
+        ctx->ssm_conv_silu_state_fusion_count.fetch_add(1, std::memory_order_relaxed);
+        ctx->gdn_l2_count.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     vk_pipeline pipeline = ctx->device->pipeline_ssm_conv_silu_state_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     const vk_op_ssm_conv_silu_state_push_constants pc = { (uint32_t) tr->ne[1], (uint32_t) (tr->nb[2] / sizeof(float)) };
@@ -26543,22 +26571,24 @@ static bool ggml_vk_ssm_conv_silu_state_enabled() {
 // CONCAT -> SSM_CONV -> SiLU, then CPY(last three columns of CONCAT, history).
 // Return the CPY offset. Its destination view may already have been scheduled.
 // The optimizer keeps the same block for every token count; only execution tests T == 1.
-static int ggml_vk_ssm_conv_silu_state_block(const ggml_cgraph * graph, int i) {
+static int ggml_vk_ssm_conv_silu_state_block(const ggml_cgraph * graph, int i, int gap = 0) {
     const ggml_tensor * cc = graph->nodes[i];
-    if (cc->op != GGML_OP_CONCAT || i + 4 >= graph->n_nodes || graph->nodes[i + 1]->op != GGML_OP_SSM_CONV ||
-        graph->nodes[i + 2]->op != GGML_OP_UNARY || graph->nodes[i + 3]->op != GGML_OP_VIEW ||
+    // The packed Q/K view, RMS norm and scale chains can precede the tail views.
+    const int tail_start = i + 3 + gap;
+    if (cc->op != GGML_OP_CONCAT || tail_start + 1 >= graph->n_nodes || graph->nodes[i + 1]->op != GGML_OP_SSM_CONV ||
+        graph->nodes[i + 2]->op != GGML_OP_UNARY || graph->nodes[tail_start]->op != GGML_OP_VIEW ||
         ggml_get_unary_op(graph->nodes[i + 2]) != GGML_UNARY_OP_SILU) {
         return 0;
     }
-    const int end = graph->nodes[i + 4]->op == GGML_OP_VIEW ? 5 : 4;
+    const int end = gap + (graph->nodes[tail_start + 1]->op == GGML_OP_VIEW ? 5 : 4);
     if (i + end >= graph->n_nodes || graph->nodes[i + end]->op != GGML_OP_CPY) {
         return 0;
     }
     const ggml_tensor * cv = graph->nodes[i + 1];
     const ggml_tensor * cp = graph->nodes[i + end];
-    const int tail = graph->nodes[i + 3] == cp->src[0] ? i + 3 : i + 4;
+    const int tail = graph->nodes[tail_start] == cp->src[0] ? tail_start : tail_start + 1;
     if (graph->nodes[tail] != cp->src[0] || !cp->src[1] || cp->src[0]->src[0] != cc ||
-        (end == 5 && graph->nodes[tail == i + 3 ? i + 4 : i + 3] != cp->src[1]) ||
+        (end == gap + 5 && graph->nodes[tail == tail_start ? tail_start + 1 : tail_start] != cp->src[1]) ||
         cv->src[0] != cc || graph->nodes[i + 2]->src[0] != cv || cc->src[1]->op != GGML_OP_TRANSPOSE ||
         cc->src[0]->ne[0] != 3 || ggml_get_op_params_i32(cc, 0) != 0 ||
         ggml_vk_conv_tail_view_col(cp->src[0], cc, 3) != cc->src[1]->ne[0]) {
@@ -26572,12 +26602,12 @@ static int ggml_vk_ssm_conv_silu_state_block(const ggml_cgraph * graph, int i) {
     return ggml_can_fuse_subgraph_ext(graph, idx, 5, ops, outputs, 2) ? end : 0;
 }
 
-static int ggml_vk_can_fuse_ssm_conv_silu_state(const ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+static int ggml_vk_can_fuse_ssm_conv_silu_state(const ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i, int gap = 0) {
     const ggml_tensor * cc = graph->nodes[i];
     if (cc->op != GGML_OP_CONCAT || cc->src[1]->ne[0] != 1 || !ggml_vk_ssm_conv_silu_state_enabled()) {
         return 0;
     }
-    const int end = ggml_vk_ssm_conv_silu_state_block(graph, i);
+    const int end = ggml_vk_ssm_conv_silu_state_block(graph, i, gap);
     if (!end) {
         return 0;
     }
@@ -27075,6 +27105,49 @@ static bool ggml_vk_gdn_l2_packed(ggml_backend_vk_context * ctx, const ggml_cgra
         }
     }
     return false;
+}
+
+// Prefill packs six Q/K operations after SiLU. At one token, consume
+// those chains and the in-place history copy in the same wave as the
+// convolution. Graph order and allocation dependencies stay unchanged.
+static int ggml_vk_can_fuse_ssm_decode_l2(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED_VARS(ctx, g, i);
+    return 0;
+#else
+    const auto * cc = g->nodes[i];
+    if (cc->op != GGML_OP_CONCAT || i < 3 || !ctx->device->pipeline_ssm_decode_l2 || !ggml_vk_ssm_in_conv_enabled() ||
+        cc->ne[0] != 4 || cc->ne[2] != 1 || cc->ne[1] % gdn_l2_head_dim) {
+        return 0;
+    }
+    int gap = L2_K_SCALE - L2_SILU;
+    // The disjoint raw Z view can appear before the history tail.
+    // It has no dispatch and remains available to its later reader.
+    const int next = i + 3 + gap;
+    if (next < g->n_nodes) {
+        const auto * z = g->nodes[next];
+        if (z->op == GGML_OP_VIEW && z->src[0] == g->nodes[i - 3] && z->view_src == cc->src[1]->view_src &&
+            z->view_offs >= size_t(cc->ne[1]) * sizeof(float)) {
+            ++gap;
+        }
+    }
+    const int end = ggml_vk_can_fuse_ssm_conv_silu_state(ctx, g, i, gap);
+    if (!end || !ggml_vk_gdn_l2_packed(ctx, g, i - 3) ||
+        std::any_of(ctx->skip_node.begin() + i, ctx->skip_node.begin() + i + end + 1, [](uint8_t v) { return v != 0; })) {
+        return 0;
+    }
+    // The state check covers X, the kernel, the history read/write
+    // and SiLU. The two scale outputs must also be independent.
+    const auto * q = g->nodes[i + decode_l2_q], * k = g->nodes[i + decode_l2_k];
+    for (const auto * t : { q, k }) {
+        if (!t->buffer || !t->data || get_misalign_bytes(ctx, t) ||
+            ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange ||
+            ggml_vk_fusion_reads_overlap(ctx, t, { cc->src[0], cc->src[1], g->nodes[i + 1]->src[1], g->nodes[i + 2] })) {
+            return 0;
+        }
+    }
+    return ggml_vk_fusion_reads_overlap(ctx, k, { q }) ? 0 : end;
+#endif
 }
 
 static constexpr int64_t ssm_in_conv_min_tokens = 256;
@@ -28988,6 +29061,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[SHORT_CONV_STATE_CONV] = false;
+            } else if (const int span = ggml_vk_can_fuse_ssm_decode_l2(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = span;
+                ctx->fused_ssm_conv_silu_state = true;
+                ctx->fused_gdn_l2 = true;
+                ctx->fused_ops_write_mask |= (1 << 2) | (1 << decode_l2_q) | (1 << decode_l2_k);
+                fusion_string = "SSM_DECODE_L2";
             } else if (const int end = ggml_vk_can_fuse_ssm_conv_silu_state(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = end;
                 ctx->fused_ssm_conv_silu_state = true;
@@ -32660,6 +32739,13 @@ static bool ggml_backend_vk_gdn_l2_supported(ggml_backend_t backend) {
            device->pipeline_ssm_in_conv_l2 != nullptr;
 }
 
+static bool ggml_backend_vk_ssm_decode_l2_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & device = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    return ggml_backend_vk_gdn_l2_supported(backend) && ggml_vk_ssm_conv_silu_state_enabled() &&
+           device->pipeline_ssm_decode_l2 != nullptr;
+}
+
 static uint32_t ggml_backend_vk_gdn_l2_reference_width(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->device->subgroup_size;
@@ -33637,6 +33723,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_gdn_l2_supported") == 0) {
         return (void *) ggml_backend_vk_gdn_l2_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_ssm_decode_l2_supported") == 0) {
+        return (void *) ggml_backend_vk_ssm_decode_l2_supported;
     }
     if (strcmp(name, "ggml_backend_vk_gdn_l2_reference_width") == 0) {
         return (void *) ggml_backend_vk_gdn_l2_reference_width;

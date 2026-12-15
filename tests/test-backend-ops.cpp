@@ -12544,7 +12544,7 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         conv.poison_results(tensor_ctx); // invalidate the raw GEMM and every compact or interleaved result
     }
     double replay_max_nmse(ggml_tensor * t) override {
-        const bool rounded = supported && hits && reference_width == 64 && (t == q || t == k || t == gdn);
+        const bool rounded = conv.n > 1 && supported && hits && reference_width == 64 && (t == q || t == k || t == gdn);
         return rounded ? 1e-12 : 0.0;
     }
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
@@ -12555,6 +12555,11 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         supported = has && has(backend) && getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE") == nullptr;
         reference_width = width_fn ? width_fn(backend) : 0;
         hits = conv.expected_fusion_delta() && !extra_q_reader;
+        if (conv.n == 1) {
+            const auto decode = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ssm_decode_l2_supported");
+            have_procs = have_procs && decode;
+            hits = decode && decode(backend) && !extra_q_reader;
+        }
         counter.sample(backend);
         return counter.before;
     }
@@ -33111,6 +33116,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {1, 8, 257, 1033, 4096}) {
         test_cases.emplace_back(new test_ssm_in_conv_l2(n));
     }
+    test_cases.emplace_back(new test_ssm_in_conv_l2(1, true));
+    test_cases.emplace_back(new test_ssm_in_conv_l2(1, false, 16, 32, 2048));
     test_cases.emplace_back(new test_ssm_in_conv_l2(257, true));
     // Qwen4-35B-A3B packed projection, including a partial final tile. Only
     // request the full-size reference graph in dedicated Vulkan runs.
