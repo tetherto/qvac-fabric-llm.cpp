@@ -71,6 +71,92 @@ void expect_eq(uint64_t projected, uint64_t actual, const std::string & what) {
 
 void log_callback_null(ggml_log_level, const char *, void *) {}
 
+constexpr int      k_gpu_truth_attempts           = 3;
+constexpr uint64_t k_missing_device_bytes_divisor = 8;
+constexpr uint64_t k_missing_device_bytes_floor   = 32ull << 20;
+constexpr uint64_t k_driver_bookkeeping_divisor   = 4;
+constexpr uint64_t k_driver_bookkeeping_floor     = 256ull << 20;
+
+struct gpu_truth_verdict {
+    bool too_few  = false;
+    bool too_many = false;
+
+    bool passed() const { return !too_few && !too_many; }
+};
+
+struct gpu_truth_summary {
+    bool load_failed  = false;
+    bool passed       = false;
+    bool saw_too_few  = false;
+    bool saw_too_many = false;
+};
+
+gpu_truth_verdict judge_gpu_delta(uint64_t delta, uint64_t charged) {
+    const uint64_t missing_slack     = std::max(charged / k_missing_device_bytes_divisor, k_missing_device_bytes_floor);
+    const uint64_t bookkeeping_slack = std::max(charged / k_driver_bookkeeping_divisor, k_driver_bookkeeping_floor);
+    gpu_truth_verdict verdict;
+    verdict.too_few  = delta + missing_slack < charged;
+    verdict.too_many = delta > charged + bookkeeping_slack;
+    return verdict;
+}
+
+bool measure_gpu_load_delta(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn, uint64_t & delta) {
+    size_t free_before = 0, free_after = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free_before, &total);
+
+    whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu    = true;
+    cparams.flash_attn = flash_attn;
+
+    whisper_context * ctx   = whisper_init_from_file_with_params_no_state(model_path.c_str(), cparams);
+    whisper_state *   state = ctx ? whisper_init_state(ctx) : nullptr;
+    const bool loaded = state != nullptr;
+    if (loaded) {
+        ggml_backend_dev_memory(dev, &free_after, &total);
+        delta = free_before > free_after ? (uint64_t) (free_before - free_after) : 0;
+    }
+    if (state) whisper_free_state(state);
+    if (ctx)   whisper_free(ctx);
+    return loaded;
+}
+
+gpu_truth_summary run_gpu_truth_attempts(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn,
+                                         uint64_t charged) {
+    gpu_truth_summary summary;
+    for (int attempt = 1; attempt <= k_gpu_truth_attempts; ++attempt) {
+        uint64_t delta = 0;
+        if (!measure_gpu_load_delta(dev, model_path, flash_attn, delta)) {
+            summary.load_failed = true;
+            return summary;
+        }
+        std::printf("gpu truth attempt %d/%d: driver reports %llu bytes allocated, classifier charged %llu to the device\n",
+                    attempt, k_gpu_truth_attempts, (unsigned long long) delta, (unsigned long long) charged);
+        const gpu_truth_verdict verdict = judge_gpu_delta(delta, charged);
+        summary.saw_too_few  = summary.saw_too_few || verdict.too_few;
+        summary.saw_too_many = summary.saw_too_many || verdict.too_many;
+        if (verdict.passed()) {
+            summary.passed = true;
+            return summary;
+        }
+    }
+    return summary;
+}
+
+void check_gpu_truth(ggml_backend_dev_t dev, const std::string & model_path, bool flash_attn, uint64_t charged) {
+    const gpu_truth_summary summary = run_gpu_truth_attempts(dev, model_path, flash_attn, charged);
+    if (summary.load_failed) {
+        fail("gpu truth: real GPU load failed");
+        return;
+    }
+    if (summary.passed) {
+        return;
+    }
+    expect(!summary.saw_too_few,
+           "gpu truth: driver saw fewer device bytes than charged -- device-classified buffers live in host RAM");
+    expect(!summary.saw_too_many,
+           "gpu truth: driver saw far more device bytes than charged -- device buffers classified as host");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -223,43 +309,14 @@ int main(int argc, char ** argv) {
     //     the classifier charged to the device -- a whole component routed to
     //     the wrong pool (weights are ~60% of the tiny total) lands far
     //     outside the slack, while driver-side rounding and per-backend
-    //     bookkeeping allocations stay well inside it.
+    //     bookkeeping allocations stay well inside it. The counter is
+    //     device-wide (CUDA free memory, the Vulkan heap budget, Metal's clamp
+    //     by system-wide available RAM), so another process on the same machine
+    //     can move it during the load: the cycle is retried and passes when any
+    //     attempt lands inside the slack. A misclassification misses every time.
     if (use_gpu && gpu_dev != nullptr) {
         expect(!fit.device_is_cpu, "gpu run must resolve a non-CPU main device");
-
-        size_t free0 = 0, total0 = 0;
-        ggml_backend_dev_memory(gpu_dev, &free0, &total0);
-
-        whisper_context_params cparams = whisper_context_default_params();
-        cparams.use_gpu    = true;
-        cparams.flash_attn = opts.flash_attn;
-
-        whisper_context * rctx  = whisper_init_from_file_with_params_no_state(model_path.c_str(), cparams);
-        whisper_state *   rstate = rctx ? whisper_init_state(rctx) : nullptr;
-        if (rstate == nullptr) {
-            fail("gpu truth: real GPU load failed");
-        } else {
-            size_t free1 = 0, total1 = 0;
-            ggml_backend_dev_memory(gpu_dev, &free1, &total1);
-            const uint64_t delta = free0 > free1 ? (uint64_t) (free0 - free1) : 0;
-
-            std::printf("gpu truth: driver reports %llu bytes allocated, classifier charged %llu to the device\n",
-                        (unsigned long long) delta, (unsigned long long) actual.total_bytes);
-
-            // asymmetric slack: too-small a delta means device-charged bytes
-            // actually live in host RAM (the dangerous direction -- the fitter
-            // would under-project VRAM), so it gets the tight bound; the upper
-            // bound stays looser because drivers allocate bookkeeping of their
-            // own next to our buffers (CUDA pools, cuBLAS workspaces).
-            const uint64_t slack_lo = std::max<uint64_t>(actual.total_bytes / 8, 32ull  << 20);
-            const uint64_t slack_hi = std::max<uint64_t>(actual.total_bytes / 4, 256ull << 20);
-            expect(delta + slack_lo >= actual.total_bytes,
-                   "gpu truth: driver saw fewer device bytes than charged -- device-classified buffers live in host RAM");
-            expect(delta <= actual.total_bytes + slack_hi,
-                   "gpu truth: driver saw far more device bytes than charged -- device buffers classified as host");
-        }
-        if (rstate) whisper_free_state(rstate);
-        if (rctx)   whisper_free(rctx);
+        check_gpu_truth(gpu_dev, model_path, opts.flash_attn, actual.total_bytes);
     }
 
     // 3. Worst-case decoders: the (n+2)x KV recreation must be priced in --

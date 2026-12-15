@@ -969,7 +969,8 @@ void attach_coreml_sidecar(const std::string & gguf_path, codec_model & model,
 
 // Registry names and exact device names are distinct in ggml. Hexagon
 // registers as "HTP" and exposes "HTP0"; AMD XDNA registers as "XDNA" and
-// exposes "XDNA0". "cpu" and "opencl" select by registry; the accelerator
+// exposes "XDNA0". "cpu" selects by type; "vulkan", "opencl" and "webgpu"
+// select by registry; the accelerator
 // aliases select by matching both; anything else is an exact ggml device name
 // (e.g. "HTP0", "CUDA0"). Mirrors the Parakeet matcher in
 // parakeet/src/backend_util.h so a user who
@@ -982,6 +983,7 @@ bool backend_selection_matches(const std::string & requested,
     if (requested.empty() || requested == "auto") return false;
     if (requested == "cpu")    return type == GGML_BACKEND_DEVICE_TYPE_CPU;
     if (requested == "opencl") return reg && std::strcmp(reg, "OpenCL") == 0;
+    if (requested == "vulkan") return ::tts_cpp::detail::reg_name_is_vulkan(reg);
     if (requested == "webgpu") return ::tts_cpp::detail::reg_name_is_webgpu(reg);
     if (requested == "hexagon") {
         return reg && std::strcmp(reg, "HTP") == 0 &&

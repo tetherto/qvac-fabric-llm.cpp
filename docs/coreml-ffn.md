@@ -1,10 +1,10 @@
-# Qwen Core ML prefill sidecar
+# Qwen Core ML FFN sidecar
 
-Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill on Apple Silicon: part of each prefill FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement.
+Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill, and for the Qwen3.5-2B and 4B vision encoder, on Apple Silicon: part of each FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement. [Vision encoder](#vision-encoder) covers the vision sidecar; the other sections describe the text sidecar.
 
 ## Command line
 
-The sidecar is off by default. Build with `-DLLAMA_COREML=ON` (macOS 15 or later, Metal backend linked) and add `--coreml-ffn` (or set `LLAMA_COREML=1`) to `llama-server`, `llama-cli` or any other tool that uses `common`:
+The sidecar is off by default. Build with `-DLLAMA_COREML=ON` (macOS 15 or later, Metal backend linked) and add `--coreml-ffn` (or set `LLAMA_ARG_COREML_FFN=1`) to `llama-server`, `llama-cli` or any other tool that uses `common`. `--no-coreml-ffn` (or `LLAMA_ARG_COREML_FFN=0`) turns it off again. `LLAMA_ARG_COREML_FFN` takes `true`, `1`, `on` or `enabled` and `false`, `0`, `off` or `disabled`; in the environment, any other value stops the tool at startup. The older `LLAMA_COREML=1` still works but is deprecated: in the environment when neither `LLAMA_ARG_COREML_FFN` nor `LLAMA_ARG_NO_COREML_FFN` is set, and in a preset or `config.ini` section with no other key for `--coreml-ffn`:
 
 ```sh
 cmake -S . -B build -DLLAMA_COREML=ON
@@ -22,9 +22,9 @@ The same `--coreml-ffn` flag enables all these models and selects the split auto
 | Qwen3.5-9B | `4096x1` |
 | Qwen3.8-27B | `8192x2` on chips with two Neural Engines (Ultra), or `11264x1` otherwise |
 
-`--coreml-ffn-split METALxN` is an optional override: `METAL` is the number of intermediate FFN channels kept on Metal and `N` is the number of Core ML programs per layer. An explicit split takes precedence over automatic selection. The equivalent environment variables are `LLAMA_COREML=1` and the optional `LLAMA_ARG_COREML_FFN_SPLIT`. Unsupported models and splits log a configuration warning and keep inference on Metal.
+`--coreml-ffn-split METALxN` is an optional override: `METAL` is the number of intermediate FFN channels kept on Metal and `N` is the number of Core ML programs per layer. An explicit split takes precedence over automatic selection. The equivalent environment variables are `LLAMA_ARG_COREML_FFN=1` and the optional `LLAMA_ARG_COREML_FFN_SPLIT`. Unsupported models and splits log a configuration warning and keep inference on Metal.
 
-Only prompt batches of 256 or more tokens use the sidecar; decode stays on Metal. Other models, other builds and unsupported contexts log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
+Only prompt batches of 256 or more tokens use the sidecar; decode stays on Metal. Other models, other builds and unsupported contexts, including private Metal compute buffers (`GGML_METAL_SHARED_BUFFERS_DISABLE`), log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
 
 For Qwen3.5-0.8B, 1024 intermediate FFN channels stay on Metal and the remaining 2560 run through one Core ML program per layer:
 
@@ -45,6 +45,14 @@ For Qwen3.5-4B, 2560 FFN channels stay on Metal and the remaining 6656 run throu
 On a MacBook Air M2 (16 GB) with Q4_K_M models, `llama-perplexity` prefill over four 2048-token passes (mean of three alternating runs) went from 208.3 to 315.5 tok/s for 4B with `2560x1` (307.6 tok/s with `3072x1`), and from 114.7 to 180.4 tok/s for 9B. The mean KL divergence from Metal's logits was 4e-4 for 4B and 3e-4 for 9B.
 
 On an M3 Ultra with `Qwen3.8-27B-Q4_0`, `llama-server` prefill of a 4372-token prompt went from 341.7 tok/s on Metal to 470.5 tok/s with the default split. The KL divergence from Metal's logits was 1e-5 to 7e-5.
+
+## Vision encoder
+
+With `--mmproj`, `--coreml-ffn-vision` (or `LLAMA_ARG_COREML_FFN_VISION=1`) runs part of the vision encoder FFN through Core ML in `llama-mtmd-cli`, `llama-server` and `llama-cli`, and `--no-coreml-ffn-vision` (or `LLAMA_ARG_COREML_FFN_VISION=0`) turns it off; the variable takes the same values as `LLAMA_ARG_COREML_FFN`. It is independent of `--coreml-ffn`; pass both for the text and vision sidecars. It supports the Qwen3.5-2B and 4B encoder, `qwen3vl_merger` with 24 layers, 1024 hidden and 4096 FFN channels: 1024 channels stay on Metal and 3072 run through one Core ML program per layer. The Qwen3.5-0.8B and 9B encoders have other shapes and keep the normal FFN. Only the second half of the layers use it, because errors in the earlier layers grow through the rest of the encoder. Encoders that pass intermediate layers to the text model (deepstack, as in Qwen3-VL), other encoders, devices other than `MTL0`, private Metal buffers and encodes of 16640 or more patches (over 32 chunks of 512 per layer) log a warning or run on Metal. `--coreml-ffn-split` and the 256-token prompt rule do not apply: the split is fixed, and encodes of fewer than 256 patches use the normal FFN. The programs are stored in `--coreml-ffn-cache`. Library users set `mtmd_context_params.coreml_ffn_cache` to a writable directory that only the user can write to: cached programs are loaded without a check.
+
+The template `gelu-f16-h1024-c3072` keeps FP16 weights, because int8 weights moved the image embeddings by about 7%. It computes the tanh GELU as `x * e / (1 + e)` with `e = exp(2z)`: `1 + tanh(z)` cancels in FP16 for the negative inputs of this FFN. The compiled programs take 144 MB on disk, mostly these FP16 weights, and the loaded programs keep them in memory in addition to the mmproj, whose Metal buffer still holds all 4096 channels. The mmproj memory fit does not count the programs. The first start exports, compiles and loads them in about 3 s; later starts load them in about 0.2 s.
+
+On a MacBook Air M4 (16 GB) with `Qwen3.5-4B-Q4_K_M` and `mmproj-F16`, `llama-mtmd-cli` encoded a 1024x1024 image in 2042 ms instead of 2238 ms, and a 1536x1536 image (four 768x768 tiles and an overview) in 4635 ms instead of 5127 ms (medians of five alternating runs). With the text sidecar as well, the time to the first token went from 5718 to 4187 ms and from 14497 to 10438 ms. The mean relative error of the image embeddings against Metal was 0.37% and 0.30%; turning flash attention off on Metal gives 0.48% and 0.24%. With `Qwen3.5-2B-Q4_K_M`, the 1024x1024 encode took 1976 ms instead of 2161 ms, with an error of 0.46% (0.70% with flash attention off).
 
 ## Library integration
 
