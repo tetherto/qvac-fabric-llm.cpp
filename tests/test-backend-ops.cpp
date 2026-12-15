@@ -35077,6 +35077,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
                 test_cases.emplace_back(new test_gdn_gated_norm(n, 16, 1));
                 test_cases.emplace_back(new test_gdn_gated_norm_cpu(n, 16, 8));
             }
+            // Exercise the 512-token window threshold and a partial eight-token
+            // window. The final eight snapshots can span two windows.
+            for (int64_t n : {511, 512, 513, 519, 520, 521}) {
+                test_cases.emplace_back(new test_gdn_gated_norm(n, 2, 8));
+            }
             test_cases.emplace_back(new test_gdn_gated_norm(64, 16, 1, true));
             test_cases.emplace_back(new test_gdn_gated_norm(8, 2, 8, false, true));
             test_cases.emplace_back(new test_gdn_gated_norm(8, 2, 1, false, false, true));

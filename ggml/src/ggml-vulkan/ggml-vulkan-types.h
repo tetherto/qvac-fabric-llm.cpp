@@ -1349,6 +1349,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net[4][2];
     vk_pipeline pipeline_gdn_gated_norm;
     vk_pipeline pipeline_gdn_gated_norm_f16out;
+    vk_pipeline pipeline_gdn_gated_norm_window[2]; // F32 and packed F16 outputs
     vk_pipeline pipeline_gdn_gated_norm_token_ahead;
     vk_pipeline pipeline_gdn_gated_norm_ref;
     vk_pipeline pipeline_gdn_gated_norm_ref_f16out;

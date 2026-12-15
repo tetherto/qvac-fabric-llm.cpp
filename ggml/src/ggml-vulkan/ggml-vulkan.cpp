@@ -6902,6 +6902,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->pipeline_rms_norm_mul_mul_sigmoid_small_f32 && head_waves <= device->max_compute_workgroup_subgroups &&
                 head_threads <= limits.maxComputeWorkGroupInvocations && head_threads <= limits.maxComputeWorkGroupSize[0] &&
                 head_waves * S_V * sizeof(float) <= limits.maxComputeSharedMemorySize) {
+                // Eight wave64 groups stage eight tokens at a time. Shared storage contains
+                // 512 vec4s, 512 vec2s, eight gates and eight rows of 128 F32 scores.
+                const char * window = getenv("GGML_VK_GDN_WINDOW");
+                constexpr size_t window_bytes = 512 * (16 + 8) + 8 * (8 + 128 * sizeof(float));
+                if ((!window || atoi(window) != 0) && ggml_vk_is_gfx1151(device) &&
+                    gdn_subgroup_size == 64 && lanes_per_column == 8 && limits.maxComputeSharedMemorySize >= window_bytes) {
+                    ggml_vk_create_pipeline(device, device->pipeline_gdn_gated_norm_window[0], "gdn_gated_norm_window_f32",
+                        gdn_gated_norm_window_f32_len, gdn_gated_norm_window_f32_data, "main", 10,
+                        sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1},
+                        {S_V, 0, gdn_subgroup_size, lanes_per_column, 512}, 1, true, true, gdn_subgroup_size);
+                    if (device->fp16) {
+                        ggml_vk_create_pipeline(device, device->pipeline_gdn_gated_norm_window[1], "gdn_gated_norm_window_f16out",
+                            gdn_gated_norm_window_f16out_len, gdn_gated_norm_window_f16out_data, "main", 10,
+                            sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1},
+                            {S_V, 0, gdn_subgroup_size, lanes_per_column, 512}, 1, true, true, gdn_subgroup_size);
+                    }
+                }
                 ggml_vk_create_pipeline(device, device->pipeline_gdn_gated_norm,
                     "gdn_gated_norm_f32", gdn_gated_norm_f32_len, gdn_gated_norm_f32_data, "main", 10,
                     sizeof(vk_op_gdn_gated_norm_push_constants), {1, 1, 1},
@@ -18784,6 +18801,9 @@ static constexpr uint32_t gdn_token_ahead_min_tokens = 32;
 
 static vk_pipeline & ggml_vk_choose_gdn_gated_norm_pipeline(ggml_backend_vk_context * ctx, bool f16b, uint32_t n_tokens) {
     auto & device = ctx->device;
+    if (n_tokens >= 512 && device->pipeline_gdn_gated_norm_window[f16b]) {
+        return device->pipeline_gdn_gated_norm_window[f16b];
+    }
     if (f16b) {
         return device->pipeline_gdn_gated_norm_f16out;
     }
@@ -18852,7 +18872,8 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
         if (f16b) {
             ctx->gdn_ref_f16out_count.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (pipeline == ctx->device->pipeline_gdn_gated_norm_token_ahead) {
+    } else if (pipeline == ctx->device->pipeline_gdn_gated_norm_token_ahead ||
+               pipeline == ctx->device->pipeline_gdn_gated_norm_window[0]) {
         ctx->gdn_token_ahead_count.fetch_add(1, std::memory_order_relaxed);
     }
     ctx->gdn_gated_norm_count.fetch_add(1, std::memory_order_relaxed);
