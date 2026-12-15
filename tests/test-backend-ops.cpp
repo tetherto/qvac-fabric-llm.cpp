@@ -18144,7 +18144,8 @@ static size_t count_bit_differences(const float * a, const float * b, size_t n);
 // CPU, then on Vulkan replay the two branches in separate graphs (the HC fusion cannot match).
 struct test_hc_act : public test_case {
     const int64_t n_low, n_inject, n_tokens;
-    const bool extra_reader;
+    const bool extra_reader, project;
+    const int gap; // -1 for adjacent, otherwise length of the intervening state clear
     ggml_tensor * src = nullptr;
     ggml_tensor * low = nullptr;
     ggml_tensor * inject = nullptr;
@@ -18152,31 +18153,48 @@ struct test_hc_act : public test_case {
     backend_dispatch_counter count{"ggml_backend_vk_hc_act_fusion_count"};
     int expected_delta = -1;
 
-    test_hc_act(int64_t n_low, int64_t n_inject, int64_t n_tokens, bool extra_reader = false) :
-        n_low(n_low), n_inject(n_inject), n_tokens(n_tokens), extra_reader(extra_reader) {}
+    test_hc_act(int64_t n_low, int64_t n_inject, int64_t n_tokens, bool extra_reader = false, bool project = false,
+                int gap = -1) :
+        n_low(n_low), n_inject(n_inject), n_tokens(n_tokens), extra_reader(extra_reader), project(project), gap(gap) {
+        if (project) { count.name = "ggml_backend_vk_hc_down_act_fusion_count"; }
+    }
 
-    std::string op_desc(ggml_tensor *) override { return "HC_ACT"; }
-    std::string vars() override { return VARS_TO_STR4(n_low, n_inject, n_tokens, extra_reader); }
+    std::string op_desc(ggml_tensor *) override { return project ? "HC_DOWN_ACT" : "HC_ACT"; }
+    std::string vars() override { return VARS_TO_STR5(n_low, n_inject, n_tokens, extra_reader, gap); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return {low, inject, reader}; }
 
     static bool is_vulkan(ggml_backend_t backend) {
         return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
     }
-    bool needs_graph_optimizer(ggml_backend_t backend) override { return !extra_reader && is_vulkan(backend); }
+    bool needs_graph_optimizer(ggml_backend_t backend) override { return gap <= 0 && !extra_reader && is_vulkan(backend); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_low + n_inject, n_tokens);
+        if (project) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, n_low + n_inject);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n_tokens);
+            src = ggml_mul_mat(ctx, w, x);
+        } else {
+            src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_low + n_inject, n_tokens);
+        }
         ggml_tensor * scaled = ggml_scale(ctx, src, 1.0f / (float) n_inject);
         low = ggml_silu(ctx, ggml_view_2d(ctx, scaled, n_low, n_tokens, scaled->nb[1], 0));
         ggml_tensor * hi = ggml_view_2d(ctx, scaled, n_inject, n_tokens, scaled->nb[1], n_low * sizeof(float));
         inject = ggml_scale(ctx, ggml_sigmoid(ctx, hi), 2.0f);
         ggml_set_name(low, "hc_low");
         ggml_set_name(inject, "hc_inject");
-        reader = ggml_sqr(ctx, extra_reader ? scaled : low);
+        reader = ggml_sqr(ctx, extra_reader ? (project ? src : scaled) : low);
+        if (gf && gap >= 0) {
+            ggml_build_forward_expand(gf, src);
+            ggml_tensor * state = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            ggml_build_forward_expand(gf, ggml_scale_inplace(ctx, ggml_view_1d(ctx, state, gap, 0), 0.0f));
+            ggml_build_forward_expand(gf, low);
+            ggml_build_forward_expand(gf, inject);
+            return reader;
+        }
         if (gf) {
             // Positive: a real consumer of low separates the branches, like the model's up GEMM.
-            // Red: all six nodes are already adjacent; only the additional scaled reader blocks fusion.
+            // Red: all six nodes are already adjacent; only the additional projection or scaled reader blocks fusion.
             ggml_build_forward_expand(gf, extra_reader ? low : reader);
             if (extra_reader) {
                 ggml_build_forward_expand(gf, inject);
@@ -18187,7 +18205,16 @@ struct test_hc_act : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-            if (t == src) {
+            if (project && t == src->src[1]) {
+                // CPU Q8_0 mat-vec quantizes its RHS. Choose exactly representable blocks so the
+                // CPU comparison isolates the activation and projection from RHS rounding.
+                std::vector<float> x(ggml_nelements(t));
+                for (size_t j = 0; j < x.size(); ++j) {
+                    const int q = j % 32 == 0 ? 127 : (int) ((j * 73 + 37) % 255) - 127;
+                    x[j] = (float) q / 128.0f;
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            } else if (t == src && !project) {
                 init_tensor_offset_pattern(src, -18.5f, 0.37f);
                 const float neg_zero = -0.0f;
                 ggml_backend_tensor_set(src, &neg_zero, 0, sizeof(neg_zero));
@@ -18199,10 +18226,12 @@ struct test_hc_act : public test_case {
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         count.sample(backend);
-        const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_act_supported");
+        const char * proc = project ? "ggml_backend_vk_hc_down_act_supported" : "ggml_backend_vk_hc_act_supported";
+        const auto supported = backend_proc<backend_supported_fn>(backend, proc);
         if (count.read && supported) {
             const char * env = getenv("GGML_VK_FUSE_HC_ACT");
-            expected_delta = !extra_reader && supported(backend) && (!env || atoi(env) != 0) ? 1 : 0;
+            const bool shape = !project || (n_tokens == 1 && n_low == 256 && n_inject == 4);
+            expected_delta = shape && gap <= 0 && !extra_reader && supported(backend) && (!env || atoi(env) != 0) ? 1 : 0;
         }
         return count.before;
     }
@@ -27940,6 +27969,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_act(37, 5, n_tokens)); // ragged boundary and row pitch; non-power-of-two scale
     }
     test_cases.emplace_back(new test_hc_act(256, 4, 8, true));
+    test_cases.emplace_back(new test_hc_act(256, 4, 1, false, true));
+    test_cases.emplace_back(new test_hc_act(256, 4, 1, true, true));
+    test_cases.emplace_back(new test_hc_act(256, 4, 1, false, true, 0));
+    test_cases.emplace_back(new test_hc_act(256, 4, 1, false, true, 16));
+    test_cases.emplace_back(new test_hc_act(256, 4, 2, false, true));
+    test_cases.emplace_back(new test_hc_act(255, 5, 1, false, true));
     // the HC producers' q8_1 fold: decode widths, n = 1 and 9 (consumer is not a quantized mat-vec), an intervening mat-vec
     for (int64_t n_tokens : {1, 2, 4, 5, 8, 9}) {
         test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::act, n_tokens));

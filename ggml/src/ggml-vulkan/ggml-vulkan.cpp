@@ -5822,6 +5822,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_pack, "hc_up_pack",
                                 hc_up_pack_len, hc_up_pack_data, "main", 2,
                                 sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
+        if (device->subgroup_size == 64 && device->subgroup_max_size >= 64) {
+            ggml_vk_create_pipeline(device, device->pipeline_hc_down_act, "hc_down_act",
+                                    hc_down_act_len, hc_down_act_data, "main", 4,
+                                    sizeof(vk_op_hc_act_push_constants), {1, 1, 1}, {}, 1, false, true, 64);
+        }
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[0], "hc_up_gate_f32",
                                 hc_up_gate_f32_len, hc_up_gate_f32_data, "main", 4,
                                 sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {1}, 1, true, true, 32);
@@ -13430,6 +13435,24 @@ static void ggml_vk_end_q8_fold(ggml_backend_vk_context * ctx, const ggml_tensor
     ctx->prealloc_y_last_k_padded = false;
     // no barrier follows the write, so the next writer of prealloc_y must add one
     ctx->prealloc_y_need_sync = true;
+}
+
+static void ggml_vk_hc_down_act(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
+    const auto * mm = graph->nodes[i], * scale = graph->nodes[i + 1];
+    const auto * low = graph->nodes[i + 3], * inject = graph->nodes[i + 6];
+    const vk_op_hc_act_push_constants pc {
+        hc_down_rows, hc_down_rows, hc_rank, 0, get_misalign_bytes(ctx, low) / 4u, get_misalign_bytes(ctx, inject) / 4u,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1),
+        ggml_get_op_params_f32(inject, 0), ggml_get_op_params_f32(inject, 1),
+    };
+    vk_pipeline & pipe = ctx->device->pipeline_hc_down_act;
+    ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipe, {
+        ggml_vk_tensor_subbuffer(ctx, mm->src[0]), ggml_vk_tensor_subbuffer(ctx, mm->src[1]),
+        ggml_vk_tensor_subbuffer(ctx, low, true), ggml_vk_tensor_subbuffer(ctx, inject, true)
+    }, pc, { hc_down_rows, 1, 1 });
+    ctx->hc_down_act_fusion_count.fetch_add(1, std::memory_order_relaxed);
+    ctx->hc_act_fusion_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 static void ggml_vk_hc_act(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
@@ -23148,6 +23171,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
+        if (ctx->fused_hc_act) {
+            ggml_vk_hc_down_act(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->fused_ssm_in_conv) {
             ggml_vk_ssm_in_conv(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -25705,6 +25732,32 @@ static bool ggml_vk_can_fuse_hc_act(const ggml_backend_vk_context * ctx, const g
         }
     }
     return true;
+}
+
+// Keep the activation's output lifetimes independent of the token count.
+static bool ggml_vk_hc_down_shape(const ggml_tensor * mm) {
+    return mm->op == GGML_OP_MUL_MAT && mm->ne[0] == hc_down_rows && ggml_is_matrix(mm) &&
+           mm->src[0]->type == GGML_TYPE_Q8_0 && mm->src[0]->ne[0] == hc_width && ggml_is_matrix(mm->src[0]) &&
+           mm->src[1]->type == GGML_TYPE_F32 && ggml_is_matrix(mm->src[1]);
+}
+
+static bool ggml_vk_can_fuse_hc_down_act(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
+    const auto * mm = g->nodes[i];
+    if (!ctx->device->pipeline_hc_down_act || !ggml_vk_hc_down_shape(mm) || mm->ne[1] != 1 || mm->view_src ||
+        !ggml_vk_node_private(g, i) || i + 6 >= g->n_nodes || g->nodes[i + 1]->src[0] != mm ||
+        !ggml_vk_can_fuse_hc_act(ctx, g, i + 1) || g->nodes[i + 3]->ne[0] != hc_rank ||
+        std::any_of(ctx->skip_node.begin() + i, ctx->skip_node.begin() + i + 7, [](uint8_t v) { return v != 0; })) {
+        return false;
+    }
+    const auto * w = mm->src[0], * x = mm->src[1];
+    for (const auto * t : { w, x }) {
+        if (!t->buffer || !t->data || !ggml_is_contiguous(t) || get_misalign_bytes(ctx, t) ||
+            ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange) {
+            return false;
+        }
+    }
+    return !ggml_vk_mmvq_reads_q8(ctx, mm) && !ggml_vk_fusion_reads_overlap(ctx, g->nodes[i + 3], { w, x }) &&
+           !ggml_vk_fusion_reads_overlap(ctx, g->nodes[i + 6], { w, x });
 }
 
 // SIGMOID(beta) and MUL(SOFTPLUS(ADD(alpha, dt)), a). Only the ADD and SOFTPLUS disappear;
@@ -28842,6 +28895,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ssm_in_conv = true;
                 ctx->fused_ops_write_mask = (1 << 0) | (1 << 2);
                 fusion_string = "SSM_DEFERRED";
+            } else if (ggml_vk_can_fuse_hc_down_act(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 6;
+                ctx->fused_hc_act = true;
+                ctx->fused_ops_write_mask = 1 << 3;
+                fusion_string = "HC_DOWN_ACT";
+                std::fill_n(op_srcs_fused_elementwise, 7, false);
             } else if (ggml_vk_can_fuse_ssm_in_conv(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = ctx->fused_gdn_l2 ? L2_K_SCALE : L2_SILU;
                 ctx->fused_ssm_in_conv = true;
@@ -29602,13 +29661,14 @@ static std::vector<vk_hc_act_nodes> ggml_vk_find_hc_act_blocks(const ggml_cgraph
 
 // Pack into the SCALE's slot in the finished schedule, never into lookahead's pending work.
 // Removing only the private branches cannot open a gap inside another block.
-static bool ggml_vk_pack_hc_act(const ggml_cgraph * graph, const ggml_backend_graph_optimize_params * params,
-                                ggml_tensor ** dst) {
+static bool ggml_vk_pack_hc_act(const ggml_cgraph * graph, bool project,
+                                const ggml_backend_graph_optimize_params * params, ggml_tensor ** dst) {
     std::vector<int> owner;
     const auto blocks = ggml_vk_find_hc_act_blocks(graph, owner);
     if (owner.empty()) {
         return false;
     }
+    ggml_tensor ** begin = dst;
     for (int i = 0; i < graph->n_nodes; ++i) {
         if (owner[i] < 0) {
             *dst++ = graph->nodes[i];
@@ -29618,13 +29678,31 @@ static bool ggml_vk_pack_hc_act(const ggml_cgraph * graph, const ggml_backend_gr
         if (i != idx[0]) {
             continue;
         }
+        ggml_tensor * x = graph->nodes[i]->src[0];
+        ggml_tensor ** start = dst;
         for (int n : idx) {
             *dst++ = graph->nodes[n];
         }
+        if (project && x->ne[1] == 1 && ggml_vk_hc_down_shape(x)) {
+            // A decode graph may leave state views and zero-sized clears after the projection.
+            // The activation block only depends on x. Move it in front of those no-ops so
+            // the dispatch never attempts to bind their potentially unallocated buffers.
+            auto * pos = start;
+            while (pos > begin && ggml_vk_is_empty(pos[-1])) {
+                --pos;
+            }
+            if (pos != start && pos > begin && pos[-1] == x) {
+                std::rotate(pos, start, dst);
+            }
+        }
         if (params && params->add_alloc_dep) {
-            ggml_tensor * x = graph->nodes[i]->src[0];
             ggml_tensor * out = graph->nodes[idx[5]];
             params->add_alloc_dep(params->user_data, x, out);
+            if (project && ggml_vk_hc_down_shape(x)) {
+                for (auto * t : { x->src[0], x->src[1] }) {
+                    params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, out);
+                }
+            }
             if (x->view_src) {
                 params->add_alloc_dep(params->user_data, x->view_src, out);
             }
@@ -31044,7 +31122,8 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     if (!ctx->device->disable_fusion) {
         ggml_vk_order_merged_gates(&ordered, params, is_src_of);
     }
-    if (ctx->device->disable_fusion || !hc_act || !ggml_vk_pack_hc_act(&ordered, params, graph->nodes)) {
+    if (ctx->device->disable_fusion || !hc_act ||
+        !ggml_vk_pack_hc_act(&ordered, ctx->device->pipeline_hc_down_act != nullptr, params, graph->nodes)) {
         std::copy(new_order.begin(), new_order.end(), graph->nodes);
     }
     if (!ctx->device->disable_fusion && ctx->device->pipeline_ssm_in_conv && ggml_vk_ssm_in_conv_enabled()) {
@@ -33603,6 +33682,18 @@ static bool ggml_backend_vk_hc_act_supported(ggml_backend_t backend) {
     return !ctx->device->disable_fusion && !ctx->device->disable_graph_optimize;
 }
 
+static bool ggml_backend_vk_hc_down_act_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    return dev->pipeline_hc_down_act && dev->mmvq_mode != 1 && ggml_backend_vk_hc_act_supported(backend);
+}
+
+static uint64_t ggml_backend_vk_hc_down_act_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return ctx->hc_down_act_fusion_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_quantize_dispatch_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<const ggml_backend_vk_context *>(backend->context)->quantize_dispatch_count.load(std::memory_order_relaxed);
@@ -34197,8 +34288,14 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_vk_hc_act_supported") == 0) {
         return (void *) ggml_backend_vk_hc_act_supported;
     }
+    if (strcmp(name, "ggml_backend_vk_hc_down_act_supported") == 0) {
+        return (void *) ggml_backend_vk_hc_down_act_supported;
+    }
     if (strcmp(name, "ggml_backend_vk_hc_act_fusion_count") == 0) {
         return (void *) ggml_backend_vk_hc_act_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_down_act_fusion_count") == 0) {
+        return (void *) ggml_backend_vk_hc_down_act_fusion_count;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;

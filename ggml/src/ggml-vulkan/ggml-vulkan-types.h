@@ -1106,6 +1106,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
     vk_pipeline pipeline_mmvq_q8_0_pack, pipeline_mmvq_q8_0_tile[2];
     vk_pipeline pipeline_hc_up_pack;
+    vk_pipeline pipeline_hc_down_act;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
     vk_pipeline pipeline_mmvq_id_q45_k[2];
@@ -2244,6 +2245,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
+    std::atomic<uint64_t> hc_down_act_fusion_count {};
     std::atomic<uint64_t> quantize_dispatch_count {};
     std::atomic<uint64_t> hc_q8_fold_norm_count {};
     std::atomic<uint64_t> hc_q8_fold_act_count {};

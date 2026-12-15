@@ -14,6 +14,7 @@ layout(constant_id = 0) const uint cols = 4;
 layout(binding = 0, std430) readonly buffer Weights { ivec2 a[]; };
 layout(binding = 0, std430) readonly buffer Scales { uint scales[]; };
 #ifdef F32_INPUT
+#include "hc_decode.glsl"
 layout(binding = 1, std430) readonly buffer Input { vec4 b[]; };
 #else
 layout(binding = 1, std430) readonly buffer Input { block_q8_1_x4_packed64 b[]; };
@@ -43,20 +44,7 @@ void main() {
         const ivec2 q = a[offset + pos % 64];
         const float s = unpackHalf2x16(scales[2 * offset + 128 + (pos % 64) / 8])[(pos / 4) % 2];
 #ifdef F32_INPUT
-        // Match RADV's subgroup Q8_0 mat-vec. Each lane accumulates
-        // eight terms before applying the block scale.
-        const vec4 lo = b[2 * lane];
-        const vec4 hi = b[2 * lane + 1];
-        const vec4 q0 = vec4(unpack8(q.x));
-        const vec4 q1 = vec4(unpack8(q.y));
-        precise float part = hi.w * q1.w;
-        part = fma(hi.z, q1.z, part);
-        part = fma(hi.y, q1.y, part);
-        part = fma(hi.x, q1.x, part);
-        part = fma(lo.w, q0.w, part);
-        part = fma(lo.z, q0.z, part);
-        part = fma(lo.y, q0.y, part);
-        part = fma(lo.x, q0.x, part);
+        const float part = hc_dot8(q, b[2 * lane], b[2 * lane + 1]);
         const float logit = subgroupAdd(part * s);
 #else
         float logit = 0.0;
