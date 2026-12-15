@@ -368,7 +368,8 @@ struct prepared_request {
 
 prepared_request chat_body(const json &                     input,
                            const qvac_fabric_server_media * media       = nullptr,
-                           size_t                           media_count = 0) {
+                           size_t                           media_count = 0,
+                           bool                             staged_media = false) {
     if (!input.is_array()) {
         throw std::invalid_argument("expected an array of input envelopes");
     }
@@ -384,7 +385,7 @@ prepared_request chat_body(const json &                     input,
             throw std::invalid_argument("expected one text envelope and media buffers");
         }
     }
-    if (!text || buffers != media_count || (media_count && !media)) {
+    if (!text || buffers != (staged_media ? 0 : media_count) || (media_count && !media)) {
         throw std::invalid_argument("missing text or mismatched media buffers");
     }
     json history = json::parse(text->at("input").get<std::string>());
@@ -1125,22 +1126,29 @@ qvac_fabric_server * qvac_fabric_server_create_cooperative(const char * config, 
 
 int qvac_fabric_server_submit_cooperative(qvac_fabric_server * server, uint64_t id, const char * payload,
                                          size_t size, char * error, size_t error_size) {
+    return qvac_fabric_server_submit_cooperative_media(server, id, payload, size, nullptr, 0, error, error_size);
+}
+
+int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uint64_t id,
+                                               const char * payload, size_t size,
+                                               const qvac_fabric_server_media * media, size_t media_count,
+                                               char * error, size_t error_size) {
     return guarded(error, error_size, [&] {
         if (!server || !server->cooperative || server->cooperative_jobs.count(id)) {
             throw std::invalid_argument("invalid cooperative completion job");
         }
-        auto prepared = chat_body(parse(payload, size));
+        auto prepared = chat_body(parse(payload, size), media, media_count, true);
         auto & body = prepared.body;
-        if (!prepared.files.empty() || body.contains("qvac_cacheKey") || body.contains("qvac_baseCacheKey") ||
+        if (body.contains("qvac_cacheKey") || body.contains("qvac_baseCacheKey") ||
             json_value(body, "qvac_prefill", false)) {
-            throw std::invalid_argument("the cooperative proof accepts text generation without named caches");
+            throw std::invalid_argument("the cooperative proof does not support named caches or prefill-only requests");
         }
         // Reuse anonymous prompt prefixes in the live slots without named caches.
         body["cache_prompt"] = server->share_cache;
         qvac_fabric_server::cooperative_job job;
         bool tool_definitions_dropped = false;
-        job.reader = server->routes->qvac_submit_chat(request(body, [] { return false; }), job.reasoning_prefix,
-                                                      tool_definitions_dropped);
+        job.reader = server->routes->qvac_submit_chat(request(body, [] { return false; }), std::move(prepared.files),
+                                                      job.reasoning_prefix, tool_definitions_dropped);
         job.stats.backend_device = server->backend_device;
         job.stats.tool_definitions_dropped = tool_definitions_dropped;
         server->cooperative_jobs.emplace(id, std::move(job));
@@ -1185,6 +1193,7 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
                     {"CacheTokens", server->share_cache ? stats.cached_tokens : 0},
                     {"promptTokens", stats.prompt_tokens}, {"generatedTokens", stats.generated_tokens},
                     {"avgConcurrentSeq", stats.avg_concurrent_seq},
+                    {"visionEncodeMs", stats.vision_encode_ms}, {"visionEncodeTiles", stats.vision_encode_tiles},
                     {"toolDefinitionsDropped", stats.tool_definitions_dropped},
                     {"backendDevice", stats.backend_device}, {"stopReason", stats.stop_reason}
                 }.dump());
@@ -1221,6 +1230,8 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
                     stats.ttft_ms = json_value(timing, "qvac_prompt_ms", 0.0);
                     stats.tokens_per_second = json_value(timing, "predicted_per_second", 0.0);
                     stats.avg_concurrent_seq = json_value(timing, "avg_concurrent_seq", 1.0);
+                    stats.vision_encode_ms = json_value(timing, "vision_encode_ms", 0.0);
+                    stats.vision_encode_tiles = json_value(timing, "vision_encode_tiles", int64_t(0));
                     stats.prompt_tokens_per_second = stats.ttft_ms > 0
                         ? 1000.0 * stats.prompt_tokens / stats.ttft_ms
                         : json_value(timing, "prompt_per_second", 0.0);

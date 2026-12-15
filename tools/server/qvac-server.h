@@ -21,6 +21,11 @@ extern "C" {
 
 typedef struct qvac_fabric_server qvac_fabric_server;
 
+typedef struct qvac_fabric_server_media {
+    const uint8_t * data;
+    size_t          size;
+} qvac_fabric_server_media;
+
 // Cooperative embedding interface. All calls and callbacks run on the context
 // owner. Callbacks must not reenter the service. Callback data is borrowed.
 // Return nonzero from an Output callback to cancel that job.
@@ -29,6 +34,11 @@ QVAC_SERVER_API qvac_fabric_server * qvac_fabric_server_create_cooperative(
     const char * config, size_t size, char * error, size_t error_size);
 QVAC_SERVER_API int qvac_fabric_server_submit_cooperative(
     qvac_fabric_server * server, uint64_t job, const char * payload, size_t size, char * error, size_t error_size);
+// The host stages binary parts separately from the JSON envelopes. Buffers are
+// borrowed during submission and follow the order of media markers in history.
+QVAC_SERVER_API int qvac_fabric_server_submit_cooperative_media(
+    qvac_fabric_server * server, uint64_t job, const char * payload, size_t size,
+    const qvac_fabric_server_media * media, size_t media_count, char * error, size_t error_size);
 QVAC_SERVER_API int qvac_fabric_server_cancel_cooperative(
     qvac_fabric_server * server, uint64_t job, char * error, size_t error_size);
 QVAC_SERVER_API int qvac_fabric_server_step_cooperative(
@@ -55,11 +65,6 @@ typedef struct qvac_fabric_server_stats {
     int32_t  speculative;
     int64_t  tool_definitions_dropped; // Requests where the chat template omitted the supplied tools.
 } qvac_fabric_server_stats;
-
-typedef struct qvac_fabric_server_media {
-    const uint8_t * data;
-    size_t          size;
-} qvac_fabric_server_media;
 
 // Calls are synchronous; the host must run create/run/count/destroy off its JS thread.
 // Errors are copied to the caller's buffer. No exception or allocation crosses the ABI.

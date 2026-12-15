@@ -171,6 +171,7 @@ struct server_routes {
                                   bool &                  tool_definitions_dropped);
     server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
     std::unique_ptr<server_response_reader> qvac_submit_chat(const server_http_req & req,
+                                                            std::vector<raw_buffer> files,
                                                             std::string & reasoning_prefix,
                                                             bool & tool_definitions_dropped);
 

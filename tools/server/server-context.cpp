@@ -6135,13 +6135,13 @@ json server_routes::qvac_prepare_chat(const server_http_req & req,
 }
 
 std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const server_http_req & req,
+                                                                       std::vector<raw_buffer> files,
                                                                        std::string & reasoning_prefix,
                                                                        bool & tool_definitions_dropped) {
     if (!ctx_server.has_cap_chat()) {
         throw std::invalid_argument("this server does not support chat/completions");
     }
     common_chat_session session;
-    std::vector<raw_buffer> files;
     auto prepared = qvac_prepare_chat(req, files, session, reasoning_prefix, tool_definitions_dropped);
     auto reader = std::make_unique<server_response_reader>(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
     submit_completions(*reader, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
