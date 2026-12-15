@@ -221,8 +221,8 @@ The target uses six CPU threads and `-ngl 29`, with a CPU-only Q8_0 DSpark draft
 model and up to three draft tokens per step.
 
 ```bash
-./scripts/snapdragon/run.py --target adb --devices HTP0:0 -- \
-    llama-speculative-simple \
+./scripts/snapdragon/run.py --target adb --devices HTP0:0 --hex-oppoll 0 -- \
+    ./bin/llama-speculative-simple \
     -m models/Inkling-2-Mini-UD-IQ2_XXS.gguf --device HTP0:0 -ngl 29 \
     -lm mmap --fit off --no-host --no-repack -fa on \
     -c 128 -b 128 -ub 128 -t 6 -tb 6 --temp 0 --seed 1 -n 5 -p "$prompt" \
@@ -258,13 +258,16 @@ Decode timing covers verification through the batch that emitted the 24th
 token. The CPU clock limits stayed the same across all four runs.
 
 For 64-token decode on the same phone, use `-c 256 -n 64` with the Q4_0 FFN
-draft configuration above. Set `LLAMA_MMAP_NORMAL=1` and
-`GGML_CPU_EXPERT_MMAP_READAHEAD=1` in the Android process environment. A
-same-build comparison on the 72-token counting prompt used normal mmap
-advice in both runs.
+draft configuration above. For an ADB launch of
+`Inkling-2-Mini-UD-IQ2_XXS.gguf` with Hexagon and mmap enabled, the launcher
+sets `LLAMA_MMAP_NORMAL=1` and `GGML_CPU_EXPERT_MMAP_READAHEAD=1` on the
+OnePlus 13s (CPH2723). Set either variable to `0` in the environment of
+`run.py` to override its launch default. When running the binary directly,
+set both variables in the Android process environment.
 
-Expert read-ahead is off by default. It applies to small Android CPU routed
-matrix multiplies with quantized mmap-backed weights.
+Expert read-ahead applies to small Android CPU routed matrix multiplies
+with quantized mmap-backed weights. The same-build comparison below used
+normal mmap advice in both runs.
 
 | Expert read-ahead | Prefill (tok/s) | Decode (tok/s) | Decode time | Decode major page faults |
 | --- | ---: | ---: | ---: | ---: |

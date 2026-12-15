@@ -58,6 +58,8 @@ MANAGED_ENV_NAMES = (
     "DEVICE",
 )
 
+ANDROID_MMAP_ENV_NAMES = ("LLAMA_MMAP_NORMAL", "GGML_CPU_EXPERT_MMAP_READAHEAD")
+
 
 def parse_target(target_str):
     if not target_str:
@@ -175,6 +177,30 @@ def normalize_cmd_device_args(cmd_args):
             cmd_args[i] = "--device=" + device_arg_from_devices(arg.split("=", 1)[1])
         elif exec_name in ("test-backend-ops", "test-llama-archs") and arg in ("-b", "--backend") and i + 1 < len(cmd_args):
             cmd_args[i + 1] = device_arg_from_devices(cmd_args[i + 1])
+
+
+def command_option(cmd_args, *names):
+    value = None
+    for i, arg in enumerate(cmd_args[1:], 1):
+        name, equals, inline = arg.partition("=")
+        if name in names:
+            if equals:
+                value = inline
+            elif i + 1 < len(cmd_args):
+                value = cmd_args[i + 1]
+    return value
+
+
+def android_mmap_defaults(cmd_args):
+    model = command_option(cmd_args, "-m", "--model")
+    devices = split_device_list(command_option(cmd_args, "--device") or "")
+    layers = command_option(cmd_args, "-ngl", "--gpu-layers", "--n-gpu-layers")
+    load_mode = command_option(cmd_args, "-lm", "--load-mode")
+    if (model and os.path.basename(model).lower() == "inkling-2-mini-ud-iq2_xxs.gguf"
+            and devices and all(device.lower().startswith("htp") for device in devices)
+            and layers != "0" and load_mode in (None, "mmap")):
+        return tuple(name for name in ANDROID_MMAP_ENV_NAMES if name not in os.environ)
+    return ()
 
 
 def main():
@@ -514,6 +540,17 @@ def main():
         if target_type == "linux":
             adb_root(adb_base)
 
+        mmap_setup = ""
+        if target_type == "android":
+            for name in ANDROID_MMAP_ENV_NAMES:
+                if name in os.environ:
+                    env_vars[name] = "1" if os.environ[name] == "1" else "0"
+            defaults = android_mmap_defaults(cmd_args)
+            if defaults:
+                # Check the model on the selected ADB device.
+                exports = " ".join(f"{name}=1" for name in defaults)
+                mmap_setup = f'if [ "$(getprop ro.product.model)" = CPH2723 ]; then export {exports}; fi && '
+
         env_parts = library_env_parts("./lib")
         if target_type == "linux":
             env_parts.insert(0, f"HOME={args.home_dir or '/home'}")
@@ -522,7 +559,7 @@ def main():
         env_str = " ".join(env_parts)
 
         cmd_str = shlex_join(cmd_args)
-        adb_shell_cmd = f"cd {target_dir} && ulimit -c unlimited && {env_str} {cmd_str}"
+        adb_shell_cmd = f"cd {target_dir} && ulimit -c unlimited && {mmap_setup}{env_str} {cmd_str}"
         full_cmd = adb_base + ["shell", adb_shell_cmd]
 
         logger.info(f"+ {' '.join(full_cmd)}")
