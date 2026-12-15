@@ -355,6 +355,8 @@ if(CONVERSATION_BUILD_TESTS)
         target_compile_definitions(test-conversation-system-tools PRIVATE
             CONVERSATION_QWEN4_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/Qwen4-35B-A3B.jinja"
             CONVERSATION_MISTRAL_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja"
+            CONVERSATION_MISTRAL_NEMO_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja"
+            CONVERSATION_GEMMA4_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/google-gemma-4-31B-it.jinja"
             CONVERSATION_GEMMA_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/google-gemma-2-2b-it.jinja")
         target_link_libraries(test-conversation-system-tools PRIVATE qvac-conversation-adapters llama-common)
         add_test(NAME conversation-system-tools COMMAND test-conversation-system-tools)

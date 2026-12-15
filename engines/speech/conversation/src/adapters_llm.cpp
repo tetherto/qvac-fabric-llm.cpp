@@ -145,9 +145,14 @@ std::vector<llama_token> tokenize_chat_prompt(const llama_vocab * vocab, const c
     return tokens;
 }
 
-common_chat_templates_inputs chat_inputs(const std::vector<Message> & messages,
+} // namespace
+
+namespace detail {
+
+common_chat_templates_inputs make_chat_inputs(const std::vector<Message> & messages,
         const std::vector<common_chat_msg> & history, const std::vector<common_chat_tool> & definitions,
-        std::string_view recovery, bool reasoning, const std::string & assistant_prefix = {}) {
+        std::string_view recovery, bool reasoning, const std::string & assistant_prefix) {
+    constexpr std::string_view user_turn_separator = "\n\n";
     common_chat_templates_inputs inputs;
     std::size_t bytes = 0;
     for (const auto & message : messages) {
@@ -158,10 +163,19 @@ common_chat_templates_inputs chat_inputs(const std::vector<Message> & messages,
         if (message.role != "system" && message.role != "user" && message.role != "assistant") {
             throw std::invalid_argument("Chat roles must be system, user, or assistant");
         }
-        common_chat_msg chat;
-        chat.role = message.role;
-        chat.content = message.content;
-        inputs.messages.push_back(std::move(chat));
+        // Listening-only turns can leave consecutive user messages in history.
+        if (message.role == "user" && !inputs.messages.empty() && inputs.messages.back().role == "user") {
+            if (user_turn_separator.size() > maximum_prompt_bytes - bytes) {
+                throw std::invalid_argument("Chat prompt exceeds the byte limit");
+            }
+            bytes += user_turn_separator.size();
+            inputs.messages.back().content.append(user_turn_separator).append(message.content);
+        } else {
+            common_chat_msg chat;
+            chat.role = message.role;
+            chat.content = message.content;
+            inputs.messages.push_back(std::move(chat));
+        }
     }
     if (!recovery.empty()) {
         if (inputs.messages.front().role != "system") {
@@ -189,6 +203,10 @@ common_chat_templates_inputs chat_inputs(const std::vector<Message> & messages,
     return inputs;
 }
 
+} // namespace detail
+
+namespace {
+
 ChatPrompt fit_chat_prompt(const llama_vocab * vocab, const common_chat_templates * templates,
                           std::vector<Message> messages, const std::vector<common_chat_msg> & history,
                           const std::vector<common_chat_tool> & definitions, std::string_view recovery,
@@ -203,7 +221,7 @@ ChatPrompt fit_chat_prompt(const llama_vocab * vocab, const common_chat_template
         params.require_complete_tool_calls = true;
         params.track_content_source = true;
         common_chat_session chat(templates, vocab,
-            chat_inputs(messages, history, definitions, recovery, reasoning, assistant_prefix), params);
+            detail::make_chat_inputs(messages, history, definitions, recovery, reasoning, assistant_prefix), params);
         auto tokens = tokenize_chat_prompt(vocab, chat.prompt());
         if (!tokens.empty() && tokens.size() <= token_limit) return {std::move(tokens), std::move(chat)};
     } while (trim_chat_history(messages));
@@ -390,7 +408,7 @@ private:
 
         if (config_.reasoning && (templates_ || tool_templates_)) {
             const auto * templates = tool_templates_ ? tool_templates_.get() : templates_.get();
-            const auto inputs = chat_inputs({{"user", "Hello"}}, {}, tools_.definitions(), {}, true);
+            const auto inputs = detail::make_chat_inputs({{"user", "Hello"}}, {}, tools_.definitions(), {}, true);
             const common_chat_session chat(templates, nullptr, inputs);
             if (chat.thinking_start_tag().empty() || chat.thinking_end_tags().empty()) {
                 throw std::invalid_argument("Private reasoning requires a thinking-capable chat template with a bounded reasoning span");
