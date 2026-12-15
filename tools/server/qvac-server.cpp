@@ -179,18 +179,19 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
             throw std::invalid_argument("invalid argument: --kv-unified");
         }
         const auto value = scalar(item.value());
-        if (key == "openclCacheDir" || key == "backendsDir") {
+        if (key == "backendsDir") {
+            // Legacy model option. Fabric owns backend discovery.
+            continue;
+        }
+        if (key == "openclCacheDir") {
+#ifdef __ANDROID__
             static std::mutex           backend_options;
             std::lock_guard<std::mutex> lock(backend_options);
-#ifdef __ANDROID__
-            if (key == "openclCacheDir" && !value.empty()) {
+            if (!value.empty()) {
                 const auto cache = (utf8_path(value) / "opencl-cache").string();
                 setenv("GGML_OPENCL_CACHE_DIR", cache.c_str(), 1);
             }
 #endif
-            if (key == "backendsDir" && !value.empty()) {
-                ggml_backend_load_all_from_path(value.c_str());
-            }
             continue;
         }
         if (key == "image-max-megapixels" || key == "cache-share-across-keys" || key == "verbosity" ||
