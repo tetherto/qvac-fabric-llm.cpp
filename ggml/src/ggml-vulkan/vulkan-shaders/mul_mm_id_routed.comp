@@ -60,6 +60,7 @@ layout(constant_id = 0) const bool A_SELECT = false;
 #else
 const bool A_SELECT = false;
 #endif
+layout(constant_id = 1) const bool ALTERNATING_A = false;
 const uint OUT_VECS = F / 4, OUT_COL_STEP = 32 / OUT_VECS;
 #ifdef ROUTED_PAIR_BITS
 const uint PAIR_WAVES = MMID_ROUTED_PAIR_BM / F;
@@ -192,7 +193,7 @@ uvec4[2] decode_weight(WeightRaw raw, uint block, uint k0, uint half_k, uint sub
                     uvec4(decode_word(codes.z, dm), decode_word(codes.w, dm)));
 }
 
-// RADV GFX11 wave32: an A fragment lane holds row lane % 16 with element i = K index i, replicated in both half-waves
+// RADV GFX11 wave32: an A fragment lane holds row lane % 16 with element i = K index i, in the selected half-wave
 A_FRAG a_fragment(uvec4 lo, uvec4 hi) {
     const uint words[8] = uint[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
     A_FRAG a;
@@ -396,7 +397,10 @@ void k_loop(const bool full, uint weight, uint a_half, uint b_off[B_LOADS], uint
                 peer[i] = subgroupShuffleXor(own[i], F);
             }
             A_FRAG a[GROUP_K / F];
-            if (A_SELECT) {
+            if (ALTERNATING_A) {
+                a[0] = a_fragment(own[0], own[1]);
+                a[1] = a_fragment(peer[0], peer[1]);
+            } else if (A_SELECT) {
                 uvec4 first[2], second[2];
                 [[unroll]] for (uint i = 0; i < 2; ++i) {
                     first[i] = mix(own[i], peer[i], bvec4(a_half != 0));
@@ -432,10 +436,13 @@ void main() {
     const uint wave = gl_SubgroupID % PAIR_WAVES, lane = gl_SubgroupInvocationID;
 #else
     const uint m0 = gl_WorkGroupID.x * BM;
-    // lane l of wave w decodes row 16 w + l % 16, K16 half l / 16, which is its own A fragment row
     const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
 #endif
-    const uint a_row = wave * F + lane % F, a_half = lane / F;
+    // On RADV gfx1151 the WMMA instruction takes even A rows from
+    // lanes 0..15 and odd rows from 16..31. Give that lane the first K16
+    // and its peer the second. The shuffle then needs no per-word select.
+    const uint a_row = wave * F + lane % F;
+    const uint a_half = (lane / F) ^ (ALTERNATING_A ? lane % 2 : 0);
     // Pad the last M fragment with the final valid row. Each row has
     // an independent accumulator and stores are bounded by p.M.
     const uint weight = expert * (p.batch_stride_a / QUANT_K) + min(m0 + a_row, p.M - 1) * (p.stride_a / QUANT_K);

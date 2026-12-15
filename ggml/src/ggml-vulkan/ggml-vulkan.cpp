@@ -5043,11 +5043,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (routed_enabled && ggml_vk_gfx11_wmma_f16_device(device) && device->fp16 &&
             MMID_ROUTED_WG <= limits.maxComputeWorkGroupInvocations && MMID_ROUTED_WG <= limits.maxComputeWorkGroupSize[0] &&
             MMID_ROUTED_LDS_BYTES <= limits.maxComputeSharedMemorySize) {
+            // Only gfx1151 RADV wave32 has been checked for the alternating A lane layout.
+            const char * lanes = getenv("GGML_VK_MMID_WMMA_LANES");
+            const uint32_t alternating = ggml_vk_is_gfx1151(device) && (!lanes || atoi(lanes) != 0);
             const auto create_routed = [&](ggml_type type, bool slots, const char * name, size_t len, const void * data) {
                 vk_pipeline & pipeline = slots ? device->pipeline_mmid_routed_slots[type] : device->pipeline_mmid_routed[type];
                 ggml_vk_create_pipeline(device, pipeline, name, len, data, "main",
                                         slots ? mul_mat_id_param_count : mul_mat_id_mmq_cm1_param_count, sizeof(vk_mat_mat_id_push_constants),
-                                        { MMID_ROUTED_BM, MMID_ROUTED_BN, 1 }, {}, 1, false, true, wmma_subgroup_size);
+                                        { MMID_ROUTED_BM, MMID_ROUTED_BN, 1 }, { 0, alternating },
+                                        1, false, true, wmma_subgroup_size);
             };
             create_routed(GGML_TYPE_Q4_K, false, "matmul_id_subgroup_q4_k_f16_routed",
                           matmul_id_subgroup_q4_k_f16_routed_cm1_len, matmul_id_subgroup_q4_k_f16_routed_cm1_data);
@@ -5066,7 +5070,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const auto create_pair_variant = [&](vk_pipeline & pipeline, bool a_select, const char * name, size_t len, const void * data) {
                 ggml_vk_create_pipeline(device, pipeline, name, len, data, "main",
                                         mul_mat_id_mmq_cm1_param_count, sizeof(vk_mat_mat_id_push_constants),
-                                        { MMID_ROUTED_PAIR_BM, MMID_ROUTED_BN, 1 }, { a_select ? 1u : 0u }, 1, false, true, wmma_subgroup_size);
+                                        { MMID_ROUTED_PAIR_BM, MMID_ROUTED_BN, 1 }, { a_select ? 1u : 0u, a_select ? alternating : 0u },
+                                        1, false, true, wmma_subgroup_size);
             };
             const auto create_pair = [&](ggml_type type, bool half, const char * name, size_t len, const void * data) {
                 const bool a_select = half && ggml_vk_pair_has_a_select(type);
