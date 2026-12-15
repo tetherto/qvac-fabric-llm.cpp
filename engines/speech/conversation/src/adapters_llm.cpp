@@ -201,6 +201,7 @@ ChatPrompt fit_chat_prompt(const llama_vocab * vocab, const common_chat_template
         detail::refresh_speech_outcome_context(messages, system_prompt);
         common_chat_session_params params;
         params.require_complete_tool_calls = true;
+        params.track_content_source = true;
         common_chat_session chat(templates, vocab,
             chat_inputs(messages, history, definitions, recovery, reasoning, assistant_prefix), params);
         auto tokens = tokenize_chat_prompt(vocab, chat.prompt());
@@ -460,12 +461,12 @@ private:
         auto sampling = chat_sampling(vocab, prompt.chat, budget.private_tokens);
         common_sampler_ptr sampler(common_sampler_init(model_.get(), sampling));
         for (const auto token : prompt.tokens) common_sampler_accept(sampler.get(), token, false);
-        detail::ChatOutput output(prompt.chat, callback, !definitions.empty());
+        detail::ChatOutput output(prompt.chat, callback, !definitions.empty(), remaining_visible, !recovery.empty());
         const auto completed = sample_chat(vocab, static_cast<llama_pos>(prompt.tokens.size()), sampler.get(),
             sampling.preserved_tokens, output, cancellation,
             budget.shared_total ? budget.reserved_tokens() : reserve, remaining_visible);
         if (cancellation.cancelled()) return {{}, ToolReplyStatus::stopped, {}};
-        auto reply = output.finish(completed, output.visible_tokens() < remaining_visible);
+        auto reply = output.finish(completed);
         remaining_visible = std::max(0, remaining_visible - output.visible_tokens());
         return reply;
     }
@@ -478,7 +479,7 @@ private:
             if (llama_vocab_is_eog(vocab, token)) return true;
             common_sampler_accept(sampler, token, true);
             const bool preserve = preserved_tokens.count(token) != 0;
-            if (!output.consume(common_token_to_piece(vocab, token, preserve), token)) return output.accepting();
+            if (!output.consume(common_token_to_piece(vocab, token, preserve), token)) return output.accepting() && !output.full();
             fill_batch(batch_.get(), &token, 1, position++);
             if (!decode(cancellation)) return false;
         }

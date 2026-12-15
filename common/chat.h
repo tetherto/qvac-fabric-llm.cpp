@@ -344,6 +344,7 @@ struct common_chat_params {
     std::vector<common_grammar_trigger> grammar_triggers;
     std::vector<std::string>            preserved_tokens;
     std::vector<std::string>            additional_stops;
+    std::vector<std::string>            tool_markers;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
 };
@@ -426,8 +427,16 @@ std::string common_chat_format_example(const struct common_chat_templates *     
                                        const std::map<std::string, std::string> & chat_template_kwargs);
 
 const char *    common_chat_format_name(common_chat_format format);
-common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
-common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
+// One-based byte positions in generated input. Prefill bytes map to zero.
+struct common_chat_content_source {
+    size_t first;
+    size_t last;
+};
+
+common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params,
+                                  std::vector<common_chat_content_source> * content_source = nullptr);
+common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params,
+                                  std::vector<common_chat_content_source> * content_source = nullptr);
 
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
@@ -438,6 +447,7 @@ struct common_chat_session_params {
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
     bool require_complete_tool_calls = false; // reject partial tool calls at finish()
+    bool track_content_source = false;
 };
 
 class common_chat_session {
@@ -452,6 +462,8 @@ class common_chat_session {
     const common_chat_prompt & prompt() const { return prompt_parts; }
     common_chat_format       format()   const { return parser_params.format; }
     const common_chat_msg &  msg()      const { return result; }
+    // Source range for each rendered content byte, including replacements for invalid UTF-8.
+    const std::vector<common_chat_content_source> & content_source() const { return content_offsets; }
     const common_peg_arena & parser()   const { return parser_params.parser; }
     const std::string &      media_marker() const { return media_marker_text; }
 
@@ -460,6 +472,7 @@ class common_chat_session {
     const std::string &              thinking_start_tag() const { return thinking_start; }
     const std::vector<std::string> & thinking_end_tags()  const { return thinking_ends; }
     const std::vector<std::string> & additional_stops()   const { return stops; }
+    const std::vector<std::string> & tool_markers()       const { return tool_markup; }
 
     const common_chat_msg_delimiters & message_delimiters() const { return delimiters; }
 
@@ -478,6 +491,7 @@ class common_chat_session {
     std::vector<common_grammar_trigger> grammar_triggers;
     std::set<llama_token>               preserved_tokens;
     std::vector<std::string>            stops;
+    std::vector<std::string>            tool_markup;
     std::string                         generation_prompt_text;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
@@ -487,6 +501,8 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    std::vector<common_chat_content_source> content_offsets;
+    bool                       track_content_source = false;
     bool                       require_complete_tool_calls = false;
     bool                       templated = false;
     bool                       finished  = false;

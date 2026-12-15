@@ -179,7 +179,10 @@ config.tools.push_back({
 
 Pass `--tool-workspace /path/to/folder` with a tool-capable model to let it list and read
 supported text files in that folder and save Markdown, HTML, or text documents
-there. On macOS it can also open those documents in their default application.
+there. Listings are paginated. Pass the returned `next_page` as `after` to
+`list_files` to continue. To authorize replacing one filename for the session,
+pass `--tool-replace-document NAME`. On macOS, opening a document hands a
+private temporary copy to its default application.
 The model can use several tools in one turn. For a long document or several
 input files, allow more context, for example `--context 12288`.
 

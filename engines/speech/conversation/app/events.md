@@ -61,7 +61,7 @@ are omitted.
 
 - `speech_end_to_endpoint_ms` and `speech_end_to_asr_ready_ms` start at the
   last frame classified as speech. `endpoint_to_asr_ready_ms` measures the
-  wait from capture completion to a final transcript.
+  wait from capture completion until the ASR worker finishes the final transcript.
 - `asr_ready_to_reply_start_ms`, `reply_start_to_first_text_ms` and
   `reply_start_to_first_pcm_ms` cover host planning, first emitted reply text,
   and the first synthesized PCM callback.

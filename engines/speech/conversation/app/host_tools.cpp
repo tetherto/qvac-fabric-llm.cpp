@@ -10,6 +10,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <cerrno>
@@ -23,13 +24,12 @@
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
-#include <sys/param.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #endif
 
 #include <array>
-#include <filesystem>
+#include <fstream>
 
 namespace qvac::conversation::app {
 namespace {
@@ -37,13 +37,16 @@ namespace {
 namespace fs = std::filesystem;
 using ToolJson = nlohmann::json;
 constexpr std::size_t maximum_document_bytes = 16 * 1024;
-constexpr std::size_t maximum_inventory_context_bytes = 1024;
+constexpr std::size_t maximum_listing_bytes = 4 * 1024;
+
+using DocumentLauncher = decltype(WorkspaceToolOptions::launch_document);
 
 #if defined(__unix__) || defined(__APPLE__)
 class FileDescriptor {
 public:
     explicit FileDescriptor(int value) : value_(value) {}
     ~FileDescriptor() { if (value_ >= 0) ::close(value_); }
+    FileDescriptor(FileDescriptor && other) noexcept : value_(std::exchange(other.value_, -1)) {}
     FileDescriptor(const FileDescriptor &) = delete;
     FileDescriptor & operator=(const FileDescriptor &) = delete;
     int get() const { return value_; }
@@ -107,7 +110,7 @@ bool regular_file(HANDLE file, BY_HANDLE_FILE_INFORMATION & info) {
 class WorkspaceFiles {
 public:
     explicit WorkspaceFiles(const std::string & directory)
-        : workspace_(fs::canonical(fs::path(directory)))
+        : workspace_(fs::canonical(fs::u8path(directory)))
 #if defined(__unix__) || defined(__APPLE__)
         , directory_(::open(workspace_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW))
 #elif defined(_WIN32)
@@ -119,10 +122,10 @@ public:
 #endif
     }
     fs::path document_name(const std::string &) const;
-    ToolJson list_files() const;
+    ToolJson list_files(const std::string & after) const;
     std::string read_document(const fs::path &) const;
     void write_document(const fs::path &, const std::string &, bool) const;
-    void open_document(const fs::path &) const;
+    void open_document(const fs::path &, const DocumentLauncher &) const;
 
 private:
     fs::path workspace_;
@@ -143,27 +146,37 @@ bool readable_document(const fs::path & path) {
            path.extension() == ".csv" || path.extension() == ".log";
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+FileDescriptor open_regular_document(int directory, const fs::path & name, struct stat & info) {
+    // Nonblocking open lets us reject FIFOs without waiting for a writer.
+    FileDescriptor file(::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (file.get() < 0 || ::fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) {
+        throw std::invalid_argument("The file does not exist or is not a regular workspace file.");
+    }
+    return file;
+}
+
+std::size_t read_document_bytes(int descriptor, char * bytes, std::size_t size) {
+    ssize_t count;
+    do { count = ::read(descriptor, bytes, size); } while (count < 0 && errno == EINTR);
+    if (count < 0) throw std::runtime_error("Could not read the file.");
+    return static_cast<std::size_t>(count);
+}
+#endif
+
 std::string WorkspaceFiles::read_document(const fs::path & name) const {
     std::string content(maximum_document_bytes + 1, '\0');
     std::size_t used = 0;
 #if defined(__unix__) || defined(__APPLE__)
-    // Nonblocking open lets us reject FIFOs without waiting for a writer.
-    FileDescriptor file(::openat(directory_.get(), name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     struct stat info{};
-    if (file.get() < 0 || ::fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) {
-        throw std::invalid_argument("The file does not exist or is not a regular workspace file.");
-    }
+    const auto file = open_regular_document(directory_.get(), name, info);
     if (static_cast<std::uintmax_t>(info.st_size) > maximum_document_bytes) {
         throw std::invalid_argument("The file exceeds the text tool's size limit.");
     }
     while (used < content.size()) {
-        const auto count = ::read(file.get(), content.data() + used, content.size() - used);
+        const auto count = read_document_bytes(file.get(), content.data() + used, content.size() - used);
         if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error("Could not read the file.");
-        }
-        used += static_cast<std::size_t>(count);
+        used += count;
     }
 #elif defined(_WIN32)
     auto file = open_workspace_file(directory_.get(), name.native());
@@ -192,7 +205,7 @@ std::string WorkspaceFiles::read_document(const fs::path & name) const {
 }
 
 fs::path WorkspaceFiles::document_name(const std::string & filename) const {
-    const fs::path name(filename);
+    const auto name = fs::u8path(filename);
     if (filename.empty() || filename.front() == '.' || name.filename() != name ||
         filename.find_first_of("\\") != std::string::npos || filename.find('\0') != std::string::npos ||
         !readable_document(name)) {
@@ -204,7 +217,7 @@ fs::path WorkspaceFiles::document_name(const std::string & filename) const {
     return name;
 }
 
-ToolJson WorkspaceFiles::list_files() const {
+ToolJson WorkspaceFiles::list_files(const std::string & after) const {
     std::vector<std::string> files;
 #if defined(__unix__) || defined(__APPLE__)
     // Open a new directory stream so each list starts at its own offset.
@@ -237,7 +250,7 @@ ToolJson WorkspaceFiles::list_files() const {
             const fs::path name(std::wstring(entry->FileName, entry->FileNameLength / sizeof(wchar_t)));
             if (!name.empty() && name.native().front() != L'.' && regular_file_attributes(entry->FileAttributes) &&
                 readable_document(name)) {
-                files.push_back(name.string());
+                files.push_back(name.u8string());
             }
             if (!entry->NextEntryOffset) break;
             const auto * next = reinterpret_cast<const unsigned char *>(entry) + entry->NextEntryOffset;
@@ -250,7 +263,25 @@ ToolJson WorkspaceFiles::list_files() const {
     throw std::runtime_error("Workspace listing is unavailable on this platform.");
 #endif
     std::sort(files.begin(), files.end());
-    return {{"workspace", workspace_.filename().string()}, {"files", files}};
+    ToolJson page{{"workspace", workspace_.filename().u8string()}, {"files", ToolJson::array()}, {"next_page", nullptr}};
+    auto & names = page.at("files");
+    std::size_t bytes = page.dump().size();
+    for (auto it = std::upper_bound(files.begin(), files.end(), after); it != files.end(); ++it) {
+        const ToolJson name = *it;
+        const auto encoded = name.dump(-1, ' ', false, ToolJson::error_handler_t::ignore);
+        // A name that cannot round-trip through JSON cannot be addressed by the tools.
+        if (ToolJson::parse(encoded) != name) continue;
+        const auto entry_bytes = encoded.size() + (names.empty() ? 0 : 1);
+        if (bytes + entry_bytes + encoded.size() > maximum_listing_bytes) {
+            if (names.empty()) throw std::runtime_error("A workspace filename exceeds the listing page limit.");
+            page["next_page"] = names.back();
+            return page;
+        }
+        names.push_back(name);
+        bytes += entry_bytes;
+    }
+    page["next_page"] = nullptr;
+    return page;
 }
 
 fs::path temporary_document_name() {
@@ -303,23 +334,25 @@ void WorkspaceFiles::write_document(const fs::path & name, const std::string & c
 #endif
 }
 
-void WorkspaceFiles::open_document(const fs::path & name) const {
 #if defined(__APPLE__)
-    FileDescriptor file(::openat(directory_.get(), name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    struct stat opened{};
-    if (!writable_document(name) || file.get() < 0 ||
-        ::fstat(file.get(), &opened) != 0 || !S_ISREG(opened.st_mode)) {
-        throw std::invalid_argument("Select an existing HTML, Markdown, or text document.");
+void copy_snapshot(int source, off_t size, const fs::path & snapshot) {
+    std::ofstream output(snapshot, std::ios::binary);
+    std::array<char, maximum_document_bytes> buffer{};
+    while (output && size > 0) {
+        const auto requested = static_cast<std::size_t>(std::min(size, static_cast<off_t>(buffer.size())));
+        const auto copied = read_document_bytes(source, buffer.data(), requested);
+        if (copied == 0) throw std::runtime_error("The document changed while copying it.");
+        output.write(buffer.data(), static_cast<std::streamsize>(copied));
+        size -= static_cast<off_t>(copied);
     }
-    // Launch Services needs a path. Resolve it from the open file, then verify its identity.
-    char resolved[MAXPATHLEN]{};
-    struct stat current{};
-    if (::fcntl(file.get(), F_GETPATH, resolved) != 0 || ::lstat(resolved, &current) != 0 ||
-        !S_ISREG(current.st_mode) || opened.st_dev != current.st_dev || opened.st_ino != current.st_ino) {
-        throw std::runtime_error("The workspace document moved before it could be opened.");
-    }
+    output.close();
+    if (!output) throw std::runtime_error("Could not copy the document.");
+}
+
+void launch_snapshot(const fs::path & path) {
     char program[] = "/usr/bin/open";
-    char * arguments[] = {program, resolved, nullptr};
+    auto filename = path.native();
+    char * arguments[] = {program, filename.data(), nullptr};
     pid_t child;
     if (posix_spawn(&child, program, nullptr, nullptr, arguments, *_NSGetEnviron()) != 0) {
         throw std::runtime_error("Could not open the document.");
@@ -329,6 +362,28 @@ void WorkspaceFiles::open_document(const fs::path & name) const {
     do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
     if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         throw std::runtime_error("Could not open the document.");
+    }
+}
+#endif
+
+void WorkspaceFiles::open_document(const fs::path & name, const DocumentLauncher & launch) const {
+#if defined(__APPLE__)
+    if (!writable_document(name)) throw std::invalid_argument("Select an existing HTML, Markdown, or text document.");
+    struct stat info{};
+    const auto file = open_regular_document(directory_.get(), name, info);
+    auto directory = (fs::temp_directory_path() / "qvac-document-XXXXXX").native();
+    if (!::mkdtemp(directory.data())) throw std::runtime_error("Could not create a private document directory.");
+    const auto snapshot = fs::path(directory) / name;
+    try {
+        copy_snapshot(file.get(), info.st_size, snapshot);
+        // Launch Services can open the path after the command returns. Leave the
+        // successful snapshot in the system temporary directory.
+        if (launch) launch(snapshot);
+        else launch_snapshot(snapshot);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove_all(directory, ignored);
+        throw;
     }
 #else
     throw std::runtime_error("Opening documents is available on macOS.");
@@ -348,33 +403,38 @@ ConversationTool host_tool(const char * name, const char * description, ToolJson
 }
 
 void add_workspace_tools(std::vector<ConversationTool> & tools, const std::string & workspace,
-                         std::string * workspace_inventory) {
+                         const WorkspaceToolOptions & options) {
     auto files = std::make_shared<WorkspaceFiles>(workspace);
-    if (workspace_inventory) {
-        const auto inventory = files->list_files().at("files").dump(-1, ' ', false, ToolJson::error_handler_t::replace);
-        if (inventory.size() <= maximum_inventory_context_bytes) *workspace_inventory = inventory;
+    const auto authorized = options.replace_document.empty() ? fs::path{} : files->document_name(options.replace_document);
+    if (!authorized.empty() && !writable_document(authorized)) {
+        throw std::invalid_argument("Replacement authorization requires a writable document filename.");
     }
     const ToolJson filename{{"type", "string"}, {"description", "A filename directly inside the workspace."}};
-    tools.push_back(host_tool("list_files", "List supported files in the active workspace.", ToolJson::object(), ToolJson::array(),
-        [files](const ToolJson &) { return files->list_files().dump(); }, true));
+    const ToolJson after{{"type", "string"}, {"description", "The next_page token from the previous listing."}};
+    tools.push_back(host_tool("list_files", "List a page of supported files. Pass the returned next_page as after to continue.",
+        {{"after", after}}, ToolJson::array(), [files](const ToolJson & args) {
+            return files->list_files(args.value("after", std::string{})).dump();
+        }, true));
     tools.push_back(host_tool("read_file", "Read a UTF-8 text file in the active workspace.", {{"filename", filename}}, {"filename"},
         [files](const ToolJson & args) {
             const auto name = files->document_name(args.at("filename").get<std::string>());
-            return ToolJson({{"filename", name.string()}, {"content", files->read_document(name)}})
+            return ToolJson({{"filename", name.u8string()}, {"content", files->read_document(name)}})
                 .dump(-1, ' ', false, ToolJson::error_handler_t::replace);
         }, true));
-    tools.push_back(host_tool("write_document", "Create a text, Markdown, or HTML document. Set replace only for a requested update.",
+    tools.push_back(host_tool("write_document", "Create a text, Markdown, or HTML document. Replacement requires host authorization.",
         {{"filename", filename}, {"content", {{"type", "string"}}}, {"replace", {{"type", "boolean"}}}}, {"filename", "content"},
-        [files](const ToolJson & args) {
+        [files, authorized](const ToolJson & args) {
             const auto name = files->document_name(args.at("filename").get<std::string>());
-            files->write_document(name, args.at("content").get<std::string>(), args.value("replace", false));
-            return "Saved " + name.string() + ".";
+            const bool replace = args.value("replace", false);
+            if (replace && name != authorized) throw std::invalid_argument("The host has not authorized replacing this document.");
+            files->write_document(name, args.at("content").get<std::string>(), replace);
+            return "Saved " + name.u8string() + ".";
         }));
     tools.push_back(host_tool("open_document", "Open a text, Markdown, or HTML document in its default application.",
-        {{"filename", filename}}, {"filename"}, [files](const ToolJson & args) {
+        {{"filename", filename}}, {"filename"}, [files, launch = options.launch_document](const ToolJson & args) {
             const auto name = files->document_name(args.at("filename").get<std::string>());
-            files->open_document(name);
-            return "Opened " + name.string() + ".";
+            files->open_document(name, launch);
+            return "Opened a copy of " + name.u8string() + ".";
         }));
 }
 
@@ -400,10 +460,10 @@ ConversationTool application_tool() {
 } // namespace
 
 std::vector<ConversationTool> make_host_tools(bool desktop, const std::string & workspace,
-                                              std::string * workspace_inventory) {
+                                              const WorkspaceToolOptions & options) {
     std::vector<ConversationTool> tools;
     if (desktop) tools.push_back(application_tool());
-    if (!workspace.empty()) add_workspace_tools(tools, workspace, workspace_inventory);
+    if (!workspace.empty()) add_workspace_tools(tools, workspace, options);
     return tools;
 }
 

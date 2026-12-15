@@ -77,7 +77,7 @@ void test_authoritative_worker_final(Recognizer & recognizer, const Audio & audi
         const auto count = std::min(feed_samples, audio.samples.size() - offset);
         require(live.push(1, audio.samples.data() + offset, count), "The bounded worker refused valid fixture PCM");
     }
-    const auto final = live.finish(1).get();
+    const auto final = live.finish(1).get().text;
     require(final == reference && latest == final, "The streamed final transcript differs from offline recognition");
     std::cout << "Authoritative offline pass: " << milliseconds << " ms for "
               << double(audio.samples.size()) / input_sample_rate << " seconds of input\n"
@@ -122,7 +122,7 @@ FinalizationMeasurement measure_finalization(Recognizer & recognizer, const Audi
         require(live.push(1, audio.samples.data() + offset, count), "The benchmark rejected fixture PCM");
     }
     const auto endpoint = std::chrono::steady_clock::now();
-    auto transcript = live.finish(1, audio).get();
+    auto transcript = live.finish(1, audio).get().text;
     const auto elapsed = std::chrono::steady_clock::now() - endpoint;
     const auto milliseconds = std::chrono::duration<double, std::milli>(elapsed).count();
     return {milliseconds, counted.batch_calls, std::move(transcript)};

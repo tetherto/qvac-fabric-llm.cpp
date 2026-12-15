@@ -203,6 +203,29 @@ void test_encoder_backlog_falls_back_to_duration() {
     require(turn.completed && !turn.samples.empty(), "Capture did not complete after encoder saturation");
 }
 
+void test_scoring_resumes_after_slow_encoder_reset() {
+    constexpr std::size_t capacity = 4;
+    const float pcm[capacity] = {};
+    qvac::conversation::detail::AmphionLiveQueue queue(capacity);
+    using Frame = qvac::conversation::detail::AmphionLiveQueue::Frame;
+    Frame frame;
+    queue.push(pcm, capacity, false);
+    queue.push(pcm, capacity, false);
+    queue.push(pcm, 1, false);
+    require(queue.take(frame) && frame.discontinuity, "A backlog did not schedule encoder recovery");
+    // Feed several queue windows while the worker is still priming.
+    constexpr int stalled_windows = 5;
+    for (int i = 0; i < stalled_windows; ++i) {
+        require(queue.push(pcm, capacity, true).duration_fallback, "Recovery stopped offering duration fallback");
+    }
+    queue.resume_after_reset();
+    require(!queue.push(pcm, 1, true).duration_fallback, "Slow recovery scheduled another reset");
+    require(queue.take(frame) && frame.active && !frame.discontinuity && frame.samples.size() == 1,
+            "Recovery replayed stale PCM or reset again");
+    queue.publish(frame.generation, 0.8f);
+    require(queue.push(pcm, 0, true).score.value_or(0.0f) == 0.8f, "Learned scoring did not resume");
+}
+
 class CaptureLengthRecognizer final : public Recognizer {
 public:
     explicit CaptureLengthRecognizer(bool native) : native_(native) {}
@@ -951,6 +974,7 @@ int main(int argc, char ** argv) {
         test_learned_barge_in_accepts_a_short_candidate(100);
         test_learned_barge_in_keeps_speech_after_pending_endpoint();
         test_encoder_backlog_falls_back_to_duration();
+        test_scoring_resumes_after_slow_encoder_reset();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();

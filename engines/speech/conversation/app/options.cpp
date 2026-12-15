@@ -73,6 +73,7 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--language", o.recognizer.language);
     add_string(setters, "--llm-model", o.language_model.model_path);
     add_string(setters, "--tool-workspace", o.tool_workspace);
+    add_string(setters, "--tool-replace-document", o.tool_replace_document);
     add_string(setters, "--llm-name", o.language_model.display_name);
     add_string(setters, "--chat-template", o.language_model.chat_template);
     setters["--chat-template-file"] = [&o](const std::string & path) {
@@ -186,6 +187,9 @@ void validate_options(const Options & o) {
     if (!o.input_wav.empty() && !o.text.empty()) throw std::invalid_argument("Choose either --input-wav or --text");
     if (o.language_model.model_path.empty()) throw std::invalid_argument("--llm-model must name a decoder-only GGUF");
     if (o.recognizer.model_path.empty() && o.text.empty()) throw std::invalid_argument("--asr-model is required for audio input");
+    if (!o.tool_replace_document.empty() && o.tool_workspace.empty()) {
+        throw std::invalid_argument("--tool-replace-document requires --tool-workspace");
+    }
     validate_synthesis_options(o.synthesizer);
     if (o.pipeline.system_prompt.empty()) throw std::invalid_argument("--system-prompt must contain conversation style instructions");
     if (o.pipeline.voice_controls && o.synthesizer.engine != "parler") throw std::invalid_argument("--voice-controls requires --tts parler");
@@ -274,6 +278,7 @@ Models and hardware:
   --llm-name TEXT                 Optional assistant/model display name
   --desktop-tools                 Enable tool calls to open Calculator, Calendar, or Notes on macOS
   --tool-workspace DIRECTORY      Enable file tools in the supplied directory
+  --tool-replace-document NAME    Authorize replacing this workspace filename for the session
   --chat-template TEMPLATE        Override with Jinja source or a legacy built-in name
   --chat-template-file FILE       Override with a Jinja template file
   --tts ENGINE                    supertonic|pocket|parler|chatterbox|cosyvoice|audio8

@@ -12,6 +12,7 @@ namespace qvac::conversation::app {
 struct CaptureTiming {
     AudioClock::time_point speech_end;
     AudioClock::time_point endpoint;
+    AudioClock::time_point asr_ready;
 };
 
 // Bridges capture-thread deltas to finalized transcripts on the turn-owning thread.
@@ -28,7 +29,7 @@ public:
 private:
     std::mutex mutex_;
     struct PendingTranscript {
-        std::future<std::string> transcript;
+        std::future<LiveTranscript> transcript;
         CaptureTiming timing;
     };
     std::map<int, PendingTranscript> pending_;

@@ -11,6 +11,11 @@ test('desktop tools are forwarded only when explicitly requested', () => {
   assert(buildArguments({ additionalArguments: ['--desktop-tools'] }).includes('--desktop-tools'));
 });
 
+test('workspace replacement authorization is an explicit native argument', () => {
+  const additionalArguments = ['--tool-workspace', 'workspace', '--tool-replace-document', 'report.txt'];
+  assert.deepEqual(buildArguments({ additionalArguments }, { events: false }).slice(-4), additionalArguments);
+});
+
 test('custom models can forward a Jinja template file', () => {
   const args = buildArguments({ llmModel: 'custom.gguf', chatTemplateFile: 'custom template.jinja' });
   assert.equal(args[args.indexOf('--llm-model') + 1], 'custom.gguf');

@@ -221,6 +221,14 @@ void test_chat_template_file() {
     require(options.language_model.chat_template == source, "CLI did not load the Jinja template file");
 }
 
+void test_workspace_replacement_option() {
+    const auto options = parse({"cli", "--help", "--tool-workspace", "workspace", "--tool-replace-document", "report.txt"});
+    require(options.tool_workspace == "workspace" && options.tool_replace_document == "report.txt",
+            "CLI did not carry the authorized replacement filename");
+    rejects([] { parse({"cli", "--llm-model", "llm.gguf", "--tts-model", "tts.gguf", "--text", "Hello",
+                        "--tool-replace-document", "report.txt"}); });
+}
+
 void test_reply_language_options() {
     const auto defaults = parse({"cli", "--help"});
     require(defaults.reply_language == "speech", "Reply language does not follow synthesis by default");
@@ -357,6 +365,6 @@ void test_long_default_turn() {
 }
 }
 int main() {
-    try { test_options(); test_language_model_options(); test_chat_template_file(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
+    try { test_options(); test_language_model_options(); test_chat_template_file(); test_workspace_replacement_option(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
     catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

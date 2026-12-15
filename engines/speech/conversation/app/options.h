@@ -14,6 +14,7 @@ struct Options {
     AmphionLiveConfig amphionlive;
     std::string input_wav, output_wav, text;
     std::string tool_workspace;
+    std::string tool_replace_document;
     std::string reply_language = "speech";
     std::string playback_feedback = "segment";
     std::string speech_vad_model;

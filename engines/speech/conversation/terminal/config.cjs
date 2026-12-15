@@ -139,7 +139,7 @@ const TTS_FIELD_ENGINES = {
   ttsMaxFrames: ['parler', 'chatterbox', 'audio8'],
   ttsStreamChunk: ['supertonic', 'parler', 'chatterbox', 'cosyvoice']
 };
-const EXTRA_VALUE_FLAGS = new Set([...Object.values(FLAG_FIELDS), '--capture-device', '--playback-device', '--input-wav', '--text', '--output-wav', '--turns', '--tool-workspace']);
+const EXTRA_VALUE_FLAGS = new Set([...Object.values(FLAG_FIELDS), '--capture-device', '--playback-device', '--input-wav', '--text', '--output-wav', '--turns', '--tool-workspace', '--tool-replace-document']);
 const EXTRA_BOOLEAN_FLAGS = new Set(['--verbose', '--no-playback', '--no-play', '--voice-controls', '--no-interruption', '--assistant-interruption', '--fixed-vad-threshold', '--no-tts-trim-silence', '--reasoning', '--desktop-tools']);
 
 function validateNumber(value, field, bounds, integral) {
