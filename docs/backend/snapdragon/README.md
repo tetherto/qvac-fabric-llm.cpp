@@ -263,6 +263,9 @@ draft configuration above. Set `LLAMA_MMAP_NORMAL=1` and
 same-build comparison on the 72-token counting prompt used normal mmap
 advice in both runs.
 
+Expert read-ahead is off by default. It applies to small Android CPU routed
+matrix multiplies with quantized mmap-backed weights.
+
 | Expert read-ahead | Prefill (tok/s) | Decode (tok/s) | Decode time | Decode major page faults |
 | --- | ---: | ---: | ---: | ---: |
 | Off | 5.204 | 2.934 | 21.814 s | 27,975 |
@@ -363,9 +366,6 @@ You can also combine row-splitting with layer-splitting across multiple grouped 
 on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs using virtual sessions 0 and 1).
 
 ## Environment variables
-
-- `GGML_CPU_EXPERT_MMAP_READAHEAD=1`
-  On Android, hints the kernel to read selected mmap-backed quantized expert weights ahead of small CPU routed matrix multiplies. Disabled by default.
 
 - `GGML_HEXAGON_DEVICES` (default: not set, defaults to HTP0 session)
   Controls which NPU devices and sessions to allocate. Configurable via `--devices` in `run.py`:
