@@ -1,0 +1,81 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "types.glsl"
+#include "hc_decode.glsl"
+
+// Four independent mat-vecs share the same input row. Keep all four
+// outputs, including the shared expert gate and the raw router scores.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Gate { block_q8_0_packed16 gate[]; };
+layout(binding = 1, std430) readonly buffer Up { block_q8_0_packed16 up[]; };
+layout(binding = 2, std430) readonly buffer Shared { vec4 shared_w[]; };
+layout(binding = 3, std430) readonly buffer Router { vec4 router[]; };
+layout(binding = 3, std430) readonly buffer RouterBF16 { uvec2 router_bf16[]; };
+layout(binding = 4, std430) readonly buffer Input { vec4 x[]; };
+layout(binding = 5, std430) writeonly buffer GateOut { float gate_y[]; };
+layout(binding = 6, std430) writeonly buffer UpOut { float up_y[]; };
+layout(binding = 7, std430) writeonly buffer SharedOut { float shared_y[]; };
+layout(binding = 8, std430) writeonly buffer RouterOut { float logits[]; };
+layout(push_constant) uniform Params { uint bf16; } p;
+
+vec4 router_weight(uint i) {
+    if (p.bf16 == 0) {
+        return router[i];
+    }
+    const uvec2 v = router_bf16[i];
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    float sum = 0.0;
+    if (group < 1024) {
+        const bool is_up = group >= 512;
+        const uint row = group % 512;
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            const uint k = j * 64 + lane;
+            const uint b = row * 64 + k / 4;
+            const uint i = (k % 4) * 4;
+            ivec2 q;
+            float d;
+            if (is_up) {
+                q = ivec2(pack32(i16vec2(up[b].qs[i], up[b].qs[i + 1])),
+                          pack32(i16vec2(up[b].qs[i + 2], up[b].qs[i + 3])));
+                d = float(up[b].d);
+            } else {
+                q = ivec2(pack32(i16vec2(gate[b].qs[i], gate[b].qs[i + 1])),
+                          pack32(i16vec2(gate[b].qs[i + 2], gate[b].qs[i + 3])));
+                d = float(gate[b].d);
+            }
+            sum = fma(hc_dot8(q, x[2 * k], x[2 * k + 1]), d, sum);
+        }
+        sum = subgroupAdd(sum);
+        if (lane == 0) {
+            if (is_up) { up_y[row] = sum; }
+            else       { gate_y[row] = sum; }
+        }
+    } else {
+        // Match the rotated K start and FMA order of the subgroup F32
+        // path even when the exactly representable BF16 copy is in use.
+        const uint row = group % 256;
+        [[unroll]] for (uint j = 0; j < 8; ++j) {
+            const uint k = (j + row) % 8 * 64 + lane;
+            const vec4 a = group == 1280 ? shared_w[k] : router_weight(row * 512 + k);
+            const vec4 v = x[k];
+            sum = fma(a.w, v.w, sum);
+            sum = fma(a.z, v.z, sum);
+            sum = fma(a.y, v.y, sum);
+            sum = fma(a.x, v.x, sum);
+        }
+        sum = subgroupAdd(sum);
+        if (lane == 0) {
+            if (group == 1280) { shared_y[0] = sum; }
+            else               { logits[row] = sum; }
+        }
+    }
+}

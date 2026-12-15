@@ -869,6 +869,7 @@ void process_shaders() {
     }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     string_to_spv("hc_up_pack", "hc_up_pack.comp", {});
+    string_to_spv("ffn_router", "ffn_router.comp", {});
     string_to_spv("hc_down_act", "hc_down_act.comp", {});
     string_to_spv("hc_up_gate_f32", "hc_up_gate.comp", {{"F32_INPUT", "1"}});
     string_to_spv("hc_up_gate", "hc_up_gate.comp", {});

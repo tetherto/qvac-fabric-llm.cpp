@@ -18142,6 +18142,47 @@ static size_t count_bit_differences(const float * a, const float * b, size_t n);
 
 // Split a scaled projection into low SiLU rows and inject sigmoid*2 rows. Compare each output to
 // CPU, then on Vulkan replay the two branches in separate graphs (the HC fusion cannot match).
+// Use the same four outputs with and without the fused dispatch. Independent
+// inputs and altered rows must keep using the standalone mat-vecs.
+struct test_ffn_router : test_vk_glue_fusion {
+    const int64_t n, experts;
+    const bool other_input;
+    std::vector<ggml_tensor *> outputs;
+
+    test_ffn_router(int64_t n, int64_t experts, bool other_input) :
+        test_vk_glue_fusion("GGML_VK_FUSE_FFN_ROUTER", "ggml_backend_vk_ffn_router_count",
+                            n == 1 && experts == 256 && !other_input),
+        n(n), experts(experts), other_input(other_input) {}
+
+    std::string op_desc(ggml_tensor *) override { return "FFN_ROUTER"; }
+    std::string vars() override { return VARS_TO_STR3(n, experts, other_input); }
+    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        const int64_t rows[] = { 512, 512, 1, experts };
+        for (int j = 0; j < 4; ++j) {
+            auto * w = ggml_new_tensor_2d(ctx, j < 2 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32, 2048, rows[j]);
+            auto * y = ggml_mul_mat(ctx, w, j == 3 && other_input ? ggml_dup_tensor(ctx, x) : x);
+            ggml_format_name(y, "projection_%d", j);
+            outputs.push_back(y);
+            if (gf) {
+                ggml_build_forward_expand(gf, y);
+            }
+        }
+        return outputs.back();
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ffn_router_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
 struct test_hc_act : public test_case {
     const int64_t n_low, n_inject, n_tokens;
     const bool extra_reader, project;
@@ -27968,6 +28009,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_act(256, 4, n_tokens));
         test_cases.emplace_back(new test_hc_act(37, 5, n_tokens)); // ragged boundary and row pitch; non-power-of-two scale
     }
+    test_cases.emplace_back(new test_ffn_router(1, 256, false));
+    test_cases.emplace_back(new test_ffn_router(1, 256, true));
+    test_cases.emplace_back(new test_ffn_router(2, 256, false));
+    test_cases.emplace_back(new test_ffn_router(1, 128, false));
     test_cases.emplace_back(new test_hc_act(256, 4, 8, true));
     test_cases.emplace_back(new test_hc_act(256, 4, 1, false, true));
     test_cases.emplace_back(new test_hc_act(256, 4, 1, true, true));
