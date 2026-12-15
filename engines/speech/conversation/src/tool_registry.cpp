@@ -132,7 +132,10 @@ std::string invoke_handler(const decltype(ConversationTool::handler) & handler, 
 }
 
 void append_result(std::vector<common_chat_msg> & history, common_chat_msg assistant, std::string result, int index) {
-    assistant.tool_calls.front().id = "call_" + std::to_string(index);
+    auto & call = assistant.tool_calls.front();
+    // Some templates require exactly nine alphanumeric characters.
+    constexpr int four_digit_id_base = 1000;
+    if (call.id.empty()) call.id = "callA" + std::to_string(four_digit_id_base + index);
     common_chat_msg response;
     response.role = "tool";
     response.tool_call_id = assistant.tool_calls.front().id;

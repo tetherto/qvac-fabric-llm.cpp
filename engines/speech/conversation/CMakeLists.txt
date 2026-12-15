@@ -353,7 +353,9 @@ if(CONVERSATION_BUILD_TESTS)
         add_executable(test-conversation-system-tools tests/system_tools.test.cpp app/host_tools.cpp app/desktop_application.cpp)
         target_include_directories(test-conversation-system-tools PRIVATE src app)
         target_compile_definitions(test-conversation-system-tools PRIVATE
-            CONVERSATION_QWEN4_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/Qwen4-35B-A3B.jinja")
+            CONVERSATION_QWEN4_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/Qwen4-35B-A3B.jinja"
+            CONVERSATION_MISTRAL_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja"
+            CONVERSATION_GEMMA_TEMPLATE="${CONVERSATION_LLM_SOURCE_DIR}/models/templates/google-gemma-2-2b-it.jinja")
         target_link_libraries(test-conversation-system-tools PRIVATE qvac-conversation-adapters llama-common)
         add_test(NAME conversation-system-tools COMMAND test-conversation-system-tools)
         add_executable(test-conversation-duplex-models tests/duplex-models.test.cpp app/startup.cpp)

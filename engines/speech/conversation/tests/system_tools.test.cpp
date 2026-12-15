@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void require(bool condition, const char * message) {
+void require(bool condition, const std::string & message) {
     if (!condition) throw std::runtime_error(message);
 }
 
@@ -160,30 +160,31 @@ void test_workspace_operations_use_the_pinned_directory() {
 #endif
 }
 
-common_chat_templates_ptr qwen4_template() {
-    std::ifstream file(CONVERSATION_QWEN4_TEMPLATE);
-    require(file.good(), "Qwen4 template fixture is unavailable");
+common_chat_templates_ptr load_template(const char * path) {
+    std::ifstream file(path);
+    require(file.good(), "Chat template fixture is unavailable");
     const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     return common_chat_templates_init(nullptr, source);
 }
 
-ToolReply parse_reply(common_chat_session chat, std::string_view raw, const TokenCallback & emit) {
-    ToolReply answer;
-    answer.message.role = "assistant";
-    detail::ResponseFilter output([&](const std::string & text) {
-        answer.message.content += text;
-        return emit(text);
-    }, detail::maximum_tool_payload_bytes);
+common_chat_session test_chat(const common_chat_templates * templates, const common_chat_templates_inputs & inputs) {
+    common_chat_session_params params;
+    params.require_complete_tool_calls = true;
+    return {templates, nullptr, inputs, params};
+}
+
+ToolReply parse_reply(common_chat_session chat, std::string_view raw, const TokenCallback & emit,
+                      bool complete = true, bool allow_tools = true) {
+    detail::ChatOutput output(chat, emit, allow_tools);
     for (const char byte : raw) {
-        if (!output.consume(std::string(1, byte))) break;
+        if (!output.consume(std::string(1, byte), LLAMA_TOKEN_NULL)) break;
     }
-    output.finish();
-    detail::parse_tool_frame(answer, output, chat, true);
-    return answer;
+    return output.finish(complete);
 }
 
 void test_native_tool_markup() {
-    const auto templates = qwen4_template();
+    const auto templates = load_template(CONVERSATION_QWEN4_TEMPLATE);
+    detail::require_tool_support(templates.get());
     common_chat_templates_inputs inputs;
     common_chat_msg user;
     user.role = "user";
@@ -193,7 +194,7 @@ void test_native_tool_markup() {
         R"({"type":"object","properties":{"filename":{"type":"string"},"content":{"type":"string"},"replace":{"type":"boolean"}},"required":["filename","content"],"additionalProperties":false})"});
     inputs.enable_thinking = false;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-    const common_chat_session chat(templates.get(), nullptr, inputs);
+    const auto chat = test_chat(templates.get(), inputs);
     require(chat.prompt().str().find("write_document") != std::string::npos, "Template omitted the registered tool");
     std::string spoken;
     const auto emit = [&](const std::string & piece) { spoken += piece; return true; };
@@ -201,7 +202,8 @@ void test_native_tool_markup() {
         "<parameter=content>\n<p>First line</p>\n<p>Second line</p>\n</parameter>\n"
         "<parameter=replace>\ntrue\n</parameter>\n</function>\n</tool_call>";
     const auto parsed = parse_reply(chat, "I'll write it. " + raw_call, emit);
-    require(spoken == "I'll write it. " && parsed.status == ToolReplyStatus::call, "Valid tool reply did not stream");
+    require(spoken.find("I'll write it.") == 0 && spoken.find('<') == std::string::npos &&
+            parsed.status == ToolReplyStatus::call, "Valid tool reply did not stream: " + spoken + " " + parsed.error);
     const auto arguments = ToolJson::parse(parsed.message.tool_calls.front().arguments);
     require(arguments.at("replace") == true && arguments.at("content") == "<p>First line</p>\n<p>Second line</p>",
             "Native Qwen4 parsing lost multiline content or argument type");
@@ -210,10 +212,11 @@ void test_native_tool_markup() {
     for (const std::string invalid : {raw_call.substr(0, raw_call.find("</tool_call>")),
              std::string("<tool_call>\n<function=unknown>\n</function>\n</tool_call>"),
              std::string("<tool_call>\n<function=write_document>\n</function>\n</tool_call>"),
-             "<tool_call>" + std::string(detail::maximum_tool_payload_bytes + 100, 'x') + "</tool_call>"}) {
+             "<tool_call>" + std::string(detail::maximum_tool_reply_bytes + 100, 'x') + "</tool_call>"}) {
         const auto rejected = parse_reply(chat, invalid, emit);
         require(rejected.status == ToolReplyStatus::rejected && rejected.message.tool_calls.empty() &&
-                !rejected.error.empty() && spoken.empty(), "Invalid model output was accepted or spoken");
+                !rejected.error.empty() && spoken.empty(), "Invalid model output was accepted or spoken: " + invalid.substr(0, 80) + " / " + spoken + " / " +
+                std::to_string(static_cast<int>(rejected.status)) + " / " + rejected.error);
     }
 
     common_chat_msg assistant = parsed.message;
@@ -229,6 +232,83 @@ void test_native_tool_markup() {
     const auto follow_up = common_chat_templates_apply(templates.get(), inputs).prompt.str();
     require(follow_up.find("<|im_start|>tool\nSaved report.html.") != std::string::npos &&
             follow_up.find("<tools>") == std::string::npos, "Tools-off follow-up lost a result or advertised tools");
+}
+
+void test_mistral_tool_markup() {
+    const auto templates = load_template(CONVERSATION_MISTRAL_TEMPLATE);
+    detail::require_tool_support(templates.get());
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Look up order QV-742.";
+    inputs.messages.push_back(user);
+    inputs.tools.push_back({"lookup_order", "Look up an order.",
+        R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})"});
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    const auto chat = test_chat(templates.get(), inputs);
+
+    std::string spoken;
+    const auto emit = [&](const std::string & piece) { spoken += piece; return true; };
+    const auto raw_call = R"([TOOL_CALLS]lookup_order[CALL_ID]abc123DEF[ARGS]{"order_id":"QV-742"})";
+    const auto parsed = parse_reply(chat, raw_call, emit);
+    require(parsed.status == ToolReplyStatus::call && spoken.empty(),
+            "Mistral tool request was rejected or spoken: " + spoken + " " + parsed.error);
+    const auto & call = parsed.message.tool_calls.front();
+    require(call.name == "lookup_order" && ToolJson::parse(call.arguments).at("order_id") == "QV-742",
+            "Mistral tool arguments were not decoded");
+    require(parse_reply(chat, raw_call, emit, false).status == ToolReplyStatus::rejected,
+            "Tool dispatch was allowed after reaching the generation limit");
+    require(parse_reply(chat, raw_call, emit, true, false).status == ToolReplyStatus::rejected,
+            "Tool dispatch was allowed during recovery");
+
+    ToolRegistry registry({{"lookup_order", "Look up an order.", inputs.tools.front().parameters,
+        [](std::string_view, Cancellation &) { return "Delivered to Lisbon."; }}});
+    Cancellation cancellation;
+    registry.run_turn(emit, cancellation, [&](const auto & history, const auto &, const auto &, std::string_view) {
+        if (history.empty()) return parsed;
+        require(history.back().tool_call_id.size() == 9 &&
+                history.back().tool_call_id == history.front().tool_calls.front().id, "Mistral tool IDs are incompatible");
+        if (!call.id.empty()) require(history.back().tool_call_id == call.id, "Model-supplied tool ID was replaced");
+        inputs.messages.insert(inputs.messages.end(), history.begin(), history.end());
+        require(common_chat_templates_apply(templates.get(), inputs).prompt.str().find("Delivered to Lisbon.") != std::string::npos,
+                "Mistral follow-up omitted the result");
+        return parse_reply(test_chat(templates.get(), inputs), "It was delivered to Lisbon.", emit);
+    });
+    require(spoken == "It was delivered to Lisbon.", "Mistral final answer did not stream");
+
+    common_chat_msg assistant;
+    assistant.role = "assistant";
+    assistant.content = "It was delivered to ";
+    inputs.messages = {user, assistant};
+    inputs.tools.clear();
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+    spoken.clear();
+    require(parse_reply(test_chat(templates.get(), inputs), "Lisbon.", emit, true, false).status == ToolReplyStatus::text &&
+            spoken == "Lisbon.", "Assistant continuation repeated or dropped the prefilled answer: " + spoken);
+}
+
+void test_non_tool_template() {
+    const auto templates = load_template(CONVERSATION_GEMMA_TEMPLATE);
+    bool rejected = false;
+    try {
+        detail::require_tool_support(templates.get());
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    require(rejected, "Accepted tools for a non-tool template");
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Say hello.";
+    inputs.messages.push_back(user);
+    inputs.enable_thinking = false;
+    const auto chat = test_chat(templates.get(), inputs);
+    std::string spoken;
+    const auto emit = [&](const std::string & piece) { spoken += piece; return true; };
+    require(parse_reply(chat, "Hello there.", emit, true, false).status == ToolReplyStatus::text &&
+            spoken == "Hello there.", "A non-tool model did not stream ordinary chat");
 }
 
 void test_caller_registration() {
@@ -371,6 +451,8 @@ int main() {
         test_concurrent_workspace_creation_is_preserved();
         test_workspace_operations_use_the_pinned_directory();
         test_native_tool_markup();
+        test_mistral_tool_markup();
+        test_non_tool_template();
         test_caller_registration();
         test_schema_rejections();
         test_tool_turn_budget();

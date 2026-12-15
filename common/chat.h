@@ -379,6 +379,7 @@ struct common_chat_parser_params {
     common_chat_format format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     common_chat_input  generation_prompt;
     bool               debug  = false; // Enable debug output for PEG parser
+    bool               strict = false; // Require the parser to consume the complete input
     common_peg_arena   parser = {};
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
@@ -436,6 +437,7 @@ struct common_chat_session_params {
 
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
+    bool require_complete_tool_calls = false; // reject partial tool calls at finish()
 };
 
 class common_chat_session {
@@ -485,6 +487,7 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    bool                       require_complete_tool_calls = false;
     bool                       templated = false;
     bool                       finished  = false;
 };

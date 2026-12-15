@@ -5,6 +5,7 @@
 #include <vector>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 
 using namespace qvac::conversation::app;
 namespace {
@@ -17,11 +18,11 @@ Options parse(const std::vector<const char *> & arguments) {
     return parse_options(static_cast<int>(arguments.size()), arguments.data());
 }
 
-class BoundaryWav {
+class TemporaryFile {
 public:
-    BoundaryWav() : path(std::filesystem::temp_directory_path() / ("qvac-conversation-boundary-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav")) {}
-    ~BoundaryWav() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    explicit TemporaryFile(const char * extension) : path(std::filesystem::temp_directory_path() / ("qvac-conversation-boundary-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + extension)) {}
+    ~TemporaryFile() { std::error_code ignored; std::filesystem::remove(path, ignored); }
     std::filesystem::path path;
 };
 
@@ -42,7 +43,7 @@ void test_wav_and_pipeline_accept_the_same_exact_boundary() {
     const auto options = parse({"cli", "--help", "--max-utterance-ms", "1002", "--silence-ms", "100", "--min-speech-ms", "20"});
     constexpr std::size_t boundary_samples = 16032;
     require(options.pipeline.max_utterance_samples == boundary_samples, "CLI lost the exact integer PCM limit");
-    BoundaryWav wav;
+    TemporaryFile wav(".wav");
     std::atomic<bool> stop{false};
     {
         AudioOutput output(false, -1, wav.path.string(), stop);
@@ -210,6 +211,16 @@ void test_language_model_options() {
             "Explicit model name or sampling override was lost");
 }
 
+void test_chat_template_file() {
+    TemporaryFile fixture(".jinja");
+    const auto filename = fixture.path.u8string();
+    constexpr auto source = "{% for message in messages %}{{ message.content }}{% endfor %}";
+    rejects([&] { parse({"cli", "--help", "--chat-template-file", filename.c_str()}); });
+    std::ofstream(fixture.path) << source;
+    const auto options = parse({"cli", "--help", "--chat-template-file", filename.c_str()});
+    require(options.language_model.chat_template == source, "CLI did not load the Jinja template file");
+}
+
 void test_reply_language_options() {
     const auto defaults = parse({"cli", "--help"});
     require(defaults.reply_language == "speech", "Reply language does not follow synthesis by default");
@@ -346,6 +357,6 @@ void test_long_default_turn() {
 }
 }
 int main() {
-    try { test_options(); test_language_model_options(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
+    try { test_options(); test_language_model_options(); test_chat_template_file(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
     catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

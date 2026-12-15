@@ -2,6 +2,8 @@
 #include "reply_language.h"
 #include "host_context.h"
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +16,7 @@ constexpr int maximum_asr_stream_milliseconds = 30000;
 constexpr int maximum_asr_language_gate_milliseconds = 20000;
 constexpr int minimum_interjection_output_chars = 32;
 constexpr int milliseconds_per_second = 1000;
+constexpr std::streamoff maximum_chat_template_bytes = 1024 * 1024;
 int integer(const std::string & value, int minimum, int maximum) {
     std::size_t parsed = 0;
     long number = 0;
@@ -37,6 +40,20 @@ void add_integer(Setters & setters, const std::string & flag, int & target, int 
 void add_size(Setters & setters, const std::string & flag, std::size_t & target, int minimum, int maximum) {
     setters[flag] = [&target, minimum, maximum](const std::string & value) { target = static_cast<std::size_t>(integer(value, minimum, maximum)); };
 }
+std::string read_chat_template(const std::string & path) {
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0 || size > maximum_chat_template_bytes) {
+        throw std::invalid_argument("Expected a readable, nonempty Jinja template file of at most 1 MiB");
+    }
+    std::string contents(static_cast<std::size_t>(size), '\0');
+    file.seekg(0);
+    if (!file.read(contents.data(), static_cast<std::streamsize>(size))) {
+        throw std::invalid_argument("Could not read chat template file");
+    }
+    return contents;
+}
+
 void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--asr", o.recognizer.engine);
     add_string(setters, "--asr-model", o.recognizer.model_path);
@@ -58,6 +75,9 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--tool-workspace", o.tool_workspace);
     add_string(setters, "--llm-name", o.language_model.display_name);
     add_string(setters, "--chat-template", o.language_model.chat_template);
+    setters["--chat-template-file"] = [&o](const std::string & path) {
+        o.language_model.chat_template = read_chat_template(path);
+    };
     add_string(setters, "--tts", o.synthesizer.engine);
     add_string(setters, "--tts-model", o.synthesizer.model_path);
     add_string(setters, "--tts-backend", o.synthesizer.backend);
@@ -252,9 +272,10 @@ Models and hardware:
   --asr-min-rms X                 Minimum active 20 ms frame RMS before ASR (default: 0.001; 0 disables)
   --llm-model FILE                Decoder-only GGUF weights
   --llm-name TEXT                 Optional assistant/model display name
-  --desktop-tools                 Enable Qwen4 tool calls to open Calculator, Calendar, or Notes on macOS
-  --tool-workspace DIRECTORY      Enable Qwen4 file tools in the supplied directory
-  --chat-template NAME            Override model chat template
+  --desktop-tools                 Enable tool calls to open Calculator, Calendar, or Notes on macOS
+  --tool-workspace DIRECTORY      Enable file tools in the supplied directory
+  --chat-template TEMPLATE        Override with Jinja source or a legacy built-in name
+  --chat-template-file FILE       Override with a Jinja template file
   --tts ENGINE                    supertonic|pocket|parler|chatterbox|cosyvoice|audio8
   --tts-model FILE                TTS weights; LM for Audio8/CosyVoice, T3 for Chatterbox
   --tts-language CODE             Synthesis language (default: en)
