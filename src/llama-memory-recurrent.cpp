@@ -130,6 +130,11 @@ static bool llama_rs_ragged_arch(llm_arch arch) {
     return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
 }
 
+// the archs whose ragged graphs also store the rollback snapshots (n_rs_seq > 0)
+static bool llama_rs_ragged_rollback_arch(llm_arch arch) {
+    return arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+}
+
 // whether dev can run the ragged ops of a layer of the arch
 static bool llama_rs_ragged_ops_supported(llm_arch arch, ggml_backend_dev_t dev, const llama_hparams & hparams) {
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
@@ -201,10 +206,12 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     // ragged ubatches, on by default for the archs whose graphs implement them. LLAMA_RS_RAGGED=0 turns them off.
-    // speculative rollback (n_rs_seq > 0) keeps the equal split, which its snapshots rely on
+    // speculative rollback (n_rs_seq > 0) keeps the equal split, which its snapshots rely on, unless the graphs of
+    // the arch store the snapshots of a ragged ubatch
     {
         const char * env = getenv("LLAMA_RS_RAGGED");
-        rs_ragged = n_rs_seq == 0 && llama_rs_ragged_arch(model.arch) && !(env && atoi(env) == 0);
+        rs_ragged = (n_rs_seq == 0 || llama_rs_ragged_rollback_arch(model.arch)) && llama_rs_ragged_arch(model.arch) &&
+                    !(env && atoi(env) == 0);
         for (int32_t il = 0; rs_ragged && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;

@@ -218,3 +218,24 @@ static inline std::vector<int32_t> server_spec_pad_rows(
     }
     return server_spec_rows_added(n_rows, n_given);
 }
+
+// what a ubatch of the target's memory holds, see llama_memory_takes_any_seqs and llama_memory_takes_any_lengths
+struct server_spec_rows_memory {
+    bool any_seqs;    // sequences whatever their ids are
+    bool any_lengths; // sequences with different numbers of rows
+};
+
+// rows save a ubatch only where a ubatch needs its sequences at one number of rows
+static inline bool server_spec_rows_pay(const server_spec_rows_memory & memory) {
+    return !memory.any_lengths;
+}
+
+// Rows to add to each slot for the memory of the target: none where they save no ubatch, else those of
+// server_spec_pad_rows with the order of sequence ids that the memory keeps in a ubatch.
+static inline std::vector<int32_t> server_spec_pad_rows(
+        const std::vector<server_spec_rows> & slots, const server_spec_rows_memory & memory, int32_t n_rows_batch, double expert_share) {
+    if (!server_spec_rows_pay(memory)) {
+        return std::vector<int32_t>(slots.size(), 0);
+    }
+    return server_spec_pad_rows(slots, !memory.any_seqs, n_rows_batch, expert_share);
+}

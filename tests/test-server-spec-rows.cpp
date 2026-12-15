@@ -142,8 +142,35 @@ static void test_batch_without_room() {
     expect("room",    server_spec_pad_rows(slots, true, 64, top_8_of_128), { 0, 0, 0, 2, 0, 0, 0, 0 });
 }
 
+static const server_spec_rows_memory ragged_memory      = { true,  true  };
+static const server_spec_rows_memory any_order_memory   = { true,  false };
+static const server_spec_rows_memory equal_only_memory  = { false, false };
+
+// drafts of every length on a target whose ubatches take sequences of any length: no row saves a ubatch
+static void test_ragged_target_adds_no_rows() {
+    const auto slots = slots_of(0, { 1, 5, 8, 3, 2, 8, 4, 6 }, depth);
+    expect("ragged", server_spec_pad_rows(slots, ragged_memory, n_rows_batch, top_8_of_128), std::vector<int32_t>(8, 0));
+    if (server_spec_rows_pay(ragged_memory) || !server_spec_rows_pay(equal_only_memory)) {
+        printf("FAIL rows pay for the wrong memory\n");
+        n_failed++;
+    }
+}
+
+// drafts of two lengths in slots 0 and 2: a target that keeps sequential ids in a ubatch has two ubatches either way,
+// one that takes any sequences of one length saves a ubatch with one row
+static void test_equal_only_target_keeps_the_sequence_order() {
+    const std::vector<server_spec_rows> slots = { { 0, 8, depth }, { 2, 7, depth } };
+    expect("sequential ids", server_spec_pad_rows(slots, equal_only_memory, n_rows_batch, top_8_of_128), { 0, 0 });
+    expect("any order",      server_spec_pad_rows(slots, any_order_memory,  n_rows_batch, top_8_of_128), { 0, 1 });
+
+    const auto mixed = slots_of(0, { 1, 5, 8, 3, 2, 8, 4, 6 }, depth);
+    expect("mixed drafts", server_spec_pad_rows(mixed, equal_only_memory, n_rows_batch, top_8_of_128), { 7, 3, 0, 5, 6, 0, 4, 2 });
+}
+
 int main() {
     test_short_draft_is_padded();
+    test_ragged_target_adds_no_rows();
+    test_equal_only_target_keeps_the_sequence_order();
     test_mixed_drafts_are_padded();
     test_single_draft_among_many();
     test_equal_rows_need_nothing();

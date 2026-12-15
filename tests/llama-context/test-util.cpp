@@ -418,6 +418,23 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
     return init_ctx(model, cparams, opts.fill, opts.realloc_check);
 }
 
+static constexpr const char * GRAPH_LAST_NODE = "result_output";
+
+bool observe_graph_nodes(ggml_tensor * t, bool ask, void * user_data) {
+    auto & observer = *static_cast<graph_node_observer *>(user_data);
+    if (!ask) {
+        return false;
+    }
+    if (observer.name == t->name) {
+        ++observer.n_cur;
+    }
+    if (strcmp(t->name, GRAPH_LAST_NODE) == 0) {
+        observer.n_per_graph.push_back(observer.n_cur);
+        observer.n_cur = 0;
+    }
+    return false;
+}
+
 llama_sampler_ptr make_dist_sampler(uint32_t seed) {
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler_ptr smpl{llama_sampler_chain_init(sparams)};

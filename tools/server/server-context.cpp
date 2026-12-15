@@ -4973,11 +4973,18 @@ private:
         return std::min(1.0, (double) n_expert_used / n_expert);
     }
 
+    server_spec_rows_memory spec_rows_memory() const {
+        const llama_memory_t memory = llama_get_memory(ctx_tgt);
+        return { llama_memory_takes_any_seqs(memory), llama_memory_takes_any_lengths(memory) };
+    }
+
     // Rows that pad a slot are computed like a rejected draft and removed again. That needs a context which removes the
     // trailing rows of a sequence, and no drafter other than those whose state follows the positions of the target.
+    // A memory whose ubatches take sequences of any length gains nothing from them.
     bool can_pad_rows() const {
         const auto & types = params_base.speculative.types;
         return spec && params_base.speculative.draft.pad_rows && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+               server_spec_rows_pay(spec_rows_memory()) &&
                std::any_of(types.begin(), types.end(), spec_type_follows_positions) &&
                std::all_of(types.begin(), types.end(), spec_type_allows_pad_rows);
     }
@@ -5020,7 +5027,7 @@ private:
             return std::vector<int32_t>(step_slots.size(), 0);
         }
         const int32_t n_rows_batch = std::min((int32_t) llama_n_batch(ctx_tgt), batch.n_tokens_alloc);
-        return server_spec_pad_rows(step_rows_of(step_slots), !params_base.kv_unified, n_rows_batch, expert_share());
+        return server_spec_pad_rows(step_rows_of(step_slots), spec_rows_memory(), n_rows_batch, expert_share());
     }
 
     void add_generating_rows(const std::vector<server_slot *> & generating) {

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -898,6 +899,14 @@ struct case_multi_seq_swap_rollback : ctx_test {
     }
 };
 
+// the archs whose memory takes any sequences in a ubatch with a cache stream per sequence: the attention of the ubatch
+// is built in segments (llama_ubatch_split_segments)
+static bool attends_in_segments(const llama_model * model) {
+    char arch_str[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_str, sizeof(arch_str));
+    return strcmp(arch_str, "inkling2") == 0 || strcmp(arch_str, "inkling2_loop") == 0;
+}
+
 // sequences of different lengths decoded in one batch, with a ubatch smaller than the batch so that the
 // sequences of a ubatch differ in length and some are split across ubatches (ragged ubatches on hybrid
 // models, see llama_batch_allocr::split_ragged). Each seq must match a fresh context that decodes it alone.
@@ -936,24 +945,30 @@ struct case_multi_seq_ragged : ctx_test {
         llama_model_meta_val_str(mr.model, "general.architecture", arch_str, sizeof(arch_str));
         const bool realloc_check = strcmp(arch_str, "qwen35") == 0 || strcmp(arch_str, "qwen35moe") == 0;
 
-        const auto make_ctx_ragged = [&]() {
+        const auto make_ctx_ragged = [&](bool unified) {
             ctx_opts opts;
             opts.n_ctx         = 256;
             opts.n_batch       = 64;
             opts.n_ubatch      = 16;
             opts.n_seq_max     = 3;
-            opts.kv_unified    = 1;
-            opts.realloc_check = realloc_check;
+            opts.kv_unified    = unified ? 1 : 0;
+            opts.realloc_check = realloc_check && unified;
             return mr.ctx(opts);
         };
 
         // per step and seq the positions [p0, p1) to decode
         using range = std::pair<llama_pos, llama_pos>;
+        // in the last two steps seq 1 has no tokens: seqs 0 and 2 are not neighbors, first with equal and then with
+        // different numbers of tokens. these steps are for the memories with ragged ubatches
         const std::vector<std::vector<range>> steps = {
-            { {  0, 13 }, {  0,  2 }, { 0,  7 } },
-            { { 13, 14 }, {  2, 11 }, { 7,  8 } },
-            { { 14, 20 }, { 11, 12 }, { 8, 30 } },
+            { {  0, 13 }, {  0,  2 }, {  0,  7 } },
+            { { 13, 14 }, {  2, 11 }, {  7,  8 } },
+            { { 14, 20 }, { 11, 12 }, {  8, 30 } },
+            { { 20, 25 }, { 12, 12 }, { 30, 35 } },
+            { { 25, 28 }, { 12, 12 }, { 35, 44 } },
         };
+        const size_t n_steps_neighbors = 3;
+        const auto has_tokens = [](const range & r) { return r.second > r.first; };
 
         // decodes the given ranges of the given seqs in one batch, returns the logits of the last token of each seq
         const auto decode = [&](llama_context * ctx, const std::vector<llama_seq_id> & seqs, const std::vector<range> & r) {
@@ -969,7 +984,7 @@ struct case_multi_seq_ragged : ctx_test {
             const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
             std::vector<std::vector<float>> res(3);
             for (llama_seq_id s : seqs) {
-                if (ok) {
+                if (ok && last[s] >= 0) {
                     const float * l = llama_get_logits_ith(ctx, last[s]);
                     res[s].assign(l, l + n_vocab);
                 }
@@ -977,19 +992,32 @@ struct case_multi_seq_ragged : ctx_test {
             return res;
         };
 
-        llama_context_ptr ctx = make_ctx_ragged();
+        // a unified cache, then one stream per seq where the seqs of a ubatch are attended in segments
+        for (const bool unified : { true, false }) {
+        if (!unified && !attends_in_segments(mr.model)) {
+            continue;
+        }
+        const char * cache = unified ? "unified" : "streams";
+
+        llama_context_ptr ctx = make_ctx_ragged(unified);
         std::vector<llama_context_ptr> refs;
         for (int s = 0; s < 3; ++s) {
-            refs.push_back(make_ctx_ragged());
+            refs.push_back(make_ctx_ragged(unified));
         }
         CTX_REQUIRE(ctx && refs[0] && refs[1] && refs[2], "failed to init context");
 
-        for (size_t i = 0; i < steps.size(); ++i) {
+        const bool   ragged  = llama_memory_takes_any_lengths(llama_get_memory(ctx.get()));
+        const size_t n_steps = ragged ? steps.size() : n_steps_neighbors;
+
+        for (size_t i = 0; i < n_steps; ++i) {
             const auto got = decode(ctx.get(), { 0, 1, 2 }, steps[i]);
             for (llama_seq_id s = 0; s < 3; ++s) {
+                if (!has_tokens(steps[i][s])) {
+                    continue;
+                }
                 const auto ref = decode(refs[s].get(), { s }, steps[i]);
                 CTX_REQUIRE(!got[s].empty() && !ref[s].empty(),
-                        "step " + std::to_string(i) + ": decode of seq " + std::to_string(s) + " failed");
+                        std::string(cache) + ", step " + std::to_string(i) + ": decode of seq " + std::to_string(s) + " failed");
 
                 std::vector<uint8_t> st_got;
                 std::vector<uint8_t> st_ref;
@@ -1002,14 +1030,250 @@ struct case_multi_seq_ragged : ctx_test {
                 const double nmse_state = st_got.size() != st_ref.size() ? std::numeric_limits<double>::infinity() :
                     compare_logits((const float *) st_ref.data(), (const float *) st_got.data(), st_ref.size()/sizeof(float)).nmse();
                 if (nmse_logits > nmse_eps || nmse_state > nmse_eps) {
-                    TLOG_ERR("%s: step %zu: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, i, s, nmse_logits, nmse_state);
-                    return case_result::fail("step " + std::to_string(i) + ": seq " + std::to_string(s) + " mismatch");
+                    TLOG_ERR("%s: %s, step %zu: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, cache, i, s, nmse_logits, nmse_state);
+                    return case_result::fail(std::string(cache) + ", step " + std::to_string(i) + ": seq " + std::to_string(s) + " mismatch");
                 }
-                TLOG_INF("%s: step %zu: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, i, s, nmse_logits, nmse_state);
+                TLOG_INF("%s: %s, step %zu: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, cache, i, s, nmse_logits, nmse_state);
+            }
+        }
+        }
+
+        return case_result::pass();
+    }
+};
+
+// More sequences in one batch than the attention of a ubatch has segments, with a cache stream per sequence and no two
+// neighbors of equal length: the ubatches are split again by sets of sequences, and the graph of a full set of segments
+// must fit the nodes reserved for it. Each seq must match a context that decodes the seqs one batch at a time.
+struct case_multi_seq_segments : case_multi_seq_ragged {
+    const char * name() const override { return "segments"; }
+
+    const char * description() const override {
+        return "more seqs of different lengths in one batch than attention segments, against a batch per seq";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!attends_in_segments(mr.model)) {
+            return "the memory does not attend the seqs of a ubatch in segments";
+        }
+        return case_multi_seq_ragged::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr double   nmse_eps  = 1e-4; // see case_multi_seq_split_replay
+        constexpr int      n_seqs    = 20;
+        constexpr int      n_steps   = 2;
+        constexpr uint32_t n_ctx_seq = 32;
+        constexpr uint32_t n_batch   = 256;
+
+        // the attention of a ubatch has at most this many segments (LLAMA_ATTN_SEGMENTS_MAX), each with one attention
+        // output per layer
+        constexpr int n_segments_max = 16;
+        graph_node_observer segments_seen;
+        segments_seen.name = "kqv_out-0";
+
+        const auto make_ctx = [&](graph_node_observer * observer) {
+            ctx_opts opts;
+            opts.n_ctx      = n_seqs*n_ctx_seq;
+            opts.n_batch    = n_batch;
+            opts.n_ubatch   = n_batch;
+            opts.n_seq_max  = n_seqs;
+            opts.kv_unified = 0;
+            opts.cb_eval           = observer ? observe_graph_nodes : nullptr;
+            opts.cb_eval_user_data = observer;
+            return mr.ctx(opts);
+        };
+
+        // the positions [p0, p1) of a seq per step: every seq has its own length, then the neighbors alternate
+        using range = std::pair<llama_pos, llama_pos>;
+        const auto step_range = [](int step, llama_seq_id s) {
+            return step == 0 ? range(0, s + 1) : range(s + 1, s + 2 + s % 2);
+        };
+
+        // decodes the step of the given seqs in one batch, returns the logits of the last token of each seq
+        const auto decode = [&](llama_context * ctx, const std::vector<llama_seq_id> & seqs, int step) {
+            common_batch batch(ctx);
+            std::vector<int32_t> last(n_seqs, -1);
+            int32_t n_tokens = 0;
+            for (llama_seq_id s : seqs) {
+                const range r = step_range(step, s);
+                for (llama_pos pos = r.first; pos < r.second; ++pos) {
+                    last[s] = n_tokens++;
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == r.second);
+                }
+            }
+            const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            std::vector<std::vector<float>> res(n_seqs);
+            for (llama_seq_id s : seqs) {
+                if (ok) {
+                    const float * l = llama_get_logits_ith(ctx, last[s]);
+                    res[s].assign(l, l + n_vocab);
+                }
+            }
+            return res;
+        };
+
+        std::vector<llama_seq_id> all(n_seqs);
+        std::iota(all.begin(), all.end(), 0);
+
+        llama_context_ptr ctx = make_ctx(&segments_seen);
+        llama_context_ptr ref = make_ctx(nullptr);
+        CTX_REQUIRE(ctx && ref, "failed to init context");
+        CTX_REQUIRE(llama_memory_takes_any_seqs(llama_get_memory(ctx.get())),
+                "the memory does not take any seqs in a ubatch with a stream per seq: its attention is not in segments");
+
+        for (int step = 0; step < n_steps; ++step) {
+            segments_seen.n_per_graph.clear();
+            const auto got = decode(ctx.get(), all, step);
+
+            // every seq of the first step has its own length: with ragged ubatches a segment each, in two ubatches
+            // by the cap. without them (a device that lacks the ragged ops) the equal split has its own layout
+            if (step == 0 && llama_memory_takes_any_lengths(llama_get_memory(ctx.get()))) {
+                const std::vector<int> want = { n_segments_max, n_seqs - n_segments_max };
+                CTX_REQUIRE(segments_seen.n_per_graph == want,
+                        "the first step is not two ubatches of " + std::to_string(want[0]) + " and " + std::to_string(want[1]) + " segments");
+            }
+
+            for (llama_seq_id s : all) {
+                const auto alone = decode(ref.get(), { s }, step);
+                CTX_REQUIRE(!got[s].empty() && !alone[s].empty(),
+                        "step " + std::to_string(step) + ": decode of seq " + std::to_string(s) + " failed");
+
+                const double nmse = compare_logits(alone[s].data(), got[s].data(), n_vocab).nmse();
+                if (nmse > nmse_eps) {
+                    TLOG_ERR("%s: step %d: seq %d mismatch (logits nmse %g)\n", __func__, step, s, nmse);
+                    return case_result::fail("step " + std::to_string(step) + ": seq " + std::to_string(s) + " mismatch");
+                }
+                TLOG_INF("%s: step %d: seq %d matched (logits nmse %g)\n", __func__, step, s, nmse);
             }
         }
 
         return case_result::pass();
+    }
+};
+
+// Seqs of different lengths in one batch with rollback snapshots, their last tokens removed, then all three continued
+// in one batch. The first batch crosses a ubatch boundary, and seq 0 goes back to the earliest snapshot that its last
+// ubatch keeps. Each seq must match a context that decodes it alone and never went past the removed tokens.
+struct case_multi_seq_ragged_rollback : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "ragged_rb"; }
+
+    const char * description() const override {
+        return "roll back seqs of different lengths decoded in one batch, against a context per seq";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!llama_model_is_hybrid(mr.model)) {
+            return "not a hybrid model";
+        }
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr double   nmse_eps = 1e-4; // see case_multi_seq_split_replay
+        constexpr int      n_seqs   = 3;
+        constexpr uint32_t n_ubatch = 32;
+        constexpr uint32_t n_rs_seq = 8;
+
+        // tokens of the first batch, tokens kept after the rollback and tokens after the second batch, per seq.
+        // seq 0 has n_rs_seq tokens more than a ubatch: the first ubatch ends n_rs_seq + 1 tokens before its end, and it
+        // goes back by n_rs_seq tokens, to the snapshot of the first of those
+        const llama_pos n_first_0 = n_ubatch + n_rs_seq;
+        const std::vector<llama_pos> n_first  = { n_first_0,                5, 3 };
+        const std::vector<llama_pos> n_kept   = { n_first_0 - (llama_pos) n_rs_seq, 3, 2 };
+        const std::vector<llama_pos> n_second = { n_kept[0] + 1,            6, 6 };
+
+        const auto make_ctx = [&](bool unified) {
+            ctx_opts opts;
+            opts.n_ctx      = 256;
+            opts.n_batch    = 64;
+            opts.n_ubatch   = n_ubatch;
+            opts.n_seq_max  = n_seqs;
+            opts.n_rs_seq   = n_rs_seq;
+            opts.kv_unified = unified ? 1 : 0;
+            return mr.ctx(opts);
+        };
+
+        // ragged ubatches that store rollback snapshots: sequences of different lengths in a ubatch, n_rs_seq deep
+        const auto rolls_back_ragged = [&](llama_context * ctx) {
+            return llama_n_rs_seq(ctx) >= n_rs_seq && llama_memory_takes_any_lengths(llama_get_memory(ctx));
+        };
+
+        // decodes [p0[s], p1[s]) of the given seqs in one batch, returns the logits of the last token of each seq
+        const auto decode = [&](llama_context * ctx, const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & p0,
+                                const std::vector<llama_pos> & p1) {
+            common_batch batch(ctx);
+            std::vector<int32_t> last(n_seqs, -1);
+            int32_t n_tokens = 0;
+            for (llama_seq_id s : seqs) {
+                for (llama_pos pos = p0[s]; pos < p1[s]; ++pos) {
+                    last[s] = n_tokens++;
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == p1[s]);
+                }
+            }
+            std::vector<std::vector<float>> res(n_seqs);
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return res;
+            }
+            for (llama_seq_id s : seqs) {
+                const float * l = llama_get_logits_ith(ctx, last[s]);
+                res[s].assign(l, l + n_vocab);
+            }
+            return res;
+        };
+
+        const std::vector<llama_pos> zero(n_seqs, 0);
+
+        // a unified cache, then one stream per seq where the seqs of a ubatch are attended in segments
+        bool ran = false;
+        for (const bool unified : { true, false }) {
+            if (!unified && !attends_in_segments(mr.model)) {
+                continue;
+            }
+            const char * cache = unified ? "unified" : "streams";
+
+            llama_context_ptr ctx = make_ctx(unified);
+            CTX_REQUIRE(ctx, "failed to init context");
+            if (!rolls_back_ragged(ctx.get())) {
+                continue;
+            }
+            ran = true;
+
+            CTX_REQUIRE(!decode(ctx.get(), { 0, 1, 2 }, zero, n_first)[0].empty(), std::string(cache) + ": the first batch failed");
+            for (llama_seq_id s = 0; s < n_seqs; ++s) {
+                CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), s, n_kept[s], -1),
+                        std::string(cache) + ": the last tokens of seq " + std::to_string(s) + " cannot be removed");
+            }
+            const auto got = decode(ctx.get(), { 0, 1, 2 }, n_kept, n_second);
+
+            for (llama_seq_id s = 0; s < n_seqs; ++s) {
+                llama_context_ptr ref = make_ctx(unified);
+                CTX_REQUIRE(ref, "failed to init context");
+                CTX_REQUIRE(!decode(ref.get(), { s }, zero, n_kept)[s].empty(), std::string(cache) + ": the reference of seq " + std::to_string(s) + " failed");
+                const auto want = decode(ref.get(), { s }, n_kept, n_second);
+                CTX_REQUIRE(!got[s].empty() && !want[s].empty(), std::string(cache) + ": the second batch of seq " + std::to_string(s) + " failed");
+
+                std::vector<uint8_t> st_got;
+                std::vector<uint8_t> st_ref;
+                CTX_REQUIRE(get_seq_state(ctx.get(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st_got) &&
+                            get_seq_state(ref.get(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st_ref),
+                        std::string(cache) + ": state of seq " + std::to_string(s) + " failed");
+
+                const double nmse_logits = compare_logits(want[s].data(), got[s].data(), n_vocab).nmse();
+                TLOG_INF("%s: %s, seq %d: logits nmse %g, state sizes %zu and %zu\n", __func__, cache, s, nmse_logits, st_got.size(), st_ref.size());
+                if (nmse_logits > nmse_eps) {
+                    return case_result::fail(std::string(cache) + ": seq " + std::to_string(s) + " mismatch");
+                }
+            }
+        }
+
+        return ran ? case_result::pass() : case_result::skip("the memory has no ragged ubatches with rollback snapshots");
     }
 };
 
@@ -1253,6 +1517,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
     cases.push_back(std::make_unique<case_multi_seq_ragged>());
     cases.push_back(std::make_unique<case_gdn_deferred_mode>());
+    cases.push_back(std::make_unique<case_multi_seq_ragged_rollback>());
+    cases.push_back(std::make_unique<case_multi_seq_segments>());
 
     return cases;
 }
