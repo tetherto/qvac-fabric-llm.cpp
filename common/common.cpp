@@ -1648,6 +1648,35 @@ common_init_result_ptr common_init_from_model_and_params(llama_model* model, com
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         }
+
+        // Metal builds a kernel's pipeline on its first use, so the first prompt paid for the pipelines of the
+        // prefill kernels (mat-mat, expert tiles, chunked recurrent kernels): a prefill-sized warmup batch moves them
+        // to startup. Qwen4-35B-A3B on an M5 Ultra: the first ~1k-token prompt took 5-9 ms longer than the next.
+        // LLAMA_WARMUP_PREFILL=<n tokens> sets the size (0: off), the default is 512 with Metal layers
+        {
+            const char * env = getenv("LLAMA_WARMUP_PREFILL");
+            int32_t n_wp = 0;
+            if (env != nullptr) {
+                n_wp = atoi(env);
+            } else if (params.n_gpu_layers != 0) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0) {
+                        n_wp = 512;
+                    }
+                }
+            }
+            n_wp = std::min<int32_t>(n_wp, (int32_t) llama_n_ubatch(lctx));
+            if (n_wp > (int32_t) tmp.size() && llama_model_has_decoder(model) && !llama_model_has_encoder(model)) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> wp(n_wp, tmp[0]);
+                common_batch batch = common_batch_get_one(lctx, wp);
+                std::vector<float> zeros;
+                common_batch_set_zero_state(batch, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
+        }
+
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
