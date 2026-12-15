@@ -4511,8 +4511,9 @@ static inline half4 mmid_sp_bytes(uint q) {
 // the activation stage of a simdgroup: R rows of a 64-input unit, padded
 #define MOE_SP_AST (64 + 8)
 
+// one tile of kernel_moe_sp on R-row matmuls (R at most the dispatch's rows, so the stages fit its threadgroup memory)
 template<bool GU, short WT, short R, short KP>
-kernel void kernel_moe_sp(
+static inline void moe_sp_tile(
         constant ggml_metal_kargs_moe_sp & args,
         device const char * htpe,
         device const char * hids,
@@ -4520,10 +4521,11 @@ kernel void kernel_moe_sp(
         device const char * src0,
         device const char * src0b,
         device       char * dst,
-        threadgroup  char * smem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+        threadgroup  char * smem,
+        threadgroup  half2 * lut,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
     constexpr int   TB   = WT == MOE_I8_Q4_K ? GGML_METAL_R32_TILE_Q4_K : WT == MOE_I8_Q5_K ? GGML_METAL_R32_TILE_Q5_K :
                            WT == MOE_SP_Q6_K ? GGML_METAL_R32_TILE_Q6_K : GGML_METAL_R32_TILE_IQ4_XS;
     constexpr int   HEAD = WT == MOE_I8_Q5_K ? 5120 : 4096;
@@ -4531,24 +4533,12 @@ kernel void kernel_moe_sp(
     constexpr short SST  = MOE_SP_SST;
 
     device const uint32_t * tpe = (device const uint32_t *) htpe;
-    if (tgpig.z >= tpe[0]) {
-        return;
-    }
 
     const int ex    = (int) tpe[1 + 3*tgpig.z];
     const int first = (int) tpe[1 + 3*tgpig.z + 1];
     const int np    = (int) tpe[1 + 3*tgpig.z + 2];
 
     device const int32_t * ents = (device const int32_t *) hids;
-
-    // iq4_xs: the values of a quant byte's two nibbles, one threadgroup lookup instead of two indexed constant reads
-    threadgroup half2 lut[WT == MOE_I8_IQ4_XS ? 256 : 1];
-    if (WT == MOE_I8_IQ4_XS) {
-        for (short i = 32*sgitg + tiisg; i < 256; i += 32*2*KP) {
-            lut[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     // gate/up: grid x = column tile + (ne0/32)*(threadgroup K part)
     const int   nct  = args.ne0/32;
@@ -4813,6 +4803,41 @@ kernel void kernel_moe_sp(
             }
             ((device float *) dst)[(uint64_t) p*args.ne0 + rg*32 + r] = s;
         }
+    }
+}
+
+template<bool GU, short WT, short R, short KP>
+kernel void kernel_moe_sp(
+        constant ggml_metal_kargs_moe_sp & args,
+        device const char * htpe,
+        device const char * hids,
+        device const half * act,
+        device const char * src0,
+        device const char * src0b,
+        device       char * dst,
+        threadgroup  char * smem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    device const uint32_t * tpe = (device const uint32_t *) htpe;
+    if (tgpig.z >= tpe[0]) {
+        return;
+    }
+
+    // iq4_xs: the values of a quant byte's two nibbles, one threadgroup lookup instead of two indexed constant reads
+    threadgroup half2 lut[WT == MOE_I8_IQ4_XS ? 256 : 1];
+    if (WT == MOE_I8_IQ4_XS) {
+        for (short i = 32*sgitg + tiisg; i < 256; i += 32*2*KP) {
+            lut[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // a tile of at most 8 pairs on 8-row matmuls (Splash's moe_live_rows): most tiles of 9-16-token steps
+    if (R > 8 && (int) tpe[1 + 3*tgpig.z + 2] <= 8) {
+        moe_sp_tile<GU, WT, 8, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
+    } else {
+        moe_sp_tile<GU, WT, R, KP>(args, htpe, hids, act, src0, src0b, dst, smem, lut, tgpig, tiisg, sgitg);
     }
 }
 
