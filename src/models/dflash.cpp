@@ -813,6 +813,13 @@ public:
         ggml_backend_tensor_set(ids, ids_host.data(), 0, ggml_nbytes(ids));
     }
 
+    // the ids follow the ranges, which the graph params compare by value (llm_graph_params::allow_reuse); without this
+    // the drafter's graph was rebuilt, split and optimized every draft step (chain drafts on the M5: ~0.5 ms of host
+    // time a step with the GPU idle)
+    bool can_reuse(const llm_graph_params & params) override {
+        return ids->ne[0] == (int64_t) llama_draft_vocab_n_ids(params.cparams.draft_vocab);
+    }
+
     ggml_tensor * ids = nullptr; // I32 [n_draft_vocab]
 
     const std::vector<int32_t> ids_host;
