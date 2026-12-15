@@ -1329,6 +1329,8 @@ static bool ggml_gallocr_reserve_n_impl(
     return true;
 }
 
+static bool ggml_gallocr_first_allocator(ggml_gallocr_t galloc, int index);
+
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
     GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
@@ -1336,14 +1338,7 @@ void ggml_gallocr_reserve_n_size(
         sizes[i] = 0;
         // buffer ids of the same buffer type share one allocator: count it at its first id only,
         // as ggml_gallocr_get_buffer_size counts the buffer
-        bool shared = false;
-        for (int j = 0; j < i; j++) {
-            if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
-                shared = true;
-                break;
-            }
-        }
-        if (shared) {
+        if (!ggml_gallocr_first_allocator(galloc, i)) {
             continue;
         }
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {

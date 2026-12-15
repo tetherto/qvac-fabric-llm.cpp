@@ -1669,14 +1669,21 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
 
-    // a no-alloc context is measured, never decoded, so the reserve the first decode would run happens now:
-    // its memory breakdown then sizes the graph with the layer inputs as outputs, as decoding does
-    if (model.no_alloc()) {
-        sched_reserve();
-    }
-
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
+    }
+
+    // a no-alloc context is measured, never decoded, so the reserve the first decode would run happens now, after
+    // the device buffer above is sized for the new layer count: its memory breakdown then sizes the graph with the
+    // layer inputs as outputs, as decoding does
+    if (model.no_alloc()) {
+        try {
+            sched_reserve();
+        } catch (const std::exception & e) {
+            // a void C setter cannot report it: the first decode reserves again and reports it there
+            LLAMA_LOG_ERROR("%s: failed to reserve: %s\n", __func__, e.what());
+            sched_need_reserve = true;
+        }
     }
 }
 
