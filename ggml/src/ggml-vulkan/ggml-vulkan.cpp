@@ -5915,6 +5915,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_q45_k[q5], q5 ? "mmvq_id_q5_k_2048" : "mmvq_id_q4_k_2048",
                                     mul_mat_vecq_id_q45_k_len, mul_mat_vecq_id_q45_k_data, "main", 6,
                                     sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {64, 2, 1, q5}, 1, true, true, 64);
+            if (ggml_vk_is_radv_gfx11(device)) {
+                ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_swiglu[q5],
+                                        q5 ? "mmvq_id_swiglu_q5_k" : "mmvq_id_swiglu_q4_k",
+                                        mmvq_id_swiglu_len, mmvq_id_swiglu_data, "main", 5,
+                                        sizeof(std::array<uint32_t, 2>), {1, 1, 1}, {q5}, 1, true, true, 64);
+            }
         }
     }
 #endif
@@ -15096,10 +15102,39 @@ static vk_pipeline & ggml_vk_pair_pipeline(ggml_backend_vk_context * ctx, ggml_t
                                                                   : ctx->device->pipeline_mmid_routed_pair[type][half];
 }
 
+static void ggml_vk_mmvq_id_swiglu(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * glu) {
+    const auto * gate = glu->src[0], * up = glu->src[1];
+    const auto * w = gate->src[0], * x = gate->src[1], * ids = gate->src[2];
+    const uint32_t ne = uint32_t(ggml_nelements(x));
+    const uint64_t size = (ne / ggml_blck_size(GGML_TYPE_Q8_1)) * ggml_type_size(GGML_TYPE_Q8_1);
+    if (ctx->prealloc_size_y < size) {
+        ctx->prealloc_size_y = size;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    const vk_subbuffer q8{ ctx->prealloc_y, 0, size };
+    auto & quantize = ctx->device->pipeline_quantize_q8_1_x4;
+    ggml_pipeline_request_descriptor_sets(ctx, quantize, 1);
+    ggml_vk_matvec_quantize_b(ctx, subctx, quantize, x, ggml_vk_tensor_subbuffer(ctx, x), q8, ne);
+    auto & pipe = ctx->device->pipeline_mmvq_id_swiglu[w->type == GGML_TYPE_Q5_K];
+    const std::array<uint32_t, 2> pc{
+        uint32_t(get_misalign_bytes(ctx, ids) / sizeof(int32_t)), uint32_t(ids->nb[1] / sizeof(int32_t)) };
+    ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipe, {
+        ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, up->src[0]), q8,
+        ggml_vk_tensor_subbuffer(ctx, ids, true), ggml_vk_tensor_subbuffer(ctx, glu) },
+        pc, { 512, uint32_t(ggml_nelements(ids)), 1 });
+    ctx->prealloc_y_need_sync = true;
+    ctx->mmvq_id_swiglu_count.fetch_add(1, std::memory_order_relaxed);
+}
+
 static void ggml_vk_mmid_routed_pair(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * glu,
                                      const ggml_tensor * down) {
     const ggml_tensor * gate = glu->src[0], * up = glu->src[1];
     const ggml_tensor * w = gate->src[0], * b = gate->src[1], * ids = gate->src[2];
+    if (ggml_vk_use_mul_mat_vec_id(ctx, gate)) {
+        ggml_vk_mmvq_id_swiglu(ctx, subctx, glu);
+        return;
+    }
     const bool half = ctx->routed_pair_output == GGML_TYPE_F16;
     const uint32_t k = w->ne[0], m = w->ne[1], experts = w->ne[2], slots = ids->ne[0], tokens = ids->ne[1];
     const uint32_t tiles = ggml_vk_mul_mat_id_max_tiles(experts, uint64_t(slots) * tokens, MMID_ROUTED_BN);
@@ -24821,11 +24856,55 @@ static bool ggml_vk_routed_pair_shape(const ggml_cgraph * g, int i) {
            ggml_can_fuse_subgraph(g, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID }, { i+3 });
 }
 
+// Both projections use the ordinary Q8_1 activation vector. The shader
+// consumes the selected IDs directly and always materializes the F32 GLU.
+static bool ggml_vk_can_fuse_mmvq_id_swiglu(ggml_backend_vk_context * ctx, const ggml_tensor * glu) {
+    const ggml_tensor * gate = glu->src[0], * up = glu->src[1], * w_up = up->src[0];
+    const auto * w = gate->src[0], * x = gate->src[1], * ids = gate->src[2];
+    const auto & device = ctx->device;
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K) ||
+        !device->pipeline_mmvq_id_swiglu[w->type == GGML_TYPE_Q5_K] ||
+        w->ne[0] != 2048 || w->ne[1] != 512 || w->ne[2] > 256 || w->ne[3] != 1 ||
+        ids->ne[0] != 8 || ids->ne[1] < 1 || ids->ne[1] > 2 || !ggml_is_matrix(ids) ||
+        ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 ||
+        x->type != GGML_TYPE_F32 || x->ne[0] != 2048 || x->ne[1] != 1 || x->ne[2] != ids->ne[1] || x->ne[3] != 1 ||
+        glu->type != GGML_TYPE_F32 || glu->ne[0] != 512 || glu->ne[1] != 8 || glu->ne[2] != ids->ne[1] || glu->ne[3] != 1 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    const char * sw = getenv("GGML_VK_MMVQ_ID_SWIGLU");
+    if ((sw && atoi(sw) == 0) || !ggml_vk_use_mul_mat_vec_id(ctx, gate) || !ggml_vk_use_mul_mat_vec_id(ctx, up) ||
+        !ggml_vk_src1_prec_allows_q8(gate) || !ggml_vk_src1_prec_allows_q8(up) ||
+        !ggml_vk_should_use_mmvq(device, 512, x->ne[2], 2048, w->type, true) ||
+        !ggml_vk_get_dequantize_mul_mat_vec_id(ctx, w->type, GGML_TYPE_Q8_1, 512, 2048) ||
+        !device->pipeline_quantize_q8_1_x4) {
+        return false;
+    }
+    const auto & limits = device->properties.limits;
+    for (const auto * t : { w, w_up, x, ids, glu }) {
+        if (!t->buffer || !t->data || ggml_nbytes(t) > limits.maxStorageBufferRange) {
+            return false;
+        }
+        const auto off = get_misalign_bytes(ctx, t);
+        if (t == ids ? (off % sizeof(int32_t) || ggml_nbytes(t) + off > limits.maxStorageBufferRange) : off != 0) {
+            return false;
+        }
+        if (t != glu && ggml_vk_subbuffers_overlap(ggml_vk_tensor_range(ctx, t), ggml_vk_tensor_range(ctx, glu))) {
+            return false;
+        }
+    }
+    // Each weight block is read as a sequence of uvec4s.
+    return ggml_vk_tensor_buffer_offset(ctx, w) % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, w_up) % 16 == 0;
+}
+
 static ggml_type ggml_vk_routed_pair_output(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i, int last) {
     if (!ggml_vk_routed_pair_shape(g, i)) {
         return GGML_TYPE_COUNT;
     }
     const ggml_tensor * glu = g->nodes[i+2], * down = g->nodes[i+3];
+    if (ggml_vk_can_fuse_mmvq_id_swiglu(ctx, glu)) {
+        return GGML_TYPE_F32;
+    }
     const ggml_tensor * b = glu->src[0]->src[1], * ids = glu->src[0]->src[2];
     const auto & limits = ctx->device->properties.limits;
     if (!ggml_is_contiguous(glu) || get_misalign_bytes(ctx, glu) || get_misalign_bytes(ctx, b) ||
@@ -29272,7 +29351,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else if (routed_pair_enabled &&
                        (ctx->routed_pair_output = ggml_vk_routed_pair_output(ctx, cgraph, i, last_node)) != GGML_TYPE_COUNT) {
                 ctx->num_additional_fused_ops = 2;
-                fusion_string = ctx->routed_pair_output == GGML_TYPE_F16 ? "MMID_ROUTED_PAIR_F16" : "MMID_ROUTED_PAIR_F32";
+                fusion_string = ggml_vk_use_mul_mat_vec_id(ctx, cgraph->nodes[i]) ? "MMVQ_ID_SWIGLU" :
+                                ctx->routed_pair_output == GGML_TYPE_F16 ? "MMID_ROUTED_PAIR_F16" : "MMID_ROUTED_PAIR_F32";
                 std::fill_n(op_srcs_fused_elementwise, 3, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 2;
@@ -34093,6 +34173,20 @@ static uint64_t ggml_backend_vk_ssm_gates_count(ggml_backend_t backend) {
     return ctx->ssm_gates_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_mmvq_id_swiglu_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    const char * sw = getenv("GGML_VK_MMID_ROUTED_PAIR");
+    return dev->pipeline_mmvq_id_swiglu[0] && dev->pipeline_mmvq_id_swiglu[1] && dev->mmvq_mode != -1 &&
+           !dev->disable_fusion && (!sw || strcmp(sw, "0") != 0);
+}
+
+static uint64_t ggml_backend_vk_mmvq_id_swiglu_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return ctx->mmvq_id_swiglu_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_ffn_router_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
@@ -34716,6 +34810,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ssm_gates_count") == 0) {
         return (void *) ggml_backend_vk_ssm_gates_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_id_swiglu_supported") == 0) {
+        return (void *) ggml_backend_vk_mmvq_id_swiglu_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_id_swiglu_count") == 0) {
+        return (void *) ggml_backend_vk_mmvq_id_swiglu_count;
     }
     if (strcmp(name, "ggml_backend_vk_ffn_router_supported") == 0) {
         return (void *) ggml_backend_vk_ffn_router_supported;

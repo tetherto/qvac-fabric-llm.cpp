@@ -18144,6 +18144,54 @@ static size_t count_bit_differences(const float * a, const float * b, size_t n);
 // CPU, then on Vulkan replay the two branches in separate graphs (the HC fusion cannot match).
 // Use the same four outputs with and without the fused dispatch. Independent
 // inputs and altered rows must keep using the standalone mat-vecs.
+struct test_mmvq_id_swiglu : test_vk_glue_fusion {
+    const ggml_type type;
+    const int64_t n;
+    const bool extra, fp32;
+    std::vector<ggml_tensor *> outputs;
+
+    test_mmvq_id_swiglu(ggml_type type, int64_t n, bool extra = false, bool fp32 = false) :
+        test_vk_glue_fusion("GGML_VK_MMVQ_ID_SWIGLU", "ggml_backend_vk_mmvq_id_swiglu_count", n <= 2 && !extra && !fp32),
+        type(type), n(n), extra(extra), fp32(fp32) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MMVQ_ID_SWIGLU"; }
+    std::string vars() override { return VARS_TO_STR4(type, n, extra, fp32); }
+    bool needs_graph_optimizer(ggml_backend_t) override { return false; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 1, n);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n == 2 ? 10 : 8, n);
+        if (n == 2) {
+            ids = ggml_view_2d(ctx, ids, 8, n, ids->nb[1], sizeof(int32_t));
+        }
+        auto * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 2048, 512, 12), x, ids);
+        auto * up = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 2048, 512, 12), x, ids);
+        if (fp32) {
+            GGML_ASSERT(ggml_prec_set_src(gate, GGML_PREC_F32, 1));
+        }
+        if (gf && type == GGML_TYPE_Q5_K) {
+            ggml_build_forward_expand(gf, up);
+        }
+        auto * glu = ggml_swiglu_split(ctx, gate, up);
+        auto * w = ggml_new_tensor_3d(ctx, type == GGML_TYPE_Q4_K ? GGML_TYPE_Q6_K : GGML_TYPE_Q5_K, 512, 2048, 12);
+        auto * down = ggml_mul_mat_id(ctx, w, glu, ids);
+        outputs = { extra ? ggml_concat(ctx, down, glu, 0) : ggml_scale(ctx, down, 0.5f) };
+        return outputs.back();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 12, n == 2 || n == 4);
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_id_swiglu_supported");
+        supported = has && has(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+};
+
 struct test_ffn_router : test_vk_glue_fusion {
     const int64_t n, experts;
     const bool other_input;
@@ -28063,6 +28111,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_gates(1, 2048, true));
     test_cases.emplace_back(new test_ssm_gates(1, 1024, false));
     test_cases.emplace_back(new test_ssm_gates(2, 2048, false));
+    for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        for (int n : {1, 2, 3, 8}) {
+            test_cases.emplace_back(new test_mmvq_id_swiglu(type, n));
+        }
+        test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, true));
+        test_cases.emplace_back(new test_mmvq_id_swiglu(type, 1, false, true));
+    }
     test_cases.emplace_back(new test_ffn_router(1, 256, false));
     test_cases.emplace_back(new test_ffn_router(1, 256, true));
     test_cases.emplace_back(new test_ffn_router(2, 256, false));
