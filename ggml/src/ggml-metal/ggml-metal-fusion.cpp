@@ -4527,6 +4527,17 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
             }
         }
 
+        // a MUL_MAT of an r32 LM head (ggml_metal_mul_mat_r32_head) runs only its own kernel: no fused kernel reads the tiles
+        {
+            bool r32_mm = false;
+            for (int j = 0; j < n_ops; ++j) {
+                r32_mm |= nodes[j]->op == GGML_OP_MUL_MAT && ggml_metal_tensor_is_r32(nodes[j]->src[0]);
+            }
+            if (r32_mm) {
+                continue;
+            }
+        }
+
         // pattern-specific checks (the sole validator for unsafe patterns)
         if (fusion.check && !fusion.check(&fusion, nodes, gf, node_idxs, idx, mode)) {
             continue;

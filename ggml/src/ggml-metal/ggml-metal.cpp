@@ -644,6 +644,20 @@ bool ggml_metal_tensor_is_r32(const ggml_tensor * t) {
     return ggml_metal_tensor_in_repack(t) && ggml_metal_r32_supported(t->view_src ? t->view_src : t);
 }
 
+// a 2D Q8_0 MUL_MAT weight of at least GGML_METAL_R32_HEAD_MIN rows (65536: the LM heads) in the REPACK buffer, which
+// kernel_mul_mm_sk reads as r32 tiles for any token count (see ggml_metal_op_mul_mat_r32): its lanes take each tile's
+// 32 bytes and scales with three loads, where the file layout's 34-byte blocks take 20 two-byte loads. 0 keeps them out
+bool ggml_metal_mul_mat_r32_head(const ggml_tensor * t) {
+    static const int64_t nmin = getenv("GGML_METAL_R32_HEAD_MIN") ? atoll(getenv("GGML_METAL_R32_HEAD_MIN")) : 65536;
+
+    // or a view of whole rows of one (the DFlash2 draft vocabulary's ranges of the target head)
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+
+    return nmin > 0 && base->type == GGML_TYPE_Q8_0 && base->ne[1] >= nmin && base->ne[2] == 1 && ggml_metal_tensor_is_r32(base) &&
+        t->type == base->type && t->ne[0] == base->ne[0] && t->nb[1] == base->nb[1] && t->ne[2] == 1 && t->ne[3] == 1 &&
+        t->view_offs % base->nb[1] == 0 && (int64_t) (t->view_offs/base->nb[1]) + t->ne[1] <= base->ne[1];
+}
+
 // the lane of the tile that holds quant bytes 2*kb .. 2*kb + 7 of tile row m0 + 8*t (kb = 0, 4, 8, 12)
 static inline size_t ggml_metal_r32_lane(int m0, int kb) {
     return 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2;
@@ -832,6 +846,10 @@ static enum ggml_status ggml_backend_metal_buffer_repack_init_tensor(ggml_backen
     if (tensor->view_src != nullptr) {
         // a view must cover its tensor as is
         const ggml_tensor * src = tensor->view_src;
+        // or whole rows of an LM head, which only the r32 mat-mul reads (the DFlash2 draft vocabulary's ranges)
+        if (ggml_metal_mul_mat_r32_head(tensor)) {
+            return GGML_STATUS_SUCCESS;
+        }
         if (tensor->view_offs != 0 || tensor->type != src->type || !ggml_are_same_shape(tensor, src) || !ggml_are_same_stride(tensor, src)) {
             GGML_LOG_ERROR("%s: invalid view %s of a repacked tensor\n", __func__, tensor->name);
             return GGML_STATUS_FAILED;
@@ -1424,10 +1442,20 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
         return true;
     }
     if (ggml_metal_tensor_in_repack(op)) {
-        return false;
+        // row views of an r32 LM head (the DFlash2 draft vocabulary's ranges), which run nothing
+        return op->op == GGML_OP_VIEW && ggml_metal_mul_mat_r32_head(op);
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
         if (op->src[i] && ggml_metal_tensor_in_repack(op->src[i])) {
+            if (op->op == GGML_OP_MUL_MAT && i == 0) {
+                if (!ggml_metal_mul_mat_r32_head(op->src[0]) || !ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid ||
+                    op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                    op->src[1]->ne[2] != 1 || op->src[1]->ne[3] != 1 || op->src[1]->nb[0] != sizeof(float) ||
+                    op->src[1]->nb[1] % 16 != 0 || op->nb[0] != sizeof(float)) {
+                    return false;
+                }
+                continue;
+            }
             if (op->op != GGML_OP_MUL_MAT_ID || i != 0 || !ggml_metal_tensor_is_r32(op->src[i]) ||
                 op->src[1]->type != GGML_TYPE_F32 || !ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid) {
                 return false;

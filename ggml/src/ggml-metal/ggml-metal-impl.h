@@ -914,6 +914,10 @@ typedef struct {
     float    s_bias;
     int32_t  n_lo;
     int32_t  ld_lo;
+    // r32 tiles (kernel_mul_mm_sk_q8_0_r32): threadgroup x reads tile r32_t0 + x, whose rows are dst rows 32 x - r32_sh ..
+    // (a row view of the tiles from row 32 r32_t0 + r32_sh); the rows outside 0 .. ne01 are dropped
+    int32_t  r32_t0;
+    int32_t  r32_sh;
 } ggml_metal_kargs_mul_mm_sk;
 
 typedef struct {
