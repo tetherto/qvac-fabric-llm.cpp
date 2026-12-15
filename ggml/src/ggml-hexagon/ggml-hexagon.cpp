@@ -2997,7 +2997,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 GGML_ABORT("\nggml-hex: graph-compute %s is not supported\n", ggml_op_desc(n));
             }
 
-            htp_opnode node(opcode, n);
+            htp_opnode node(opcode);
+            node.init(n->op == GGML_OP_SET ? node.add_dummy(htp_set_region(n)) : n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
             ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
         }

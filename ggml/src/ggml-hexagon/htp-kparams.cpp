@@ -25,7 +25,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DIV:             return HTP_OP_DIV;
         case GGML_OP_DUP:
         case GGML_OP_CPY:
-        case GGML_OP_CONT:            return HTP_OP_CPY;
+        case GGML_OP_CONT:
+        case GGML_OP_SET:             return HTP_OP_CPY;
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
@@ -7106,6 +7107,13 @@ bool htp_kparams_solve(
 
         case HTP_OP_CPY:
         case HTP_OP_CPY_FENCE:
+            if (op->op == GGML_OP_SET) {
+                if (!htp_set_is_inplace(op)) {
+                    return false;
+                }
+                const ggml_tensor region = htp_set_region(op);
+                return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, &region, kparams);
+            }
             return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, op, kparams);
 
         case HTP_OP_IM2COL:

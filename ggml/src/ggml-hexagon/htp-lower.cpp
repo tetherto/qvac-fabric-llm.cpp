@@ -61,6 +61,33 @@ ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
     return c;
 }
 
+// In-place SET as a copy from src1 into the strided region of dst it overwrites
+ggml_tensor htp_set_region(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src1 = op->src[1];
+    const size_t offset = (size_t) ggml_get_op_params_i32(op, 3);
+
+    ggml_tensor region = *op;
+    region.op = GGML_OP_CPY;
+    std::fill(std::begin(region.src), std::end(region.src), nullptr);
+    region.src[0] = op->src[1];
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        region.ne[i] = src1->ne[i];
+    }
+    region.nb[0] = ggml_type_size(op->type);
+    region.nb[1] = (size_t) ggml_get_op_params_i32(op, 0);
+    region.nb[2] = (size_t) ggml_get_op_params_i32(op, 1);
+    region.nb[3] = (size_t) ggml_get_op_params_i32(op, 2);
+    region.view_offs += offset;
+    if (region.data) {
+        region.data = (char *) region.data + offset;
+    }
+    return region;
+}
+
+bool htp_set_is_inplace(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
+}
+
 // Collapse contiguous dims of elementwise ops so that rows fill at least one HVX vector
 static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, size_t elem_size, uint32_t n_hvx) {
     for (size_t t = 0; t < n_tensors; t++) {
