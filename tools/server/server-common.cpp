@@ -1591,13 +1591,89 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 }
 
 // used by /chat/completions endpoint
+// A name found in the prompt can prove a tool was rendered only if the messages could not have supplied it.
+static bool qvac_prompt_provably_names_tools(const common_chat_templates_inputs & inputs, const std::string & prompt) {
+    const auto names_a_tool = [&](const std::string & text) {
+        return std::any_of(inputs.tools.begin(), inputs.tools.end(), [&](const auto & tool) {
+            return !tool.name.empty() && text.find(tool.name) != std::string::npos;
+        });
+    };
+    if (!names_a_tool(prompt)) {
+        return false;
+    }
+    for (const auto & msg : inputs.messages) {
+        if (names_a_tool(msg.content) || names_a_tool(msg.reasoning_content) || names_a_tool(msg.tool_name) ||
+            std::any_of(msg.content_parts.begin(), msg.content_parts.end(), [&](const auto & part) {
+                return names_a_tool(part.text);
+            }) ||
+            std::any_of(msg.tool_calls.begin(), msg.tool_calls.end(), [&](const auto & call) {
+                return names_a_tool(call.name) || names_a_tool(call.arguments);
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static common_chat_session qvac_render_chat_session(const llama_vocab * vocab,
+                                                    const common_chat_templates * tmpls,
+                                                    const common_chat_templates_inputs & inputs,
+                                                    const common_chat_session_params & params,
+                                                    bool & tool_definitions_dropped) {
+    tool_definitions_dropped = false;
+    const auto render_without_tools = [&](bool use_jinja) {
+        auto without_tools = inputs;
+        without_tools.tools.clear();
+        without_tools.use_jinja = use_jinja;
+        return common_chat_session(tmpls, vocab, without_tools, params);
+    };
+    if (inputs.tools.empty()) {
+        return common_chat_session(tmpls, vocab, inputs, params);
+    }
+    if (!inputs.use_jinja) {
+        tool_definitions_dropped = true;
+        return render_without_tools(false);
+    }
+
+    common_chat_session with_tools;
+    try {
+        with_tools = common_chat_session(tmpls, vocab, inputs, params);
+    } catch (...) {
+        if (inputs.chat_template_kwargs.count("reasoning_effort")) {
+            throw;
+        }
+        tool_definitions_dropped = true;
+        try {
+            return render_without_tools(true);
+        } catch (...) {
+            return render_without_tools(false);
+        }
+    }
+
+    const auto prompt = with_tools.prompt().str();
+    if (!qvac_prompt_provably_names_tools(inputs, prompt)) {
+        try {
+            // Compare the same conversation and timestamp so history cannot mask an omitted tool block.
+            auto without_tools = render_without_tools(true);
+            if (without_tools.prompt().str() == prompt) {
+                tool_definitions_dropped = true;
+                return without_tools;
+            }
+        } catch (...) {
+            // A failed comparison does not establish that the original render omitted the definitions.
+        }
+    }
+    return with_tools;
+}
+
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    bool preloaded_media)
+    bool preloaded_media,
+    bool * qvac_tool_definitions_dropped)
 {
     json llama_params;
 
@@ -1606,7 +1682,7 @@ json oaicompat_chat_params_parse(
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
-    if (!opt.use_jinja) {
+    if (!opt.use_jinja && !qvac_tool_definitions_dropped) {
         if (has_tools) {
             throw std::runtime_error("tools param requires --jinja flag");
         }
@@ -1761,7 +1837,12 @@ json oaicompat_chat_params_parse(
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    if (qvac_tool_definitions_dropped) {
+        out_session = qvac_render_chat_session(vocab, opt.tmpls.get(), inputs, session_params,
+                                               *qvac_tool_definitions_dropped);
+    } else {
+        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    }
 
     llama_params["prompt"] = out_session.prompt().str();
 

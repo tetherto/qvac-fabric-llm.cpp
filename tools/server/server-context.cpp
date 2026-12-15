@@ -5953,7 +5953,8 @@ void server_context::qvac_set_media_limits(uint64_t max_image_pixels, uint64_t m
 
 json server_routes::qvac_prepare(const server_http_req &   req,
                                  std::vector<raw_buffer> & files,
-                                 common_chat_session &     session) {
+                                 common_chat_session &     session,
+                                 bool &                    tool_definitions_dropped) {
     if (!files.empty() && !meta->has_inp_image && !meta->has_inp_audio && !meta->has_inp_video) {
         throw std::invalid_argument("media input requires a multimodal projector");
     }
@@ -5968,8 +5969,8 @@ json server_routes::qvac_prepare(const server_http_req &   req,
             body.erase(key);
         }
     }
-    const auto render = [&](json value, common_chat_session & output) {
-        return oaicompat_chat_params_parse(ctx_server.vocab, value, meta->chat_params, files, output, true);
+    const auto render = [&](json value, common_chat_session & output, bool * dropped = nullptr) {
+        return oaicompat_chat_params_parse(ctx_server.vocab, value, meta->chat_params, files, output, true, dropped);
     };
     bool no_user = true;
     for (const auto & message : body.at("messages")) {
@@ -5978,29 +5979,25 @@ json server_routes::qvac_prepare(const server_http_req &   req,
             no_user = false;
         }
     }
+    const bool may_prime = no_user && (json_value(body, "qvac_prefill", false) ||
+                                      !body.contains("tools") || body.at("tools").empty());
     json prepared;
-    bool prefix_needed = false;
+    std::exception_ptr plain_error;
     try {
-        prepared = render(body, session);
-        if (no_user && body.contains("tools") && !body.at("tools").empty()) {
-            auto without = body;
-            without.erase("tools");
-            without.erase("tool_choice");
-            common_chat_session unused;
-            prefix_needed = render(without, unused).at("prompt") == prepared.at("prompt");
-        }
+        prepared = render(body, session, &tool_definitions_dropped);
     } catch (...) {
-        if (!no_user) {
+        if (!may_prime) {
             throw;
         }
-        prefix_needed = true;
+        plain_error = std::current_exception();
     }
-    if (prefix_needed) {
+    const auto try_prefix = [&]() {
         // Templates may require a user query even for a system/tools prefill.
         // Retain only a token-safe prefix common to several placeholder queries.
         std::vector<std::string>  variants;
         std::vector<llama_tokens> tokenized;
         json                      first;
+        common_chat_session       first_session;
         for (const auto content : { "A", "z", "7", "?", " q", "\nq" }) {
             auto value = body;
             value["messages"].push_back({
@@ -6013,8 +6010,8 @@ json server_routes::qvac_prepare(const server_http_req &   req,
             variants.push_back(rendered.at("prompt").get<std::string>());
             tokenized.push_back(common_tokenize(ctx_server.vocab, variants.back(), true, true));
             if (variants.size() == 1) {
-                first   = std::move(rendered);
-                session = std::move(output);
+                first         = std::move(rendered);
+                first_session = std::move(output);
             }
         }
         size_t cut = variants.front().size();
@@ -6055,10 +6052,30 @@ json server_routes::qvac_prepare(const server_http_req &   req,
               without_tools.size() < variants.front().size() - cut ||
               without_tools.compare(without_tools.size() - (variants.front().size() - cut),
                                     variants.front().size() - cut, variants.front(), cut, std::string::npos) != 0))) {
-            throw std::invalid_argument("chat template has no token-safe system/tools prefix");
+            return false;
         }
         prepared           = std::move(first);
         prepared["prompt"] = variants.front().substr(0, cut);
+        session            = std::move(first_session);
+        return true;
+    };
+    if (may_prime && (plain_error || tool_definitions_dropped)) {
+        bool primed = false;
+        try {
+            primed = try_prefix();
+        } catch (const std::exception & e) {
+            LOG_DBG("could not render a system/tools prefix: %s\n", e.what());
+        }
+        if (primed) {
+            tool_definitions_dropped = false;
+        } else if (plain_error) {
+            std::rethrow_exception(plain_error);
+        }
+    }
+    if (tool_definitions_dropped && json_value(body, "tool_choice", std::string("auto")) == "required") {
+        throw std::invalid_argument(std::string(meta->has_mtmd ? "[MtmdLlm]" : "[TextLlm]") +
+                                    " generationParams.tool_choice demanded a tool call, but the chat template "
+                                    "did not render the tool definitions");
     }
     for (const auto & item : constraints.items()) {
         prepared[item.key()] = item.value();
@@ -6086,9 +6103,10 @@ server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
                                              std::vector<raw_buffer> files,
                                              server_tokens *         prepared_tokens,
                                              server_task_admission * admission,
-                                             std::string &           reasoning_prefix) {
+                                             std::string &           reasoning_prefix,
+                                             bool &                  tool_definitions_dropped) {
     common_chat_session session;
-    auto                prepared = qvac_prepare(req, files, session);
+    auto                prepared = qvac_prepare(req, files, session, tool_definitions_dropped);
     const auto &        tag      = session.thinking_start_tag();
     if (session.thinking_forced_open() && !tag.empty()) {
         const auto & prompt = session.generation_prompt();
@@ -6101,7 +6119,8 @@ server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
 
 server_tokens server_routes::qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files) {
     common_chat_session session;
-    auto                prepared = qvac_prepare(req, files, session);
+    bool                tool_definitions_dropped = false;
+    auto                prepared = qvac_prepare(req, files, session, tool_definitions_dropped);
     if (ctx_server.mctx && !files.empty()) {
         return process_mtmd_prompt(ctx_server.mctx, prepared.at("prompt").get<std::string>(), files,
                                    ctx_server.init_opt);

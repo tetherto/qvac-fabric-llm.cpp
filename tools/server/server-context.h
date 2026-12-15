@@ -165,11 +165,15 @@ struct server_routes {
                                   std::vector<raw_buffer> files,
                                   server_tokens *         prepared_tokens,
                                   server_task_admission * admission,
-                                  std::string &           reasoning_prefix);
+                                  std::string &           reasoning_prefix,
+                                  bool &                  tool_definitions_dropped);
     server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
 
   private:
-    json qvac_prepare(const server_http_req & req, std::vector<raw_buffer> & files, common_chat_session & session);
+    json qvac_prepare(const server_http_req &   req,
+                      std::vector<raw_buffer> & files,
+                      common_chat_session &     session,
+                      bool &                    tool_definitions_dropped);
     std::unique_ptr<server_res_generator> handle_completions_impl(const server_http_req &         req,
                                                                   server_task_type                type,
                                                                   const json &                    data,

@@ -39,6 +39,7 @@ typedef struct qvac_fabric_server_stats {
     int64_t  draft_tokens;
     int64_t  draft_accepted_tokens;
     int32_t  speculative;
+    int64_t  tool_definitions_dropped; // Requests where the chat template omitted the supplied tools.
 } qvac_fabric_server_stats;
 
 typedef struct qvac_fabric_server_media {

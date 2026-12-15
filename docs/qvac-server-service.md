@@ -21,6 +21,11 @@ compatibility policy is adapted from the existing addon and keeps its platform
 placement restrictions. Invalid configurations return status -2; execution errors
 return -1. `create_ex` also returns that status for asynchronous addon loading.
 
+Callers set the size of their statistics structure in `struct_size`. The
+service accepts the original ABI 2 layout and the extended layout with
+`tool_definitions_dropped`. The extension counts requests whose chat template
+omitted the supplied tool definitions and sums that count for a batch.
+
 Create and destroy engines on a host worker, not the JS thread. Each engine owns
 one server context and its loop. The host loads Fabric's matching backends before
 creation. Backend teardown is process-wide and is deliberately not performed

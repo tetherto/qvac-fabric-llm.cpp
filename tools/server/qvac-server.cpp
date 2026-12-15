@@ -847,6 +847,7 @@ void run_group(qvac_fabric_server &                       server,
         aggregate.draft_tokens += stat.draft_tokens;
         aggregate.draft_accepted_tokens += stat.draft_accepted_tokens;
         aggregate.speculative |= stat.speculative;
+        aggregate.tool_definitions_dropped += stat.tool_definitions_dropped;
         const auto count = stat.prompt_tokens + stat.generated_tokens;
         aggregate.avg_concurrent_seq += count * stat.avg_concurrent_seq;
         weight += count;
@@ -1194,11 +1195,17 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                            size_t                           media_count,
                            qvac_fabric_server_token_cb      token,
                            void *                           user,
-                           qvac_fabric_server_stats *       stats,
+                           qvac_fabric_server_stats *       caller_stats,
                            char *                           error,
                            size_t                           error_size) {
+    constexpr size_t stats_v2_size = offsetof(qvac_fabric_server_stats, tool_definitions_dropped);
+    size_t caller_stats_size = 0;
+    qvac_fabric_server_stats result{};
+    auto * stats = &result;
     const int status = guarded(error, error_size, [&] {
-        if (!server || !token || !stats || stats->struct_size != sizeof(*stats) || (media_count && !media)) {
+        if (!server || !token || !caller_stats ||
+            (caller_stats->struct_size != stats_v2_size && caller_stats->struct_size != sizeof(*stats)) ||
+            (media_count && !media)) {
             throw std::invalid_argument("invalid run arguments or stats ABI");
         }
         std::shared_ptr<std::atomic<bool>> cancelled;
@@ -1210,8 +1217,8 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                 admission = it->second;
             }
         }
-        *stats                            = {};
-        stats->struct_size                = sizeof(*stats);
+        caller_stats_size                 = caller_stats->struct_size;
+        stats->struct_size                = caller_stats->struct_size;
         stats->backend_device             = server->backend_device;
         stats->speculative                = !server->params.speculative.types.empty() &&
                                             server->params.speculative.types.front() != COMMON_SPECULATIVE_TYPE_NONE;
@@ -1244,9 +1251,11 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         prepared.body["cache_prompt"] = cache_prompt;
         const auto req                = request(prepared.body, stop);
         std::string reasoning_prefix;
+        bool tool_definitions_dropped = false;
         auto        response = server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(),
-                                                         admission.get(), reasoning_prefix);
+                                                         admission.get(), reasoning_prefix, tool_definitions_dropped);
         check_response(*response);
+        stats->tool_definitions_dropped = tool_definitions_dropped;
         auto emit = [&](const std::string & text) {
             if (text.empty()) {
                 return;
@@ -1366,6 +1375,10 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         }
         token("", 0, user);  // Existing single-response API includes one empty terminal chunk.
     });
+    if (caller_stats_size) {
+        // ABI 2 callers may still provide the original, shorter statistics buffer.
+        std::memcpy(caller_stats, stats, caller_stats_size);
+    }
     if (server) {
         std::lock_guard<std::mutex> lock(server->mutex);
         server->jobs.erase(id);
