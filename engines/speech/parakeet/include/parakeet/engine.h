@@ -224,6 +224,15 @@ struct EngineOptions {
     // Unsupported Nemotron locales and multilingual CTC language IDs throw.
     std::string language;
 
+    // TranscribePsy2 Clean Mode: transcribe with the model's clean-up adapter,
+    // which drops fillers and false starts instead of writing speech verbatim.
+    // Needs a TDT GGUF converted with `--clean-mode embed`; construction
+    // throws for any other model. Fixed for the life of the engine: build a
+    // second Engine to switch. Runs on ggml only: the Core ML sidecars hold
+    // the verbatim weights, so Clean Mode resolves coreml.use = off, and
+    // construction throws when coreml.use is require.
+    bool clean_mode = false;
+
     // "auto" (or empty) preserves n_gpu_layers and runtime GPU tiering.
     // "cpu", "cuda", "vulkan", "opencl", "webgpu", "metal", "hexagon" and "xdna" explicitly
     // select a backend; "hexagon" selects HTP0 and "xdna" selects XDNA0. An exact ggml device name (e.g. HTP0)

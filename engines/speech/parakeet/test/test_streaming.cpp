@@ -7,6 +7,7 @@
 
 #include "parakeet/engine.h"
 #include "gguf.h"
+#include "streaming_defaults.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -73,6 +74,18 @@ int parse_args(int argc, char ** argv, Opts & o) {
 
 bool approx_equal(double a, double b, double tol_ms) {
     return std::abs(a - b) * 1000.0 <= tol_ms;
+}
+
+int read_tdt_minimum_push_chunk_ms(const std::string & path) {
+    const gguf_init_params params = {true, nullptr};
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
+        gguf_init_from_file(path.c_str(), params), gguf_free);
+    if (!metadata) throw std::runtime_error("cannot read model identity from " + path);
+    const int chunk = gguf_find_key(metadata.get(), parakeet::kMinimumPushChunkKey);
+    const int description = gguf_find_key(metadata.get(), "general.description");
+    return parakeet::tdt_minimum_push_chunk_ms(
+        chunk < 0 ? 0 : static_cast<int>(gguf_get_val_u32(metadata.get(), chunk)),
+        description < 0 ? "" : gguf_get_val_str(metadata.get(), description));
 }
 
 std::string read_model_variant(const std::string & path) {
@@ -210,7 +223,9 @@ int main(int argc, char ** argv) {
         const bool full_eu = read_model_variant(opts.model_path) == "transcribepsy-250m-eu";
         const bool guarded_tdt = is_tdt && !full_eu;
         auto automatic_session = engine.stream_start(StreamingOptions{}, nullptr);
-        const int expected_chunk_ms = guarded_tdt ? 30000 : 2000;
+        const int tdt_minimum_ms = guarded_tdt ? read_tdt_minimum_push_chunk_ms(opts.model_path) : 0;
+        const std::string tdt_minimum_error = "chunk_ms >= " + std::to_string(tdt_minimum_ms);
+        const int expected_chunk_ms = guarded_tdt ? tdt_minimum_ms : 2000;
         if (is_tdt && automatic_session->options().chunk_ms != expected_chunk_ms) {
             std::fprintf(stderr, "[test-streaming] FAIL automatic TDT chunk=%d, expected %d\n",
                          automatic_session->options().chunk_ms, expected_chunk_ms);
@@ -246,12 +261,12 @@ int main(int argc, char ** argv) {
             sopts.left_context_ms   = c.left_ms;
             sopts.right_lookahead_ms= c.right_ms;
 
-            if (guarded_tdt && c.chunk_ms < 30000) {
+            if (guarded_tdt && c.chunk_ms < tdt_minimum_ms) {
                 bool rejected = false;
                 try {
                     engine.stream_start(sopts, nullptr);
                 } catch (const std::runtime_error & error) {
-                    rejected = std::string(error.what()).find("chunk_ms >= 30000") != std::string::npos;
+                    rejected = std::string(error.what()).find(tdt_minimum_error) != std::string::npos;
                 }
                 if (!rejected) {
                     std::fprintf(stderr, "[test-streaming] FAIL unsafe TDT chunk=%d was accepted\n", c.chunk_ms);

@@ -409,6 +409,29 @@ int main() {
         }
         if (!rejected) fail("unsafe TDT push chunk must fail with an actionable error");
     }
+    using parakeet::tdt_minimum_push_chunk_ms;
+    if (tdt_minimum_push_chunk_ms(0, "TranscribePsy2-0.6B") != 2000 ||
+        tdt_minimum_push_chunk_ms(0, "TranscribePsy2-250M-EU-sub") != 2000 ||
+        tdt_minimum_push_chunk_ms(0, "TranscribePsy-250M-EU-sub") != 30000 ||
+        tdt_minimum_push_chunk_ms(0, "") != 30000 ||
+        tdt_minimum_push_chunk_ms(4000, "TranscribePsy2-0.6B") != 4000 ||
+        tdt_minimum_push_chunk_ms(1000, "") != 1000) {
+        fail("the TDT push chunk minimum follows the GGUF key, then TranscribePsy2, then the guard");
+    }
+    if (resolve_tdt_push_chunk_ms(0, 2000) != 2000 ||
+        resolve_tdt_push_chunk_ms(2000, 2000) != 2000 ||
+        resolve_tdt_push_chunk_ms(30000, 2000) != 30000) {
+        fail("a TDT model with a short minimum streams from that minimum");
+    }
+    for (const int chunk_ms : {-1, 1000, 1999}) {
+        bool rejected = false;
+        try {
+            resolve_tdt_push_chunk_ms(chunk_ms, 2000);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find("chunk_ms >= 2000") != std::string::npos;
+        }
+        if (!rejected) fail("a push chunk below the model minimum must fail naming that minimum");
+    }
     using parakeet::resolve_transcription_chunk_ms;
     if (resolve_transcription_chunk_ms(0, true) != 2000 ||
         resolve_transcription_chunk_ms(0, false) != 1000 ||

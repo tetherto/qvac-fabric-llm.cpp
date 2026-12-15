@@ -109,6 +109,19 @@ def toy_encoder_weights(d_model=8, n_layers=2, n_heads=2, n_mels=8, channels=4, 
     return w, meta
 
 
+BLOCK_NORM_MARK = "norm"
+
+
+def is_block_projection_bias(name):
+    return (name.startswith("encoder.blk.") and name.endswith(".bias")
+            and BLOCK_NORM_MARK not in name)
+
+
+def without_block_projection_biases(weights):
+    return REFERENCE.BiasTolerantWeights(
+        (name, tensor) for name, tensor in weights.items() if not is_block_projection_bias(name))
+
+
 class EuEncoderTests(unittest.TestCase):
     def test_routed_encoder_matches_independent_routes_and_unadapted_gate(self):
         model = EXPERIMENT.RoutedEncoder(REFERENCE, self.weights, self.meta, 64).eval()
@@ -359,6 +372,14 @@ class EncoderGraphTests(unittest.TestCase):
 
     def test_check_parity_covers_full_and_partial_windows(self):
         self.assertTrue(ENCODER.check_parity(self.model, REFERENCE, self.weights, self.meta))
+
+    def test_blocks_trained_without_biases_match_reference(self):
+        # FastConformer checkpoints with use_bias=False (TDT 0.6B-v3,
+        # TranscribePsy2-0.6B) carry no linear or convolution bias in a block.
+        weights = without_block_projection_biases(self.weights)
+        self.assertNotIn("encoder.blk.0.conv.dw.bias", weights)
+        model = ENCODER.AneEncoder(REFERENCE, weights, self.meta, self.WINDOW).eval()
+        self.assertTrue(ENCODER.check_parity(model, REFERENCE, weights, self.meta))
 
 
 def toy_tdt_weights(h_pred=4, h_joint=3, d_enc=5, vocab=6, n_durations=3, layers=2):

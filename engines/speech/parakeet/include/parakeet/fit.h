@@ -132,6 +132,10 @@ struct FitOptions {
     // Core ML cache or warm hints, so it is identical before and after the
     // first load.
     CoremlOptions coreml;
+
+    // Same semantics as EngineOptions::clean_mode: charges the Clean Mode
+    // adapter and its graph, and no Core ML sidecar.
+    bool clean_mode = false;
 };
 
 // The Core ML-inclusive verdict. The ggml estimate (whose

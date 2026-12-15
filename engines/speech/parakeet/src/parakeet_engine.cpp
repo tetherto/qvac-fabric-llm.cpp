@@ -854,6 +854,7 @@ static bool coreml_memory_degraded(const EngineOptions & opts) {
         fit.long_form_context_frames = opts.long_form_context_frames;
         fit.backend = opts.backend;
         fit.coreml = opts.coreml;
+        fit.clean_mode = opts.clean_mode;
         const FitResult r = fit_params(fit);
         if (r.status == FitStatus::Error) return false;
         totals.ggml_required_bytes = r.ggml_required_bytes;
@@ -908,7 +909,17 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(std::make_unique<Impl>()) {
                                   opts.verbose,
                                   opts.backend,
                                   opts.coreml,
-                                  coreml_memory_degraded(opts));
+                                  coreml_memory_degraded(opts),
+                                  opts.clean_mode);
+    if (rc == kGgufLoadNoCleanMode) {
+        throw std::runtime_error("parakeet::Engine: '" + opts.model_gguf_path +
+                                 "' cannot run Clean Mode: it needs a TDT GGUF converted with "
+                                 "--clean-mode embed");
+    }
+    if (rc == kGgufLoadCleanModeNeedsGgml) {
+        throw std::runtime_error("parakeet::Engine: Clean Mode runs on ggml and cannot be combined "
+                                 "with coreml.use = require");
+    }
     if (rc != 0) {
         throw std::runtime_error("parakeet::Engine: failed to load GGUF '" +
                                  opts.model_gguf_path +
@@ -2946,7 +2957,8 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     auto opts = resolve_transcription_stream_options(pimpl_->model, requested);
     if (pimpl_->model.model_type == ParakeetModelType::TDT &&
         pimpl_->model.model_variant != "transcribepsy-250m-eu") {
-        opts.chunk_ms = resolve_tdt_push_chunk_ms(requested.chunk_ms);
+        opts.chunk_ms = resolve_tdt_push_chunk_ms(requested.chunk_ms,
+                                                  pimpl_->model.tdt_minimum_push_chunk_ms);
     }
     if (opts.sample_rate != pimpl_->model.mel_cfg.sample_rate) {
         throw std::runtime_error(
