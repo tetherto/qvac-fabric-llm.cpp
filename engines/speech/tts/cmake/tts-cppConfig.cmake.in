@@ -5,9 +5,22 @@ find_dependency(ggml CONFIG)
 find_dependency(Threads)
 @TTS_CPP_OPTIONAL_DEPS@
 
+if (@TTS_CPP_QWEN3_TTS@)
+    find_dependency(llama CONFIG)
+    if (TARGET llama::mtmd)
+        get_target_property(_tts_cpp_mtmd_qwen3tts_abi llama::mtmd LLAMA_MTMD_QWEN3TTS_ABI)
+    endif()
+    if (NOT TARGET llama::mtmd OR NOT _tts_cpp_mtmd_qwen3tts_abi STREQUAL "2")
+        set(tts-cpp_FOUND FALSE)
+        set(tts-cpp_NOT_FOUND_MESSAGE "tts-cpp requires Fabric libmtmd with Qwen3-TTS ABI 2")
+        return()
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/tts-cppTargets.cmake")
 
 # Consumers can require Pocket explicitly instead of discovering an older
 # registry package only when its headers fail to compile.
 set(tts-cpp_pocket_FOUND TRUE)
+set(tts-cpp_qwen3tts_FOUND @TTS_CPP_QWEN3_TTS@)
 check_required_components(tts-cpp)

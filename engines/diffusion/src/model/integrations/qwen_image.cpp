@@ -1,6 +1,6 @@
 #include "model/diffusion/qwen_image.hpp"
 #include "conditioning/conditioner.hpp"
-#include "model/diffusion/qwen_image_2_1.hpp"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.hpp"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
 
@@ -18,11 +18,13 @@ static bool build_qwen_image(const sd::model_builders::Context& ctx, const Token
                                                                    weight_manager,
                                                                    tokenizers);
     if (version == VERSION_QWEN_IMAGE_2_1) {
-        result.diffusion = std::make_shared<Qwen::QwenImage21Runner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
+        // Runs on GGML unless coreml_diffusion_path names a Core ML export of the cached-prefix steps.
+        result.diffusion = std::make_shared<QwenImage21CoreMLRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
                                                                      tensor_storage_map,
                                                                      "model.diffusion_model",
                                                                      weight_manager,
-                                                                     sd_ctx_params->model_args);
+                                                                     sd_ctx_params->model_args,
+                                                                     sd_ctx_params->coreml_diffusion_path);
     } else {
         result.diffusion = std::make_shared<Qwen::QwenImageRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
                                                                    tensor_storage_map,

@@ -346,7 +346,7 @@ public:
 
     bool runner_started() const { return runner_started_; }
 
-    void runner_end();
+    virtual void runner_end();
 
 public:
     virtual std::string get_desc() = 0;

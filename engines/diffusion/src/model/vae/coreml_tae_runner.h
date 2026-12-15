@@ -7,7 +7,7 @@
 #include "model/vae/tae.hpp"
 
 #ifdef SD_USE_COREML
-#include "coreml_tae.h"
+#include "coreml_image_decoder.h"
 #endif
 
 // Tiny image autoencoder whose untiled decode runs on a CoreML model (sd_ctx_params_t::coreml_tae_decoder_path,
@@ -16,7 +16,7 @@
 struct CoreMLTinyImageAutoEncoder : public TinyImageAutoEncoder {
     bool coreml_requested = false;
 #ifdef SD_USE_COREML
-    std::unique_ptr<CoreMLTAEDecoder> coreml;
+    std::unique_ptr<CoreMLImageDecoder> coreml;
 #endif
 
     CoreMLTinyImageAutoEncoder(ggml_backend_t backend,
@@ -30,7 +30,7 @@ struct CoreMLTinyImageAutoEncoder : public TinyImageAutoEncoder {
         coreml_requested = coreml_path && coreml_path[0] != '\0';
 #ifdef SD_USE_COREML
         if (coreml_requested) {
-            coreml = CoreMLTAEDecoder::load(coreml_path);
+            coreml = CoreMLImageDecoder::load(coreml_path);
         }
 #else
         if (coreml_requested) {

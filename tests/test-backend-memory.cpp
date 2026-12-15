@@ -1,9 +1,13 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-cpp.h"
+#include "ggml-hexagon.h"
+#include "ggml-impl.h"
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +162,141 @@ void check_gpu(ggml_backend_t cpu) {
     check(gpu != nullptr, "GPU workspace test has no GPU backend");
     check_execution(gpu, cpu);
     ggml_backend_free(gpu);
+}
+
+void check_copy_prefix_cpu() {
+    constexpr int capacity = 8;
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 3 + ggml_graph_overhead_custom(capacity, false),
+                                  nullptr, true}));
+    check(cpu && ctx, "copy prefix CPU fixture initialization failed");
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * first = ggml_scale(ctx.get(), input, 2.0f);
+    auto * prefix = ggml_scale(ctx.get(), first, 3.0f);
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    ggml_build_forward_expand(graph, prefix);
+    ggml_backend_t backends[] = {cpu.get()};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 1, capacity, false, false));
+    ggml_backend_sched_set_copy_callback(sched.get(), [](ggml_backend_t, const ggml_tensor *, ggml_tensor *,
+                                                        ggml_cgraph *, void *) { return false; }, nullptr);
+
+    size_t bytes[1];
+    check(ggml_backend_sched_reserve_size(sched.get(), graph, bytes), "control CPU graph reservation failed");
+    check(ggml_backend_sched_get_n_splits(sched.get()) == 1, "CPU control must use one split");
+    prefix->flags |= GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX;
+    check(ggml_backend_sched_reserve_size(sched.get(), graph, bytes), "flagged CPU graph reservation failed");
+    check(ggml_backend_sched_get_n_splits(sched.get()) == 2, "copy prefix must start a new split on the same backend");
+    std::puts("Scheduler copy prefix split on CPU: PASS");
+}
+
+int check_copy_prefix_device() {
+    constexpr int capacity = 8;
+    constexpr int width = 32;
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 5, nullptr, true}));
+    check(cpu && ctx, "copy prefix device probe initialization failed");
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, 1);
+    auto * weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
+    auto * first = ggml_scale(ctx.get(), input, 2.0f);
+    auto * prefix = ggml_scale_inplace(ctx.get(), first, 3.0f);
+    auto * product = ggml_mul_mat(ctx.get(), weights, prefix);
+    const auto cpu_buft = ggml_backend_get_default_buffer_type(cpu.get());
+    ggml_backend_ptr device;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || ggml_backend_dev_supports_buft(dev, cpu_buft) ||
+                !ggml_backend_dev_supports_op(dev, first) || !ggml_backend_dev_supports_op(dev, prefix) ||
+                !ggml_backend_dev_supports_op(dev, product)) {
+            continue;
+        }
+        device.reset(ggml_backend_dev_init(dev, nullptr));
+        if (device) {
+            break;
+        }
+    }
+    if (!device) {
+        std::puts("No device supports the copy prefix fixture with a host weight copy");
+        return 77;
+    }
+
+    struct callback_state {
+        ggml_tensor * weights;
+        ggml_tensor * prefix;
+        ggml_tensor * product;
+        int calls = 0;
+    };
+    auto run = [&](bool split_prefix) {
+        ggml_context_ptr host_ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        ggml_context_ptr graph_ctx(ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(capacity, false),
+                                            nullptr, true}));
+        check(host_ctx && graph_ctx, "copy prefix contexts failed to allocate");
+        auto * host_weights = ggml_new_tensor_2d(host_ctx.get(), GGML_TYPE_F32, width, width);
+        auto * activation = ggml_new_tensor_2d(graph_ctx.get(), GGML_TYPE_F32, width, 1);
+        ggml_set_input(activation);
+        auto * scaled = ggml_scale(graph_ctx.get(), activation, 2.0f);
+        // An in-place prefix makes an accidental second execution visible in the output.
+        auto * scaled_again = ggml_scale_inplace(graph_ctx.get(), scaled, 3.0f);
+        auto * output = ggml_mul_mat(graph_ctx.get(), host_weights, scaled_again);
+        ggml_set_output(output);
+        auto * graph = ggml_new_graph_custom(graph_ctx.get(), capacity, false);
+        ggml_build_forward_expand(graph, output);
+
+        ggml_backend_buffer_ptr host_buffer(ggml_backend_alloc_ctx_tensors(host_ctx.get(), cpu.get()));
+        check(host_buffer != nullptr, "copy prefix host buffer allocation failed");
+        ggml_backend_buffer_set_usage(host_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::array<float, width * width> identity{};
+        for (int i = 0; i < width; ++i) {
+            identity[i * width + i] = 1.0f;
+        }
+        ggml_backend_tensor_set(host_weights, identity.data(), 0, ggml_nbytes(host_weights));
+
+        callback_state state{host_weights, scaled_again, output};
+        ggml_backend_t backends[] = {device.get(), cpu.get()};
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, capacity, false, false));
+        if (split_prefix) {
+            scaled_again->flags |= GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX;
+            output->flags |= GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY;
+            ggml_backend_sched_set_copy_callback(sched.get(), [](ggml_backend_t backend, const ggml_tensor * src,
+                                                                ggml_tensor * dst, ggml_cgraph * graph, void * data) {
+                auto & state = *static_cast<callback_state *>(data);
+                check(src == state.weights && dst == state.product->src[0], "callback received the wrong weight copy");
+                const int n_nodes = ggml_graph_n_nodes(graph);
+                check(n_nodes == 2 && ggml_graph_node(graph, 0) == state.prefix && ggml_graph_node(graph, 1) == state.product,
+                      "copy callback missed the split prefix or the deferred product");
+                auto prefix = ggml_graph_view(graph, 0, 1);
+                check(ggml_backend_graph_compute(backend, &prefix) == GGML_STATUS_SUCCESS, "copy prefix compute failed");
+                ggml_backend_tensor_copy(src, dst);
+                *graph = ggml_graph_view(graph, 1, n_nodes);
+                ++state.calls;
+                return true;
+            }, &state);
+        }
+        for (auto * node : {scaled, scaled_again, output}) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, device.get());
+        }
+        check(ggml_backend_sched_alloc_graph(sched.get(), graph), "copy prefix device graph allocation failed");
+        check(ggml_backend_sched_get_n_splits(sched.get()) == 2, "copy prefix fixture must use two device splits");
+
+        std::array<std::array<float, width>, 2> results;
+        for (size_t step = 0; step < results.size(); ++step) {
+            std::array<float, width> values;
+            for (size_t i = 0; i < values.size(); ++i) {
+                values[i] = float(i + step + 1) / 32.0f;
+            }
+            ggml_backend_tensor_set(activation, values.data(), 0, ggml_nbytes(activation));
+            check(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS, "copy prefix device compute failed");
+            ggml_backend_tensor_get(output, results[step].data(), 0, ggml_nbytes(output));
+            for (size_t i = 0; i < values.size(); ++i) {
+                check(results[step][i] == values[i] * 6.0f, "copy prefix result differs from reference");
+            }
+        }
+        check(state.calls == (split_prefix ? 2 : 0), "copy prefix callback count changed on repeated compute");
+        return results;
+    };
+    const auto control = run(false);
+    check(run(true) == control, "copy prefix hand-off changed the output");
+    std::printf("Scheduler copy prefix and suffix on %s: PASS\n", ggml_backend_name(device.get()));
+    return 0;
 }
 
 void check_repack_matmul(ggml_backend_t backend, ggml_tensor * weights,
@@ -345,6 +484,211 @@ void check_computed_float_repack(ggml_backend_t backend, int & checks) {
     std::puts("computed F32 graph and uploads: 3 PASS");
 }
 
+void check_expert_slice_update(ggml_backend_t backend, ggml_type type, const std::vector<uint8_t> & a,
+                               const std::vector<uint8_t> & b, int & checks) {
+    auto * weights_ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    check(weights_ctx != nullptr, "expert weights context allocation failed");
+    auto * weights = ggml_new_tensor_3d(weights_ctx, type, 256, 32, 4);
+    auto * weights_buffer = ggml_backend_alloc_ctx_tensors(weights_ctx, backend);
+    check(weights_buffer != nullptr, "expert weights buffer allocation failed");
+    ggml_backend_buffer_set_usage(weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    auto * ctx = ggml_init({ggml_tensor_overhead() * 3 + ggml_graph_overhead(), nullptr, true});
+    check(ctx != nullptr, "expert slice context allocation failed");
+    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+    auto * output = ggml_mul_mat_id(ctx, weights, input, ids);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    check(buffer != nullptr, "expert slice buffer allocation failed");
+
+    std::vector<uint8_t> expected;
+    expected.reserve(ggml_nbytes(weights));
+    for (int expert = 0; expert < 4; ++expert) {
+        expected.insert(expected.end(), a.begin(), a.end());
+    }
+    check(expected.size() == ggml_nbytes(weights), "expert slice fixture size mismatch");
+    const std::vector<float> activations(256, 0.125f);
+    const int32_t routes[] = {1, 3};
+    ggml_backend_tensor_set(weights, expected.data(), 0, expected.size());
+    ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
+    ggml_backend_tensor_set(ids, routes, 0, sizeof(routes));
+    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "initial expert matmul failed");
+    std::vector<float> before(ggml_nelements(output)), after(before.size());
+    ggml_backend_tensor_get(output, before.data(), 0, ggml_nbytes(output));
+
+    std::vector<uint8_t> update(b);
+    update.insert(update.end(), b.begin(), b.end());
+    const size_t offset = weights->nb[2];
+    ggml_backend_tensor_set(weights, update.data(), offset, update.size());
+    std::copy(update.begin(), update.end(), expected.begin() + offset);
+    std::vector<uint8_t> actual(expected.size());
+    ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+    check(actual == expected, "an expert slice update changed canonical bytes");
+    ++checks;
+
+    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "updated expert matmul failed");
+    ggml_backend_tensor_get(output, after.data(), 0, ggml_nbytes(output));
+    check(!std::equal(before.begin(), before.begin() + output->ne[0], after.begin()) &&
+           std::equal(before.begin() + output->ne[0], before.end(), after.begin() + output->ne[0]),
+          "an expert slice update affected the wrong matmul output");
+    ++checks;
+    std::printf("%s expert slice update: 2 PASS\n", ggml_type_name(type));
+
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto upload_experts = reg ? reinterpret_cast<ggml_backend_hexagon_upload_experts_v1_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_upload_experts_v1")) : nullptr;
+    if (upload_experts) {
+        const ggml_backend_hexagon_expert_upload_v1 updates[] = {
+            {weights, a.data(), offset, a.size()},
+            {weights, b.data(), 3 * offset, b.size()},
+        };
+        const ggml_backend_hexagon_expert_upload_v1 overlapping[] = {updates[0], updates[0]};
+        check(!upload_experts(backend, overlapping, 2), "overlapping expert uploads were accepted");
+        ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+        check(actual == expected, "a rejected expert upload changed the tensor");
+        ++checks;
+
+        const char * workers = std::getenv("GGML_HEXAGON_EXPERT_UPLOAD_THREADS");
+        const bool serial = workers && std::strcmp(workers, "1") == 0;
+        check(upload_experts(backend, updates, 2) != serial, "unexpected batched expert upload result");
+        if (serial) {
+            ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+            check(actual == expected, "a declined batched expert upload changed the tensor");
+            for (const auto & upload : updates) {
+                ggml_backend_tensor_set(upload.tensor, upload.data, upload.offset, upload.size);
+            }
+        }
+        std::copy(a.begin(), a.end(), expected.begin() + offset);
+        std::copy(b.begin(), b.end(), expected.begin() + 3 * offset);
+        ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+        check(actual == expected, "expert uploads changed the canonical bytes");
+        ++checks;
+        std::puts(serial ? "serial expert upload fallback: 2 PASS" : "parallel expert upload: 2 PASS");
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_buffer_free(weights_buffer);
+    ggml_free(weights_ctx);
+}
+
+void check_stream_overlap(const char * device) {
+    ggml_backend_ptr backend(ggml_backend_init_by_name(device, nullptr));
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    check(backend && cpu, "stream overlap requires Hexagon and CPU backends");
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
+    check(reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_pack_v1"),
+          "set GGML_HEXAGON_STREAM_OVERLAP=1 and GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS=16");
+
+    constexpr int width = 256;
+    constexpr int rows = 32;
+    constexpr int experts = 4;
+    constexpr int tokens = 16;
+    constexpr int splits = 3;
+    constexpr int graph_capacity = 32;
+    auto run = [&](bool overlap, bool reserve_only, size_t & device_bytes) {
+        ggml_context_ptr ctx_weights(ggml_init({ggml_tensor_overhead() * splits, nullptr, true}));
+        ggml_context_ptr ctx_inputs(ggml_init({ggml_tensor_overhead() * 2, nullptr, true}));
+        ggml_context_ptr ctx_graph(ggml_init({ggml_tensor_overhead() * splits +
+                                             ggml_graph_overhead_custom(graph_capacity, false), nullptr, true}));
+        check(ctx_weights && ctx_inputs && ctx_graph, "stream overlap context allocation failed");
+        auto * input = ggml_new_tensor_3d(ctx_inputs.get(), GGML_TYPE_F32, width, 1, tokens);
+        auto * ids = ggml_new_tensor_2d(ctx_inputs.get(), GGML_TYPE_I32, 2, tokens);
+        auto * graph = ggml_new_graph_custom(ctx_graph.get(), graph_capacity, false);
+        std::array<ggml_tensor *, splits> weights, outputs;
+        for (int i = 0; i < splits; ++i) {
+            weights[i] = ggml_new_tensor_3d(ctx_weights.get(), GGML_TYPE_Q2_K, width, rows, experts);
+            outputs[i] = ggml_mul_mat_id(ctx_graph.get(), weights[i], input, ids);
+            ggml_set_output(outputs[i]);
+            ggml_build_forward_expand(graph, outputs[i]);
+        }
+        ggml_backend_buffer_ptr buf_weights(reserve_only
+            ? ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(cpu.get()), 0)
+            : ggml_backend_alloc_ctx_tensors(ctx_weights.get(), cpu.get()));
+        ggml_backend_buffer_ptr buf_inputs(ggml_backend_alloc_ctx_tensors(ctx_inputs.get(), backend.get()));
+        check(buf_weights && buf_inputs, "stream overlap buffer allocation failed");
+        ggml_backend_buffer_set_usage(buf_weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (reserve_only) {
+            // Match the dummy buffer used for model weights in the fit pass.
+            for (auto * weight : weights) {
+                weight->buffer = buf_weights.get();
+                check(weight->data == nullptr, "stream overlap fit fixture allocated host weight data");
+            }
+        }
+
+        std::vector<float> values(width * rows * experts), activations(width * tokens, 0.125f);
+        std::vector<uint8_t> quantized(ggml_nbytes(weights[0]));
+        std::array<int32_t, 2 * tokens> routes;
+        for (int i = 0; i < tokens; ++i) {
+            routes[2 * i] = i % experts;
+            routes[2 * i + 1] = (i + 2) % experts;
+        }
+        ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+        ggml_backend_t devices[] = {backend.get(), cpu.get()};
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(devices, nullptr, 2, graph_capacity, false, true));
+        ggml_backend_sched_set_stream_pack(sched.get(), overlap);
+        for (int i = 0; i < splits; ++i) {
+            check(ggml_backend_supports_op(backend.get(), outputs[i]), "Hexagon cannot stream the fixture weights");
+            ggml_backend_sched_set_tensor_backend(sched.get(), outputs[i], backend.get());
+        }
+        if (reserve_only) {
+            size_t sizes[2];
+            check(ggml_backend_sched_reserve_size(sched.get(), graph, sizes), "stream overlap fit reservation failed");
+            device_bytes = sizes[0];
+            return std::vector<float>{};
+        }
+        for (int i = 0; i < splits; ++i) {
+            for (size_t j = 0; j < values.size(); ++j) {
+                values[j] = float(1 + i + int(j % 31)) / 32.0f;
+            }
+            check(ggml_quantize_chunk(GGML_TYPE_Q2_K, values.data(), quantized.data(), 0, rows * experts, width,
+                                      nullptr) == quantized.size(), "stream overlap quantization failed");
+            ggml_backend_tensor_set(weights[i], quantized.data(), 0, quantized.size());
+        }
+        check(ggml_backend_sched_alloc_graph(sched.get(), graph), "stream overlap graph allocation failed");
+        device_bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend.get());
+        check(ggml_backend_sched_get_n_splits(sched.get()) == splits, "expected three consecutive Hexagon splits");
+        int packed = 0;
+        ggml_log_callback previous;
+        void * previous_data;
+        ggml_log_get(&previous, &previous_data);
+        ggml_log_set([](ggml_log_level, const char * message, void * data) {
+            int count = 0;
+            char end = 0;
+            if (std::sscanf(message, "ggml_backend_sched_compute_splits: %d streamed weights packed ahead%c",
+                            &count, &end) == 2 && end == '\n') {
+                *static_cast<int *>(data) += count;
+            }
+        }, &packed);
+        const auto status = ggml_backend_sched_graph_compute(sched.get(), graph);
+        ggml_log_set(previous, previous_data);
+        check(status == GGML_STATUS_SUCCESS, "stream overlap graph compute failed");
+        check(packed == (overlap ? splits - 1 : 0), "unexpected number of streamed weights packed ahead");
+
+        std::vector<float> result;
+        for (const auto * output : outputs) {
+            const size_t offset = result.size();
+            result.resize(offset + ggml_nelements(output));
+            ggml_backend_tensor_get(output, result.data() + offset, 0, ggml_nbytes(output));
+        }
+        return result;
+    };
+    size_t serial_bytes = 0;
+    size_t overlap_bytes = 0;
+    size_t fit_bytes = 0;
+    const auto serial = run(false, false, serial_bytes);
+    check(std::all_of(serial.begin(), serial.end(), [](float value) { return std::isfinite(value) && value > 0; }),
+          "serial streamed expert output is invalid");
+    check(run(true, false, overlap_bytes) == serial, "packing streamed weights ahead changed the outputs");
+    run(true, true, fit_bytes);
+    std::printf("Stream staging bytes: serial = %zu, overlap = %zu, size only = %zu\n", serial_bytes, overlap_bytes, fit_bytes);
+    check(overlap_bytes > serial_bytes && fit_bytes == overlap_bytes,
+          "size-only reservation must include the overlap staging buffer");
+    std::puts("Hexagon scheduler stream overlap: PASS");
+}
+
 void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
     auto * ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
     check(ctx != nullptr, "REPACK context allocation failed");
@@ -368,16 +712,21 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
         ++checks;
     }
     std::vector<float> values(256 * 32);
+    const std::vector<float> importance(256, 1.0f);
+    const float * imatrix = ggml_quantize_requires_imatrix(type) ? importance.data() : nullptr;
     std::vector<uint8_t> a(bytes), b(bytes), actual(bytes), expected(bytes);
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = float(int(i % 97) - 48) / 31.0f;
     }
-    check(ggml_quantize_chunk(type, values.data(), a.data(), 0, 32, 256, nullptr) == bytes, "REPACK quantization failed");
+    check(ggml_quantize_chunk(type, values.data(), a.data(), 0, 32, 256, imatrix) == bytes, "REPACK quantization failed");
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = float(int(i % 67) - 33) / 19.0f;
     }
-    check(ggml_quantize_chunk(type, values.data(), b.data(), 0, 32, 256, nullptr) == bytes, "REPACK quantization failed");
+    check(ggml_quantize_chunk(type, values.data(), b.data(), 0, 32, 256, imatrix) == bytes, "REPACK quantization failed");
     check_runtime_repack(backend, type, a, b, checks);
+    if (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) {
+        check_expert_slice_update(backend, type, a, b, checks);
+    }
     auto verify = [&](ggml_tensor * tensor, const char * name, bool compute = false) {
         ggml_backend_tensor_get(tensor, actual.data(), 0, bytes);
         const bool passed = actual == expected;
@@ -415,6 +764,12 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
         check(std::equal(upper.begin(), upper.end(), b.begin() + half), "REPACK strided readback changed");
         verify(strided, repeat == 0 ? "strided" : "strided-repeat", repeat == 1);
     }
+    std::vector<uint8_t> unaligned(11, 0xff);
+    ggml_backend_tensor_get_2d(strided, unaligned.data(), row - 2, 5, 2, row + 1, 6);
+    check(std::equal(unaligned.begin(), unaligned.begin() + 5, a.begin() + row - 2) &&
+          unaligned[5] == 0xff && std::equal(unaligned.begin() + 6, unaligned.end(), a.begin() + 2 * row - 1),
+          "REPACK unaligned strided readback changed");
+    ++checks;
 
     ggml_backend_tensor_copy_async(backend, backend, overwrite, copied);
     ggml_backend_synchronize(backend);
@@ -471,6 +826,8 @@ void check_repack(const char * name) {
         check_repack_type(backend, type, checks);
     }
     if (std::strncmp(ggml_backend_name(backend), "HTP", 3) == 0) {
+        check_repack_type(backend, GGML_TYPE_Q2_K, checks);
+        check_repack_type(backend, GGML_TYPE_IQ2_XXS, checks);
         Probe probe;
         auto * buft = ggml_backend_dev_buffer_type(dev);
         check(ggml_backend_buft_get_alloc_size(buft, probe.product) == ggml_nbytes(probe.product),
@@ -487,8 +844,19 @@ void check_repack(const char * name) {
 
 int main(int argc, char ** argv) try {
     ggml_backend_load_all();
+    if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-cpu") == 0) {
+        check_copy_prefix_cpu();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-device") == 0) {
+        return check_copy_prefix_device();
+    }
     if (argc == 3 && std::strcmp(argv[1], "--repack") == 0) {
         check_repack(argv[2]);
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--stream-overlap") == 0) {
+        check_stream_overlap(argv[2]);
         return 0;
     }
     auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);

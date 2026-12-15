@@ -1,7 +1,7 @@
 #ifndef __COREML_UTILS_H__
 #define __COREML_UTILS_H__
 
-// Helpers shared by the CoreML sidecars (coreml_unet.mm, coreml_tae.mm, flux_coreml.mm). Objective-C++ only.
+// Helpers shared by the Core ML sidecars. Objective-C++ only.
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
