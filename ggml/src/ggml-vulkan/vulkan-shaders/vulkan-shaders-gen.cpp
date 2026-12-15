@@ -871,6 +871,9 @@ void process_shaders() {
     string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
     string_to_spv("mmvq_q8_0_8", "mmvq_q8_0_8.comp", {});
     string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
+    string_to_spv("mmvq_id_groups", "mmvq_id_groups.comp", {});
+    string_to_spv("mmvq_id_grouped", "mmvq_id_grouped.comp", {});
+    string_to_spv("mmvq_id_grouped_swiglu", "mmvq_id_grouped.comp", {{"GLU_SWIGLU", "1"}});
 #endif
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)

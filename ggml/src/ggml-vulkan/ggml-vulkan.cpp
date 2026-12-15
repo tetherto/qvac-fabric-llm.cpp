@@ -5798,6 +5798,29 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    const char * groups = getenv("GGML_VK_MMID_GROUPS");
+    if (groups && atoi(groups) != 0 && ggml_vk_is_gfx1151(device) && device->integer_dot_product &&
+        device->subgroup_basic && device->subgroup_arithmetic && device->subgroup_shuffle &&
+        device->subgroup_size_control && device->subgroup_require_full_support && device->subgroup_size == 64 &&
+        device->properties.limits.maxComputeSharedMemorySize >= 12288 &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
+        ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_groups, "mmvq_id_groups",
+                                mmvq_id_groups_len, mmvq_id_groups_data, "main", 2,
+                                2 * sizeof(uint32_t), {256, 1, 1}, {}, 1, true, true, 64);
+        for (uint32_t i = 0; i < 2; ++i) {
+            ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_gate[i], "mmvq_id_gate",
+                                    mmvq_id_grouped_len, mmvq_id_grouped_data, "main", 6,
+                                    sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {64, 2, 1, 4 + i}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[i], "mmvq_id_down",
+                                    mmvq_id_grouped_len, mmvq_id_grouped_data, "main", 6,
+                                    sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 5 + i}, 1, true, true, 64);
+        }
+        ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_down[2], "mmvq_id_down_swiglu",
+                                mmvq_id_grouped_swiglu_len, mmvq_id_grouped_swiglu_data, "main", 6,
+                                sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4, 1, 6}, 1, true, true, 64);
+    }
+
     // Use the same 64-lane reduction as the generic matrix-vector product.
     const char * q45 = getenv("GGML_VK_MMID_Q45");
     if (ggml_vk_is_gfx1151(device) && device->integer_dot_product && device->subgroup_basic &&
@@ -14415,6 +14438,43 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
     const uint32_t n_dispatches = batch ? 1 : (uint32_t) nei1;
 
+    // Reserve separate scratch for each group map recorded in this graph.
+    // Each of 32 tokens has eight routes. The shader writes one uvec4
+    // per group, with at most as many groups as routes.
+    constexpr uint32_t map_size = 32 * 8 * 16;
+    constexpr uint32_t map_capacity = 128 * map_size;
+    vk_pipeline grouped;
+    if (batch && nei1 >= 9 && nei1 <= 32 && ctx->device->pipeline_mmvq_id_groups &&
+        ctx->mmid_group_offset < map_capacity && src0->ne[2] == 256 && src0->ne[3] == 1 &&
+        ne12 == nei1 && src1->ne[3] == 1 && src1->type == GGML_TYPE_F32 && ids->nb[0] == sizeof(int32_t) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        ggml_vk_tensor_buffer_offset(ctx, src0) % 16 == 0 &&
+        ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
+        const bool q8 = quantize_y && to_q8_1 == (swiglu ? ctx->device->pipeline_swiglu_quantize_q8_1_x4 :
+                                                           ctx->device->pipeline_quantize_q8_1_x4);
+        if (ne00 == 2048 && ne01 == 512 && ne11 == 1 && q8 && !swiglu && epilogue_ops == 0 &&
+            (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+            grouped = ctx->device->pipeline_mmvq_id_gate[src0->type == GGML_TYPE_Q5_K];
+        } else if (ne00 == 512 && ne01 == 2048 && ne11 == 8) {
+            if (src0->type == GGML_TYPE_Q5_K && q8) {
+                grouped = ctx->device->pipeline_mmvq_id_down[0];
+            } else if (src0->type == GGML_TYPE_Q6_K && !quantize_y && (!swiglu || epilogue_ops <= 1)) {
+                grouped = ctx->device->pipeline_mmvq_id_down[swiglu ? 2 : 1];
+            }
+        }
+    }
+    if (grouped && !ctx->mmid_groups) {
+        try {
+            ctx->mmid_groups = ggml_vk_create_buffer_device(ctx->device, map_capacity);
+        } catch (const vk::SystemError &) {
+            // Fall through to the per-route kernel.
+        }
+    }
+    const bool group_routes = grouped && ctx->mmid_groups;
+    if (group_routes) {
+        dmmv = grouped;
+    }
+
     const uint64_t x_ne = ggml_nelements(src0);
     const uint64_t y_ne = ggml_nelements(src1);
 
@@ -14556,7 +14616,26 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             groups_z *= 2;
         }
     }
-    const uint32_t groups_y = (uint32_t) (batch ? nei0 * nei1 : nei0);
+    uint32_t groups_y = (uint32_t) (batch ? nei0 * nei1 : nei0);
+    if (group_routes) {
+        if (ctx->mmid_group_ids != ids) {
+            if (ctx->mmid_group_offset == 0) {
+                // The previous graph can still be reading these maps.
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            vk_pipeline & make = ctx->device->pipeline_mmvq_id_groups;
+            ggml_pipeline_request_descriptor_sets(ctx, make, 1);
+            const std::array<uint32_t, 2> pc { groups_y, nbi1 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, make,
+                                      { d_ids, vk_subbuffer { ctx->mmid_groups, ctx->mmid_group_offset, map_size } },
+                                      pc, { groups_y, 1, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ctx->mmid_group_ids = ids;
+            ctx->mmid_group_offset += map_size;
+        }
+        d_ids = { ctx->mmid_groups, ctx->mmid_group_offset - map_size, map_size };
+        groups_y = std::min(groups_y, 64u);
+    }
     for (uint32_t expert_i1 = 0; expert_i1 < n_dispatches; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
@@ -23247,6 +23326,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         }
         cache->weights.clear();
     }
+    ggml_vk_destroy_buffer(ctx->mmid_groups);
     ggml_vk_destroy_buffer(ctx->bf16_exp_slots);
     ctx->bf16_weight_slots.clear();
     ctx->prealloc_size_convrot_w = ctx->prealloc_size_convrot_a = 0;
@@ -28299,6 +28379,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->prealloc_y_last_k_padded = false;
+    ctx->mmid_group_ids = nullptr;
+    ctx->mmid_group_offset = 0;
     ctx->routed_map_down = nullptr;
     ctx->hc_producer_consumer = nullptr;
     ctx->gdn_f16b_consumer = nullptr;

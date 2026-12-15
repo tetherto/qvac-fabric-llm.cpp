@@ -1,0 +1,73 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One entry per route (8 experts per token, up to 32 tokens). The output
+// groups up to four slots with the same expert, in original slot order.
+// The extra bucket represents skipped (-1) routes.
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer Ids { int ids[]; };
+layout(binding = 1, std430) writeonly buffer Groups { uvec4 groups[]; };
+layout(push_constant) uniform P { uint count; uint stride; } p;
+
+shared uint mask[8][257];
+shared uint base[257];
+shared uint size[4];
+shared uint slots[256];
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const bool active_route = lane < p.count;
+    const uint expert = active_route ? min(uint(ids[(lane / 8) * p.stride + lane % 8]), 256u) : 256;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        mask[i][lane] = 0;
+    }
+    if (lane < 8) {
+        mask[lane][256] = 0;
+    }
+    slots[lane] = 0;
+    barrier();
+    if (active_route) {
+        atomicOr(mask[lane / 32][expert], 1u << (lane % 32));
+    }
+    barrier();
+
+    uint count = 0;
+    uint rank = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint bits = mask[i][expert];
+        count += bitCount(bits);
+        const uint before = i < lane / 32 ? ~0u : i == lane / 32 ? (1u << (lane % 32)) - 1 : 0;
+        rank += bitCount(bits & before);
+    }
+
+    // Only the first route for each expert contributes to the scan.
+    const bool first = active_route && rank == 0;
+    const uint n = first ? (count + 3) / 4 : 0;
+    const uint offset = subgroupExclusiveAdd(n);
+    const uint total = subgroupAdd(n);
+    if (subgroupElect()) {
+        size[gl_SubgroupID] = total;
+    }
+    barrier();
+    uint start = offset;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        if (i < gl_SubgroupID) {
+            start += size[i];
+        }
+    }
+    if (first) {
+        base[expert] = start;
+    }
+    barrier();
+    if (active_route) {
+        atomicOr(slots[base[expert] + rank / 4], lane << (8 * (rank % 4)));
+    }
+    barrier();
+    if (active_route && rank % 4 == 0) {
+        const uint g = base[expert] + rank / 4;
+        groups[g] = uvec4(expert, min(count - rank, 4u), slots[g], size[0] + size[1] + size[2] + size[3]);
+    }
+}

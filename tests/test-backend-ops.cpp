@@ -14755,6 +14755,32 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Stress the packed route map with full groups, a short tail and skipped
+// slots. Each token has six common experts and one or two unique experts.
+struct test_mul_mat_id_repeated : public test_mul_mat_id {
+    test_mul_mat_id_repeated(ggml_type type, bool gate)
+        : test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, gate, gate ? 512 : 2048, 31, gate ? 2048 : 512, 0, false, true) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",repeated=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::vector<int32_t> data(ggml_nelements(ids));
+        for (int32_t t = 0; t < n; ++t) {
+            int32_t * row = data.data() + t * ids->ne[0];
+            for (int32_t i = 0; i < 6; ++i) {
+                row[i] = (i + t) % 6;
+            }
+            row[6] = 255 - t;
+            row[7] = t % 5 == 0 ? -1 : 6 + t;
+        }
+        ggml_backend_tensor_set(ids, data.data(), 0, ggml_nbytes(ids));
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+};
+
 // Every token sends its first route to expert 0 and spreads the second over the others: one multi-tile expert among
 // experts with a few rows each.
 struct test_mul_mat_id_skewed : public test_mul_mat_id {
@@ -31128,8 +31154,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        test_cases.emplace_back(new test_mul_mat_id_repeated(type, true));
+    }
+    for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id_repeated(type, false));
+    }
+
     // Boundary of the optional wider Strix Halo verification path.
-    for (int bs : {28, 29}) {
+    for (int bs : {28, 29, 31, 32}) {
         for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
         }

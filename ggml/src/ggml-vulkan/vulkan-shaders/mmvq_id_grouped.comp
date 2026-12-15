@@ -1,0 +1,168 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "integer_dot.glsl"
+
+#define MUL_MAT_ID
+#define USE_SUBGROUP_ADD_NO_SHMEM 1
+#define QUANT_K 256
+#define A_TYPE uvec4
+#define A_TYPE_PACKED32 uint
+#define B_TYPE block_q8_1_x4_packed128
+#define B_TYPEV4 vec4
+#define D_TYPE float
+#define FLOAT_TYPE float
+#include "mul_mat_vec_base.glsl"
+#include "mul_mat_vec_swiglu.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 3) const uint bits = 4;
+layout(binding = 5, std430) readonly buffer Groups { uvec4 groups[]; };
+
+// One 64-lane wave per group of up to four expert routes. Share weight
+// loads and unpacking, keeping a separate dot product and reduction per
+// route. K2048 uses the whole wave per row. K512 uses half a wave.
+const uint routes = 4;
+const uint passes = 2;
+const bool down = NUM_ROWS == 4;
+const uint blocks = down ? 2 : 8;
+
+// Each Q6_K row holds two 210-byte blocks. The second starts at
+// a half-word boundary. Read an aligned pair and shift it into place.
+uint q6_word(uint i, uint block) {
+    const uint a = data_a_packed32[i];
+    return block == 0 ? a : (a >> 16) | (data_a_packed32[i + 1] << 16);
+}
+
+void run_group(uvec4 group) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint first = NUM_ROWS * (gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x);
+    expert_skip = group.x == 256;
+    expert_id = expert_skip ? 0 : group.x;
+    const uint m = down ? 2048 : 512;
+    const uint row = expert_id * m + first;
+    const uint n = group.y;
+    const uvec4 slot = unpack8(group.z);
+    float sum[passes][routes];
+
+    if (bits == 6) {
+        const uint z = lane % 32;
+        const uint block = z / 16;
+        const uint half_block = (z / 8) % 2;
+        const uint j = z % 8;
+        vec4 x[routes][4];
+        [[unroll]] for (uint t = 0; t < routes; ++t) {
+            [[unroll]] for (uint r = 0; r < 4; ++r) {
+                x[t][r] = DMMV_LOAD_B4(128 * slot[t] + 64 * block + 32 * half_block + j + 8 * r);
+            }
+        }
+        [[unroll]] for (uint i = 0; i < passes; ++i) {
+            const uint start = (row + 2 * i + lane / 32) * 105 + block * 52;
+            const uint lo1 = q6_word(start + half_block * 16 + j, block);
+            const uint lo2 = q6_word(start + half_block * 16 + j + 8, block);
+            const uint high = q6_word(start + 32 + half_block * 8 + j, block);
+            const int shift = int((j / 4) * 8);
+            const int s0 = int(q6_word(start + 48 + half_block * 2, block));
+            const int s1 = int(q6_word(start + 49 + half_block * 2, block));
+            const float d = unpackHalf2x16(data_a_packed32[start + 52])[block];
+            vec4 partial[routes];
+            [[unroll]] for (uint r = 0; r < 4; ++r) {
+                const uint lo = (r % 2 == 0 ? lo1 : lo2) >> ((r / 2) * 4);
+                const uint q = (lo & 0x0f0f0f0fu) | (((high >> (r * 2)) & 0x03030303u) << 4);
+                const vec4 w = vec4(unpack8(q)) - 32.0;
+                [[unroll]] for (uint t = 0; t < routes; ++t) {
+                    if (t < n) {
+                        float dot_q = 0.0;
+                        [[unroll]] for (uint c = 0; c < 4; ++c) {
+                            dot_q = fma(x[t][r][c], w[c], dot_q);
+                        }
+                        partial[t][r] = dot_q;
+                    }
+                }
+            }
+            const float c0 = float(bitfieldExtract(s0, shift, 8));
+            const float c1 = float(bitfieldExtract(s0, shift + 16, 8));
+            const float c2 = float(bitfieldExtract(s1, shift, 8));
+            const float c3 = float(bitfieldExtract(s1, shift + 16, 8));
+            [[unroll]] for (uint t = 0; t < routes; ++t) {
+                if (t < n) {
+                    const vec4 a = partial[t];
+                    sum[i][t] = fma(a.x, c0, fma(a.y, c1, fma(a.z, c2, a.w * c3))) * d;
+                }
+            }
+        }
+    } else {
+        // Q4_K / Q5_K. Two lanes consume each group of 32 weights.
+        const uint q5 = uint(bits == 5);
+        const uint sub = (lane / 2) % 8;
+        const uint side = lane % 2;
+        const uint shift = 8 * (sub % 4);
+        const uint part = (sub / 2) * 2 + side;
+        [[unroll]] for (uint i = 0; i < passes; ++i) {
+            [[unroll]] for (uint t = 0; t < routes; ++t) {
+                sum[i][t] = 0.0;
+            }
+        }
+        [[unroll]] for (uint i = 0; i < (down ? 1 : 2); ++i) {
+            const uint idx = down ? lane % 32 : i * 64 + lane;
+            ivec4 x[routes];
+            vec2 ds[routes];
+            [[unroll]] for (uint t = 0; t < routes; ++t) {
+                const uint b = (down ? slot[t] * 4 : (slot[t] / 8) * 16) + idx / 8;
+                x[t] = data_b[b].qs[idx % 8];
+                ds[t] = vec2(data_b[b].ds[sub % 4]);
+            }
+            [[unroll]] for (uint r = 0; r < passes; ++r) {
+                const uint a_row = row + (down ? 2 * r + lane / 32 : r);
+                const uint a = (a_row * blocks + idx / 16) * (9 + 2 * q5);
+                const uvec4 header = data_a[a];
+                uvec4 q = (data_a[a + 1 + 2 * q5 + part] >> (4 * (sub % 2))) & 0x0f0f0f0fu;
+                if (q5 != 0) {
+                    q |= ((data_a[a + 1 + side] >> sub) & 0x01010101u) << 4;
+                }
+                const uint s = header.y >> shift;
+                const uint min_bits = header.z >> shift;
+                const uint low = header.w >> shift;
+                const uint scale = sub < 4 ? s & 63u : ((s >> 2) & 48u) | (low & 15u);
+                const uint min_q = sub < 4 ? min_bits & 63u : ((min_bits >> 2) & 48u) | ((low >> 4) & 15u);
+                const vec2 dm = unpackHalf2x16(header.x) * vec2(scale, min_q);
+                [[unroll]] for (uint t = 0; t < routes; ++t) {
+                    if (t < n) {
+                        int dot_q = dotPacked4x8EXT(int(q.x), x[t].x);
+                        dot_q += dotPacked4x8EXT(int(q.y), x[t].y);
+                        dot_q += dotPacked4x8EXT(int(q.z), x[t].z);
+                        dot_q += dotPacked4x8EXT(int(q.w), x[t].w);
+                        sum[r][t] += ds[t].x * dm.x * float(dot_q) - dm.y * (ds[t].y * 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0; t < routes; ++t) {
+        if (t < n) {
+            expert_i0 = slot[t] % 8;
+            expert_i1 = slot[t] / 8;
+            float temp[NUM_COLS][NUM_ROWS];
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                if (down) {
+                    const float v = subgroupShuffle(sum[r / 2][t], (r % 2) * 32 + lane % 32);
+                    temp[0][r] = lane < 32 ? v : 0.0;
+                } else {
+                    temp[0][r] = sum[r][t];
+                }
+            }
+            reduce_result(temp, slot[t] * m, first, NUM_ROWS, lane);
+        }
+    }
+}
+
+void main() {
+    const uint total = groups[0].w;
+    for (uint g = gl_WorkGroupID.y; g < total; g += gl_NumWorkGroups.y) {
+        run_group(groups[g]);
+    }
+}

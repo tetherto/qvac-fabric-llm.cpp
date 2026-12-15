@@ -1106,6 +1106,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
     vk_pipeline pipeline_mmvq_id_q45_k[2];
+    vk_pipeline pipeline_mmvq_id_groups;
+    vk_pipeline pipeline_mmvq_id_gate[2]; // Q4_K, Q5_K
+    vk_pipeline pipeline_mmvq_id_down[3]; // Q5_K, Q6_K, Q6_K with SwiGLU
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
     std::vector<std::unordered_map<const vk_pipeline_struct *, vk_pipeline>> small_k_matvec;
 
@@ -2123,6 +2126,10 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_glu_q8_1 {};
     bool fused_glu_matvec {};
     ggml_type routed_pair_output = GGML_TYPE_COUNT;
+    // Grouped verification reuses the same routes in gate, up and down.
+    vk_buffer mmid_groups;
+    const ggml_tensor * mmid_group_ids {};
+    uint32_t mmid_group_offset {};
     const ggml_tensor * routed_map_down {};
     uint32_t routed_map_row_ids_offset {};
     std::atomic<uint64_t> routed_map_reuse_count {};
