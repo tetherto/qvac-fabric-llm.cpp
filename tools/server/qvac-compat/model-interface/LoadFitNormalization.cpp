@@ -1792,6 +1792,9 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
     // otherwise apply in an arbitrary order and the last one would win.
     std::unordered_map<const common_arg *, bool> appliedBooleans;
 
+    const common_arg * fit_ctx_option = argToOptions.at("--fit-ctx").first;
+    std::optional<int> configured_fit_ctx;
+
     for (int argIndex = 0; argIndex < size; argIndex++) {
         const std::string argPrefix = "--";
 
@@ -1852,7 +1855,11 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
             checkArg(argIndex);
             const std::string & val = configVector[++argIndex];
             if (opt.handler_int != nullptr) {
-                opt.handler_int(params, std::stoi(val));
+                const int value = std::stoi(val);
+                opt.handler_int(params, value);
+                if (entry.first == fit_ctx_option) {
+                    configured_fit_ctx = value;
+                }
                 continue;
             }
             if (opt.handler_string != nullptr) {
@@ -1872,6 +1879,11 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
                                                  K_LEGACY_PARSER_NAME.data(), arg.c_str(), e.what());
             throw std::invalid_argument(errorMsg);
         }
+    }
+
+    // The common ctx-size handler disables context reduction for 0. Keep the addon's fit floor regardless of option order.
+    if (params.n_ctx == 0) {
+        params.fit_params_min_ctx = configured_fit_ctx.value_or(common_params{}.fit_params_min_ctx);
     }
 
     // QVAC-24253: auto-fit is disabled for tensor mode HERE, after the generic
