@@ -11634,6 +11634,91 @@ struct test_mul_mat_id_hmx_large_sums : public test_mul_mat_id {
     }
 };
 
+struct test_mul_mat_id_hmx_retry : public test_mul_mat_id {
+    const bool exceeds_retry_limit;
+    ggml_tensor * actual = nullptr;
+    ggml_tensor * expected = nullptr;
+
+    explicit test_mul_mat_id_hmx_retry(bool exceeds_retry_limit)
+        : test_mul_mat_id(GGML_TYPE_Q2_0, GGML_TYPE_F32, 2, 2, true, 32, 9, 1024),
+          exceeds_retry_limit(exceeds_retry_limit) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",hmx_retry=1," + VARS_TO_STR1(exceeds_retry_limit); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        actual = test_mul_mat_id::build_graph(ctx);
+        if (exceeds_retry_limit) {
+            // The last column of expert 0 can still overflow at the minimum scale.
+            // Compare the recoverable lanes and check that the op completes.
+            actual = ggml_view_3d(ctx, actual, m - 1, n_used, n, actual->nb[1], actual->nb[2], 0);
+        }
+        expected = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, actual->ne[0], n_used, n);
+        return actual;
+    }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return {actual, expected};
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        return std::memcmp(a, b, count * sizeof(float)) == 0 ? 0.0 : 1.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto * weights = ggml_get_tensor(ctx, "as");
+        auto * activation = ggml_get_tensor(ctx, "b");
+        auto * ids = ggml_get_tensor(ctx, "ids");
+        const int64_t block = ggml_blck_size(type_a);
+        const std::array<float, 3> edge = {63.0f, 63.5f, 64.0f};
+        const std::array<int32_t, 2> selected = {0, 1};
+        const int64_t checked_cols = expected->ne[0];
+        std::vector<float> row(k);
+        std::vector<uint8_t> quantized(weights->nb[1]);
+        std::vector<float> sums(n_mats * m);
+        std::vector<float> output(ggml_nelements(expected));
+
+        for (int expert = 0; expert < n_mats; ++expert) {
+            for (int64_t col = 0; col < m; ++col) {
+                std::fill(row.begin(), row.end(), 1.0f);
+                if (col < (int64_t) edge.size()) {
+                    // A unit activation gives 65472, 65504 and 65536 in adjacent lanes.
+                    std::fill(row.begin(), row.end() - block, 64.0f);
+                    std::fill(row.end() - block, row.end(), edge[col]);
+                } else if (col == 3) {
+                    // This small lane would lose precision if a later retry overwrote it.
+                    std::fill(row.begin(), row.end(), 0.0f);
+                    std::fill_n(row.begin(), block, 0x1.004p-14f);
+                } else if (col == m - 1 && expert == 0) {
+                    std::fill(row.begin(), row.end(), 0x1p15f);
+                }
+                sums[expert * m + col] = std::accumulate(row.begin(), row.end(), 0.0f);
+                ggml_quantize_chunk(type_a, row.data(), quantized.data(), 0, 1, k, nullptr);
+                ggml_backend_tensor_set(weights, quantized.data(), expert * weights->nb[2] + col * weights->nb[1],
+                                        quantized.size());
+            }
+        }
+        for (int64_t token = 0; token < n; ++token) {
+            // The large lane needs shift 24 at 2^12 and still overflows at shift 24 at 2^15.
+            const float value = token == 1 ? (exceeds_retry_limit ? 0x1p15f : 0x1p12f) : 1.0f;
+            std::fill(row.begin(), row.end(), value);
+            ggml_backend_tensor_set(activation, row.data(), token * activation->nb[2], row.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, selected.data(), token * ids->nb[1], selected.size() * sizeof(int32_t));
+            for (int expert = 0; expert < n_used; ++expert) {
+                for (int64_t col = 0; col < checked_cols; ++col) {
+                    output[(token * n_used + expert) * checked_cols + col] = sums[expert * m + col] * value;
+                }
+            }
+        }
+        ggml_backend_tensor_set(expected, output.data(), 0, output.size() * sizeof(float));
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -14209,13 +14294,15 @@ struct test_moe_reduce : public test_case {
     const bool unaligned_experts;
     const bool with_expert_scale;
     const bool interleaved_views_adds;
+    const bool alias_output;
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
-            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false) :
+            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false,
+            bool alias_output = false) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds) {}
+        interleaved_views_adds(interleaved_views_adds), alias_output(alias_output) {}
 
     std::string vars() override {
         return VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
@@ -14265,13 +14352,39 @@ struct test_moe_reduce : public test_case {
 
         ggml_tensor * out = views[0];
         for (int64_t expert = 1; expert < n_expert_used; ++expert) {
-            out = ggml_add(ctx, out, views[expert]);
+            ggml_tensor * sum = ggml_add(ctx, out, views[expert]);
+            if (alias_output && expert == n_expert_used - 1) {
+                // The final ADD can overwrite the second token's first expert. The fused
+                // reduction still needs to read it when it writes the first token.
+                sum->view_src  = weighted;
+                sum->view_offs = weighted->nb[2];
+            }
+            out = sum;
             if (!interleaved_views_adds && mode == MODE_TEST) {
                 ggml_build_forward_expand(gf, out);
             }
         }
         ggml_set_name(out, "moe_reduce");
         return out;
+    }
+};
+
+struct test_moe_reduce_cpu : public test_moe_reduce {
+    test_moe_reduce_cpu(int64_t n_tokens, bool alias_output = false)
+        : test_moe_reduce(63, 8, n_tokens, false, false, false, alias_output) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_CPU"; }
+
+    std::string vars() override {
+        return test_moe_reduce::vars() + "," + VARS_TO_STR1(alias_output);
+    }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return std::memcmp(a, b, n * sizeof(float)) == 0 ? 0.0 : 1.0;
     }
 };
 
@@ -21601,6 +21714,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
     test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_Q2_0));
     test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_NVFP4));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_retry(false));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_retry(true));
 
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
@@ -23356,6 +23471,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(63,  8,  1));
     test_cases.emplace_back(new test_moe_reduce(63,  8, 17));
+    test_cases.emplace_back(new test_moe_reduce_cpu(1));
+    test_cases.emplace_back(new test_moe_reduce_cpu(17));
+    test_cases.emplace_back(new test_moe_reduce_cpu(3, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));

@@ -274,6 +274,33 @@ matrix multiplies with quantized mmap-backed weights.
 All 64 token IDs matched. Both runs started and ended at Android thermal
 status 0 with the same sampled CPU clock limits.
 
+#### Loop message reuse
+
+An isolated comparison of the loop message change used the full Inkling 2 Mini
+IQ2_XXS model, six CPU threads, a 72-token prompt and eight generated tokens
+on an x86-64 host. Only the shared message input construction differed between
+the builds. The scheduler reserved the same 199.60 MiB CPU compute buffer.
+
+| Loop message inputs | Prefill / decode graph nodes | Prefill time | Eight-token decode time |
+| --- | ---: | ---: | ---: |
+| Built for each layer | 10,596 / 10,476 | 5.78-5.79 s | 1.71-1.74 s |
+| Shared within each pass | 10,530 / 10,410 | 5.66-6.28 s | 1.73-1.75 s |
+
+The runs used both build orders and produced the same eight token IDs. Sharing
+removed 66 graph nodes in each graph, with no consistent latency change in this
+host sample.
+
+On the OnePlus 13s, the CPU + Hexagon profile above used normal mmap advice
+and four CPU DSpark proposals. In two run orders with 24 generated tokens,
+sharing removed 66 nodes from each target graph and reduced the highest
+target host compute buffer reservation from 57.11 to 54.86 MiB. The initial
+reservation before attaching the draft increased from 52.63 to 53.73 MiB.
+The target Hexagon compute buffer stayed at 29.43 MiB.
+
+Prefill went from 13.35-13.82 s to 13.21 s. Decode ranged from 11.92-12.15 s
+before reuse and 11.81-12.68 s with reuse. All 24 token IDs matched, and the
+sampled CPU clock limits were the same in all four runs.
+
 ## Multi-Device Execution Modes
 
 The Hexagon backend supports multiple execution and partitioning modes to accommodate different model sizes, memory

@@ -626,6 +626,12 @@ add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_CPU)
+    llama_test(test-backend-ops NAME test-cpu-moe-reduce-single ARGS -b CPU -o MOE_REDUCE_CPU)
+    set_tests_properties(test-cpu-moe-reduce-single PROPERTIES ENVIRONMENT "TEST_ARG_HARDWARE_CONCURRENCY=2")
+    llama_test(test-backend-ops NAME test-cpu-moe-reduce-multi ARGS -b CPU -o MOE_REDUCE_CPU)
+    set_tests_properties(test-cpu-moe-reduce-multi PROPERTIES ENVIRONMENT "TEST_ARG_HARDWARE_CONCURRENCY=8")
+endif()
 if (GGML_VULKAN)
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
