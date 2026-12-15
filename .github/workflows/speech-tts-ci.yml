@@ -28,6 +28,7 @@ on:
       - 'engines/speech/scripts/ci/test_moss_gpu_e2e.py'
       - 'ggml/**'
       - '.github/workflows/speech-tts-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   pull_request:
     paths:
       - 'engines/speech/tts/**'
@@ -41,6 +42,7 @@ on:
       - 'engines/speech/scripts/ci/test_moss_gpu_e2e.py'
       - 'ggml/**'
       - '.github/workflows/speech-tts-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   workflow_dispatch:
     inputs:
       run_gpu:
@@ -421,6 +423,9 @@ jobs:
         working-directory: .
 
       - uses: actions/checkout@v4
+
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
 
       - name: Install ccache
         run: echo "CCACHE_DIR=${{ github.workspace }}/engines/speech/.ccache" >> "$GITHUB_ENV"

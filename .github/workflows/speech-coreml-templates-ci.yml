@@ -32,6 +32,7 @@ on:
       - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
       - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
       - '.github/workflows/speech-coreml-templates-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   pull_request:
     paths:
       - 'engines/speech/coreml/**'
@@ -46,6 +47,7 @@ on:
       - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
       - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
       - '.github/workflows/speech-coreml-templates-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   workflow_dispatch:
 
 permissions:
@@ -83,6 +85,9 @@ jobs:
         working-directory: .
 
       - uses: actions/checkout@v4
+
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
 
       - name: Resolve the in-tree ggml revision
         id: ggml
