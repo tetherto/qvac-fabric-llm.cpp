@@ -12,7 +12,7 @@ parakeet --model <model.gguf> (--wav <16-kHz-mono.wav> |
 ```
 
 Useful groups include `--threads`, `--n-gpu-layers`, `--backend`, `--backends-dir`,
-`--language`, `--stream`, `--stream-duplex`, context/chunk options,
+`--language`, `--clean-mode`, `--stream`, `--stream-duplex`, context/chunk options,
 `--diarization-model`, OpenCL environment controls, `--bench`, `--profile`,
 and `--dump-mel`. Run `parakeet --help` for the complete list.
 `--require-coreml` (with `--bench`, CTC/IndicConformer, Unified RNN-T, TDT,
@@ -22,6 +22,12 @@ covers the transcription models only: the diarization path (a Sortformer GGUF
 at `--model`) and the attributed path (`--diarization-model`) return before
 the bench loop, ignoring the `--bench*` flags — time the invocation externally
 to benchmark those.
+
+`--clean-mode` loads a TranscribePsy2 GGUF that carries the Clean Mode adapter
+with the adapter applied, for offline and `--stream` runs alike; without the
+flag the same file transcribes verbatim. It runs on ggml, so it cannot be
+combined with `--coreml-use require`. See
+[TranscribePsy2](models.md#transcribepsy2).
 
 ### Long-form window flags
 

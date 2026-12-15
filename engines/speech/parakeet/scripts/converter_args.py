@@ -2,6 +2,8 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
+from clean_mode import MODES as CLEAN_MODE_CHOICES
+
 
 QUANT_CHOICES = ["f32", "f16", "bf16", "q8_0", "q5_0", "q4_0"]
 HEAD_CHOICES = ["auto", "ctc", "rnnt", "tdt", "eou", "sortformer"]
@@ -78,6 +80,16 @@ def parse_args(
         ),
     )
     parser.add_argument(
+        "--min-push-chunk-ms",
+        type=int,
+        default=None,
+        help=(
+            "Shortest push-stream chunk the model was validated with, written as "
+            "parakeet.streaming.min_push_chunk_ms. Offline TDT models without it "
+            "stream from 30000 ms chunks (TranscribePsy2: 2000)."
+        ),
+    )
+    parser.add_argument(
         "--head",
         choices=HEAD_CHOICES,
         default="auto",
@@ -94,6 +106,19 @@ def parse_args(
     parser.add_argument(
         "--eu-gate", type=Path, default=None,
         help="TranscribePsy-250M-EU language_gate.safetensors (requires --eu-adapters).",
+    )
+    parser.add_argument(
+        "--clean-mode",
+        choices=CLEAN_MODE_CHOICES,
+        default="omit",
+        help=(
+            "What to do with the Clean Mode adapter of a TranscribePsy2 "
+            "checkpoint. omit (default): verbatim weights only, as the "
+            "published GGUFs. embed: verbatim weights plus the adapter, so "
+            "the engine switches modes on one file. fold: the adapter added "
+            "into the weights, a GGUF that only transcribes in Clean Mode "
+            "(the source of Clean Mode Core ML sidecars)."
+        ),
     )
     args = parser.parse_args(argv)
     if (args.eu_adapters is None) != (args.eu_gate is None):

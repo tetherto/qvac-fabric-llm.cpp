@@ -4,12 +4,14 @@
 //
 // Holds shared configuration and tensor handles for CTC, RNN-T, TDT, EOU, and Sortformer GGUFs.
 
+#include "clean_mode.h"
 #include "encoder_route.h"
 #include "ggml.h"
 #include "mel_preprocess.h"
 #include "parakeet/coreml_options.h"
 #include "parakeet_model_type.h"
 #include "sentencepiece_bpe.h"
+#include "streaming_defaults.h"
 
 #include <atomic>
 #include <cstdint>
@@ -194,6 +196,8 @@ struct BlockWeights {
 
     ggml_tensor * norm_out_w = nullptr;
     ggml_tensor * norm_out_b = nullptr;
+
+    CleanModeBlock clean;
 };
 
 struct CtcHeadWeights {
@@ -492,6 +496,8 @@ struct ParakeetCtcModel {
     std::vector<TranscribePsyEuAdapter> eu_adapters;
     TranscribePsyEuGate       eu_gate;
     bool                      eu_use_adapters = false;
+    bool                      clean_mode = false;
+    int                       tdt_minimum_push_chunk_ms = kTdtMinimumPushChunkMs;
     // CPU-resident copies of the TDT / RNN-T decoder weights, built when the
     // encoder runs on OpenCL: ggml-opencl cannot run the decoder graphs, so
     // they run on the CPU backend from these copies. Empty on every other
@@ -549,6 +555,18 @@ void set_opencl_cache_dir(const std::string & dir);
 // without PARAKEET_COREML, PARAKEET_COREML_DISABLE, or a missing sidecar).
 constexpr int kGgufLoadNoEncoderWeights = 17;
 
+// load_from_gguf result for a Clean Mode request the GGUF cannot serve: it
+// holds no Clean Mode adapter, or it is not a TDT model with encoder weights.
+constexpr int kGgufLoadNoCleanMode = 18;
+
+// load_from_gguf result for a Clean Mode request that also requires Core ML:
+// Clean Mode runs on ggml, so the two cannot be combined.
+constexpr int kGgufLoadCleanModeNeedsGgml = 19;
+
+inline bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml) {
+    return clean_mode && coreml.use == CoremlOptions::Use::require;
+}
+
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel  & out_model,
                    int                 n_threads,
@@ -564,12 +582,16 @@ int load_from_gguf(const std::string & gguf_path,
 // default options: every field unset, resolved from the PARAKEET_COREML_*
 // environment. `memory_degraded` resolves use = off with the reason "memory"
 // (the Core ML-inclusive fit failed where the ggml-only one passed).
+// `clean_mode` loads the model with its Clean Mode adapter applied
+// (EngineOptions::clean_mode); the Core ML sidecars hold the verbatim weights,
+// so it also resolves use = off.
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel & out_model,
                    int n_threads, int n_gpu_layers, bool verbose,
                    const std::string & backend,
                    const CoremlOptions & coreml,
-                   bool memory_degraded = false);
+                   bool memory_degraded = false,
+                   bool clean_mode = false);
 
 // ── Memory-fit measurement (see include/parakeet/fit.h) ───────────────────
 
@@ -596,7 +618,8 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  int                 n_gpu_layers,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
-                                 const std::string & backend = "auto");
+                                 const std::string & backend = "auto",
+                                 bool                clean_mode = false);
 
 // Measure the compute buffer the offline encoder graph at `n_mel_frames`
 // would allocate on the model's active backend, without allocating or

@@ -251,6 +251,15 @@ struct EngineOptions {
     // for what EngineOptions does not carry (audio_seconds, margin_bytes,
     // nemotron_chunk_ms), which can differ from the host's assessment.
     std::optional<CoremlFitTotals> coreml_fit;
+
+    // TranscribePsy2 Clean Mode: transcribe with the model's clean-up adapter,
+    // which drops fillers and false starts instead of writing speech verbatim.
+    // Needs a TDT GGUF converted with `--clean-mode embed`; construction
+    // throws for any other model. Fixed for the life of the engine: build a
+    // second Engine to switch. Runs on ggml only: the Core ML sidecars hold
+    // the verbatim weights, so Clean Mode resolves coreml.use = off, and
+    // construction throws when coreml.use is require.
+    bool clean_mode = false;
 };
 
 // Resolved compute device the Engine is actually running on, after

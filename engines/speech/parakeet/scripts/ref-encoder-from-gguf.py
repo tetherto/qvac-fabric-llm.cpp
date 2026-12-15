@@ -50,12 +50,21 @@ def ggml_to_torch(t):
     return torch.from_numpy(np.ascontiguousarray(arr))
 
 
+class BiasTolerantWeights(dict):
+    """Tensors by name; a bias the checkpoint was trained without reads as None."""
+
+    def __missing__(self, key):
+        if key.endswith(".bias"):
+            return None
+        raise KeyError(key)
+
+
 def load_gguf(gguf_path):
     r = gguf.GGUFReader(str(gguf_path))
     if "parakeet.affine.version" in r.fields:
         raise ValueError("Packed affine carriers require the native packed engine; "
                          "use export-packed-affine.py --dense-control for reference/Core ML export")
-    tensors = {t.name: ggml_to_torch(t) for t in r.tensors}
+    tensors = BiasTolerantWeights((t.name, ggml_to_torch(t)) for t in r.tensors)
     meta = {}
     for field in r.fields.values():
         name = field.name
