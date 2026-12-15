@@ -11471,19 +11471,19 @@ struct test_gdn_gated_norm_cpu : test_gdn_gated_norm {
 struct test_gdn_out_f16b : test_vk_glue_fusion {
     static constexpr int64_t dim = 128, k_heads = 16, heads = 2 * k_heads, rows = 2048, min_cols = 3072;
     const int64_t n_tokens;
-    const bool reader, output_flag;
+    const bool reader, output_flag, split;
     ggml_tensor * qkv, * projection, * g, * beta, * gamma, * cache, * weight, * output, * mm;
     ggml_tensor * extra = nullptr;
     gdn_ref_probe ref;
     std::vector<uint8_t> initial_cache;
 
-    test_gdn_out_f16b(int64_t n_tokens, bool reader = false, bool output_flag = false) :
+    test_gdn_out_f16b(int64_t n_tokens, bool reader = false, bool output_flag = false, bool split = false) :
         test_vk_glue_fusion("GGML_VK_GDN_OUT_F16B", "ggml_backend_vk_gdn_out_f16b_count",
                             n_tokens >= min_cols && !reader && !output_flag),
-        n_tokens(n_tokens), reader(reader), output_flag(output_flag) {}
+        n_tokens(n_tokens), reader(reader), output_flag(output_flag), split(split) {}
 
     std::string op_desc(ggml_tensor *) override { return "GDN_OUT_F16B"; }
-    std::string vars() override { return VARS_TO_STR3(n_tokens, reader, output_flag); }
+    std::string vars() override { return VARS_TO_STR4(n_tokens, reader, output_flag, split); }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -11516,8 +11516,9 @@ struct test_gdn_out_f16b : test_vk_glue_fusion {
         output = ggml_mul(ctx, ggml_mul(ctx, rms, gamma), sig);
         ggml_set_name(output, "gated_scores");
         if (output_flag) { ggml_set_output(output); }
-        auto * b = ggml_reshape_2d(ctx, output, dim*heads, n_tokens);
-        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, dim*heads, rows);
+        const int64_t factor = split ? 2 : 1;
+        auto * b = ggml_reshape_2d(ctx, output, dim*heads/factor, n_tokens*factor);
+        weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, dim*heads/factor, rows*factor);
         mm = ggml_mul_mat(ctx, weight, b);
         ggml_set_name(mm, "out_proj");
         if (reader) {
@@ -35152,9 +35153,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         }
         // On a hooks build: test-backend-ops test -b Vulkan0 -o GDN_OUT_F16B
         if (mode == MODE_TEST && op_names_filter && op_names_filter_selects(op_names_filter, "GDN_OUT_F16B")) {
-            for (int64_t n : {1, 7, 512, 513, 1855, 3071, 3072, 4096}) {
+            for (int64_t n : {1, 7, 512, 513, 1855, 3071, 3072, 3073, 3581, 4096}) {
                 test_cases.emplace_back(new test_gdn_out_f16b(n));
             }
+            test_cases.emplace_back(new test_gdn_out_f16b(3072, false, false, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, true));
             test_cases.emplace_back(new test_gdn_out_f16b(4096, false, true));
         }

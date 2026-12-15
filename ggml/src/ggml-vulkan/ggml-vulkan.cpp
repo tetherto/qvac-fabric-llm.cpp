@@ -10994,7 +10994,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
-    const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
+    // The private GDN input has a dense K dimension. Its WMMA consumer
+    // can index padded rows directly, without copying them back to dense storage.
+    const bool padded_b = ctx->gdn_f16b_forced && ctx->gdn_f16b_padding != 0;
+    GGML_ASSERT(!padded_b || (wmma_map && src1_override && src1->type == GGML_TYPE_F16 && !quantize_y));
+    const bool y_needs_reformat = !quantize_y && ((!padded_b && !ggml_vk_dim01_contiguous(src1)) || y_kernel_type != src1->type);
 
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
@@ -11327,7 +11331,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
     }
 
-    if (!ggml_vk_dim01_contiguous(src1) && !qy_needs_dequant && !quantize_y) {
+    if (!padded_b && !ggml_vk_dim01_contiguous(src1) && !qy_needs_dequant && !quantize_y) {
         stride_batch_y = src1->nb[0] / ggml_type_size(src1->type);
     }
 
@@ -11373,7 +11377,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             std::move(x), { d_Y, y_buf_offset, y_range },
             ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, split_k_size },
             ne01, ne11, ne10,
-            ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+            ne10, padded_b ? b_col_bytes / sizeof(ggml_fp16_t) : ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
             split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
             b_col_bytes, (uint64_t)dst->nb[1], exp_slots
         );  // NOLINT
@@ -14131,7 +14135,7 @@ static void ggml_vk_mul_mat_gdn_f16b(ggml_backend_vk_context * ctx, vk_context &
         src1_chunk.type  = GGML_TYPE_F16;
         src1_chunk.ne[1] = dst_chunk.ne[1] = width;
         src1_chunk.nb[0] = sizeof(ggml_fp16_t);
-        src1_chunk.nb[1] = src1->ne[0] * sizeof(ggml_fp16_t);
+        src1_chunk.nb[1] = (src1->ne[0] + ctx->gdn_f16b_padding) * sizeof(ggml_fp16_t);
         src1_chunk.nb[2] = src1_chunk.nb[1] * width;
         src1_chunk.nb[3] = src1_chunk.nb[2] * src1->ne[2];
         ctx->prealloc_y_last_tensor_used = nullptr;
@@ -18912,8 +18916,32 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
     const bool f16b = ctx->fused_gdn_f16b != nullptr;
     vk_subbuffer out_buf = ggml_vk_tensor_subbuffer(ctx, out, true);
     uint32_t out_off = f32s(get_misalign_bytes(ctx, out));
+    const vk_subbuffer z_buf = ggml_vk_tensor_subbuffer(ctx, z, true);
+    const auto make_pc = [&](uint32_t off) {
+        return vk_op_gdn_gated_norm_push_constants{
+            gdn, f32s(z->nb[1]), f32s(z->nb[2]), f32s(z->nb[3]),
+            f32s(get_misalign_bytes(ctx, z)), f32s(get_misalign_bytes(ctx, gamma)), off,
+            ctx->fused_gdn_eps,
+        };
+    };
+    // The reference kernel does not read the padded layout, and its alignment check does not depend on the output offset.
+    const bool ref = ggml_vk_gdn_ref_usable(ctx, f16b, gdn.n_tokens, make_pc(out_off), src, z_buf, state_out);
+    vk_pipeline & pipeline = ref ? ggml_vk_gdn_ref_pipeline(ctx, f16b) : ggml_vk_choose_gdn_gated_norm_pipeline(ctx, f16b, gdn.n_tokens);
     if (f16b) {
-        const size_t bytes = ggml_nelements(out) * sizeof(ggml_fp16_t);
+        // Break the 8 KiB row stride for 32 heads on Strix Halo. All chunks
+        // use the same layout, including the short final chunk.
+        const auto & limits = ctx->device->properties.limits;
+        constexpr uint32_t padding = 16;
+        const size_t dense = ggml_nelements(out) * sizeof(ggml_fp16_t);
+        const size_t extra = size_t(gdn.n_tokens) * padding * sizeof(ggml_fp16_t);
+        // A different reshape can split a token across several rows. It
+        // still accepts the dense half buffer but cannot use this stride.
+        const auto * b = ctx->fused_gdn_f16b->src[1];
+        const bool pad = !ref && pipeline == ctx->device->pipeline_gdn_gated_norm_window[1] &&
+                         gdn.H == 32 && gdn.n_seqs == 1 && b->ne[0] == 4096 && b->ne[1] == gdn.n_tokens &&
+                         dense + extra <= limits.maxStorageBufferRange;
+        ctx->gdn_f16b_padding = pad ? padding : 0;
+        const size_t bytes = dense + (pad ? extra : 0);
         if (ctx->gdn_f16b_bytes < bytes) {
             ctx->gdn_f16b_bytes = bytes;
             ggml_vk_preallocate_buffers(ctx, subctx);
@@ -18922,18 +18950,11 @@ static void ggml_vk_gdn_gated_norm(ggml_backend_vk_context * ctx, vk_context & s
             ggml_vk_sync_buffers(ctx, subctx);
         }
         out_buf = vk_subbuffer{ctx->gdn_f16b_buf, 0, bytes};
-        out_off = 0;
+        out_off = ctx->gdn_f16b_padding;
         ctx->gdn_f16b_consumer = ctx->fused_gdn_f16b;
         ctx->gdn_f16b_need_sync = true;
     }
-    const vk_op_gdn_gated_norm_push_constants pc = {
-        gdn, f32s(z->nb[1]), f32s(z->nb[2]), f32s(z->nb[3]),
-        f32s(get_misalign_bytes(ctx, z)), f32s(get_misalign_bytes(ctx, gamma)), out_off,
-        ctx->fused_gdn_eps,
-    };
-    const vk_subbuffer z_buf = ggml_vk_tensor_subbuffer(ctx, z, true);
-    const bool ref = ggml_vk_gdn_ref_usable(ctx, f16b, gdn.n_tokens, pc, src, z_buf, state_out);
-    vk_pipeline & pipeline = ref ? ggml_vk_gdn_ref_pipeline(ctx, f16b) : ggml_vk_choose_gdn_gated_norm_pipeline(ctx, f16b, gdn.n_tokens);
+    const vk_op_gdn_gated_norm_push_constants pc = make_pc(out_off);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {src[0], src[1], src[2], src[3], src[4], src[5], out_buf, state_out,

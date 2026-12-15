@@ -42,7 +42,12 @@ void store_row(uint t, uint h, uint s, vec2 z) {
     precise float square = a.y * a.y;
     const float sum = subgroupAdd(fma(a.x, a.x, square));
     const float inv = inversesqrt(sum / 128.0 + eps);
+#if GDN_OUT_F16
+    // The private half buffer starts at zero. The offset field holds the row padding.
+    const uint d = (s * n_tokens + t) * (H * 128 + dst_off) + h * 128 + lane;
+#else
     const uint d = dst_off + ((s * n_tokens + t) * H + h) * 128 + lane;
+#endif
     [[unroll]] for (uint j = 0; j < 2; ++j) {
         const float gate = 1.0 / (1.0 + exp(-z[j]));
         const float y = inv * a[j] * data_gamma[gamma_off + lane + j * WAVE];
