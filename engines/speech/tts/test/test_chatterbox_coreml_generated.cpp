@@ -1772,10 +1772,6 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
     }
     needed["hift/main"] = true;
 
-    // The ggml S3Gen loaded and its arenas warmed before the baseline, on
-    // the call shapes the schedule runs.
-    for (const auto & t : calls) synthesize(source, t, root.path / "source", true, -1);
-
     auto set = cb::s3gen_sidecars::get(source, o);
     require(set != nullptr, "the shared sidecar set");
     std::atomic<bool> stop{false};
@@ -1806,8 +1802,23 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
     samples.reserve(1 << 18);
     size_t footprint_failures = 0;
     std::vector<qm::AneSample> ane_samples[cb::S3GEN_STAGES];
-    uint64_t base = 0;
-    const bool base_ok = qm::phys_footprint(base);
+    // The baseline once the footprint settles under the ggml S3Gen, a call
+    // on each shape the schedule runs per read (settle_baseline); the set
+    // does no work until the schedule starts it. A pass takes about 4 s on
+    // the M2, so the wait may take 90 s here.
+    qm::settle_rule rule;
+    rule.timeout = std::chrono::milliseconds(90000);
+    const qm::settled_baseline settled = qm::settle_baseline(
+        [&] {
+            for (const auto & t : calls) synthesize(source, t, root.path / "source", true, -1);
+            return true;
+        },
+        rule);
+    std::printf("  baseline: %s\n", qm::settle_report(settled).c_str());
+    require(settled.status != qm::settle_status::never_settled,
+            "memory schedule: the footprint never settled (" + qm::settle_report(settled) + ")");
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == qm::settle_status::settled;
     std::thread sampler([&] {
         while (!stop.load()) {
             schedule_sample s;
@@ -1878,7 +1889,8 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
                 "baseline %.1f; prewarm %s):\n",
                 mib(base), prewarm_all ? "all" : "predicted (three widths per stage)");
     std::string report = "{\"chip\":\"" + host_chip() + "\",\"prewarm\":\"" + (prewarm_all ? "all" : "predicted") +
-                         "\",\"base\":" + std::to_string(base);
+                         "\",\"base\":" + std::to_string(base) + ",\"settle_ms\":" +
+                         std::to_string(settled.waited.count()) + ",\"settle_calls\":" + std::to_string(settled.calls);
     for (const auto & c : charges) {
         const qm::mem_breakdown b = breakdown(samples, base, c.stage);
         const qm::AneGrowth ane = qm::ane_compiler_growth(ane_samples[c.stage]);
