@@ -1,13 +1,16 @@
-// The warmup image size of a Qwen3VL projector. The warmup reserves the compute buffers, and
-// mtmd_get_memory_usage reports the memory from it, so it has to be the largest image the
-// encoder will run. Tiled modes encode image_size tiles. With tiling disabled the whole image
-// is encoded at up to image_max_pixels, so a caller's image_max_tokens bound is the size to
-// warm up at; without one the warmup stays at the tile size.
+// The warmup image size of the Qwen-VL projectors. The warmup reserves the compute buffers, and
+// mtmd_get_memory_usage reports the memory from it, so with flash attention set to on or off it
+// has to hold the largest image the encoder will run. (Under AUTO the warmup reserves with flash
+// attention on, while a small image on some GPUs may then run without it; that is out of scope.)
+// Qwen2VL, Qwen2.5VL and Ling3VL encode the whole image at up to image_max_pixels, and so does
+// Qwen3VL with tiling disabled. Tiled Qwen3VL encodes image_size tiles, and the whole image when
+// it fits no grid of tiles. A caller's image_max_tokens bound is therefore the size to warm up at,
+// and at least the tile size when tiled; without one the warmup stays at the tile size.
 //
 // The size checks use a metadata-only mmproj written here: the loader logs the vision hparams,
 // warmup_image_size among them, before it fails on the first missing tensor. The capacity
 // checks use a tiny Qwen3VL mmproj with weights: after the warmup, reserving the graph of an
-// image that fills the bound in another shape must not grow the compute buffers.
+// image the encoder runs within the bound, in another shape, must not grow the compute buffers.
 
 #include "mtmd-model.h"
 #include "mtmd-impl.h"
@@ -37,30 +40,32 @@ static const int N_FF   = 64;
 static const int PATCH  = 16;
 static const int TILE   = 768;
 static const int MERGE  = 2;
+static const int ALIGN  = PATCH * MERGE; // pixels per merged token side
 
-static void set_hparams(gguf_context * ctx) {
+static void set_hparams(gguf_context * ctx, const char * proj_type = "qwen3vl_merger", int patch = PATCH) {
     gguf_set_val_str(ctx, "general.architecture", "clip");
     gguf_set_val_str(ctx, KEY_NAME, "Qwen3VLNano");
     gguf_set_val_bool(ctx, KEY_HAS_VISION_ENC, true);
-    gguf_set_val_str(ctx, KEY_PROJ_TYPE, "qwen3vl_merger");
+    gguf_set_val_str(ctx, KEY_PROJ_TYPE, proj_type);
     gguf_set_val_u32(ctx, "clip.vision.embedding_length", N_EMBD);
     gguf_set_val_u32(ctx, "clip.vision.projection_dim", N_EMBD);
     gguf_set_val_u32(ctx, "clip.vision.feed_forward_length", N_FF);
     gguf_set_val_u32(ctx, "clip.vision.block_count", 1);
     gguf_set_val_u32(ctx, "clip.vision.attention.head_count", 1);
     gguf_set_val_f32(ctx, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
-    gguf_set_val_u32(ctx, KEY_PATCH_SIZE, PATCH);
+    gguf_set_val_u32(ctx, KEY_PATCH_SIZE, patch);
     gguf_set_val_u32(ctx, KEY_IMAGE_SIZE, TILE);
     gguf_set_val_u32(ctx, KEY_SPATIAL_MERGE_SIZE, MERGE);
     const float mean[3] = { 0.5f, 0.5f, 0.5f };
     gguf_set_arr_data(ctx, KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean, 3);
     gguf_set_arr_data(ctx, KEY_IMAGE_STD, GGUF_TYPE_FLOAT32, mean, 3);
+    gguf_set_val_u32(ctx, KEY_WIN_ATTN_PATTERN, 8); // read by Qwen2.5VL only
 }
 
-static std::string write_fixture() {
+static std::string write_fixture(const char * proj_type = "qwen3vl_merger", int patch = PATCH) {
     const std::string path = "test-mtmd-warmup-size.gguf";
     gguf_context * ctx = gguf_init_empty();
-    set_hparams(ctx);
+    set_hparams(ctx, proj_type, patch);
     gguf_write_to_file(ctx, path.c_str(), false);
     gguf_free(ctx);
     return path;
@@ -159,37 +164,19 @@ static void expect_warmup(const std::string & path, const char * name, int tile_
     std::printf("ok   %s: warmup at %d\n", name, size);
 }
 
-// Loads the weighted fixture untiled at the given bound, warms it up, then reserves the graph of a
-// width x height image, which must be what the preprocessor makes of it and fill the bound: the
-// compute buffers the warmup reserved must already hold it.
-static void expect_capacity(const std::string & path, mtmd_flash_attn_type flash_attn, int image_max_tokens,
-        int width, int height) {
-    char name[96];
-    std::snprintf(name, sizeof(name), "%d tokens as %dx%d, flash attention %s", image_max_tokens, width, height,
-        flash_attn == MTMD_FLASH_ATTN_TYPE_ENABLED ? "on" : "off");
-
-    mtmd_model_params mp;
-    mp.image_tile_mode = MTMD_IMAGE_TILE_MODE_DISABLED;
-    mp.image_min_tokens = 8;
-    mp.image_max_tokens = image_max_tokens;
-    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    mtmd_models models = mtmd_model_load(path.c_str(), mp, ggml_backend_dev_buffer_type(cpu));
-    if (!models.v) {
-        std::printf("FAIL %s: the weighted fixture did not load\n", name);
+static void expect_rejected(const std::string & path, const char * name, int image_max_tokens, const char * error) {
+    const std::string log = load(path, MTMD_IMAGE_TILE_MODE_DISABLED, image_max_tokens);
+    if (log.find(error) == std::string::npos) {
+        std::printf("FAIL %s: expected '%s' in the log\nlog was:\n%s\n", name, error, log.c_str());
         g_failures++;
         return;
     }
+    std::printf("ok   %s: rejected\n", name);
+}
 
-    const int align = models.v->hparams.patch_size * models.v->hparams.n_merge;
-    const mtmd_image_size size =
-        mtmd_image_preprocessor_dyn_size::get_target_size(models.v->hparams, { width, height });
-    const int tokens = (size.width / align) * (size.height / align);
-    if (size.width != width || size.height != height || tokens != image_max_tokens) {
-        std::printf("FAIL %s: the preprocessor makes it %dx%d, %d tokens\n", name, size.width, size.height, tokens);
-        g_failures++;
-        return;
-    }
-
+// Warms the weighted fixture up, then reserves the graph of a width x height image: the compute
+// buffers the warmup reserved must already hold it.
+static void expect_fits(mtmd_models & models, mtmd_flash_attn_type flash_attn, const char * name, mtmd_image_size size) {
     mtmd_backends backends(nullptr, 1, models.v->max_nodes, nullptr, nullptr);
     mtmd_subctx_params sp;
     sp.flash_attn_type = flash_attn;
@@ -220,33 +207,110 @@ static void expect_capacity(const std::string & path, mtmd_flash_attn_type flash
     std::printf("ok   %s: fits the warmup reserve\n", name);
 }
 
+static mtmd_models load_weighted(const std::string & path, int tile_mode, int image_min_tokens, int image_max_tokens) {
+    mtmd_model_params mp;
+    mp.image_tile_mode = tile_mode;
+    mp.image_min_tokens = image_min_tokens;
+    mp.image_max_tokens = image_max_tokens;
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    return mtmd_model_load(path.c_str(), mp, ggml_backend_dev_buffer_type(cpu));
+}
+
+// A width x height source image that the whole-image preprocessor makes `tokens` tokens of, within
+// the bound, must fit the warmup.
+static void expect_capacity(const std::string & path, mtmd_flash_attn_type flash_attn, int tile_mode,
+        int image_min_tokens, int image_max_tokens, int width, int height, int tokens) {
+    char name[160];
+    std::snprintf(name, sizeof(name), "%s, %d-%d tokens, %dx%d image, flash attention %s",
+        tile_mode == MTMD_IMAGE_TILE_MODE_DISABLED ? "untiled" : "sequential", image_min_tokens, image_max_tokens,
+        width, height, flash_attn == MTMD_FLASH_ATTN_TYPE_ENABLED ? "on" : "off");
+
+    mtmd_models models = load_weighted(path, tile_mode, image_min_tokens, image_max_tokens);
+    if (!models.v) {
+        std::printf("FAIL %s: the weighted fixture did not load\n", name);
+        g_failures++;
+        return;
+    }
+
+    const mtmd_image_size size =
+        mtmd_image_preprocessor_dyn_size::get_target_size(models.v->hparams, { width, height });
+    const int got = (size.width / ALIGN) * (size.height / ALIGN);
+    if (got != tokens || got > image_max_tokens) {
+        std::printf("FAIL %s: the preprocessor makes it %dx%d, %d tokens, expected %d\n", name, size.width, size.height,
+            got, tokens);
+        g_failures++;
+        return;
+    }
+    expect_fits(models, flash_attn, name, size);
+}
+
+// Tiled Qwen3VL encodes TILE x TILE tiles, whatever the bound.
+static void expect_tile_capacity(const std::string & path, mtmd_flash_attn_type flash_attn, int image_max_tokens) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "sequential, %d tokens, a tile, flash attention %s", image_max_tokens,
+        flash_attn == MTMD_FLASH_ATTN_TYPE_ENABLED ? "on" : "off");
+    mtmd_models models = load_weighted(path, MTMD_IMAGE_TILE_MODE_SEQUENTIAL, 8, image_max_tokens);
+    if (!models.v) {
+        std::printf("FAIL %s: the weighted fixture did not load\n", name);
+        g_failures++;
+        return;
+    }
+    expect_fits(models, flash_attn, name, { TILE, TILE });
+}
+
 int main() {
     ggml_backend_load_all();
 
-    const std::string path = write_fixture();
-    // Tiles: always the tile size, whatever the bound.
-    expect_warmup(path, "sequential", MTMD_IMAGE_TILE_MODE_SEQUENTIAL, -1, 768);
-    expect_warmup(path, "sequential-bounded", MTMD_IMAGE_TILE_MODE_SEQUENTIAL, 1024, 768);
-    expect_warmup(path, "batched-bounded", MTMD_IMAGE_TILE_MODE_BATCHED, 1024, 768);
-    // No tiles: the caller's bound, 1024 tokens of 32x32 pixels.
-    expect_warmup(path, "disabled-bounded", MTMD_IMAGE_TILE_MODE_DISABLED, 1024, 1024);
+    const int DISABLED   = MTMD_IMAGE_TILE_MODE_DISABLED;
+    const int SEQUENTIAL = MTMD_IMAGE_TILE_MODE_SEQUENTIAL;
+    const int BATCHED    = MTMD_IMAGE_TILE_MODE_BATCHED;
+
+    std::string path = write_fixture();
+    // Tiled: the tile size, or a larger bound, which an image that fits no grid of tiles is encoded at.
+    expect_warmup(path, "sequential", SEQUENTIAL, -1, TILE);
+    expect_warmup(path, "sequential-bounded", SEQUENTIAL, 1024, 32 * ALIGN);
+    expect_warmup(path, "batched-bounded", BATCHED, 1024, 32 * ALIGN);
+    expect_warmup(path, "sequential-512", SEQUENTIAL, 512, TILE);
+    // No tiles: the caller's bound, 1024 tokens.
+    expect_warmup(path, "disabled-bounded", DISABLED, 1024, 32 * ALIGN);
     // A bound that is not a square: the smallest square of whole merged patches that holds it.
-    expect_warmup(path, "disabled-oblong", MTMD_IMAGE_TILE_MODE_DISABLED, 1000, 1024);
-    expect_warmup(path, "disabled-512", MTMD_IMAGE_TILE_MODE_DISABLED, 512, 736);
-    // The smallest bound the model takes, 8 tokens: a 96x96 square of 9.
-    expect_warmup(path, "disabled-smallest", MTMD_IMAGE_TILE_MODE_DISABLED, 8, 96);
+    expect_warmup(path, "disabled-oblong", DISABLED, 1000, 32 * ALIGN);
+    expect_warmup(path, "disabled-512", DISABLED, 512, 23 * ALIGN);
+    // The smallest bound the model takes, 8 tokens: a square of 9.
+    expect_warmup(path, "disabled-smallest", DISABLED, 8, 3 * ALIGN);
     // No bound: the tile size, not the model's 4096-token limit.
-    expect_warmup(path, "disabled-unbounded", MTMD_IMAGE_TILE_MODE_DISABLED, -1, 768);
+    expect_warmup(path, "disabled-unbounded", DISABLED, -1, TILE);
     std::remove(path.c_str());
 
-    // Images that fill the bound in a shape other than the warmup square.
+    // The other Qwen-VL projectors never tile: the bound in every mode.
+    for (const char * proj_type : { "qwen2vl_merger", "qwen2.5vl_merger", "ling3vl" }) {
+        path = write_fixture(proj_type);
+        const std::string name = proj_type;
+        expect_warmup(path, (name + " bounded").c_str(), SEQUENTIAL, 1024, 32 * ALIGN);
+        expect_warmup(path, (name + " 512").c_str(), SEQUENTIAL, 512, 23 * ALIGN);
+        expect_warmup(path, (name + " unbounded").c_str(), SEQUENTIAL, -1, TILE);
+        std::remove(path.c_str());
+    }
+
+    // A zero patch size is rejected, not divided by.
+    path = write_fixture("qwen3vl_merger", 0);
+    expect_rejected(path, "zero patch size", 1024, "patch_size (0) must be positive");
+    std::remove(path.c_str());
+
+    // Images the encoder runs within the bound, in shapes other than the warmup square.
     const std::string weighted = write_weighted_fixture();
     for (mtmd_flash_attn_type flash_attn : { MTMD_FLASH_ATTN_TYPE_DISABLED, MTMD_FLASH_ATTN_TYPE_ENABLED }) {
-        expect_capacity(weighted, flash_attn, 8, 128, 64);
-        expect_capacity(weighted, flash_attn, 512, 1024, 512);
-        expect_capacity(weighted, flash_attn, 576, 1024, 576);
-        expect_capacity(weighted, flash_attn, 1000, 1280, 800);
-        expect_capacity(weighted, flash_attn, 1024, 2048, 512);
+        expect_capacity(weighted, flash_attn, DISABLED, 8, 8, 128, 64, 8);
+        expect_capacity(weighted, flash_attn, DISABLED, 8, 512, 1024, 512, 512);
+        expect_capacity(weighted, flash_attn, DISABLED, 8, 576, 1024, 576, 576);
+        expect_capacity(weighted, flash_attn, DISABLED, 8, 1000, 1280, 800, 1000);
+        expect_capacity(weighted, flash_attn, DISABLED, 8, 1024, 2048, 512, 1024);
+        // min = max: a small oblong image is scaled up to the bound, not past it (53x20 = 1060 tokens
+        // before rounding up was capped).
+        expect_capacity(weighted, flash_attn, DISABLED, 1024, 1024, 100, 37, 52 * 19);
+        // Sequential: an image that fits no grid of tiles is encoded whole, at up to the bound.
+        expect_capacity(weighted, flash_attn, SEQUENTIAL, 8, 1024, 1024, 1024, 1024);
+        expect_tile_capacity(weighted, flash_attn, 512);
     }
     std::remove(weighted.c_str());
     return g_failures == 0 ? 0 : 1;

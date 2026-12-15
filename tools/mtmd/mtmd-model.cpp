@@ -784,23 +784,7 @@ struct mtmd_model_loader {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
                         hparams.warmup_image_size = hparams.image_size; // warmup at actual tile size to match inference graph shape
-                        // Without tiles, Qwen3VL encodes the whole image at up to image_max_pixels, so
-                        // the tile size undersizes the warmup, and the memory mtmd_get_memory_usage
-                        // reports from it. A caller that bounds the image gets the warmup at that bound:
-                        // the smallest square of whole merged patches that holds it, since an image of
-                        // any shape within the bound has at most that many tokens. The model's own bound
-                        // is kept out of the warmup, which would otherwise run at 4096 tokens.
-                        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
-                                hparams.image_tile_mode == MTMD_IMAGE_TILE_MODE_DISABLED &&
-                                hparams.custom_image_max_tokens > 0) {
-                            const int align  = hparams.patch_size * hparams.n_merge;
-                            const int tokens = hparams.image_max_pixels / (align * align);
-                            int side = static_cast<int>(std::sqrt(static_cast<double>(tokens)));
-                            while (side * side < tokens) {
-                                side++;
-                            }
-                            hparams.warmup_image_size = std::max(1, side) * align;
-                        }
+                        // a caller's image_max_tokens bound raises it after the sanity checks below
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -1457,6 +1441,33 @@ struct mtmd_model_loader {
                 if (hparams.attn_window_size > 4096) {
                     throw std::runtime_error(mtmd_format("%s: attn_window_size (%d) is too large (max 4096)\n", __func__, hparams.attn_window_size));
                 }
+            }
+
+            // Qwen-VL encoders run a whole image at up to image_max_pixels: Qwen2VL, Qwen2.5VL and Ling3VL
+            // always, Qwen3VL with tiling disabled, and tiled Qwen3VL for an image that fits no grid of
+            // tiles. A warmup at the tile size undersizes the compute buffers then, and the memory
+            // mtmd_get_memory_usage reports from them. A caller that bounds the image gets the warmup at
+            // that bound: the smallest square of whole merged patches that holds it, since an image of any
+            // shape within the bound has at most that many tokens. Tiled Qwen3VL keeps at least the tile
+            // size, which its tiles are encoded at. The warmup reserves for a bound above the model's own
+            // too, since images are then encoded at it. Without a caller bound the warmup stays at the
+            // tile size rather than the model's own bound of 4096 tokens.
+            const bool qwen_vl = model.proj_type == PROJECTOR_TYPE_QWEN2VL || model.proj_type == PROJECTOR_TYPE_QWEN25VL ||
+                model.proj_type == PROJECTOR_TYPE_QWEN3VL || model.proj_type == PROJECTOR_TYPE_LING3VL;
+            if (is_vision && qwen_vl && hparams.custom_image_max_tokens > 0) {
+                const int64_t tokens = hparams.custom_image_max_tokens;
+                int64_t side = std::max<int64_t>(1, static_cast<int64_t>(std::sqrt(static_cast<double>(tokens))));
+                while (side * side < tokens) {
+                    side++;
+                }
+                const int64_t bound_size = side * hparams.patch_size * hparams.n_merge;
+                if (bound_size > INT32_MAX) {
+                    throw std::runtime_error(mtmd_format("%s: image_max_tokens (%d) is too large\n", __func__, hparams.custom_image_max_tokens));
+                }
+                const bool tiled = model.proj_type == PROJECTOR_TYPE_QWEN3VL && hparams.image_tile_mode != MTMD_IMAGE_TILE_MODE_DISABLED;
+                hparams.warmup_image_size = tiled
+                    ? std::max(hparams.image_size, static_cast<int>(bound_size))
+                    : static_cast<int>(bound_size);
             }
 
             LOG_INF("%s: projector:          %s\n", __func__, proj_type.c_str());
