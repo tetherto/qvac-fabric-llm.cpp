@@ -8175,6 +8175,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 // 82.5 -> 45.7 us a call at 8 sequences x 4 verify rows on an M5 Ultra). GGML_METAL_FA_ROWS_TENSOR=0 keeps the vec kernel
 bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool has_tensor) {
     static const bool enabled = getenv("GGML_METAL_FA_ROWS_TENSOR") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_TENSOR")) != 0;
+    // heads of 128 too (Qwen4-35B-A3B's DFlash2 draft: 16 query heads over 2 KV heads); GGML_METAL_FA_ROWS_TENSOR_128=0
+    // keeps them on the vec kernel
+    static const bool heads128 = getenv("GGML_METAL_FA_ROWS_TENSOR_128") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_TENSOR_128")) != 0;
 
     if (!enabled || !has_tensor || op->src[5] == nullptr || op->src[3] == nullptr || op->src[4] != nullptr ||
         ggml_flash_attn_ext_has_indexed_bias(op) || !ggml_metal_op_flash_attn_ext_use_vec(op)) {
@@ -8194,7 +8197,7 @@ bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool h
 
     return max_bias == 0.0f && logit_softcap == 0.0f &&
         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-        k->ne[0] == 256 && v->ne[0] == 256 && q->ne[0] == 256 &&
+        k->ne[0] == q->ne[0] && v->ne[0] == q->ne[0] && (q->ne[0] == 256 || (q->ne[0] == 128 && heads128)) &&
         k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
         k->nb[1] % 16 == 0 && v->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && v->nb[2] % 16 == 0 &&
         q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&

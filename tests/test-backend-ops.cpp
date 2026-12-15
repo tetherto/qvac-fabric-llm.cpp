@@ -24227,7 +24227,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // list of 2304 cells that pads past the live ones
     for (int64_t nb : {2, 4, 6}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 3));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 8, 4096, 1024, nb, 3));
     }
+    // heads of 128, a GQA of 8: Qwen4-35B-A3B's DFlash2 draft, 8 rows a sequence
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 8, 4096, 1024, 8, 4));
     // lists shared by the 2, 4 or 8 query rows of a slice (Metal without the tensor API: kernel_flash_attn_ext_rows_sg),
     // QSA-shaped: blocks of 4 cells, nb*2304 entries with a live part that ends mid-step, alone and with the gate
     for (int64_t nb : {2, 4, 8}) {

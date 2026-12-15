@@ -582,6 +582,8 @@ typedef decltype(kernel_flash_attn_ext_rows_tensor<256, 256, 1, 8>) flash_attn_e
 
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk256_dv256_r1_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<256, 256, 1, 8>;
 template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk256_dv256_r2_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<256, 256, 2, 8>;
+template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r1_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 1, 8>;
+template [[host_name("kernel_flash_attn_ext_rows_tensor_f16_dk128_dv128_r2_g8")]] kernel flash_attn_ext_rows_tensor_t kernel_flash_attn_ext_rows_tensor<128, 128, 2, 8>;
 
 constant int32_t FC_flash_attn_ext_rows_reduce_dv   [[function_constant(FC_FLASH_ATTN_EXT_ROWS_TENSOR + 1)]];
 constant int32_t FC_flash_attn_ext_rows_reduce_nwg  [[function_constant(FC_FLASH_ATTN_EXT_ROWS_TENSOR + 2)]];
