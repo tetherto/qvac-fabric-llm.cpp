@@ -65,9 +65,9 @@ static bool any_shares_host_memory(const std::vector<ggml_backend_dev_t> & devs)
 }
 
 // the memory breakdown of a context that enables two layer inputs after it is created, as a caller of
-// llama_set_embeddings_layer_inp does; an allocated context decodes one full batch first, the first decode
-// being where it reserves for the layer inputs
-static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char * path, bool no_alloc) {
+// llama_set_embeddings_layer_inp does, with their device copy when `dev` is set; an allocated context decodes
+// one full batch first, the first decode being where it reserves for the layer inputs
+static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char * path, bool no_alloc, bool dev) {
     // both without mmap, as common_fit_measure loads a model it measures: a mapped model buffer is laid out
     // over the file instead
     auto mparams = llama_model_default_params();
@@ -85,9 +85,14 @@ static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char *
     if (!ctx) {
         return {};
     }
+    // layer 0's input is the token embedding, which every architecture records; the last layer's is a second,
+    // distinct output. Enabling one at a time resizes the device copy between them
     const uint32_t n_layer = llama_model_n_layer(model.get());
-    llama_set_embeddings_layer_inp(ctx.get(), 1, true);
-    llama_set_embeddings_layer_inp(ctx.get(), n_layer - 1, true);
+    llama_set_embeddings_layer_inp_dev(ctx.get(), dev);
+    llama_set_embeddings_layer_inp(ctx.get(), 0, true);
+    if (n_layer > 1) {
+        llama_set_embeddings_layer_inp(ctx.get(), n_layer - 1, true);
+    }
     if (!no_alloc) {
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
         std::vector<llama_token> tokens(cparams.n_batch);
@@ -101,11 +106,13 @@ static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char *
     return common_memory_breakdown_rows(ctx.get());
 }
 
-// ggml-vulkan's pinned host buffers allocate 32 bytes past the size asked for, which a no-alloc
-// measurement cannot see: a host value may hold that much more than measured, a device value
-// must match exactly
+// ggml-vulkan's pinned host buffer allocation adds 32 bytes to the size asked for, which a no-alloc
+// measurement cannot see
+static const size_t VULKAN_PINNED_HOST_PADDING = 32;
+
+// a value of the Host row may hold the pinned padding more than measured, every other value must match exactly
 static bool same_bytes(common_memory_breakdown_row::kind_t kind, size_t measured, size_t held) {
-    const size_t slack = kind == common_memory_breakdown_row::DEVICE ? 0 : 32;
+    const size_t slack = kind == common_memory_breakdown_row::HOST ? VULKAN_PINNED_HOST_PADDING : 0;
     return held >= measured && held - measured <= slack;
 }
 
@@ -212,7 +219,9 @@ int main(int argc, char ** argv) {
     // what a measurement reports for a context must be what the context holds once it runs: the compute buffers
     // of backends sharing a buffer type are counted once, and layer inputs enabled after creation are reserved for
     expect("a no-alloc context with layer inputs measures what decoding holds",
-        same_breakdown(layer_inp_breakdown(path, true), layer_inp_breakdown(path, false)));
+        same_breakdown(layer_inp_breakdown(path, true, false), layer_inp_breakdown(path, false, false)));
+    expect("a no-alloc context with device layer inputs measures what decoding holds",
+        same_breakdown(layer_inp_breakdown(path, true, true), layer_inp_breakdown(path, false, true)));
 
     llama_backend_free();
     return failures == 0 ? 0 : 1;
