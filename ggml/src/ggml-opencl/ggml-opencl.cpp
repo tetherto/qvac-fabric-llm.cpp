@@ -2256,6 +2256,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
 
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
+        case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
@@ -3485,6 +3486,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_argsort;
+            break;
+        case GGML_OP_SUM:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_sum;
             break;
         case GGML_OP_SUM_ROWS:
             if (!any_on_device) {
