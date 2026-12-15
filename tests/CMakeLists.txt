@@ -326,6 +326,7 @@ llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-d
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-dflash-stream-runs ARGS --dflash-stream-runs)
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)
     llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
