@@ -1282,9 +1282,17 @@ static void memory_schedule(const std::string & dir, const std::string & cache_d
     for (float & x : mel) x = normal(rng);
     const std::vector<int32_t> tokens(400, 17);
     const std::vector<float> speaker(192, 0.1f);
-    for (int i = 0; i < 2; ++i) cosyvoice_hift_f0(hift, mel, frames);  // warm the ggml arena
-    uint64_t base = 0;
-    const bool base_ok = qm::phys_footprint(base);
+    // The baseline once the footprint settles under the F0 call
+    // (qvac_coreml_memory::settle_baseline).
+    const qm::settled_baseline settled = qm::settle_baseline([&] {
+        cosyvoice_hift_f0(hift, mel, frames);
+        return true;
+    });
+    std::cerr << "  baseline: " << qm::settle_report(settled) << "\n";
+    require(settled.status != qm::settle_status::never_settled,
+            "memory schedule: the footprint never settled (" + qm::settle_report(settled) + ")");
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == qm::settle_status::settled;
     size_t footprint_failures = 0;
     std::atomic<bool> stop{false};
     std::atomic<const cosyvoice_coreml_stages *> watched{nullptr};
@@ -1405,7 +1413,9 @@ static void memory_schedule(const std::string & dir, const std::string & cache_d
     std::fprintf(stderr, "  memory (MiB; each phase over the footprint just before it began, steady over the footprint "
                          "just before the first load, whole run over the warm ggml baseline %.1f; a phase needs x1.25):\n",
                  mib(base));
-    std::string report = "{\"chip\":\"" + host_chip() + "\",\"units\":\"cpu_and_ane\",\"base\":" + std::to_string(base);
+    std::string report = "{\"chip\":\"" + host_chip() + "\",\"units\":\"cpu_and_ane\",\"base\":" +
+                         std::to_string(base) + ",\"settle_ms\":" + std::to_string(settled.waited.count()) +
+                         ",\"settle_calls\":" + std::to_string(settled.calls);
     for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
         const char * name = cosyvoice_stage_name(static_cast<cosyvoice_stage>(i));
         const qm::mem_breakdown & b = m.stage[i];
