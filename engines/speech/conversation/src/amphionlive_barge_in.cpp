@@ -19,7 +19,8 @@ constexpr int right_context_frames = 1;
 constexpr int chunk_ms = (1 + right_context_frames) * frame_ms;
 constexpr int milliseconds_per_second = 1000;
 constexpr int prime_frames = 76;
-constexpr int prime_samples = prime_frames * frame_ms * input_sample_rate / milliseconds_per_second;
+constexpr int samples_per_frame = frame_ms * input_sample_rate / milliseconds_per_second;
+constexpr int recovery_prime_frames = 1 + right_context_frames;
 constexpr int maximum_queue_samples = input_sample_rate;
 
 parakeet::EngineOptions encoder_options(const AmphionLiveConfig & config) {
@@ -37,7 +38,7 @@ public:
     explicit YieldWorker(const AmphionLiveConfig & config)
         : encoder_(encoder_options(config)),
           head_(config.yield_path, encoder_.backend_name() == "CPU" ? "cpu" : encoder_.backend_name(), config.threads) {
-        reset_stream();
+        reset_stream(prime_frames);
         worker_ = std::thread([this] { run(); });
     }
 
@@ -60,16 +61,17 @@ private:
     std::optional<float> current_score_;
     std::thread worker_;
 
-    void reset_stream() {
+    void reset_stream(int frames) {
         current_.active = false;
-        prime_remaining_ = prime_frames;
+        prime_remaining_ = frames;
         parakeet::StreamingOptions options;
         options.chunk_ms = chunk_ms;
         session_ = encoder_.stream_start(options, {});
         session_->set_encoder_callback([this](const float * rows, int frames, int width) {
             handle_encoder_frames(rows, frames, width);
         });
-        const std::vector<float> silence(prime_samples);
+        // Startup uses the full silence prefix. Recovery primes one encoder window.
+        const std::vector<float> silence(frames * samples_per_frame);
         session_->feed_pcm_f32(silence.data(), silence.size());
         prime_remaining_ = 0;
         head_.reset();
@@ -96,9 +98,9 @@ private:
         try {
             while (queue_.take(current_)) {
                 if (current_.discontinuity) {
-                    const bool active = current_.active;
-                    reset_stream();
-                    current_.active = active;
+                    reset_stream(recovery_prime_frames);
+                    queue_.resume_after_reset();
+                    continue;
                 }
                 current_score_.reset();
                 session_->feed_pcm_f32(current_.samples.data(), current_.samples.size());

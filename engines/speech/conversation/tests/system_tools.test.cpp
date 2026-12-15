@@ -39,15 +39,13 @@ ToolReply call(const std::string & name, const ToolJson & args) {
 void test_workspace_turn() {
     Workspace workspace;
     std::ofstream(workspace.path / "notes.txt") << "Collection notes";
-    std::string inventory;
-    ToolRegistry tools(app::make_host_tools(false, workspace.path.string(), &inventory));
-    require(ToolJson::parse(inventory) == ToolJson::array({"notes.txt"}), "Workspace inventory was inaccurate");
+    ToolRegistry tools(app::make_host_tools(false, workspace.path.u8string()));
     Cancellation cancellation;
     int step = 0;
     tools.run_turn([](const std::string &) { return true; },
         cancellation, [&](const auto & messages, const auto & schema, const TokenCallback & reply, std::string_view recovery) {
             require(recovery.empty() && schema.size() == 4, "Unexpected workspace tools");
-            const auto latest = messages.empty() ? std::string{} : messages.back().content;
+            const std::string latest = messages.empty() ? std::string{} : messages.back().content;
             switch (step++) {
                 case 0: return call("list_files", ToolJson::object());
                 case 1:
@@ -69,13 +67,14 @@ void test_workspace_turn() {
                     require(ToolJson::parse(latest).at("content") == "<p>Collection notes</p>", "Saved report was corrupted");
                     return call("write_document", {{"filename", "report.html"}, {"content", "<p>Updated notes</p>"}, {"replace", true}});
                 case 7:
-                    require(latest == "Saved report.html.", "Explicit document update failed");
+                    require(ToolJson::parse(latest).at("error").get<std::string>().find("host") != std::string::npos,
+                            "A model-supplied replace flag bypassed host authorization");
                     return call("read_file", {{"filename", "report.html"}});
                 default:
-                    require(ToolJson::parse(latest).at("content") == "<p>Updated notes</p>", "Update did not replace the document");
-                    reply("The updated report is ready.");
+                    require(ToolJson::parse(latest).at("content") == "<p>Collection notes</p>", "The unauthorized update changed the document");
+                    reply("The report is ready.");
                     ToolReply answer;
-                    answer.message.content = "The updated report is ready.";
+                    answer.message.content = "The report is ready.";
                     return answer;
             }
         });
@@ -119,14 +118,15 @@ void test_workspace_operations_use_the_pinned_directory() {
     const auto moved = workspace.path / "moved";
     fs::create_directories(active);
     std::ofstream(active / "report.txt") << "original workspace";
-    auto tools = app::make_host_tools(false, active.string());
+    auto tools = app::make_host_tools(false, active.u8string(), {"report.txt", {}});
     fs::rename(active, moved);
     fs::create_directory(active);
     std::ofstream(active / "report.txt") << "outside workspace";
-    std::ofstream(active / "different.txt") << "outside workspace";
+    std::ofstream(active / "replacement-only.txt") << "outside workspace";
 #if defined(__unix__) || defined(__APPLE__)
     fs::create_symlink(active / "report.txt", moved / "link.txt");
 #endif
+    std::ofstream(moved / "different.txt") << "pinned workspace";
     std::ofstream(moved / "large.txt") << std::string(17 * 1024, 'x');
     Cancellation cancellation;
     const auto invoke = [&](const char * name, const ToolJson & args) {
@@ -145,20 +145,87 @@ void test_workspace_operations_use_the_pinned_directory() {
 #endif
     require(read("large.txt").contains("error"), "Read accepted an oversized file");
     const auto files = ToolJson::parse(invoke("list_files", ToolJson::object())).at("files");
-    require(files == ToolJson::array({"large.txt", "report.txt"}), "Listing escaped the pinned directory");
+    require(files == ToolJson::array({"different.txt", "large.txt", "report.txt"}), "Listing escaped the pinned directory");
     require(invoke("write_document", {{"filename", "report.txt"}, {"content", "updated"}, {"replace", true}}) ==
         "Saved report.txt.", "Replacement did not use the pinned directory");
     require(read("report.txt").at("content") == "updated", "Write and read used different workspaces");
+    require(ToolJson::parse(invoke("write_document", {{"filename", "different.txt"}, {"content", "wrong"}, {"replace", true}}))
+            .contains("error"), "Authorization for one filename allowed replacement of another");
     std::ifstream outside(active / "report.txt");
     require(std::string(std::istreambuf_iterator<char>(outside), {}) == "outside workspace",
             "Replacement changed the new directory");
     require(invoke("write_document", {{"filename", "new.txt"}, {"content", "new"}}) == "Saved new.txt." &&
             fs::exists(moved / "new.txt") && !fs::exists(active / "new.txt"), "Creation escaped the pinned directory");
 #if defined(__APPLE__)
-    require(ToolJson::parse(invoke("open_document", {{"filename", "different.txt"}})).contains("error"),
+    require(ToolJson::parse(invoke("open_document", {{"filename", "replacement-only.txt"}})).contains("error"),
             "Opening a document used the replacement directory");
 #endif
 }
+
+std::string invoke_tool(const std::vector<ConversationTool> & tools, std::string_view name, const ToolJson & args) {
+    const auto tool = std::find_if(tools.begin(), tools.end(), [&](const auto & entry) { return entry.name == name; });
+    require(tool != tools.end(), "Workspace tool was not registered");
+    Cancellation cancellation;
+    return tool->handler(args.dump(), cancellation);
+}
+
+void test_unicode_workspace_pages() {
+    Workspace workspace;
+    const auto tools = app::make_host_tools(false, workspace.path.u8string());
+    const std::string unicode = u8"r\u00e9sum\u00e9-\u97f3\u58f0.txt";
+    require(invoke_tool(tools, "write_document", {{"filename", unicode}, {"content", "Unicode round trip"}}) ==
+            "Saved " + unicode + ".", "Could not write a UTF-8 filename");
+    const auto read = ToolJson::parse(invoke_tool(tools, "read_file", {{"filename", unicode}}));
+    require(read.at("filename") == unicode && read.at("content") == "Unicode round trip", "UTF-8 filename did not round-trip");
+
+    std::vector<std::string> expected{unicode};
+    constexpr int file_count = 150;
+    for (int i = 0; i < file_count; ++i) {
+        const auto filename = "note-" + std::to_string(i) + '-' + std::string(180, 'x') + ".txt";
+        std::ofstream(workspace.path / filename) << i;
+        expected.push_back(filename);
+    }
+    std::sort(expected.begin(), expected.end());
+
+    std::vector<std::string> received;
+    ToolJson args = ToolJson::object();
+    int pages = 0;
+    for (;;) {
+        const auto result = invoke_tool(tools, "list_files", args);
+        require(result.size() <= 4 * 1024, "A workspace page exceeded its byte budget");
+        const auto page = ToolJson::parse(result);
+        const auto files = page.at("files").get<std::vector<std::string>>();
+        require(!files.empty() && ++pages <= file_count, "Workspace pagination made no progress");
+        received.insert(received.end(), files.begin(), files.end());
+        if (page.at("next_page").is_null()) break;
+        args["after"] = page.at("next_page");
+    }
+    require(pages > 1 && received == expected, "Pagination skipped, duplicated, or corrupted filenames");
+}
+
+#if defined(__APPLE__)
+void test_document_launch_uses_private_snapshot() {
+    Workspace workspace;
+    const auto original = workspace.path / "report.txt";
+    const std::string verified = "verified contents" + std::string(18 * 1024, 'x');
+    std::ofstream(original) << verified;
+    bool launched = false;
+    app::WorkspaceToolOptions options;
+    options.launch_document = [&](const fs::path & snapshot) {
+        fs::rename(original, workspace.path / "moved.txt");
+        std::ofstream(original) << "replacement";
+        std::ifstream input(snapshot);
+        const std::string contents(std::istreambuf_iterator<char>(input), {});
+        require(snapshot.parent_path() != workspace.path && contents == verified,
+                "Document launch reopened the workspace path");
+        launched = true;
+        fs::remove_all(snapshot.parent_path());
+    };
+    const auto tools = app::make_host_tools(false, workspace.path.u8string(), options);
+    require(invoke_tool(tools, "open_document", {{"filename", "report.txt"}}) == "Opened a copy of report.txt." && launched,
+            "Private document snapshot was not handed to the launcher");
+}
+#endif
 
 common_chat_templates_ptr load_template(const char * path) {
     std::ifstream file(path);
@@ -170,6 +237,7 @@ common_chat_templates_ptr load_template(const char * path) {
 common_chat_session test_chat(const common_chat_templates * templates, const common_chat_templates_inputs & inputs) {
     common_chat_session_params params;
     params.require_complete_tool_calls = true;
+    params.track_content_source = true;
     return {templates, nullptr, inputs, params};
 }
 
@@ -232,6 +300,71 @@ void test_native_tool_markup() {
     const auto follow_up = common_chat_templates_apply(templates.get(), inputs).prompt.str();
     require(follow_up.find("<|im_start|>tool\nSaved report.html.") != std::string::npos &&
             follow_up.find("<tools>") == std::string::npos, "Tools-off follow-up lost a result or advertised tools");
+}
+
+void check_tool_recovery(const char * fixture, std::initializer_list<const char *> pieces) {
+    const auto templates = load_template(fixture);
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Continue without calling any tools.";
+    inputs.messages.push_back(user);
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    auto chat = test_chat(templates.get(), inputs);
+    require(chat.grammar().empty() && !chat.tool_markers().empty(), "Recovery lost template markers or advertised tools");
+    std::string spoken;
+    const TokenCallback emit = [&](const std::string & piece) { spoken += piece; return true; };
+    detail::ChatOutput output(chat, emit, false, 32, true);
+    output.consume("I can help. ", LLAMA_TOKEN_NULL);
+    for (const auto * piece : pieces) {
+        if (!output.consume(piece, LLAMA_TOKEN_NULL)) break;
+    }
+    const auto reply = output.finish(true);
+    require(reply.status == ToolReplyStatus::rejected && reply.message.tool_calls.empty() &&
+            (spoken == "I can help." || spoken == "I can help. "),
+            "A tool generated without definitions reached speech or dispatch: " + spoken);
+}
+
+void test_recovery_suppresses_tool_markup() {
+    check_tool_recovery(CONVERSATION_QWEN4_TEMPLATE, {"<tool", "_call>\n", "<function=write_document>\n", "</tool_call>"});
+    check_tool_recovery(CONVERSATION_MISTRAL_TEMPLATE, {"[TOOL_", "CALLS]", "write_document[ARGS]{}"});
+}
+
+void test_buffered_tokens_share_the_visible_budget() {
+    const auto templates = load_template(CONVERSATION_GEMMA_TEMPLATE);
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Say hello.";
+    inputs.messages.push_back(user);
+    inputs.enable_thinking = false;
+    auto chat = test_chat(templates.get(), inputs);
+    std::vector<std::string> callbacks;
+    const TokenCallback emit = [&](const std::string & piece) { callbacks.push_back(piece); return true; };
+    detail::ChatOutput output(chat, emit, false, 2);
+    require(output.consume("\xc3", LLAMA_TOKEN_NULL) && callbacks.empty(), "Parser did not buffer incomplete UTF-8");
+    require(!output.consume("\xa9", LLAMA_TOKEN_NULL), "Both buffered tokens did not exhaust the visible budget");
+    output.finish(true);
+    require(callbacks == std::vector<std::string>{u8"\u00e9"} && output.visible_tokens() == 2,
+            "One callback was charged for only one of two sampled tokens");
+
+    callbacks.clear();
+    auto limited_chat = test_chat(templates.get(), inputs);
+    detail::ChatOutput limited(limited_chat, emit, false, 1);
+    require(limited.consume("\xc3", LLAMA_TOKEN_NULL) && !limited.consume("\xa9", LLAMA_TOKEN_NULL),
+            "A code point spanning more than the remaining budget did not stop generation");
+    limited.finish(false);
+    require(callbacks.empty() && limited.visible_tokens() == 0, "A clipped code point was emitted or charged");
+
+    auto malformed_chat = test_chat(templates.get(), inputs);
+    detail::ChatOutput malformed(malformed_chat, emit, false, 2);
+    require(malformed.consume("\xe0", LLAMA_TOKEN_NULL) && malformed.consume("\xa0", LLAMA_TOKEN_NULL) &&
+            !malformed.consume("a", LLAMA_TOKEN_NULL), "A replacement code point failed to account for its sampled bytes");
+    malformed.finish(false);
+    require(callbacks == std::vector<std::string>{u8"\ufffd"} && malformed.visible_tokens() == 2,
+            "The replacement code point did not use both source tokens");
 }
 
 void test_mistral_tool_markup() {
@@ -450,7 +583,13 @@ int main() {
         test_workspace_turn();
         test_concurrent_workspace_creation_is_preserved();
         test_workspace_operations_use_the_pinned_directory();
+        test_unicode_workspace_pages();
+#if defined(__APPLE__)
+        test_document_launch_uses_private_snapshot();
+#endif
         test_native_tool_markup();
+        test_recovery_suppresses_tool_markup();
+        test_buffered_tokens_share_the_visible_budget();
         test_mistral_tool_markup();
         test_non_tool_template();
         test_caller_registration();

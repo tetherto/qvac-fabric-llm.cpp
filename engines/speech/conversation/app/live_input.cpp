@@ -36,8 +36,8 @@ bool LiveInputTranscription::observe(const CaptureUpdate & update) {
         return false;
     }
     if (!started_ && !rejected_) throw std::logic_error("Completed capture has no live transcription stream");
-    const CaptureTiming timing{update.speech_end, AudioClock::now()};
-    std::promise<std::string> rejected;
+    const CaptureTiming timing{update.speech_end, AudioClock::now(), {}};
+    std::promise<LiveTranscript> rejected;
     auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_, Audio{update.samples});
     if (rejected_) rejected.set_value({});
     {
@@ -53,7 +53,7 @@ bool LiveInputTranscription::observe(const CaptureUpdate & update) {
 }
 
 std::string LiveInputTranscription::take(int turn, CaptureTiming * timing) {
-    std::future<std::string> transcript;
+    std::future<LiveTranscript> transcript;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto found = pending_.find(turn);
@@ -62,7 +62,9 @@ std::string LiveInputTranscription::take(int turn, CaptureTiming * timing) {
         if (timing) *timing = found->second.timing;
         pending_.erase(found);
     }
-    return transcript.get();
+    auto result = transcript.get();
+    if (timing) timing->asr_ready = result.completed;
+    return std::move(result.text);
 }
 
 void LiveInputTranscription::discard_unfinished() {

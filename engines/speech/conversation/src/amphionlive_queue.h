@@ -33,7 +33,7 @@ public:
             score_.reset();
             fallback_ = false;
         }
-        if (fallback_) return {{}, true};
+        if (resetting_ || fallback_) return {{}, active_};
         if (count > capacity_ - pending_samples_) {
             pending_.clear();
             pending_samples_ = 0;
@@ -64,7 +64,16 @@ public:
         frame = std::move(pending_.front());
         pending_.pop_front();
         pending_samples_ -= frame.samples.size();
+        if (frame.discontinuity) resetting_ = true;
         return true;
+    }
+
+    void resume_after_reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Ignore audio captured during priming. Resume on fresh PCM.
+        pending_.clear();
+        pending_samples_ = 0;
+        resetting_ = false;
     }
 
     void publish(std::uint64_t generation, float score) {
@@ -90,6 +99,7 @@ private:
     bool active_ = false;
     bool fallback_ = false;
     bool discontinuity_ = false;
+    bool resetting_ = false;
     bool stopping_ = false;
     std::optional<float> score_;
     std::exception_ptr failure_;

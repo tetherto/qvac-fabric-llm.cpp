@@ -489,7 +489,7 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
         const auto transcript = transcription.take(turn, &capture_timing);
         activity->timing.speech_end = capture_timing.speech_end;
         activity->timing.endpoint = capture_timing.endpoint;
-        activity->timing.asr_ready = AudioClock::now();
+        activity->timing.asr_ready = capture_timing.asr_ready;
         if (options.playback_feedback == "word") refine_playback_feedback(playback_feedback, pipeline, transcription, session, events);
         const auto decision = interjections.plan(pipeline, listening, transcript, session, events, turn);
         const bool will_reply = decision.kind != ListeningReplyKind::listen;
@@ -536,11 +536,9 @@ void configure_speech_detection(Options & options, EventWriter & events) {
 }
 
 int run_session(Options options, EventWriter & events) {
-    std::string workspace_inventory;
-    options.language_model.tools = make_host_tools(options.desktop_tools, options.tool_workspace, &workspace_inventory);
-    if (!workspace_inventory.empty()) {
-        options.pipeline.runtime_context += "\nFiles in the workspace at session startup: " + workspace_inventory + ".";
-    }
+    WorkspaceToolOptions workspace_tools;
+    workspace_tools.replace_document = options.tool_replace_document;
+    options.language_model.tools = make_host_tools(options.desktop_tools, options.tool_workspace, workspace_tools);
     if (options.tool_workspace.empty()) {
         options.language_model.tool_max_tokens = options.language_model.max_tokens;
     }
