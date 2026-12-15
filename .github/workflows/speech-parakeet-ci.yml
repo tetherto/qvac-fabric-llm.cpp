@@ -20,6 +20,7 @@ on:
       - 'engines/speech/test/**'
       - 'ggml/**'
       - '.github/workflows/speech-parakeet-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   pull_request:
     paths:
       - 'engines/speech/parakeet/**'
@@ -27,6 +28,7 @@ on:
       - 'engines/speech/test/**'
       - 'ggml/**'
       - '.github/workflows/speech-parakeet-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   workflow_dispatch:
     inputs:
       run_gpu:
@@ -261,6 +263,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
 
       - name: Resolve the in-tree ggml revision
         id: ggml
@@ -635,6 +640,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
       - name: Initialize isolated fixture paths
         run: |
           echo "MOSAIC_FIXTURES=$RUNNER_TEMP/mosaic-fixtures-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"

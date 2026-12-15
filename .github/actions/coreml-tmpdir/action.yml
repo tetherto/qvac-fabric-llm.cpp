@@ -1,0 +1,75 @@
+# note: place this right after actions/checkout, before any step that runs coremltools or Core ML
+name: "coreml-tmpdir"
+description: "Point TMPDIR at the job's runner temp dir and sweep stale Core ML temp files from the runner user's default temp dir"
+inputs:
+  older-minutes:
+    description: "Only sweep entries with nothing modified for more than this many minutes"
+    required: false
+    default: "60"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Point TMPDIR at the job temp dir and sweep stale Core ML temp files
+      shell: bash
+      env:
+        OLDER_MINUTES: ${{ inputs.older-minutes }}
+      run: |
+        set -euo pipefail
+        # coremltools converts into a tmp*.mlpackage in TMPDIR and removes it at
+        # interpreter exit only once the converted model has loaded, so a failed,
+        # cancelled or timed-out export leaves the package behind (about 1.2 GB
+        # for a 0.6B encoder).
+        # The runner empties runner.temp before and after every job, so
+        # nothing a step leaves under this TMPDIR outlives the job.
+        job_tmp="$RUNNER_TEMP/tmp"
+        mkdir -p "$job_tmp"
+        echo "TMPDIR=$job_tmp/" >> "$GITHUB_ENV"
+        echo "TMPDIR for the rest of the job: $job_tmp/"
+
+        [ "$(uname -s)" = Darwin ] || exit 0
+        user_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" || exit 0
+        user_tmp="${user_tmp%/}"
+        if [ -z "$user_tmp" ] || [ ! -d "$user_tmp" ]; then exit 0; fi
+
+        # A runner user runs one job at a time, so what earlier jobs left in its
+        # default temp dir is garbage: coremltools' converted packages
+        # (tmp*.mlpackage) and weight dirs (tmpXXXXXXXX holding only
+        # weight*.bin), from jobs that ran with the default TMPDIR, and Core ML
+        # compile outputs. Core ML compiles into this dir whatever TMPDIR says:
+        # tmp*.mlmodelc for coremltools' packages, qvac-coreml-*.mlmodelc for
+        # the runtime's (its routine prune sweeps $TMPDIR, the job dir now).
+        # Anything modified in the last OLDER_MINUTES stays.
+        stale() { [ -z "$(find "$1" -mmin "-$OLDER_MINUTES" -print -quit 2>/dev/null)" ]; }
+        weights_dir() {
+          local n=0 e
+          while IFS= read -r -d '' e; do
+            case "${e##*/}" in weight*.bin) ;; *) return 1 ;; esac
+            if [ -L "$e" ] || [ ! -f "$e" ]; then return 1; fi
+            n=$((n + 1))
+          done < <(find "$1" -mindepth 1 -maxdepth 1 -print0)
+          [ "$n" -gt 0 ]
+        }
+        removed=0
+        bytes=0
+        while IFS= read -r -d '' p; do
+          name="${p##*/}"
+          case "$name" in
+            tmp*.mlpackage | tmp*.mlmodelc | qvac-coreml-*.mlmodelc) ;;
+            *) weights_dir "$p" || continue ;;
+          esac
+          stale "$p" || continue
+          kib="$(du -sk "$p" 2>/dev/null | cut -f1)"
+          if rm -rf -- "$p"; then
+            removed=$((removed + 1))
+            bytes=$((bytes + ${kib:-0} * 1024))
+            echo "removed $name ($((${kib:-0} / 1024)) MiB)"
+          else
+            echo "::warning::could not remove $p"
+          fi
+        done < <(find "$user_tmp" -mindepth 1 -maxdepth 1 -type d \
+                   \( -name 'tmp*.mlpackage' -o -name 'tmp*.mlmodelc' -o -name 'qvac-coreml-*.mlmodelc' \
+                      -o -name 'tmp[a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_]' \) \
+                   -print0)
+        echo "swept $removed stale Core ML temp entries, $bytes bytes ($((bytes / 1048576)) MiB), from $user_tmp"
+        df -h "$user_tmp" | tail -n 1
