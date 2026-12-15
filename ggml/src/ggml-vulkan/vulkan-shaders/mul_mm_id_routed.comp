@@ -308,6 +308,17 @@ void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows)
 }
 #endif
 
+// Every workgroup fetches B in strips of 32 token rows. A short expert
+// repeats its last input row in the final strip. Skip whole unused strips
+// on the Q4_K K256 path, leaving the per-fragment bounds checks intact.
+bool load_b_strip(uint strip, uint live_rows) {
+#ifdef PAIR_CODES_K256
+    return strip == 0 || strip * B_LOAD_ROWS < live_rows;
+#else
+    return true;
+#endif
+}
+
 // one K loop per tile kind, so the full-tile accumulate has no per-fragment branch
 void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B_LOADS], uint b_dst, uint live_rows,
             inout ACC_FRAG sums[NF]) {
@@ -329,7 +340,7 @@ void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B
 #endif
     uvec4 raw_b[B_LOADS];
     [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
-        raw_b[i] = data_b[b_off[i]];
+        raw_b[i] = load_b_strip(i, live_rows) ? data_b[b_off[i]] : uvec4(0);
     }
     for (uint k0 = 0; k0 < p.K; k0 += BK) {
         [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
@@ -379,7 +390,9 @@ void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B
             raw_a = fetch_weight(weight, next_k, a_half);
 #endif
             [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
-                raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
+                if (load_b_strip(i, live_rows)) {
+                    raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
+                }
             }
         }
         [[unroll]] for (uint sub = 0; sub < GROUPS; ++sub) {

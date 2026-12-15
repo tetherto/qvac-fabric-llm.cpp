@@ -16215,6 +16215,13 @@ static void add_mmid_routed_pair_cases(std::vector<std::unique_ptr<test_case>> &
                 }
             }
         } else {
+            // Both experts get every row. Exercise the first row of
+            // each new 32-row B strip and of the second N128 tile.
+            if (type == GGML_TYPE_Q4_K) {
+                for (int rows : {33, 65, 97, 129}) {
+                    cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, rows));
+                }
+            }
             for (int rows : {64, 128, 256}) {
                 cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, rows));
             }
