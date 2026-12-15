@@ -10686,7 +10686,13 @@ struct test_gated_delta_net_deferred : public test_case {
         }
 
         ggml_tensor * attn = ggml_view_1d(ctx, out, n_attn, 0);
-        out_node = ggml_add(ctx, ggml_cont(ctx, ggml_view_1d(ctx, cpy, n_attn, 0)), attn);
+        if (n_attn > D * n_seqs) {
+            // A prefill can produce more attention values than fit in the state cache.
+            // Read both complete outputs without extending a view beyond the cache.
+            out_node = ggml_concat(ctx, ggml_view_1d(ctx, cpy, D * n_seqs, 0), attn, 0);
+        } else {
+            out_node = ggml_add(ctx, ggml_cont(ctx, ggml_view_1d(ctx, cpy, n_attn, 0)), attn);
+        }
         return out_node;
     }
 
@@ -33510,6 +33516,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 8, K, false, { 32, 1, 2, 3, 4, 5, 6, 7 }));
     }
     // the qwen4exp 35B-A3B shapes (16 k heads, 32 v heads, 8192 conv channels) at the n_max 7 verify widths
+    // The Strix Halo prefill prefix ends just before the recorded suffix.
+    for (int n : { 255, 256, 257 }) {
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, n, 1, 2, false, 63, true, true, GDN_STATE_IN_PLACE));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 256, 2, 2, false, 7, false, true));
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 256, 1, 2, false, 255, false, true));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 1, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 1, 4, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 2, 8, 2, false, 8, true, true, GDN_STATE_IN_PLACE));

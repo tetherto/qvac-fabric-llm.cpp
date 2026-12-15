@@ -49,6 +49,52 @@ void gdn_step(const FLOAT_TYPE k_reg[ROWS_PER_LANE], const FLOAT_TYPE g_exp[ROWS
     }
 }
 
+#if GDN_DEFERRED_PREFIX
+// The prefix is committed directly to the base. No token from this
+// part of the prompt needs a record for a later rollback.
+// Struct assignment in GLSL requires a literal array size. This pipeline
+// is restricted to 128 state rows and eight lanes per column.
+struct PrefixToken {
+    FLOAT_TYPE k[16], q[16];
+    FLOAT_TYPE v, beta, g;
+};
+
+PrefixToken read_prefix(uint seq, uint head, uint col, uint lane, uint t) {
+    const uint inner = seq * sq3 + t * sq2 + (head % H_k) * sq1;
+    const uint ko = k_off + inner;
+    const uint qo = q_off + inner;
+    PrefixToken row;
+    row.beta = data_beta[b_off + seq * sb3 + t * sb2 + head * sb1];
+    row.g = data_g[g_off + seq * sg3 + t * sg2 + head * sg1];
+    row.v = data_v[v_off + seq * sv3 + t * sv2 + head * sv1 + col];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        const uint i = r * LANES_PER_COLUMN + lane;
+        row.k[r] = data_k[ko + i];
+        row.q[r] = data_q[qo + i];
+    }
+    return row;
+}
+
+// Keep the raw gate product rounded before exp, as in the recorded suffix.
+FLOAT_TYPE step_prefix(PrefixToken row, FLOAT_TYPE dt, FLOAT_TYPE a) {
+    const FLOAT_TYPE x = row.g + dt;
+    const FLOAT_TYPE beta = 1.0 / (1.0 + exp(-row.beta));
+    precise FLOAT_TYPE decay = ((x > 20.0) ? x : log(1.0 + exp(x))) * a;
+    const FLOAT_TYPE ge = exp(decay);
+    FLOAT_TYPE g_exp[ROWS_PER_LANE], k_reg[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        g_exp[r] = ge;
+        k_reg[r] = row.k[r];
+    }
+    gdn_step(k_reg, g_exp, row.v, beta);
+    FLOAT_TYPE partial = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        partial += s_shard[r] * row.q[r];
+    }
+    return reduce_partial(partial);
+}
+#endif
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id  = gl_WorkGroupID.y;
@@ -104,7 +150,24 @@ void main() {
     const FLOAT_TYPE dt_h = gates != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
     const FLOAT_TYPE a_h  = gates != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
 
-    for (uint t = 0; t < count; t++) {
+    uint first = 0;
+#if GDN_DEFERRED_PREFIX
+    // Issue the next input loads before updating the current state.
+    if (t_base > 0) {
+        PrefixToken next = read_prefix(seq_id, head_id, col, lane, 0);
+        for (uint t = 0; t < t_base; ++t) {
+            const PrefixToken row = next;
+            next = read_prefix(seq_id, head_id, col, lane, min(t + 1, t_base - 1));
+            const FLOAT_TYPE value = step_prefix(row, dt_h, a_h);
+            if (lane == 0) {
+                data_dst[attn_off + col] = value * scale;
+            }
+            attn_off += S_V * H;
+        }
+        first = t_base;
+    }
+#endif
+    for (uint t = first; t < count; t++) {
         if (t == t_base) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];

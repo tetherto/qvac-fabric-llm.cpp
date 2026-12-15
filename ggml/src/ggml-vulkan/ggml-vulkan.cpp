@@ -6912,6 +6912,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
 
+            if (S_V == 128 && lanes_per_column == 8 && use_clustered_reduce && ggml_vk_is_gfx1151(device)) {
+                const char * prefix = getenv("GGML_VK_GDN_DEFERRED_PREFIX");
+                if (!prefix || atoi(prefix) != 0) {
+                    ggml_vk_create_pipeline(device, device->pipeline_gdn_deferred_prefix, "gated_delta_net_deferred_f32_prefix",
+                        gated_delta_net_deferred_f32_prefix_len, gated_delta_net_deferred_f32_prefix_data, "main", 12,
+                        sizeof(vk_op_gated_delta_net_deferred_push_constants), wg_denoms,
+                        { S_V, 0, device->subgroup_size, lanes_per_column }, 1, true, true, device->subgroup_size);
+                }
+            }
+
             for (uint32_t kda = 0; kda < 2; kda++) {
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
                     gdn_names[si][kda], gdn_len, gdn_data, "main", 8, sizeof(vk_op_gated_delta_net_push_constants),
@@ -18748,7 +18758,12 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
     const uint32_t G        = (uint32_t) g->ne[0];
     const uint32_t K        = (uint32_t) ggml_get_op_params_i32(dst, 0);
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, v, dst, dst->op);
+    // Keep the tighter decode kernel for short or packed sequences. The
+    // prefix kernel expects scalar raw gates and at least one committed row.
+    const bool prefix = ctx->device->pipeline_gdn_deferred_prefix && S_v == 128 && G == 1 && dt && !packed &&
+                        n_tokens >= 256 && n_tokens > K;
+    vk_pipeline pipeline = prefix ? ctx->device->pipeline_gdn_deferred_prefix :
+                                    ggml_vk_op_get_pipeline(ctx, q, k, v, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
