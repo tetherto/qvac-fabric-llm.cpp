@@ -60,7 +60,8 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
     int           ne0,
     int           ne1,
     int           r2,
-    int           r3
+    int           r3,
+    ulong         offset0
 ) {
     src1 = (global char*)((global char*)src1 + offset1);
     dst  = (global char*)((global char*)dst  + offsetd);
@@ -80,11 +81,11 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
     global float * y  = (global float *) (src1 + offset_src1);
 
     // pointers to src0 rows
-    uint offset_src0_base = first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03;
+    ulong offset_src0_base = offset0 + first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03;
 
     global char * ax0, * ax1, * ax2, * ax3;
     global half * ad0, * ad1, * ad2, * ad3;
-    uint offset_src0;
+    ulong offset_src0;
 
     offset_src0 = offset_src0_base + 0*nb01;
     offset_src0 = offset_src0/34;

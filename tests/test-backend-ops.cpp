@@ -11211,6 +11211,57 @@ struct test_mul_mat_nvfp4_metal : public test_case {
     }
 };
 
+// MUL_MAT with a part of a weight: a slice of a 3D weight, or a range of rows of a 2D weight
+struct test_mul_mat_weight_part : public test_case {
+    const ggml_type type_a;
+    const int64_t   m;
+    const int64_t   n;
+    const int64_t   k;
+    const int64_t   n_parts;
+    const int64_t   part;
+    const bool      rows; // the parts are row ranges of a 2D weight
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, m, n, k, n_parts, part, rows);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool use_weight_context() override { return true; }
+
+    test_mul_mat_weight_part(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t n_parts, int64_t part, bool rows)
+        : type_a(type_a), m(m), n(n), k(k), n_parts(n_parts), part(part), rows(rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = rows ? ggml_new_tensor_2d(ctx_weights, type_a, k, m*n_parts)
+                               : ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_parts);
+        ggml_set_name(w, "w");
+
+        const size_t offset = rows ? (size_t) (part*m)*w->nb[1] : (size_t) part*w->nb[2];
+        ggml_tensor * a = ggml_view_2d(ctx, w, k, m, w->nb[1], offset);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 static ggml_backend_buffer_type_t test_repacked_weight_buffer_type(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -23807,6 +23858,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a 147456-byte row is 9 pages, so rows 5..7 of the last 4-row tile lie past the weight buffer
     test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_F32, 5, 1, 262144));
+
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 2, 32}) {
+            for (int64_t part : {0, 2}) {
+                test_cases.emplace_back(new test_mul_mat_weight_part(type_a, 512, n, 1024, 3, part, false));
+                test_cases.emplace_back(new test_mul_mat_weight_part(type_a, 512, n, 1024, 3, part, true));
+            }
+        }
+    }
     // padded rows: n = 1 takes the mat-vec kernel, n = 4 the few-row MMA, n = 32 the mat-mat kernel. 30+ rows keep
     // the nmse against the Q8_0-rounded CPU reference stable
     for (int64_t n : {1, 4, 32}) {
