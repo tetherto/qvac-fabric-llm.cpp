@@ -304,13 +304,16 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     data.supports_thinking  = true;
     data.thinking_start_tag = "<|channel>thought";
     // a tool call may start before the thought channel is closed; <channel|> stays first, the budget sampler forces it
-    data.thinking_end_tags  = {"<channel|>", "<|tool_call>"};
+    constexpr auto tool_call_start = "<|tool_call>";
+    constexpr auto tool_call_end = "<tool_call|>";
+    data.thinking_end_tags = {"<channel|>", tool_call_start};
+    data.tool_markers = {tool_call_start, tool_call_end};
 
     data.preserved_tokens = {
         "<|channel>",
         "<channel|>",
-        "<|tool_call>",
-        "<tool_call|>",
+        tool_call_start,
+        tool_call_end,
         "<|turn>",
     };
 
@@ -336,9 +339,9 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
 
         if (extract_reasoning) {
             // the model may start a tool call before closing the thought channel
-            p.rule("thought", p.literal("<|channel>thought") + p.space() + p.reasoning(p.until_one_of({"<channel|>", "<|tool_call>"})) + (p.literal("<channel|>") | p.peek(p.literal("<|tool_call>"))));
+            p.rule("thought", p.literal("<|channel>thought") + p.space() + p.reasoning(p.until_one_of({"<channel|>", tool_call_start})) + (p.literal("<channel|>") | p.peek(p.literal(tool_call_start))));
         } else {
-            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + p.until_one_of({"<channel|>", "<|tool_call>"}) + (p.literal("<channel|>") | p.peek(p.literal("<|tool_call>")))));
+            p.rule("thought", p.content(p.literal("<|channel>thought") + p.space() + p.until_one_of({"<channel|>", tool_call_start}) + (p.literal("<channel|>") | p.peek(p.literal(tool_call_start)))));
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
@@ -379,7 +382,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
             });
 
             auto tool_call = p.trigger_rule("tool-call", p.repeat(
-                "<|tool_call>call:" + tool_choice + "<tool_call|>",
+                p.literal(tool_call_start) + "call:" + tool_choice + tool_call_end,
                 /* min = */ inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0,
                 /* max = */ inputs.parallel_tool_calls ? -1 : 1
             ));
@@ -388,8 +391,8 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
                 return start + thought + tool_call;
             }
 
-            auto scan_to_toolcall = p.rule("scan-to-toolcall", p.until("<|tool_call>"));
-            auto content = p.rule("content", p.content(p.until_one_of({"<|channel>", "<channel|>", "<|tool_call>"})));
+            auto scan_to_toolcall = p.rule("scan-to-toolcall", p.until(tool_call_start));
+            auto content = p.rule("content", p.content(p.until_one_of({"<|channel>", "<channel|>", tool_call_start})));
             auto message = p.rule("message", thought + content);
             return start + p.zero_or_more(message) + scan_to_toolcall + tool_call;
         }
@@ -409,7 +412,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
         });
 
         data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<|tool_call>" },
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, tool_call_start },
         };
     }
 
