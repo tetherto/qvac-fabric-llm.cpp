@@ -23,6 +23,8 @@
 #include "server-task.h"
 #include "speculative.h"
 
+#include "../../src/llama-ext.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -1118,6 +1120,7 @@ private:
     common_params params_base;
     uint64_t                                     qvac_checkpoint_max_bytes = 0;
     std::shared_ptr<server_checkpoint_directory> qvac_checkpoint_directory;
+    bool                                         qvac_checkpoint_cuda = false;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -1388,6 +1391,18 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        qvac_checkpoint_cuda = false;
+        const auto cuda = ggml_backend_reg_by_name("CUDA");
+        if (cuda && params_base.n_gpu_layers != 0) {
+            for (int i = 0; i < llama_model_n_devices(model_tgt); ++i) {
+                const auto device = llama_model_get_device(model_tgt, i);
+                if (device && ggml_backend_dev_backend_reg(device) == cuda) {
+                    qvac_checkpoint_cuda = true;
+                    break;
+                }
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -2856,14 +2871,20 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        constexpr auto checkpoint_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         if (slot.task->params.qvac_contract && qvac_work_tokens) {
+            if (qvac_checkpoint_cuda) {
+                // Fault in new host pages while CUDA is still processing the prompt.
+                const size_t size = llama_state_seq_get_size_ext(ctx_tgt, slot.id, checkpoint_flags);
+                cur.data_tgt.resize(size, uint8_t{0});
+            }
             llama_synchronize(ctx_tgt);
             metrics_flush_prompt();
             qvac_flush_work();
         }
         const auto t_checkpoint = ggml_time_us();
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, checkpoint_flags);
+        cur.update_dft(ctx_dft, slot.id, checkpoint_flags);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
         try {
