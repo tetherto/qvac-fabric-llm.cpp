@@ -7,6 +7,15 @@ readonly TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly OS_NAME="$(uname -s)"
 readonly DEFAULT_LINUX_BACKENDS="cpu,cuda,vulkan"
 readonly DEFAULT_DARWIN_BACKENDS="cpu,metal"
+readonly DEFAULT_ANDROID_BACKENDS="cpu,opencl"
+readonly TARGET_HOST="host"
+readonly TARGET_ANDROID="android"
+readonly MOBILE_TOOLS_DIR="$TOOLS_DIR/../mobile-weekly"
+readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
+readonly DEVICE_COOL_POLL_SECONDS="${DEVICE_COOL_POLL_SECONDS:-20}"
+readonly DEVICE_COOL_THERMAL_STATUS=0
+readonly REFERENCE_ASR_BUILD="reference-asr"
+readonly REFERENCE_ASR_TARGET="whisper-cli"
 readonly DEFAULT_QUICK_FAMILIES="parakeet-tdt,supertonic3,audio8-lm-q8_0-dec-q8_0"
 readonly DEFAULT_LOCK_WAIT_HOURS=12
 readonly DEFAULT_KEEP_RUNS=12
@@ -63,6 +72,10 @@ load_config() {
   CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
   COREML_PYTHON="${COREML_PYTHON:-}"
   FAMILIES_JSON="${FAMILIES_JSON:-$TOOLS_DIR/families.json}"
+  TARGET="${TARGET:-$TARGET_HOST}"
+  MACHINE_NAME="${MACHINE_NAME:-$(hostname -s)}"
+  ANDROID_OPENCL_DIR="${ANDROID_OPENCL_DIR:-}"
+  DEVICE_COOL_WAIT_MINUTES="${DEVICE_COOL_WAIT_MINUTES:-$DEFAULT_DEVICE_COOL_WAIT_MINUTES}"
   SRC_DIR="$BENCH_HOME/src"
   BUILDS_DIR="$BENCH_HOME/builds"
   RUNS_DIR="$BENCH_HOME/runs"
@@ -74,6 +87,10 @@ load_config() {
   adopt_gpu_lease
   export BENCH_HOME CONFIG_FILE MODELS_DIR FAMILIES_JSON BACKENDS
 }
+
+target_is_android() { [ "$TARGET" = "$TARGET_ANDROID" ]; }
+
+machine_name() { echo "$MACHINE_NAME"; }
 
 inside_gpu_lease() { [ -n "${GPU_RUN_LEASE:-}" ]; }
 
@@ -136,7 +153,9 @@ cpu_count() {
 build_jobs() { echo "${BUILD_JOBS:-$(cpu_count)}"; }
 
 default_backends() {
-  if [ "$OS_NAME" = "Darwin" ]; then echo "$DEFAULT_DARWIN_BACKENDS"; else echo "$DEFAULT_LINUX_BACKENDS"; fi
+  if target_is_android; then echo "$DEFAULT_ANDROID_BACKENDS"
+  elif [ "$OS_NAME" = "Darwin" ]; then echo "$DEFAULT_DARWIN_BACKENDS"
+  else echo "$DEFAULT_LINUX_BACKENDS"; fi
 }
 
 resolve_backends() {
@@ -360,10 +379,11 @@ update_sources() {
 
 ggml_backend_options() {
   case "$1" in
-    cpu) echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
+    cpu|"$REFERENCE_ASR_BUILD") echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     cuda) echo "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     vulkan) echo "-DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_METAL=OFF" ;;
     metal) echo "-DGGML_METAL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF" ;;
+    opencl) echo "-DGGML_OPENCL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     *) return 1 ;;
   esac
 }
@@ -371,7 +391,7 @@ ggml_backend_options() {
 build_signature() {
   echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC")" \
     "engine_source=$ENGINE_SRC ggml_source=$(ggml_cmake_source)" \
-    "backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
+    "target=$TARGET backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
     "prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
 }
 
@@ -435,8 +455,8 @@ configure_engine() {
 }
 
 build_engine() {
-  local dir="$BUILDS_DIR/$1" log_dir="$2"
-  cmake --build "$dir/speech" -j"$(build_jobs)" --target $(cmake_targets) > "$log_dir/speech-build.log" 2>&1
+  local dir="$BUILDS_DIR/$1" log_dir="$2" targets="${3:-$(cmake_targets)}"
+  cmake --build "$dir/speech" -j"$(build_jobs)" --target $targets > "$log_dir/speech-build.log" 2>&1
 }
 
 build_backend() {
@@ -445,9 +465,45 @@ build_backend() {
   if build_is_current "$backend"; then log "build $backend is current"; return 0; fi
   rm -f "$(build_marker "$backend")"
   log "build $backend"
-  configure_ggml "$backend" "$log_dir" && build_ggml "$backend" "$log_dir" &&
-    configure_engine "$backend" "$log_dir" && build_engine "$backend" "$log_dir" || return 1
+  build_backend_binaries "$backend" "$log_dir" || return 1
   build_signature "$backend" > "$(build_marker "$backend")"
+}
+
+build_host_backend() {
+  configure_ggml "$1" "$2" && build_ggml "$1" "$2" && configure_engine "$1" "$2" && build_engine "$1" "$2"
+}
+
+build_android_backend() {
+  bash "$MOBILE_TOOLS_DIR/build-android.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
+    --out "$BUILDS_DIR" --backend "$1" --targets "$(cmake_targets)" --opencl-dir "$ANDROID_OPENCL_DIR" --jobs "$(build_jobs)" \
+    > "$2/android-build.log" 2>&1
+}
+
+build_backend_binaries() {
+  if target_is_android; then build_android_backend "$1" "$2"; else build_host_backend "$1" "$2"; fi
+}
+
+reference_asr_binary() { echo "$BUILDS_DIR/$REFERENCE_ASR_BUILD/speech/bin/$REFERENCE_ASR_TARGET"; }
+
+reference_asr_signature() { echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") source=$ENGINE_SRC"; }
+
+reference_asr_is_current() {
+  [ -x "$(reference_asr_binary)" ] && [ "$(cat "$(build_marker "$REFERENCE_ASR_BUILD")" 2>/dev/null)" = "$(reference_asr_signature)" ]
+}
+
+build_reference_asr() {
+  local log_dir="$1/build-$REFERENCE_ASR_BUILD"
+  if reference_asr_is_current; then return 0; fi
+  mkdir -p "$log_dir" "$BUILDS_DIR/$REFERENCE_ASR_BUILD"
+  log "build $REFERENCE_ASR_BUILD"
+  configure_ggml "$REFERENCE_ASR_BUILD" "$log_dir" && build_ggml "$REFERENCE_ASR_BUILD" "$log_dir" &&
+    configure_engine "$REFERENCE_ASR_BUILD" "$log_dir" && build_engine "$REFERENCE_ASR_BUILD" "$log_dir" "$REFERENCE_ASR_TARGET" || return 1
+  reference_asr_signature > "$(build_marker "$REFERENCE_ASR_BUILD")"
+}
+
+prepare_target_tools() {
+  target_is_android || return 0
+  build_reference_asr "$1" || log "build $REFERENCE_ASR_BUILD FAILED: TTS intelligibility will not be scored"
 }
 
 export_backend_environment() {
@@ -521,7 +577,7 @@ stop_gpu_sampler() {
 
 write_failed_result() {
   local family="$1" backend="$2" status="$3" out="$4"
-  jq -n --arg family "$family" --arg runner "$(hostname -s)-$backend" --arg os "$OS_NAME" --arg status "$status" \
+  jq -n --arg family "$family" --arg runner "$(machine_name)-$backend" --arg os "$OS_NAME" --arg status "$status" \
     --arg notes "the weekly driver wrote this row: $status" \
     '{family:$family, model:$family, runner:$runner, os:$os, backend:"unknown", wall_ms_median:null, wall_ms_min:null,
       wall_ms_max:null, rtf_median:null, peak_rss_mib:null, peak_phys_footprint_mib:null,
@@ -532,9 +588,37 @@ run_family_driver() {
   local family="$1" backend="$2" out="$3" runs warmup
   runs="$(family_runs "$family" "$backend")"
   warmup="$(family_warmup "$family" "$backend")"
-  ( cd "$ENGINE_SRC" && BENCH_FAMILIES_JSON="$FAMILIES_JSON" BENCH_HOME="$BENCH_HOME" bash scripts/benchmarks/run-family.sh \
+  ( cd "$ENGINE_SRC" && export_target_environment "$backend" &&
+    BENCH_FAMILIES_JSON="$FAMILIES_JSON" BENCH_HOME="$BENCH_HOME" bash scripts/benchmarks/run-family.sh \
       --family "$family" --runs "$runs" --warmup "$warmup" --build-dir "$BUILDS_DIR/$backend/speech" \
-      --models-root "$MODELS_DIR/families" --runner "$(hostname -s)-$backend" --out "$out" )
+      --models-root "$MODELS_DIR/families" --runner "$(machine_name)-$backend" --out "$out" )
+}
+
+export_target_environment() {
+  target_is_android || return 0
+  export BENCH_TIME_COMMAND="$MOBILE_TOOLS_DIR/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
+  export BENCH_REFERENCE_ASR_BINARY="$(reference_asr_binary)"
+  export LD_LIBRARY_PATH="$BUILDS_DIR/$REFERENCE_ASR_BUILD/ggml-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+device_shell() { adb shell "$@" < /dev/null; }
+
+device_thermal_status() {
+  device_shell dumpsys thermalservice 2>/dev/null | sed -n 's/^Thermal Status: *\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+device_is_cool() { [ "$(device_thermal_status)" = "$DEVICE_COOL_THERMAL_STATUS" ]; }
+
+wait_for_cool_device() {
+  local deadline=$(( $(epoch_now) + DEVICE_COOL_WAIT_MINUTES * SECONDS_PER_MINUTE ))
+  until device_is_cool; do
+    if [ "$(epoch_now)" -ge "$deadline" ]; then log "device still warm after $DEVICE_COOL_WAIT_MINUTES minutes (thermal status $(device_thermal_status))"; return 0; fi
+    sleep "$DEVICE_COOL_POLL_SECONDS"
+  done
+}
+
+wait_for_target_ready() {
+  if target_is_android; then wait_for_cool_device; fi
 }
 
 family_spec_signature() {
@@ -565,7 +649,9 @@ discard_cell() {
   rm -f "${out:?}" "${out:?}.sig" "${out%.json}.log" "${out%.json}.gpu.csv" "$(host_load_file "$out")"
 }
 
-cpu_ticks() { awk '/^cpu /{total=0; for (i=2; i<=NF; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6}' /proc/stat; }
+read_proc() { if target_is_android; then device_shell cat "$1"; else cat "$1"; fi; }
+
+cpu_ticks() { read_proc /proc/stat | awk '/^cpu /{total=0; for (i=2; i<=NF; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6}'; }
 
 busy_percent_between() {
   awk -v a="$1" -v b="$2" 'BEGIN{split(a,x," "); split(b,y," "); dt=y[1]-x[1]; di=y[2]-x[2]; if (dt<=0) print "0.0"; else printf "%.1f\n", 100*(dt-di)/dt}'
@@ -583,9 +669,9 @@ darwin_busy_percent() { top -l 2 -s "$HOST_LOAD_WINDOW_SECONDS" -n 0 2>/dev/null
 
 host_busy_percent() { case "$OS_NAME" in Darwin) darwin_busy_percent ;; *) linux_busy_percent ;; esac; }
 
-load_average_one() { case "$OS_NAME" in Darwin) sysctl -n vm.loadavg | awk '{print $2}' ;; *) awk '{print $1}' /proc/loadavg ;; esac; }
+load_average_one() { case "$OS_NAME" in Darwin) sysctl -n vm.loadavg | awk '{print $2}' ;; *) read_proc /proc/loadavg | awk '{print $1}' ;; esac; }
 
-online_cpus() { getconf _NPROCESSORS_ONLN; }
+online_cpus() { if target_is_android; then device_shell nproc; else getconf _NPROCESSORS_ONLN; fi; }
 
 host_load_file() { echo "${1%.json}$HOST_LOAD_SUFFIX"; }
 
@@ -608,6 +694,7 @@ run_family() {
   if cell_is_reusable "$out" "$signature"; then log "skip $family on $backend (result present with the same inputs)"; return 0; fi
   if [ -e "$out" ]; then log "rerun $family on $backend (inputs changed)"; discard_cell "$out"; fi
   evict_page_cache
+  wait_for_target_ready
   log "run $family on $backend"
   write_host_load "$(host_load_file "$out")"
   start_gpu_sampler "$results/$family.gpu.csv"
@@ -675,6 +762,7 @@ discard_failed_results() {
 
 bench_all_backends() {
   local families="$1" run_dir="$2" backend
+  prepare_target_tools "$run_dir/logs"
   for backend in $(split_list "$(resolve_backends)"); do bench_backend "$backend" "$families" "$run_dir"; done
 }
 

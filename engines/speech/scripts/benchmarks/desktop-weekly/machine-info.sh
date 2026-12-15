@@ -82,12 +82,44 @@ tools_json() {
     '{cmake:$cmake, ninja:$ninja, compiler:$compiler, python:$python, node:$node, git:$git, nvcc:$nvcc}'
 }
 
-main() {
-  jq -n --arg hostname "$(hostname -s)" --arg os "$OS_NAME" --arg os_version "$(os_version)" --arg kernel "$(uname -r)" \
+device_property() { device_shell getprop "$1" | tr -d '\r'; }
+
+android_os_version() { echo "Android $(device_property ro.build.version.release) ($(device_property ro.build.id))"; }
+
+android_memory_gib() {
+  device_shell cat /proc/meminfo | awk -v kib="$KIB_PER_GIB" '/^MemTotal:/ { printf "%.0f", $2 / kib }'
+}
+
+android_gpu_name() { device_shell dumpsys SurfaceFlinger 2>/dev/null | sed -n 's/^GLES: *//p' | head -n 1 | tr -d '\r'; }
+
+ndk_revision() {
+  sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2>/dev/null
+}
+
+android_device_json() {
+  jq -n --arg manufacturer "$(device_property ro.product.manufacturer)" --arg model "$(device_property ro.product.model)" \
+    --arg soc "$(device_property ro.soc.model)" '{manufacturer:$manufacturer, model:$model, soc:$soc}'
+}
+
+android_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os_version "$(android_os_version)" --arg kernel "$(device_shell uname -r | tr -d '\r')" \
+    --arg arch "$(device_property ro.product.cpu.abi)" --arg cpu "$(device_property ro.soc.model)" --argjson cpus "$(online_cpus)" \
+    --argjson memory "$(android_memory_gib)" --arg gpu "$(android_gpu_name)" --argjson device "$(android_device_json)" \
+    --argjson tools "$(tools_json)" --arg ndk "$(ndk_revision)" --arg collected "$(utc_now)" \
+    '{hostname:$hostname, os:"Android", os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
+      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:($tools + {ndk:$ndk}), collected:$collected}'
+}
+
+host_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os "$OS_NAME" --arg os_version "$(os_version)" --arg kernel "$(uname -r)" \
     --arg arch "$(uname -m)" --arg cpu "$(cpu_model)" --argjson cpus "$(cpu_count)" --argjson memory "$(memory_gib)" \
     --argjson gpu "$(gpu_json)" --argjson tools "$(tools_json)" --arg collected "$(utc_now)" \
     '{hostname:$hostname, os:$os, os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
       memory_gib:$memory, gpu:$gpu, tools:$tools, collected:$collected}'
+}
+
+main() {
+  if target_is_android; then android_machine_json; else host_machine_json; fi
 }
 
 main "$@"

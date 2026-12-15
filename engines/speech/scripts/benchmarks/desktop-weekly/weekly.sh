@@ -14,7 +14,7 @@ usage() {
 usage: weekly.sh [--quick] [--families a,b] [--backends a,b] [--no-update] [--no-mail] [--label NAME]
   --quick       run the QUICK_FAMILIES subset with one timed iteration per family
   --families    comma-separated family names from families.json (default: all)
-  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS)
+  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS; cpu,opencl with TARGET=android)
   --no-update   keep the current source checkouts
   --no-mail     write the report but do not e-mail it
   --label NAME  suffix for the run directory (runs/<date>-NAME)
@@ -102,7 +102,7 @@ fail() {
   log "FAILED: $1"
   echo "$1" > "$RUN_DIR/FAILED"
   printf '%s\n\nlog: %s\n' "$1" "$RUN_DIR/weekly.log" > "$RUN_DIR/failure.txt"
-  mail_report "[speech-bench] $(hostname -s) $(run_name): FAILED" "$RUN_DIR/failure.txt"
+  mail_report "[speech-bench] $(machine_name) $(run_name): FAILED" "$RUN_DIR/failure.txt"
   exit 1
 }
 
@@ -121,7 +121,7 @@ compose_mail_body() {
 }
 
 summary_subject() {
-  jq -r --arg host "$(hostname -s)" --arg run "$(run_name)" \
+  jq -r --arg host "$(machine_name)" --arg run "$(run_name)" \
     '"[speech-bench] \($host) \($run): \(.run.status) (\(.counts.ok)/\(.counts.expected) ok)"' "$RUN_DIR/summary.json"
 }
 

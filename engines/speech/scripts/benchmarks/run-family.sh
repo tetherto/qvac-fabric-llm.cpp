@@ -727,7 +727,7 @@ fi
 # macOS BSD time: -l reports resident set size and physical footprint in bytes.
 # Both write to stderr. We capture stderr into a file and parse after the run.
 wrap_time() {
-  local time_command="${BENCH_TEST_TIME:-/usr/bin/time}"
+  local time_command="${BENCH_TIME_COMMAND:-${BENCH_TEST_TIME:-/usr/bin/time}}"
   if [[ "$(uname -s)" == "Darwin" ]]; then
     "$time_command" -l "$@"
   elif "$time_command" --version >/dev/null 2>&1; then
@@ -757,6 +757,11 @@ capture_peak_memory() {
       }
     ' "$@"
   )
+}
+
+remote_wall_ms() {
+  LC_ALL=C awk '/^Remote wall clock \(ms\):[[:space:]]+[0-9.]+[[:space:]]*$/ { wall = $NF }
+    END { if (wall != "") printf "%.1f", wall }' "$1"
 }
 
 has_peak_memory() {
@@ -1160,6 +1165,9 @@ run_one_time_wrapped() {
     jq --arg backend "${music_backend:-CPU}" '.observed_backend = $backend' "$MUSIC_OUTPUT_DIR/generation.json" > "$MUSIC_OUTPUT_DIR/generation.tmp.json"
     mv "$MUSIC_OUTPUT_DIR/generation.tmp.json" "$MUSIC_OUTPUT_DIR/generation.json"
   fi
+  local remote_wall
+  remote_wall="$(remote_wall_ms "$rss_log")"
+  if [[ -n "$remote_wall" ]]; then printf '%s' "$remote_wall"; return; fi
   awk -v s="$start_ns" -v e="$end_ns" 'BEGIN { printf "%.1f", (e - s) / 1000000.0 }'
 }
 
@@ -1209,7 +1217,7 @@ score_tts_intelligibility() {
   fi
   python3 "$(dirname "$0")/compute-tts-intelligibility.py" \
     --audio "$artifact_base.tts.wav" --reference "$artifact_base.tts-reference.txt" \
-    --asr-binary "$BUILD_DIR/bin/whisper-cli" --asr-model "$tts_asr_model" \
+    --asr-binary "${BENCH_REFERENCE_ASR_BINARY:-$BUILD_DIR/bin/whisper-cli}" --asr-model "$tts_asr_model" \
     --json-out "$artifact_base.tts-intelligibility.json" \
     --transcript-out "$artifact_base.tts-transcript.txt" \
     --log-out "$artifact_base.tts-asr.log" > "$tmp_dir/tts-score.stdout" || true
