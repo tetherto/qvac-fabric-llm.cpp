@@ -518,6 +518,129 @@ kernel void kernel_rms_norm_rope_multi(
     }
 }
 
+// qwen4exp's k-pool indexer upkeep in one kernel: GET_ROWS of a pool's kpool member rows of the f16 key cache, their
+// sum (the ADDs of the slices, in member order), RMS_NORM + MUL + multi-section ROPE as kernel_rms_norm_rope_multi, and
+// the SET_ROWS of the result into the pool's f16 slot. One simdgroup a pool
+template<bool IMROPE, short NQ>
+kernel void kernel_kpool_rope_multi(
+        constant ggml_metal_kargs_kpool_rope & args,
+        device const char * srcg,
+        device const char * gidx,
+        device const char * srcw,
+        device const char * src1,
+        device const char * src2,
+        device const char * ridx,
+        device       char * dst,
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        uint3   tgpig[[threadgroup_position_in_grid]]) {
+    constexpr short NE = 8; // elements per thread: rows up to 32*NE = 256 wide
+
+    const int i2 = tgpig.x*ntg.y + sgitg;
+
+    if (i2 >= args.n_pool) {
+        return;
+    }
+
+    const short ne = args.ne00/N_SIMDWIDTH;
+
+    float v[NE];
+
+    for (int m = 0; m < args.kpool; ++m) {
+        const int64_t gi = (int64_t) i2*args.kpool + m;
+        const int64_t r  = args.g_i32 ? (int64_t) ((device const int32_t *) gidx)[gi] : ((device const int64_t *) gidx)[gi];
+
+        device const half * x = (device const half *) (srcg + r*args.nb_g);
+
+        FOR_UNROLL (short p = 0; p < NE; ++p) {
+            const float t = p < ne ? (float) x[tiisg + N_SIMDWIDTH*p] : 0.0f;
+            v[p] = m == 0 ? t : v[p] + t;
+        }
+    }
+
+    float sumsq = 0.0f;
+    FOR_UNROLL (short p = 0; p < NE; ++p) {
+        sumsq += v[p]*v[p];
+    }
+
+    const float scale = 1.0f/sqrt(simd_sum(sumsq)/args.ne00 + args.eps);
+
+    device const float * w = (device const float *) srcw;
+
+    // same order of operations as the unfused norm and mul
+    FOR_UNROLL (short p = 0; p < NE; ++p) {
+        if (p < ne) {
+            v[p] = (v[p]*scale)*w[tiisg + N_SIMDWIDTH*p];
+        }
+    }
+
+    float corr_dims[2];
+    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    device const int32_t * pos = (device const int32_t *) src1;
+
+    const float inv_ndims = -1.f/args.n_dims;
+    const int   sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+
+    const int64_t rr = args.r_i32 ? (int64_t) ((device const int32_t *) ridx)[i2] : ((device const int64_t *) ridx)[i2];
+
+    device half * y = (device half *) (dst + rr*args.nb_set);
+
+    FOR_UNROLL (short q = 0; q < NQ; ++q) {
+        const int ic     = tiisg + N_SIMDWIDTH*q;
+        const int sector = ic % sect_dims;
+
+        int k;
+        if (IMROPE) {
+            if (sector % 3 == 1 && sector < 3*args.sect_1) {
+                k = 1;
+            } else if (sector % 3 == 2 && sector < 3*args.sect_2) {
+                k = 2;
+            } else if (sector % 3 == 0 && sector < 3*args.sect_0) {
+                k = 0;
+            } else {
+                k = 3;
+            }
+        } else {
+            k = sector < args.sect_0 ? 0 : sector < args.sect_0 + args.sect_1 ? 1 : sector < args.sect_0 + args.sect_1 + args.sect_2 ? 2 : 3;
+        }
+
+        const int   iw    = 2*ic;
+        const float theta = (float) pos[i2 + args.n_pool*k] * pow(args.freq_base, inv_ndims*iw);
+
+        const float freq_factor = args.src2 ? ((device const float *) src2)[ic] : 1.0f;
+
+        float cos_theta;
+        float sin_theta;
+        rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+        const float x0 = v[q];
+        const float x1 = v[q + NQ];
+
+        const float y0 = x0*cos_theta - x1*sin_theta;
+        const float y1 = x0*sin_theta + x1*cos_theta;
+
+        y[ic]                  = (half) y0;
+        y[ic + N_SIMDWIDTH*NQ] = (half) y1;
+    }
+
+    FOR_UNROLL (short p = 2*NQ; p < NE; ++p) {
+        if (p < ne) {
+            y[tiisg + N_SIMDWIDTH*p] = (half) v[p];
+        }
+    }
+}
+
+typedef decltype(kernel_kpool_rope_multi<true, 1>) kernel_kpool_rope_multi_t;
+
+template [[host_name("kernel_kpool_rope_imrope_q1")]] kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<true,  1>;
+template [[host_name("kernel_kpool_rope_imrope_q2")]] kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<true,  2>;
+template [[host_name("kernel_kpool_rope_imrope_q4")]] kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<true,  4>;
+template [[host_name("kernel_kpool_rope_mrope_q1")]]  kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<false, 1>;
+template [[host_name("kernel_kpool_rope_mrope_q2")]]  kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<false, 2>;
+template [[host_name("kernel_kpool_rope_mrope_q4")]]  kernel kernel_kpool_rope_multi_t kernel_kpool_rope_multi<false, 4>;
+
 typedef decltype(kernel_rms_norm_rope<float, true>) kernel_rms_norm_rope_t;
 typedef decltype(kernel_rms_norm_rope_multi<float, true, 1>) kernel_rms_norm_rope_multi_t;
 

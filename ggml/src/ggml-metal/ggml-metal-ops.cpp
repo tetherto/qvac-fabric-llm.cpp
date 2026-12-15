@@ -2363,7 +2363,95 @@ static bool ggml_metal_op_get_rows_use_vec4(const ggml_tensor * op) {
         ggml_metal_get_buffer_id(src0).offs % align == 0 && ggml_metal_get_buffer_id(op).offs % align == 0;
 }
 
+// GET_ROWS + ADD x (kpool - 1) or CONT + RMS_NORM + MUL + ROPE + SET_ROWS, see GGML_METAL_FUSION_KPOOL_ROPE
+static int ggml_metal_op_kpool_rope(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * g    = ctx->node(idx);
+    const ggml_tensor * c    = g->src[0];
+    const ggml_tensor * norm = ctx->node(idx + n_fuse - 4);
+    const ggml_tensor * mul  = ctx->node(idx + n_fuse - 3);
+    const ggml_tensor * rope = ctx->node(idx + n_fuse - 2);
+    const ggml_tensor * sr   = ctx->node(idx + n_fuse - 1);
+
+    const int64_t kpool  = ctx->node(idx + 1)->op == GGML_OP_CONT ? 1 : n_fuse - 4;
+    const int64_t n_pool = g->ne[1]/kpool;
+
+    const ggml_tensor * w   = mul->src[1];
+    const ggml_tensor * pos = rope->src[1];
+    const ggml_tensor * ff  = rope->src[2];
+
+    const int32_t * rp = (const int32_t *) rope->op_params;
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    memcpy(&freq_base,   rp +  5, sizeof(float));
+    memcpy(&freq_scale,  rp +  6, sizeof(float));
+    memcpy(&ext_factor,  rp +  7, sizeof(float));
+    memcpy(&attn_factor, rp +  8, sizeof(float));
+    memcpy(&beta_fast,   rp +  9, sizeof(float));
+    memcpy(&beta_slow,   rp + 10, sizeof(float));
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    ggml_metal_kargs_kpool_rope args = {
+        /*.ne00        =*/ (int32_t) c->ne[0],
+        /*.n_pool      =*/ (int32_t) n_pool,
+        /*.kpool       =*/ (int32_t) kpool,
+        /*.nb_g        =*/ c->nb[1],
+        /*.nb_set      =*/ sr->nb[1],
+        /*.g_i32       =*/ g->src[1]->type == GGML_TYPE_I32,
+        /*.r_i32       =*/ sr->src[1]->type == GGML_TYPE_I32,
+        /*.eps         =*/ eps,
+        /*.n_ctx_orig  =*/ rp[4],
+        /*.freq_base   =*/ freq_base,
+        /*.freq_scale  =*/ freq_scale,
+        /*.ext_factor  =*/ ext_factor,
+        /*.attn_factor =*/ attn_factor,
+        /*.beta_fast   =*/ beta_fast,
+        /*.beta_slow   =*/ beta_slow,
+        /*.src2        =*/ ff != nullptr,
+        /*.n_dims      =*/ rp[1],
+        /*.sect_0      =*/ rp[11],
+        /*.sect_1      =*/ rp[12],
+        /*.sect_2      =*/ rp[13],
+        /*.sect_3      =*/ rp[14],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_kpool_rope(ctx->lib, rp[2], rp[1]);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),           1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g->src[1]),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),           3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pos),         4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ff ? ff : w), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr->src[1]),  6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr),          7);
+
+    // one simdgroup per pool
+    const int nsg = 4;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n_pool + nsg - 1)/nsg, 1, 1, 32, nsg, 1);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: GET_ROWS + %d ADD + RMS_NORM + MUL + ROPE + SET_ROWS\n", __func__, (int) kpool - 1);
+    }
+
+    return n_fuse;
+}
+
 int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_KPOOL_ROPE) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_kpool_rope(ctx, idx, n);
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
