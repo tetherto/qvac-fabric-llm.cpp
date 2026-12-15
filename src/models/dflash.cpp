@@ -2,6 +2,7 @@
 
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "ggml-cpp.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
@@ -839,8 +840,24 @@ static ggml_tensor * build_inp_draft_vocab(llm_graph_context & g, const std::vec
 // build_draft_vocab_logits views row ranges of the stored head: its owner must keep the row layout, and the view
 // skips the input rotation and LoRA delta of build_lora_mm
 static bool dflash_head_rows_viewable(const llm_graph_context & g, const llama_model & owner, ggml_tensor * output) {
+    // a repacked head: when its device runs mat-muls of row views of it (Metal's r32 LM heads)
     if (owner.has_backend_layout(output)) {
-        return false;
+        ggml_backend_dev_t dev = output->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) : nullptr;
+        if (dev == nullptr || output->ne[1] < 2) {
+            return false;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*4,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * w  = ggml_view_2d(ctx.get(), output, output->ne[0], output->ne[1] - 1, output->nb[1], output->nb[1]);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, output->ne[0], 4);
+        ggml_tensor * mm = ggml_mul_mat(ctx.get(), w, x);
+        if (!ggml_backend_dev_supports_op(dev, mm)) {
+            return false;
+        }
     }
     if (g.hdmd && g.hdmd->rot.count(output) > 0) {
         return false;

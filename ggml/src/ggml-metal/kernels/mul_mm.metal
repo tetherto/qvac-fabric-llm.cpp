@@ -2206,6 +2206,7 @@ template [[host_name("kernel_mul_mm_id_srt_glu_q8_0_r32_f32")]] kernel mul_mm_id
 
 // a lane's values 4 c .. 4 c + 3 and 16 + 4 c .. 16 + 4 c + 3 of K group g of a row, as half
 struct mm_sk_bf16 {
+    static constant constexpr bool r32 = false;
     static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
         device const uint2 * p = (device const uint2 *) (row + 64*g + 8*c);
         const uint2 a = p[0];
@@ -2215,7 +2216,13 @@ struct mm_sk_bf16 {
     }
 };
 
+struct mm_sk_q8_0_r32 {
+    static constant constexpr bool r32 = true;
+    static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {}
+};
+
 struct mm_sk_q8_0 {
+    static constant constexpr bool r32 = false;
     static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
         device const uchar * blk = (device const uchar *) row + 34*g;
         const half d = *((device const half *) blk);
@@ -2247,7 +2254,7 @@ kernel void kernel_mul_mm_sk(
         execution_simdgroup> mm;
 
     const int nt  = args.ne11;
-    const int r0  = tgpig.x*32;
+    const int r0  = W::r32 ? (int) tgpig.x*32 - args.r32_sh : (int) tgpig.x*32;
     const int ns  = FC_mul_mm_sk_ns;
     const int ng  = args.ne00/32;
     const int gps = (ng + ns - 1)/ns;
@@ -2279,32 +2286,52 @@ kernel void kernel_mul_mm_sk(
 
     device const char * w[4];
     FOR_UNROLL (short j = 0; j < 4; ++j) {
-        w[j] = src0 + (uint64_t) min(r0 + ly + 8*j, args.ne01 - 1)*args.nb01;
+        w[j] = src0 + (uint64_t) clamp(r0 + ly + 8*j, 0, args.ne01 - 1)*args.nb01;
     }
 
     // the activation rows of the lane: tokens ly and ly + 8 of each fragment (past the last token, the last token's row)
     device const float * xr[4][2];
     FOR_UNROLL (short f = 0; f < F; ++f) {
         FOR_UNROLL (short c = 0; c < 2; ++c) {
-            xr[f][c] = (device const float *) (src1 + (uint64_t) min(16*f + ly + 8*c, nt - 1)*args.nb11) + lx;
+            xr[f][c] = (device const float *) (src1 + (uint64_t) min(16*f + ly + 8*c, nt - 1)*args.nb11) + (W::r32 ? 2*lx : lx);
         }
     }
 
+    // the r32 tiles (GGML_METAL_R32_TILE_Q8_0 bytes a block of 32 rows): lane l holds quant bytes 2 lx .. 2 lx + 7 of rows
+    // ly + 8 j, which stand in for its K values lx + 16 s + e (s = 0, 1); its activations are read at the same K
+    device const char * tr = src0 + (uint64_t) (tgpig.x + (W::r32 ? args.r32_t0 : 0))*32*args.nb01;
+
     for (int g = gb + sgitg; g < ge; g += NSG) {
-        FOR_UNROLL (short j = 0; j < 4; ++j) {
-            half4 lo;
-            half4 hi;
-            W::load(w[j], g, lx/4, lo, hi);
-            FOR_UNROLL (short i = 0; i < 4; ++i) {
-                cr[     4*j + i] = lo[i];
-                cr[16 + 4*j + i] = hi[i];
+        if (W::r32) {
+            device const char * tile = tr + (uint64_t) g*GGML_METAL_R32_TILE_Q8_0;
+            const uint4 qa = *((device const uint4 *) (tile + 32*tiisg));
+            const uint4 qb = *((device const uint4 *) (tile + 32*tiisg + 16));
+            const half4 dd = *((device const half4 *) (tile + 1024 + 8*ly));
+            const uint q[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const half4 lo = half4(as_type<char4>(q[2*j + 0]))*dd[j];
+                const half4 hi = half4(as_type<char4>(q[2*j + 1]))*dd[j];
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    cr[     4*j + i] = lo[i];
+                    cr[16 + 4*j + i] = hi[i];
+                }
+            }
+        } else {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                half4 lo;
+                half4 hi;
+                W::load(w[j], g, lx/4, lo, hi);
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    cr[     4*j + i] = lo[i];
+                    cr[16 + 4*j + i] = hi[i];
+                }
             }
         }
 
         FOR_UNROLL (short f = 0; f < F; ++f) {
             FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
                 FOR_UNROLL (short c = 0; c < 2; ++c) {
-                    const half4 v = half4(*((device const float4 *) (xr[f][c] + 32*g + 16*s2)));
+                    const half4 v = half4(*((device const float4 *) (xr[f][c] + 32*g + (W::r32 ? 4 : 16)*s2)));
                     FOR_UNROLL (short e = 0; e < 4; ++e) {
                         if (f == 0) { cl0[8*s2 + 4*c + e] = v[e]; }
                         if (f == 1) { cl1[8*s2 + 4*c + e] = v[e]; }
@@ -2354,7 +2381,7 @@ kernel void kernel_mul_mm_sk(
 
             if (tok < nt) {
                 if (FC_mul_mm_sk_ns == 1) {
-                    if (r0 + c < args.ne01) {
+                    if (r0 + c >= 0 && r0 + c < args.ne01) {
                         *((device float *) (dst + (uint64_t) tok*args.nb1) + r0 + c) = sum;
                     }
                 } else {
@@ -2430,10 +2457,18 @@ template [[host_name("kernel_mul_mm_sk_q8_0_f1")]] kernel mul_mm_sk_t kernel_mul
 template [[host_name("kernel_mul_mm_sk_q8_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 1>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 2>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 3>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f1_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 1, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f2_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f3_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f4_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f1_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 1, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f2_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 2, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f3_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 3, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_r32_f4_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 4, 4>;
 
 // the tail of a hyper-connection mixer of 4 streams on the matrix units (ggml_metal_op_hc_pre_mm_encode): the SCALE output,
 // silu of its first 256 rows, the up projection [256 -> 4*n_embd] and the gated mean of the streams. A threadgroup computes
