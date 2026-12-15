@@ -5822,7 +5822,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_hc_up_pack, "hc_up_pack",
                                 hc_up_pack_len, hc_up_pack_data, "main", 2,
                                 sizeof(vk_mmvq_tile_push_constants), {128, 1, 1}, {}, 1);
-        for (uint32_t n = 3; n <= std::min(8u, uint32_t(mul_mat_vec_max_cols)); ++n) {
+        ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[0], "hc_up_gate_f32",
+                                hc_up_gate_f32_len, hc_up_gate_f32_data, "main", 4,
+                                sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {1}, 1, true, true, 32);
+        for (uint32_t n = 2; n <= std::min(8u, uint32_t(mul_mat_vec_max_cols)); ++n) {
             ggml_vk_create_pipeline(device, device->pipeline_hc_up_gate[n - 1], "hc_up_gate",
                                     hc_up_gate_len, hc_up_gate_data, "main", 4,
                                     sizeof(vk_hc_up_gate_pc), {1, 1, 1}, {n}, 1, true, true, 32);
@@ -12021,10 +12024,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     // Fuse the four HC gates into the mat-vec. The original gate matrix
     // must have no other readers, as for the existing dense HC epilogue.
-    if (ctx->device->pipeline_hc_up_pack && quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&
+    // Preserve the mat-vec input type. Single-token decode normally reads F32.
+    const bool hc_f32 = ne11 == 1 && !quantize_y && !qy_needs_dequant;
+    const bool hc_q8  = ne11 >= 2 && quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4;
+    if (ctx->device->pipeline_hc_up_pack && (hc_f32 || hc_q8) && !qx_needs_dequant &&
         !swap_inputs && !transpose_d && !ctx->num_additional_fused_ops && !swiglu &&
         src0->type == GGML_TYPE_Q8_0 && ne00 == hc_rank && ne01 == hc_width &&
-        ne11 >= 3 && ne11 <= 8 && ne11 <= mul_mat_vec_max_cols &&
+        ne11 <= 8 && ne11 <= mul_mat_vec_max_cols &&
         ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) &&
         src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1)) {
         const vk_hc_pre_epilogue hc = ggml_vk_match_hc_pre(ctx, cgraph, node_idx);
@@ -12044,7 +12050,9 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
                 ggml_vk_dispatch_pipeline(ctx, subctx, gate, { vk_subbuffer { packed, 0, ggml_nbytes(src0) }, d_Y, x, out },
                                           pc, { hc_width / 4, 1, 1 });
                 ggml_vk_hc_pre_written(ctx, hc.node, x, out);
-                ctx->prealloc_y_need_sync = true;
+                if (hc_q8) {
+                    ctx->prealloc_y_need_sync = true;
+                }
                 return;
             }
         }
@@ -32984,6 +32992,12 @@ static uint64_t ggml_backend_vk_hc_pre_epilogue_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->hc_pre_epilogue_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_hc_up_gate_f32_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & dev = ((ggml_backend_vk_context *) backend->context)->device;
+    return dev->pipeline_hc_up_gate[0] && dev->mmvq_mode != 1 && ggml_vk_hc_pre_epilogue_supported(dev);
+}
+
 static bool ggml_backend_vk_hc_up_gate_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto & dev = ((ggml_backend_vk_context *) backend->context)->device;
@@ -33830,6 +33844,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_pre_epilogue_count") == 0) {
         return (void *) ggml_backend_vk_hc_pre_epilogue_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_up_gate_f32_supported") == 0) {
+        return (void *) ggml_backend_vk_hc_up_gate_f32_supported;
     }
     if (strcmp(name, "ggml_backend_vk_hc_up_gate_supported") == 0) {
         return (void *) ggml_backend_vk_hc_up_gate_supported;
