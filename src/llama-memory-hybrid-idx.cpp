@@ -670,7 +670,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
     if (kpool_track()) {
-        // the reserve takes the largest pool count whatever the layout holds, so it only builds a layout when there is none:
+        // Only build the layout if it is missing:
         // a re-plan in the middle of a decode (a new graph shape) would otherwise group the cells of a tree verify, which
         // apply() keeps out of the layout, and set_input_kpool() would then find more pools than kpool_build_state() counted
         if (!mem->kpool_layout_ready()) {
@@ -678,14 +678,17 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         }
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        const uint64_t pools_per_stream = idx->get_size() / mem->get_kpool();
+        GGML_ASSERT(pools_per_stream * idx->get_n_seq_max() <= UINT32_MAX - 64);
+
+        // Reserve once per physical KV stream. Shared prefixes can create more logical pools:
+        // keep those already in the layout and let the scheduler grow for larger live graphs.
+        const uint32_t n_pool_reserve = uint32_t(pools_per_stream * idx->get_n_stream());
+        st.n_pool_real = std::max(st.n_pool_real, n_pool_reserve);
         st.n_pool_ub   = st.n_pool_real;
         // never a dense step (qwen4exp), whose graph lacks the indexer: the reserve sizes the buffers for the larger graph,
         // and the fused-op probes look for the indexer nodes in it
         st.n_pool_seq_max = UINT32_MAX;
-        // the largest graph pool count: a decode-size ubatch pads its count up to this (kpool_pad)
         st.n_pool_g    = kpool_pad_base(st.n_pool_ub);
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
@@ -1017,7 +1020,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
-    // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
+    // as the count moves; never pad past the logical limit, including pools from shared prefixes
     // a tree ends at most a pool per token, after the pools its accepted predecessor re-pools
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq + (st.tree ? ubatch.n_tokens + ubatch.n_seqs_unq : 0);
