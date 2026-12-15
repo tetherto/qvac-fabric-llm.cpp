@@ -5845,6 +5845,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->properties.limits.maxDescriptorSetStorageBuffers >= 9) {
         ggml_vk_create_pipeline(device, device->pipeline_ssm_gates, "ssm_gates", ssm_gates_len, ssm_gates_data,
                                 "main", 7, 2 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_ssm_qkvz, "ssm_qkvz", ssm_qkvz_len, ssm_qkvz_data,
+                                "main", 9, 2 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
         ggml_vk_create_pipeline(device, device->pipeline_ffn_router, "ffn_router", ffn_router_len, ffn_router_data,
                                 "main", 9, sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, 64);
     }
@@ -13630,17 +13632,25 @@ static bool ggml_vk_can_fuse_ffn_router(ggml_backend_vk_context * ctx, const ggm
 static void ggml_vk_ssm_gates(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
     ggml_tensor ** n = graph->nodes + i;
     const ggml_tensor * ba = n[0], * dt = n[4]->src[1], * a = n[6]->src[1];
-    auto & pipe = ctx->device->pipeline_ssm_gates;
+    const bool project = ctx->num_additional_fused_ops == 7;
+    auto & pipe = project ? ctx->device->pipeline_ssm_qkvz : ctx->device->pipeline_ssm_gates;
     const std::array<uint32_t, 2> offsets = {
         uint32_t(get_misalign_bytes(ctx, dt) / sizeof(float)),
         uint32_t(get_misalign_bytes(ctx, a) / sizeof(float)),
     };
     ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipe, {
+    vk::DescriptorBufferInfo buffers[9] = {
         ggml_vk_tensor_subbuffer(ctx, ba->src[0]), ggml_vk_tensor_subbuffer(ctx, ba->src[1]),
         ggml_vk_tensor_subbuffer(ctx, dt, true), ggml_vk_tensor_subbuffer(ctx, a, true),
         ggml_vk_tensor_subbuffer(ctx, ba), ggml_vk_tensor_subbuffer(ctx, n[3]), ggml_vk_tensor_subbuffer(ctx, n[6]),
-    }, offsets, { 64, 1, 1 });
+    };
+    if (project) {
+        buffers[7] = ggml_vk_tensor_subbuffer(ctx, n[7]->src[0]);
+        buffers[8] = ggml_vk_tensor_subbuffer(ctx, n[7]);
+        ctx->ssm_qkvz_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    ggml_vk_dispatch_pipeline_bindings(ctx, subctx, pipe, { project ? 9u : 7u, buffers }, offsets,
+                                       { project ? 64u + 12288u : 64u, 1, 1 });
     ctx->ssm_gates_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -26171,6 +26181,39 @@ static bool ggml_vk_is_ssm_gate_projection(const ggml_tensor * ba) {
            ba->src[1]->type == GGML_TYPE_F32 && ggml_is_vector(ba->src[1]) && ba->src[1]->ne[0] == 2048;
 }
 
+static bool ggml_vk_is_ssm_qkvz(const ggml_tensor * mm, const ggml_tensor * input) {
+    return mm->op == GGML_OP_MUL_MAT && mm->src[1] == input && !mm->view_src &&
+           mm->type == GGML_TYPE_F32 && ggml_is_vector(mm) && mm->ne[0] == 12288 &&
+           mm->src[0]->type == GGML_TYPE_Q8_0 && ggml_is_matrix(mm->src[0]) &&
+           mm->src[0]->ne[0] == 2048 && mm->src[0]->ne[1] == mm->ne[0];
+}
+
+// The first seven nodes have already passed the SSM gate checks. The
+// additional projection must read the same F32 input with no Q8 staging.
+static bool ggml_vk_can_fuse_ssm_qkvz(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    const char * sw = getenv("GGML_VK_FUSE_SSM_QKVZ");
+    if (i + 7 >= graph->n_nodes || (sw && atoi(sw) == 0) || !ctx->device->pipeline_ssm_qkvz || ctx->skip_node[i + 7]) {
+        return false;
+    }
+    ggml_tensor ** n = graph->nodes + i;
+    const auto * qkvz = n[7];
+    if (!(qkvz->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_vk_is_ssm_qkvz(qkvz, n[0]->src[1]) ||
+        ggml_vk_mmvq_reads_q8(ctx, qkvz)) {
+        return false;
+    }
+    const ggml_tensor * weights = qkvz->src[0];
+    for (const auto * t : { qkvz, weights }) {
+        if (!t->buffer || !t->data || !ggml_is_contiguous(t) || get_misalign_bytes(ctx, t) ||
+            ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange) {
+            return false;
+        }
+    }
+    return !ggml_vk_fusion_reads_overlap(ctx, weights, { n[0], n[3], n[6] }) &&
+           !ggml_vk_fusion_reads_overlap(ctx, qkvz, { weights, n[0]->src[0], n[0]->src[1], n[4]->src[1],
+                                                     n[6]->src[1], n[0], n[3], n[6] });
+}
+
+
 static bool ggml_vk_can_fuse_ssm_gates(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
     ggml_tensor ** n = graph->nodes + i;
     const ggml_tensor * ba = n[0];
@@ -29310,6 +29353,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ssm_gates = true;
                 ctx->fused_ops_write_mask = (1 << 0) | (1 << 3) | (1 << 6);
                 fusion_string = "SSM_GATES";
+                if (ggml_vk_can_fuse_ssm_qkvz(ctx, cgraph, i)) {
+                    ctx->num_additional_fused_ops = 7;
+                    ctx->fused_ops_write_mask |= (1 << 7);
+                    fusion_string = "SSM_GATES_QKVZ";
+                }
             } else if (ggml_vk_can_fuse_ffn_router(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 3;
                 ctx->fused_ffn_router = true;
@@ -30263,6 +30311,25 @@ static void ggml_vk_order_ssm_gates(ggml_cgraph * graph, const ggml_backend_grap
         }
     }
 }
+
+// A view of the convolution history can separate the two projections.
+// Move just that view, after the other SSM ordering passes have finished.
+template<class IsSrcOf>
+static void ggml_vk_order_ssm_qkvz(ggml_cgraph * graph, IsSrcOf is_src_of) {
+    for (int i = 0; i + 8 < graph->n_nodes; ++i) {
+        ggml_tensor ** n = graph->nodes + i;
+        if (!ggml_vk_is_ssm_gate_projection(n[0]) || n[7]->op != GGML_OP_VIEW ||
+            !ggml_vk_is_ssm_qkvz(n[8], n[0]->src[1]) ||
+            n[1]->view_src != n[0] || n[2]->view_src != n[0] || n[3]->src[0] != n[1] || n[4]->src[0] != n[2] ||
+            !ggml_vk_merged_gates_nodes_ok(graph, { i + 3, i + 4, i + 5, i + 6 })) {
+            continue;
+        }
+        if (std::none_of(n, n + 7, [&](const ggml_tensor * t) { return is_src_of(n[7], t); })) {
+            std::rotate(n, n + 7, n + 8);
+        }
+    }
+}
+
 
 // Pack the private QKV path only after ordinary lookahead has finished, at every width, so that ubatches
 // too short for the fusion share the order and the allocator plan of the fused ones. Each crossed producer,
@@ -31617,6 +31684,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     }
     if (!ctx->device->disable_fusion && ctx->device->pipeline_ssm_in_conv_l2 && ggml_vk_ssm_in_conv_enabled()) {
         ggml_vk_order_gdn_l2(graph, params);
+    }
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_ssm_qkvz) {
+        ggml_vk_order_ssm_qkvz(graph, is_src_of);
     }
 
     if (!ctx->device->disable_fusion && params && params->add_alloc_dep && ggml_vk_glu_matvec_enabled(ctx->device)) {
@@ -34167,6 +34237,12 @@ static bool ggml_backend_vk_ssm_gates_supported(ggml_backend_t backend) {
     return dev->pipeline_ssm_gates && dev->mmvq_mode != 1 && !dev->disable_fusion && ggml_vk_is_radv_gfx11(dev);
 }
 
+static uint64_t ggml_backend_vk_ssm_qkvz_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return ctx->ssm_qkvz_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_ssm_gates_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
@@ -34807,6 +34883,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ssm_gates_supported") == 0) {
         return (void *) ggml_backend_vk_ssm_gates_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_ssm_qkvz_count") == 0) {
+        return (void *) ggml_backend_vk_ssm_qkvz_count;
     }
     if (strcmp(name, "ggml_backend_vk_ssm_gates_count") == 0) {
         return (void *) ggml_backend_vk_ssm_gates_count;

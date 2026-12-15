@@ -18235,16 +18235,17 @@ struct test_ffn_router : test_vk_glue_fusion {
 // A separate reader of the bias sum keeps the ordinary ADD and SOFTPLUS.
 struct test_ssm_gates : test_vk_glue_fusion {
     const int64_t n, k;
-    const bool extra;
+    const bool extra, project, other_input;
     std::vector<ggml_tensor *> outputs;
 
-    test_ssm_gates(int64_t n, int64_t k, bool extra) :
-        test_vk_glue_fusion("GGML_VK_FUSE_SSM_GATES", "ggml_backend_vk_ssm_gates_count",
-                            n == 1 && k == 2048 && !extra),
-        n(n), k(k), extra(extra) {}
+    test_ssm_gates(int64_t n, int64_t k, bool extra, bool project = false, bool other_input = false) :
+        test_vk_glue_fusion(project ? "GGML_VK_FUSE_SSM_QKVZ" : "GGML_VK_FUSE_SSM_GATES",
+                            project ? "ggml_backend_vk_ssm_qkvz_count" : "ggml_backend_vk_ssm_gates_count",
+                            n == 1 && k == 2048 && !extra && !other_input),
+        n(n), k(k), extra(extra), project(project), other_input(other_input) {}
 
     std::string op_desc(ggml_tensor *) override { return "SSM_GATES"; }
-    std::string vars() override { return VARS_TO_STR3(n, k, extra); }
+    std::string vars() override { return VARS_TO_STR5(n, k, extra, project, other_input); }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -18263,6 +18264,10 @@ struct test_ssm_gates : test_vk_glue_fusion {
         if (extra) {
             outputs.push_back(ggml_scale(ctx, biased, 0.5f));
         }
+        if (project) {
+            auto * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 12288);
+            outputs.push_back(ggml_mul_mat(ctx, qkvz, other_input ? ggml_dup_tensor(ctx, x) : x));
+        }
         for (auto * t : outputs) {
             ggml_set_output(t);
             if (gf) {
@@ -18276,6 +18281,8 @@ struct test_ssm_gates : test_vk_glue_fusion {
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ssm_gates_supported");
         const char * merge = getenv("GGML_VK_FUSE_MERGED_GATES");
         supported = has && has(backend) && (!merge || atoi(merge) != 0) && !getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
+        const char * gates = getenv("GGML_VK_FUSE_SSM_GATES");
+        supported = supported && (!project || !gates || atoi(gates) != 0);
         counter.sample(backend);
         return counter.before;
     }
@@ -28107,6 +28114,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_act(256, 4, n_tokens));
         test_cases.emplace_back(new test_hc_act(37, 5, n_tokens)); // ragged boundary and row pitch; non-power-of-two scale
     }
+    test_cases.emplace_back(new test_ssm_gates(1, 2048, false, true));
+    test_cases.emplace_back(new test_ssm_gates(1, 2048, false, true, true));
     test_cases.emplace_back(new test_ssm_gates(1, 2048, false));
     test_cases.emplace_back(new test_ssm_gates(1, 2048, true));
     test_cases.emplace_back(new test_ssm_gates(1, 1024, false));

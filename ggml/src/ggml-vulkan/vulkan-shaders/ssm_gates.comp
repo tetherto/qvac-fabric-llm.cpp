@@ -17,22 +17,42 @@ layout(binding = 3, std430) readonly buffer Scale { float a[]; };
 layout(binding = 4, std430) writeonly buffer Projection { float ba[]; };
 layout(binding = 5, std430) writeonly buffer Beta { float beta[]; };
 layout(binding = 6, std430) writeonly buffer Decay { float decay[]; };
+#if SSM_QKVZ
+layout(binding = 7, std430) readonly buffer QkvzWeights { block_q8_0_packed16 qw[]; };
+layout(binding = 8, std430) writeonly buffer Qkvz { float qkvz[]; };
+#endif
 layout(push_constant) uniform Params { uint dt_offset, a_offset; } p;
 
 void main() {
-    const uint row = gl_WorkGroupID.x;
+    // The other workgroups in this dispatch compute the QKVZ rows directly.
+    const bool project = gl_WorkGroupID.x >= 64;
+    const uint row = project ? gl_WorkGroupID.x - 64 : gl_WorkGroupID.x;
     const uint lane = gl_SubgroupInvocationID;
     float sum = 0.0;
     [[unroll]] for (uint j = 0; j < 4; ++j) {
         const uint k = 64 * j + lane;
         const uint b = row * 64 + k / 4;
         const uint i = k % 4 * 4;
+#if SSM_QKVZ
+        if (project) {
+            const ivec2 q = ivec2(pack32(i16vec2(qw[b].qs[i], qw[b].qs[i + 1])),
+                                  pack32(i16vec2(qw[b].qs[i + 2], qw[b].qs[i + 3])));
+            sum = fma(hc_dot8(q, x[2 * k], x[2 * k + 1]), float(qw[b].d), sum);
+            continue;
+        }
+#endif
         const ivec2 q = ivec2(pack32(i16vec2(w[b].qs[i], w[b].qs[i + 1])),
                               pack32(i16vec2(w[b].qs[i + 2], w[b].qs[i + 3])));
         sum = fma(hc_dot8(q, x[2 * k], x[2 * k + 1]), float(w[b].d), sum);
     }
     sum = subgroupAdd(sum);
     if (lane == 0) {
+#if SSM_QKVZ
+        if (project) {
+            qkvz[row] = sum;
+            return;
+        }
+#endif
         ba[row] = sum;
         if (row < 32) {
             beta[row] = 1.0 / (1.0 + exp(-sum));
