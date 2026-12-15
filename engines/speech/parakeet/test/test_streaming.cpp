@@ -10,11 +10,16 @@
 #include "streaming_defaults.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,8 +89,99 @@ int read_tdt_minimum_push_chunk_ms(const std::string & path) {
     const int chunk = gguf_find_key(metadata.get(), parakeet::kMinimumPushChunkKey);
     const int description = gguf_find_key(metadata.get(), "general.description");
     return parakeet::tdt_minimum_push_chunk_ms(
-        chunk < 0 ? 0 : static_cast<int>(gguf_get_val_u32(metadata.get(), chunk)),
+        chunk < 0 ? 0 : gguf_get_val_u32(metadata.get(), chunk),
         description < 0 ? "" : gguf_get_val_str(metadata.get(), description));
+}
+
+constexpr uint32_t kUnrepresentableChunkMs = 3000000000u;
+constexpr uint32_t kOverflowingChunkMs = 2000000000u;
+constexpr const char * kOutOfRangeError = "out of range";
+constexpr const char * kWindowTooLongError = "span more audio";
+
+void append_tensor_data(const std::string & source, size_t data_offset, const std::string & destination) {
+    std::ifstream input(source, std::ios::binary);
+    std::ofstream output(destination, std::ios::binary | std::ios::app);
+    input.seekg(static_cast<std::streamoff>(data_offset));
+    output << input.rdbuf();
+    if (!input || !output) throw std::runtime_error("cannot copy tensor data to " + destination);
+}
+
+std::string temporary_model_path() {
+    return (std::filesystem::temp_directory_path() /
+            ("parakeet-min-push-chunk-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+}
+
+// A copy of the model whose GGUF declares `minimum_ms` as its shortest push chunk.
+std::string write_model_with_minimum_push_chunk(const std::string & source, uint32_t minimum_ms) {
+    const gguf_init_params params = {true, nullptr};
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
+        gguf_init_from_file(source.c_str(), params), gguf_free);
+    if (!metadata) throw std::runtime_error("cannot read model metadata from " + source);
+    const size_t data_offset = gguf_get_data_offset(metadata.get());
+    gguf_set_val_u32(metadata.get(), parakeet::kMinimumPushChunkKey, minimum_ms);
+    const std::string path = temporary_model_path();
+    if (!gguf_write_to_file(metadata.get(), path.c_str(), true)) {
+        throw std::runtime_error("cannot write model metadata to " + path);
+    }
+    append_tensor_data(source, data_offset, path);
+    return path;
+}
+
+bool engine_refuses_model(EngineOptions options, const std::string & path, const char * expected) {
+    options.model_gguf_path = path;
+    try {
+        Engine engine(options);
+    } catch (const std::runtime_error & error) {
+        return std::string(error.what()).find(expected) != std::string::npos;
+    }
+    return false;
+}
+
+bool stream_start_refuses(Engine & engine, const StreamingOptions & options, const char * expected) {
+    try {
+        engine.stream_start(options, nullptr);
+    } catch (const std::runtime_error & error) {
+        return std::string(error.what()).find(expected) != std::string::npos;
+    }
+    return false;
+}
+
+bool default_stream_refused_for_minimum(EngineOptions options, const std::string & source, uint32_t minimum_ms) {
+    options.model_gguf_path = write_model_with_minimum_push_chunk(source, minimum_ms);
+    bool refused = false;
+    {
+        Engine engine(options);
+        refused = stream_start_refuses(engine, StreamingOptions{}, kWindowTooLongError);
+    }
+    std::filesystem::remove(options.model_gguf_path);
+    return refused;
+}
+
+bool load_refused_for_minimum(const EngineOptions & options, const std::string & source, uint32_t minimum_ms) {
+    const std::string path = write_model_with_minimum_push_chunk(source, minimum_ms);
+    const bool refused = engine_refuses_model(options, path, kOutOfRangeError);
+    std::filesystem::remove(path);
+    return refused;
+}
+
+int expect_check(bool passed, const char * what) {
+    std::fprintf(stderr, "[test-streaming] %s %s\n", passed ? "PASS" : "FAIL", what);
+    return passed ? 0 : 1;
+}
+
+// A GGUF or a caller can ask for a chunk whose sample count does not fit an
+// int; stream_start has to refuse it instead of wrapping the count.
+int count_push_chunk_range_failures(Engine & engine, const EngineOptions & options) {
+    StreamingOptions longest;
+    longest.chunk_ms = std::numeric_limits<int>::max();
+    int failures = expect_check(stream_start_refuses(engine, longest, kWindowTooLongError),
+                                "a caller chunk with more samples than an int holds is refused");
+    failures += expect_check(load_refused_for_minimum(options, options.model_gguf_path, kUnrepresentableChunkMs),
+                             "a GGUF push chunk minimum too large for a chunk length fails the load");
+    failures += expect_check(
+        default_stream_refused_for_minimum(options, options.model_gguf_path, kOverflowingChunkMs),
+        "a default stream on a GGUF whose push chunk minimum overflows the sample count is refused");
+    return failures;
 }
 
 std::string read_model_variant(const std::string & path) {
@@ -411,6 +507,8 @@ int main(int argc, char ** argv) {
                     n_vad_events, n_speaking_events);
             }
         }
+
+        if (guarded_tdt) failures += count_push_chunk_range_failures(engine, eopts);
 
     } while (0);
 

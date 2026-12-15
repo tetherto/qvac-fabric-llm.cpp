@@ -563,6 +563,10 @@ constexpr int kGgufLoadNoCleanMode = 18;
 // Clean Mode runs on ggml, so the two cannot be combined.
 constexpr int kGgufLoadCleanModeNeedsGgml = 19;
 
+inline bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml) {
+    return clean_mode && coreml.use == CoremlOptions::Use::require;
+}
+
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel  & out_model,
                    int                 n_threads,

@@ -190,14 +190,18 @@ An embedded adapter is stored as `clean.blk.<layer>.<site>.down` and `.up`
 (F16, `up` already scaled by alpha / rank) with the keys
 `parakeet.clean_mode.rank` and `parakeet.clean_mode.alpha`, and the two decoder
 biases as `clean.tdt.predict.lstm.0.b_ih` and `clean.tdt.joint.pred.bias`. The
-engine adds the low-rank term in the encoder graph, so the result is the same
+engine binds a pair for all eleven sites of every encoder layer and checks each
+pair against its weight and the declared rank, and each bias against the one it
+replaces, so `embed` and `add-clean-mode-gguf.py` refuse an adapter that leaves
+a site out (`fold` still accepts one). The engine adds the low-rank term in the encoder graph, so the result is the same
 for every quantization of the base weights, and an f16 `embed` GGUF with Clean
 Mode on transcribes exactly like the f16 `fold` GGUF. A verbatim load allocates
 no memory for the adapter. Clean Mode is chosen when the model loads
 (`--clean-mode`, `EngineOptions::clean_mode`, `FitOptions::clean_mode`), is
 rejected for a GGUF without the adapter, and runs the ggml encoder and decoder
 (checked on CPU and Metal): Core ML sidecars hold verbatim weights and stay off
-while it is on, and requiring Core ML together with it is an error. Leave it off
+while it is on, and requiring Core ML together with it is an error from the
+engine and an `invalid-arguments` verdict from `fit_params`. Leave it off
 where an exact transcript matters.
 
 #### TranscribePsy2 on Core ML

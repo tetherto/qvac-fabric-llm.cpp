@@ -7,10 +7,13 @@ network's input and a vector added to the joint network's prediction bias.
 
 A GGUF carries the adapter as `clean.*` tensors: `down` is `A`, `up` is `B`
 times alpha / rank, and the two decoder biases are stored with the adapter
-already added, so the engine reads them in place of the verbatim ones.
+already added, so the engine reads them in place of the verbatim ones. The
+engine binds a pair for every site of every encoder layer, so only an adapter
+that covers them all is written; a partial one can still be folded.
 """
 
 CHECKPOINT_PREFIX = "clean_mode."
+ENCODER_LAYER_PREFIX = "encoder.layers."
 GGUF_PREFIX = "clean."
 RANK_KEY = "parakeet.clean_mode.rank"
 ALPHA_KEY = "parakeet.clean_mode.alpha"
@@ -102,6 +105,25 @@ def validate_adapter(state, adapter, rank):
     return modules
 
 
+def encoder_layer_indices(state):
+    names = (name[len(ENCODER_LAYER_PREFIX):] for name in state if name.startswith(ENCODER_LAYER_PREFIX))
+    return {int(name.split(".", 1)[0]) for name in names if name.split(".", 1)[0].isdigit()}
+
+
+def required_modules(state):
+    """Every encoder module the engine binds a pair for: all sites of all layers."""
+    layers = range(1 + max(encoder_layer_indices(state), default=-1))
+    return {f"layers.{layer}.{site}" for layer in layers for site in ENCODER_SITES}
+
+
+def validate_coverage(state, modules):
+    missing = sorted(required_modules(state) - set(modules))
+    if missing:
+        raise ValueError(
+            f"Clean Mode adapter lacks {len(missing)} of the encoder pairs the engine requires, "
+            f"the first is {missing[0]}; a partial adapter can only be folded into the weights")
+
+
 def clean_decoder_biases(state, adapter):
     """The LSTM input bias and the joint prediction bias with the adapter added."""
     lstm_bias = state[LSTM_INPUT_BIAS] + state[LSTM_INPUT_WEIGHT] @ adapter[DECODER_INPUT]
@@ -138,6 +160,7 @@ def write_clean_mode(writer, state, adapter, cfg, add_matrix, add_f32):
     """Add the adapter to a GGUF being written: two metadata keys and the `clean.*` tensors."""
     rank, alpha = clean_mode_spec(cfg)
     modules = validate_adapter(state, adapter, rank)
+    validate_coverage(state, modules)
     writer.add_uint32(RANK_KEY, rank)
     writer.add_float32(ALPHA_KEY, alpha)
     write_encoder_pairs(adapter, modules, alpha / rank, add_matrix)

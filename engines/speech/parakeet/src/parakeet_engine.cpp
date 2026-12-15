@@ -3033,9 +3033,11 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     }
 
     const int sr = opts.sample_rate;
-    impl->chunk_samples           = sr * opts.chunk_ms / 1000;
-    impl->left_context_samples    = sr * opts.left_context_ms / 1000;
-    impl->right_lookahead_samples = sr * opts.right_lookahead_ms / 1000;
+    impl->chunk_samples           = stream_samples(sr, opts.chunk_ms);
+    impl->left_context_samples    = stream_samples(sr, opts.left_context_ms);
+    impl->right_lookahead_samples = stream_samples(sr, opts.right_lookahead_ms);
+    const int window_samples = stream_window_samples(impl->left_context_samples, impl->chunk_samples,
+                                                     impl->right_lookahead_samples);
 
     // Under use = require every full window has to run on the Core ML
     // encoder. A stream whose windows it cannot serve (for example an offline
@@ -3043,8 +3045,6 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     // here, before any audio, instead of at its first full window. Nemotron
     // and Unified streams run their own cache-aware steps, not these windows.
     if (!impl->nemotron_state && !impl->unified_state) {
-        const int window_samples = impl->left_context_samples + impl->chunk_samples +
-                                   impl->right_lookahead_samples;
         model_coreml_check_stream_window(
             pimpl_->model, 1 + window_samples / pimpl_->model.mel_cfg.hop_length,
             &pimpl_->cancel_flag);

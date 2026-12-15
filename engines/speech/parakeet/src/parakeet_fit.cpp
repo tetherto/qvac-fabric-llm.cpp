@@ -590,14 +590,18 @@ static FitOptions with_clean_mode_on_ggml(FitOptions opts) {
     return opts;
 }
 
-FitResult fit_params(const FitOptions & requested) {
-    const FitOptions opts = with_clean_mode_on_ggml(requested);
-    FitResult r;
+static bool has_invalid_arguments(const FitOptions & opts) {
+    return opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f) ||
+           clean_mode_conflicts_with_coreml(opts.clean_mode, opts.coreml);
+}
 
-    if (opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f)) {
+FitResult fit_params(const FitOptions & requested) {
+    FitResult r;
+    if (has_invalid_arguments(requested)) {
         r.reason = "invalid-arguments";
         return r;
     }
+    const FitOptions opts = with_clean_mode_on_ggml(requested);
 
     if (!opts.backends_dir.empty()) {
         set_backends_directory(opts.backends_dir);

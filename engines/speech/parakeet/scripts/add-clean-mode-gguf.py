@@ -47,7 +47,8 @@ def copy_metadata(reader, writer):
 
 def copy_tensors(reader, writer):
     for tensor in reader.tensors:
-        writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type)
+        writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type,
+                          tensor_endianess=reader.endianess)
 
 
 def tensor_adder(writer, dtype):

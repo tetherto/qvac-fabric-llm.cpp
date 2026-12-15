@@ -24,8 +24,11 @@
 #include "parakeet/streaming.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -417,6 +420,37 @@ int main() {
         tdt_minimum_push_chunk_ms(4000, "TranscribePsy2-0.6B") != 4000 ||
         tdt_minimum_push_chunk_ms(1000, "") != 1000) {
         fail("the TDT push chunk minimum follows the GGUF key, then TranscribePsy2, then the guard");
+    }
+    constexpr uint32_t longest_chunk_ms = static_cast<uint32_t>(std::numeric_limits<int>::max());
+    bool unrepresentable_minimum_rejected = false;
+    try {
+        tdt_minimum_push_chunk_ms(longest_chunk_ms + 1, "TranscribePsy2-0.6B");
+    } catch (const std::runtime_error & error) {
+        unrepresentable_minimum_rejected =
+            std::string(error.what()).find(parakeet::kMinimumPushChunkKey) != std::string::npos;
+    }
+    if (!unrepresentable_minimum_rejected ||
+        tdt_minimum_push_chunk_ms(longest_chunk_ms, "") != std::numeric_limits<int>::max()) {
+        fail("a GGUF push chunk minimum too large for a chunk length must fail naming its key");
+    }
+    using parakeet::stream_samples;
+    using parakeet::stream_window_samples;
+    constexpr int sample_rate = 16000;
+    constexpr int longest_chunk_at_sample_rate_ms = 134217727;
+    if (stream_samples(sample_rate, 2000) != 32000 ||
+        stream_samples(sample_rate, 0) != 0 ||
+        stream_samples(sample_rate, longest_chunk_at_sample_rate_ms) != 2147483632 ||
+        stream_window_samples(32000, 32000, 16000) != 80000) {
+        fail("stream sample counts follow the sample rate and add up to the window");
+    }
+    bool overflowing_chunk_rejected = false;
+    try { stream_samples(sample_rate, longest_chunk_at_sample_rate_ms + 1); }
+    catch (const std::runtime_error &) { overflowing_chunk_rejected = true; }
+    bool overflowing_window_rejected = false;
+    try { stream_window_samples(std::numeric_limits<int>::max(), 1, 0); }
+    catch (const std::runtime_error &) { overflowing_window_rejected = true; }
+    if (!overflowing_chunk_rejected || !overflowing_window_rejected) {
+        fail("a chunk or window with more samples than an int holds must be rejected, not wrapped");
     }
     if (resolve_tdt_push_chunk_ms(0, 2000) != 2000 ||
         resolve_tdt_push_chunk_ms(2000, 2000) != 2000 ||
