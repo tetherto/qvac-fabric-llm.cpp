@@ -12406,6 +12406,63 @@ struct test_ssm_in_conv : public test_case {
     }
 };
 
+// Check the whole deferred prefill, including both cells of the history
+// slab and the later raw Z consumer. Only run these full-size graphs when
+// explicitly requested on Strix Halo.
+struct test_ssm_deferred : test_ssm_in_conv {
+    const int32_t rollback, pending;
+    const bool packed;
+
+    test_ssm_deferred(int64_t n, int32_t rollback, int32_t pending, bool extra = false, bool packed = false) :
+        test_ssm_in_conv(n, 12288, 8192, 2048, 1, extra), rollback(rollback), pending(pending), packed(packed) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_DEFERRED"; }
+    std::string vars() override { return VARS_TO_STR5(n, rollback, pending, extra_reader, packed); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, c);
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (rollback + h) * c, 2);
+        history = ggml_view_2d(ctx, cache, cache->ne[0], 2, cache->nb[1], 0);
+        read_index = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, packed ? 5 : 3);
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * qkv = ggml_view_2d(ctx, mm, c, n, mm->nb[1], 0);
+        silu = ggml_gdn_conv_deferred(ctx, qkv, kernel, history, read_index, rollback, 32, 128, 1e-6f);
+        ggml_set_name(silu, "normalized_qk_and_v");
+        ggml_set_name(history, "deferred_history_cells");
+        if (gf) {
+            ggml_build_forward_expand(gf, silu);
+        }
+        ggml_tensor * z = ggml_cont(ctx, ggml_view_2d(ctx, mm, m - c, n, mm->nb[1], c * sizeof(float)));
+        verify = { silu, history, z };
+        if (!extra_reader) {
+            return z;
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, z);
+        }
+        verify.push_back(ggml_cont(ctx, qkv));
+        return verify.back();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        initialize_inputs(ctx, true);
+        const int32_t index[] = { pending, 1, 0, 0, int32_t(n) };
+        ggml_backend_tensor_set(read_index, index, 0, ggml_nbytes(read_index));
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        const uint64_t before = test_ssm_in_conv::begin_fusion_check(backend);
+        support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ssm_deferred_supported");
+        capable = support && support(backend);
+        expected = int(expected && capable && n >= rollback + h && !packed);
+        return before;
+    }
+};
+
+
+
 struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
     static constexpr int64_t dim = 128;
     const int64_t heads, v_heads, width;
@@ -33064,6 +33121,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         if (pack && atoi(pack) == 2) {
             test_cases.emplace_back(new test_ssm_in_conv_cached());
         }
+    }
+
+    const char * require_deferred = getenv("GGML_TEST_VK_REQUIRE_SSM_DEFERRED");
+    if (require_deferred && atoi(require_deferred)) {
+        for (int n : { 255, 256, 257, 511, 512, 513, 3073 }) {
+            test_cases.emplace_back(new test_ssm_deferred(n, 63, n % 64));
+        }
+        test_cases.emplace_back(new test_ssm_deferred(256, 253, 253));
+        test_cases.emplace_back(new test_ssm_deferred(256, 254, 0));
+        test_cases.emplace_back(new test_ssm_deferred(257, 7, 3, true));
+        test_cases.emplace_back(new test_ssm_deferred(257, 7, 7, false, true));
     }
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));

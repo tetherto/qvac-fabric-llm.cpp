@@ -5,6 +5,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 #define GDN_L2_BINDING 4
+#define DEFERRED_NORM_BINDING 3
 #include "ssm_in_conv.glsl"
 
 layout(local_size_x = 256) in;
@@ -29,9 +30,16 @@ void main() {
     vec4 prev[3];
     [[unroll]] for (uint j = 0; j < 3; ++j) {
         if (t == 0) {
+#ifdef GDN_DEFERRED
+            const uint r = p.N - p.tail_from;
+            const uint pending = uint(clamp(rec[0], 0, int(r)));
+            const uint h = (uint(rec[1]) * (r + 3) + pending + j) * p.C + 4 * c4;
+            prev[j] = vec4(history[h], history[h + 1], history[h + 2], history[h + 3]);
+#else
             // ggml stores history[channel][tap], not history[tap][channel].
             const uint h = 12 * c4 + j;
             prev[j] = vec4(history[h], history[h + 3], history[h + 6], history[h + 9]);
+#endif
         } else {
             prev[j] = raw[(t - 3 + j) * m4 + c4];
         }

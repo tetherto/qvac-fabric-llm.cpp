@@ -7,6 +7,7 @@
 #extension GL_KHR_cooperative_matrix : require
 
 #define GDN_L2_BINDING 6
+#define DEFERRED_NORM_BINDING 4
 #include "ssm_in_conv.glsl"
 
 #ifdef GDN_L2
@@ -27,6 +28,19 @@ layout(binding = 2) readonly buffer Filter { mat4 filter4[]; };
 layout(binding = 3) writeonly buffer Raw { vec4 raw[]; };
 layout(binding = 4) writeonly buffer Silu { vec4 silu[]; };
 layout(binding = 5) writeonly buffer Concat { float concat_data[]; };
+
+// The regular graph keeps a channel-major concat tail. The deferred
+// graph instead records K + 3 complete token rows in the output cell.
+// The host checks N >= K + 3, so none of that tail comes from history.
+void store_tail(uint t, uint c, float value) {
+#ifdef GDN_DEFERRED
+    const uint stride = p.N - p.tail_from + 3;
+    const uint row = uint(rec[2]) * stride + t + 3 - p.tail_from;
+    concat_data[row * p.C + c] = value;
+#else
+    concat_data[c * (p.N + 3) + t + 3] = value;
+#endif
+}
 
 // Two threads stage one B row. Each group covers one or two full GDN heads.
 const uint BM = gl_WorkGroupSize.x, BN = BM / 2, BK = 64, F = 16;
@@ -184,7 +198,7 @@ void head_epilogue(uint t0, uint head, mat4 taps) {
                 raw[t * (p.M / 4) + c / 4][c % 4] = x[e];
             }
             if (t + 3 >= p.tail_from) {
-                concat_data[c * (p.N + 3) + t + 3] = x[e];
+                store_tail(t, c, x[e]);
             }
         }
         if (local_t >= 3) { store_l2(t, head, conv_silu(taps, x0, x1, x2, x)); }
@@ -257,7 +271,7 @@ void epilogue(uint m0, uint n0) {
                     // is materialized. History in the live state is never touched.
                     if (t + 3 >= p.tail_from) {
                         [[unroll]] for (uint e = 0; e < 4; ++e) {
-                            concat_data[(4 * c4 + e) * (p.N + 3) + t + 3] = x[e];
+                            store_tail(t, 4 * c4 + e, x[e]);
                         }
                     }
                     if (local_t >= 3) { silu[t * (p.C / 4) + c4] = conv_silu(taps, x0, x1, x2, x); }

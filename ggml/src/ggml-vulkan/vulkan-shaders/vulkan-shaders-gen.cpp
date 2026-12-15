@@ -914,6 +914,9 @@ void process_shaders() {
 #endif
     string_to_spv("ssm_in_conv", "ssm_in_conv.comp", {}, true, true);
     string_to_spv("ssm_in_conv_boundary", "ssm_in_conv_boundary.comp", {});
+    string_to_spv("ssm_deferred", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}}, true, true);
+    string_to_spv("ssm_deferred_packed", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}, {"PACKED_F16", "1"}}, true, true);
+    string_to_spv("ssm_deferred_edge", "ssm_in_conv_boundary.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}});
     string_to_spv("ssm_in_conv_l2", "ssm_in_conv.comp", {{"GDN_L2", "1"}}, true, true);
     string_to_spv("ssm_in_conv_l2_packed", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"PACKED_F16", "1"}}, true, true);
     string_to_spv("ssm_in_conv_pack", "ssm_in_conv_pack.comp", {});

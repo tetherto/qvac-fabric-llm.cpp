@@ -4852,6 +4852,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                 ssm_in_conv_l2_packed_cm1_len, ssm_in_conv_l2_packed_cm1_data, "main", 8,
                                                 sizeof(vk_ssm_in_conv_l2_push_constants), {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
                     }
+                    const char * deferred = getenv("GGML_VK_FUSE_SSM_DEFERRED");
+                    if (ggml_vk_is_gfx1151(device) && (!deferred || atoi(deferred) != 0)) {
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_deferred, "ssm_deferred", ssm_deferred_cm1_len,
+                                                ssm_deferred_cm1_data, "main", 7, sizeof(vk_ssm_in_conv_l2_push_constants),
+                                                {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_deferred_packed, "ssm_deferred_packed",
+                                                ssm_deferred_packed_cm1_len, ssm_deferred_packed_cm1_data, "main", 7,
+                                                sizeof(vk_ssm_in_conv_l2_push_constants), {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_deferred_edge, "ssm_deferred_edge",
+                                                ssm_deferred_edge_len, ssm_deferred_edge_data, "main", 5,
+                                                sizeof(vk_ssm_in_conv_l2_push_constants), {4 * ssm_threads, 32, 1}, {}, 1,
+                                                false, true, wmma_subgroup_size);
+                    }
                     ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2, "ssm_in_conv_l2", ssm_in_conv_l2_cm1_len,
                                             ssm_in_conv_l2_cm1_data, "main", 8, sizeof(vk_ssm_in_conv_l2_push_constants),
                                             {rows / 2, rows, 1}, {rows}, 1, false, true, wmma_subgroup_size);
@@ -13461,7 +13474,10 @@ static void ggml_vk_situ(ggml_backend_vk_context * ctx, vk_context & subctx, con
 
 static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * graph, int i) {
     const ggml_tensor * mm = graph->nodes[i], * x = mm->src[1];
-    const ggml_tensor * cc = graph->nodes[i + 3], * w = graph->nodes[i + 4]->src[1], * out = graph->nodes[i + 5];
+    const bool deferred = graph->nodes[i + 2]->op == GGML_OP_GDN_CONV_DEFERRED;
+    const ggml_tensor * out = graph->nodes[i + (deferred ? 2 : 5)];
+    const ggml_tensor * w = deferred ? out->src[1] : graph->nodes[i + 4]->src[1];
+    const ggml_tensor * cc = deferred ? nullptr : graph->nodes[i + 3];
     const bool l2 = ctx->fused_gdn_l2;
     const vk_ssm_in_conv_push_constants pc {
         uint32_t(mm->ne[0]), uint32_t(mm->ne[1]), uint32_t(x->ne[0]), uint32_t(w->ne[1]), ctx->ssm_in_conv_tail_from
@@ -13510,6 +13526,20 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
 
     const vk_subbuffer raw = ggml_vk_tensor_subbuffer(ctx, mm), taps = ggml_vk_tensor_subbuffer(ctx, w);
     const vk_subbuffer silu = ggml_vk_tensor_subbuffer(ctx, out);
+    if (deferred) {
+        vk_pipeline & gemm = cached || stage ? ctx->device->pipeline_ssm_deferred_packed : ctx->device->pipeline_ssm_deferred;
+        vk_pipeline & edge = ctx->device->pipeline_ssm_deferred_edge;
+        const vk_subbuffer hist = ggml_vk_tensor_subbuffer(ctx, out->src[2]), rec = ggml_vk_tensor_subbuffer(ctx, out->src[3]);
+        // The leading 32 normalized heads are split evenly between Q and K.
+        const vk_ssm_in_conv_l2_push_constants push {pc, 16 * gdn_l2_head_dim, ggml_get_op_params_f32(out, 3), 1.0f};
+        ggml_pipeline_request_descriptor_sets(ctx, gemm, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, gemm, {weights, half, taps, raw, silu, hist, rec}, push, {pc.n, pc.m, 1});
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_pipeline_request_descriptor_sets(ctx, edge, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, edge, {raw, taps, hist, silu, rec}, push, {pc.channels, pc.n, 1});
+        ctx->ssm_in_conv_count.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     vk_pipeline & gemm = cached || stage ? ctx->device->pipeline_ssm_in_conv_l2_packed :
                          l2              ? ctx->device->pipeline_ssm_in_conv_l2 : ctx->device->pipeline_ssm_in_conv;
     vk_pipeline & edge = l2 ? ctx->device->pipeline_ssm_in_conv_boundary_l2 : ctx->device->pipeline_ssm_in_conv_boundary;
@@ -26864,6 +26894,77 @@ static int64_t ggml_vk_ssm_in_conv_tail(const ggml_tensor * v, const ggml_tensor
     return n - windows + 1;
 }
 
+static bool ggml_vk_ssm_projection(const ggml_tensor * mm, const ggml_tensor * q) {
+    const ggml_tensor * w = mm->src[0], * x = mm->src[1];
+    const int64_t m = mm->ne[0], n = mm->ne[1], c = q->ne[0], k = w->ne[0];
+    if (c <= 0 || m <= c || m > UINT32_MAX || c % 256 || m % 256 || n <= 0 || n > UINT32_MAX - 3 ||
+        k <= 0 || k > UINT32_MAX || k % 64 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_src(mm, 1)) ||
+        !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(mm)) || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
+        w->ne[1] != m || x->ne[0] != k || x->ne[1] != n || !ggml_is_matrix(mm) || !ggml_is_contiguous(mm) ||
+        mm->type != GGML_TYPE_F32 || mm->nb[1] != m * sizeof(float) || mm->view_src || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        q->src[0] != mm || q->view_src != mm || q->view_offs || q->type != GGML_TYPE_F32 || !ggml_is_matrix(q) ||
+        q->ne[1] != n || q->nb[0] != sizeof(float) || q->nb[1] != mm->nb[1]) {
+        return false;
+    }
+    return true;
+}
+
+// Both projections materialize only the externally visible Z suffix and
+// tile boundaries. For deferred convolution there is no concat node.
+static bool ggml_vk_ssm_readers(const ggml_cgraph * g, int start, int end, const ggml_tensor * q,
+                                const ggml_tensor * tr, int concat, const ggml_tensor * cv, int64_t & tail_from) {
+    const ggml_tensor * mm = g->nodes[start], * cc = concat < 0 ? nullptr : g->nodes[concat];
+    // A split shares the complete graph's use counts. Account for every edge from either partial
+    // output or its aliases, not just the readers visible here: an uninspected split is not safe.
+    int64_t pending = int64_t(ggml_node_get_use_count(g, start));
+    if (cc) {
+        pending += ggml_node_get_use_count(g, concat);
+        tail_from = mm->ne[1] + 3;
+    }
+    for (int j = start + 1; j < g->n_nodes && (pending || j <= end); ++j) {
+        const ggml_tensor * t = g->nodes[j];
+        if (t->view_src == mm) {
+            if (t != q && t != tr && !ggml_vk_ssm_in_conv_z(t, mm, q->ne[0] * sizeof(float))) {
+                return false;
+            }
+            pending += ggml_node_get_use_count(g, j);
+        } else if (cc && t->view_src == cc) {
+            const int64_t col = ggml_vk_ssm_in_conv_tail(t, cc);
+            if (col < 0 || !ggml_vk_node_private(g, j)) {
+                return false;
+            }
+            tail_from = std::min(tail_from, col);
+            ++pending;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            if (!src) {
+                continue;
+            }
+            if (src == mm || src->view_src == mm) {
+                // q and the optional transpose have exactly their one in-block reader (checked by can_fuse_subgraph).
+                if (src == mm && !(s == 0 && t->view_src == mm)) {
+                    return false;
+                }
+            } else if (src == cc) {
+                if (s != 0 || (t != cv && t->view_src != cc)) {
+                    return false;
+                }
+            } else if (cc && src->view_src == cc) {
+                const bool plain = src->nb[1] == cc->nb[1];
+                if (s != 0 || (plain ? t->op != GGML_OP_CPY && t->op != GGML_OP_CONT : t->op != GGML_OP_SET_ROWS)) {
+                    return false;
+                }
+            } else {
+                continue;
+            }
+            --pending;
+        }
+    }
+    return pending == 0;
+}
+
 // Width-independent: the scheduler must reserve the same allocation dependencies for short
 // ubatches, including a rollback window that reaches into history (runtime declines that case).
 static bool ggml_vk_ssm_in_conv_nodes_ok(const ggml_cgraph * g, const vk_ssm_in_conv_indices & idx, int64_t & tail_from) {
@@ -26874,16 +26975,9 @@ static bool ggml_vk_ssm_in_conv_nodes_ok(const ggml_cgraph * g, const vk_ssm_in_
     }
     const ggml_tensor * mm = g->nodes[idx[0]], * q = g->nodes[idx[1]], * tr = g->nodes[idx[2]];
     const ggml_tensor * cc = g->nodes[idx[3]], * cv = g->nodes[idx[4]], * su = g->nodes[idx[5]];
-    const ggml_tensor * w = mm->src[0], * x = mm->src[1], * st = cc->src[0], * taps = cv->src[1];
-    const int64_t m = mm->ne[0], n = mm->ne[1], c = q->ne[0], k = w->ne[0];
-    if (c <= 0 || m <= c || m > UINT32_MAX || c % 256 || m % 256 || n <= 0 || n > UINT32_MAX - 3 ||
-        k <= 0 || k > UINT32_MAX || k % 64 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_src(mm, 1)) ||
-        !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(mm)) || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
-        !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
-        w->ne[1] != m || x->ne[0] != k || x->ne[1] != n || !ggml_is_matrix(mm) || !ggml_is_contiguous(mm) ||
-        mm->type != GGML_TYPE_F32 || mm->nb[1] != m * sizeof(float) || mm->view_src || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-        q->src[0] != mm || q->view_src != mm || q->view_offs || q->type != GGML_TYPE_F32 || !ggml_is_matrix(q) ||
-        q->ne[1] != n || q->nb[0] != sizeof(float) || q->nb[1] != mm->nb[1] ||
+    const ggml_tensor * st = cc->src[0], * taps = cv->src[1];
+    const int64_t n = mm->ne[1], c = q->ne[0];
+    if (!ggml_vk_ssm_projection(mm, q) ||
         tr->src[0] != q || tr->view_src != mm || tr->view_offs || tr->type != GGML_TYPE_F32 || !ggml_is_matrix(tr) ||
         tr->ne[0] != n || tr->ne[1] != c || tr->nb[0] != mm->nb[1] || tr->nb[1] != sizeof(float) ||
         cc->src[1] != tr || cc->view_src || (cc->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_op_params_i32(cc, 0) != 0 ||
@@ -26898,51 +26992,7 @@ static bool ggml_vk_ssm_in_conv_nodes_ok(const ggml_cgraph * g, const vk_ssm_in_
         }
     }
 
-    // A split shares the complete graph's use counts. Account for every edge from either partial
-    // output or its aliases, not just the readers visible here: an uninspected split is not safe.
-    int64_t pending = int64_t(ggml_node_get_use_count(g, idx[0])) + ggml_node_get_use_count(g, idx[3]);
-    tail_from = n + 3;
-    for (int j = idx[0] + 1; j < g->n_nodes && (pending || j <= idx[5]); ++j) {
-        const ggml_tensor * t = g->nodes[j];
-        if (t->view_src == mm) {
-            if (t != q && t != tr && !ggml_vk_ssm_in_conv_z(t, mm, c * sizeof(float))) {
-                return false;
-            }
-            pending += ggml_node_get_use_count(g, j);
-        } else if (t->view_src == cc) {
-            const int64_t col = ggml_vk_ssm_in_conv_tail(t, cc);
-            if (col < 0 || !ggml_vk_node_private(g, j)) {
-                return false;
-            }
-            tail_from = std::min(tail_from, col);
-            ++pending;
-        }
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = t->src[s];
-            if (!src) {
-                continue;
-            }
-            if (src == mm || src->view_src == mm) {
-                // q and tr have exactly their one in-block reader (checked by can_fuse_subgraph).
-                if (src == mm && !(s == 0 && t->view_src == mm)) {
-                    return false;
-                }
-            } else if (src == cc) {
-                if (s != 0 || (t != cv && t->view_src != cc)) {
-                    return false;
-                }
-            } else if (src->view_src == cc) {
-                const bool plain = src->nb[1] == cc->nb[1];
-                if (s != 0 || (plain ? t->op != GGML_OP_CPY && t->op != GGML_OP_CONT : t->op != GGML_OP_SET_ROWS)) {
-                    return false;
-                }
-            } else {
-                continue;
-            }
-            --pending;
-        }
-    }
-    return pending == 0;
+    return ggml_vk_ssm_readers(g, idx[0], idx[5], q, tr, idx[3], cv, tail_from);
 }
 
 using vk_gdn_l2_indices = std::array<int, L2_K_SCALE - L2_SILU>;
@@ -27029,6 +27079,82 @@ static bool ggml_vk_gdn_l2_packed(ggml_backend_vk_context * ctx, const ggml_cgra
 
 static constexpr int64_t ssm_in_conv_min_tokens = 256;
 
+static bool ggml_vk_ssm_deferred_nodes(const ggml_cgraph * g, const std::array<int, 3> & idx) {
+    static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_GDN_CONV_DEFERRED };
+    const int outputs[] = { idx[0], idx[2] };
+    if (!ggml_can_fuse_subgraph_ext(g, idx.data(), idx.size(), ops, outputs, 2)) {
+        return false;
+    }
+    const ggml_tensor * mm = g->nodes[idx[0]], * q = g->nodes[idx[1]], * cv = g->nodes[idx[2]];
+    const ggml_tensor * taps = cv->src[1], * hist = cv->src[2], * rec = cv->src[3];
+    const int64_t c = q->ne[0], rollback = ggml_get_op_params_i32(cv, 0);
+    if (!ggml_vk_ssm_projection(mm, q) || mm->ne[0] != 12288 || c != 8192 || mm->src[0]->ne[0] != 2048 ||
+        rollback <= 0 || rec->ne[0] != 3 || ggml_nrows(rec) != 1 ||
+        cv->src[0] != q || cv->view_src || !ggml_are_same_shape(cv, q) || ggml_get_op_params_i32(cv, 1) != 32 ||
+        ggml_get_op_params_i32(cv, 2) != 128 || taps->ne[0] != 4 || taps->ne[1] != c ||
+        hist->ne[0] != (rollback + 3) * c || hist->ne[1] < 2 || hist->nb[1] != hist->ne[0] * sizeof(float) ||
+        rec->type != GGML_TYPE_I32 || !ggml_is_contiguous(rec)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { taps, hist, cv }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    int64_t unused;
+    return ggml_vk_ssm_readers(g, idx[0], idx[2], q, nullptr, -1, cv, unused);
+}
+
+static bool ggml_vk_ssm_binding_ok(ggml_backend_vk_context * ctx, vk_subbuffer * ranges, const ggml_tensor * t, int b) {
+    const auto & limits = ctx->device->properties.limits;
+    if (!t->buffer || !t->data || ggml_nbytes(t) > limits.maxStorageBufferRange) {
+        return false; // also bounds all byte indices and push constants to uint32
+    }
+    ranges[b] = ggml_vk_tensor_range(ctx, t);
+    const auto & r = ranges[b];
+    if (r.offset % limits.minStorageBufferOffsetAlignment || r.offset > r.buffer->size ||
+        r.size > r.buffer->size - r.offset) {
+        return false;
+    }
+    // No output (including the boundary pass's raw input) may alias another binding.
+    for (int a = 0; b >= 4 && a < b; ++a) {
+        if (ggml_vk_subbuffers_overlap(ranges[a], r)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_vk_can_fuse_ssm_deferred(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED_VARS(ctx, g, i);
+    return false;
+#else
+    if (g->nodes[i]->op != GGML_OP_MUL_MAT || !ctx->device->pipeline_ssm_deferred || !ggml_vk_ssm_in_conv_enabled() ||
+        g->n_nodes - i < 3 || g->nodes[i + 2]->op != GGML_OP_GDN_CONV_DEFERRED ||
+        std::any_of(ctx->skip_node.begin() + i, ctx->skip_node.begin() + i + 3, [](uint8_t b) { return b != 0; }) ||
+        !ggml_vk_ssm_deferred_nodes(g, { i, i+1, i+2 })) {
+        return false;
+    }
+    const ggml_tensor * mm = g->nodes[i], * cv = g->nodes[i + 2];
+    const int64_t n = mm->ne[1], tail = n - ggml_get_op_params_i32(cv, 0);
+    // At 32K tokens all grid dimensions (including F16 conversion) fit
+    // the Vulkan minimum limit. Short ubatches can need old history rows.
+    if (n < ssm_in_conv_min_tokens || n > 32768 || tail < 3) {
+        return false;
+    }
+    const ggml_tensor * bindings[] = { mm->src[0], mm->src[1], cv->src[1], cv->src[3], cv->src[2], mm, cv };
+    vk_subbuffer ranges[7];
+    for (int b = 0; b < 7; ++b) {
+        if (!ggml_vk_ssm_binding_ok(ctx, ranges, bindings[b], b)) { return false; }
+    }
+    ctx->ssm_in_conv_tail_from = uint32_t(tail);
+    ctx->fused_gdn_l2 = true;
+    return true;
+#endif
+}
+
+
 static bool ggml_vk_can_fuse_ssm_in_conv(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
 #ifdef GGML_VULKAN_CHECK_RESULTS
     GGML_UNUSED_VARS(ctx, g, i);
@@ -27048,26 +27174,8 @@ static bool ggml_vk_can_fuse_ssm_in_conv(ggml_backend_vk_context * ctx, const gg
     const auto & limits = ctx->device->properties.limits;
     const ggml_tensor * bindings[] = { w, x, taps, state, mm, cc, su };
     vk_subbuffer ranges[9];
-    const auto binding_ok = [&](const ggml_tensor * t, int b) {
-        if (!t->buffer || !t->data || ggml_nbytes(t) > limits.maxStorageBufferRange) {
-            return false; // also bounds all byte indices and push constants to uint32
-        }
-        ranges[b] = ggml_vk_tensor_range(ctx, t);
-        const auto & r = ranges[b];
-        if (r.offset % limits.minStorageBufferOffsetAlignment || r.offset > r.buffer->size ||
-            r.size > r.buffer->size - r.offset) {
-            return false;
-        }
-        // No output (including the boundary pass's raw input) may alias another binding.
-        for (int a = 0; b >= 4 && a < b; ++a) {
-            if (ggml_vk_subbuffers_overlap(ranges[a], r)) {
-                return false;
-            }
-        }
-        return true;
-    };
     for (int b = 0; b < 7; ++b) {
-        if (!binding_ok(bindings[b], b)) { return false; }
+        if (!ggml_vk_ssm_binding_ok(ctx, ranges, bindings[b], b)) { return false; }
     }
     const int64_t n = mm->ne[1], elems = ggml_nelements(x);
     const auto & max = limits.maxComputeWorkGroupCount;
@@ -27079,8 +27187,8 @@ static bool ggml_vk_can_fuse_ssm_in_conv(ggml_backend_vk_context * ctx, const gg
     ctx->ssm_in_conv_tail_from = (uint32_t) tail_from;
     const uint32_t rows = ggml_vk_ssm_l2_rows(ctx->device);
     ctx->fused_gdn_l2 = CEIL_DIV(n, rows / 2) <= max[0] && mm->ne[0] / rows <= max[1] &&
-                        ggml_vk_gdn_l2_packed(ctx, g, i) && binding_ok(g->nodes[i + L2_Q_SCALE], 7) &&
-                        binding_ok(g->nodes[i + L2_K_SCALE], 8);
+                        ggml_vk_gdn_l2_packed(ctx, g, i) && ggml_vk_ssm_binding_ok(ctx, ranges, g->nodes[i + L2_Q_SCALE], 7) &&
+                        ggml_vk_ssm_binding_ok(ctx, ranges, g->nodes[i + L2_K_SCALE], 8);
     return true;
 #endif
 }
@@ -28633,6 +28741,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = m.norm ? "MOE_HC_COMBINE_NORM" : "MOE_HC_COMBINE";
             } else if (const char * skip_fusion = ggml_vk_skip_fusion_at(ctx, cgraph, i)) {
                 fusion_string = skip_fusion;
+            } else if (ggml_vk_can_fuse_ssm_deferred(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_ssm_in_conv = true;
+                ctx->fused_ops_write_mask = (1 << 0) | (1 << 2);
+                fusion_string = "SSM_DEFERRED";
             } else if (ggml_vk_can_fuse_ssm_in_conv(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = ctx->fused_gdn_l2 ? L2_K_SCALE : L2_SILU;
                 ctx->fused_ssm_in_conv = true;
@@ -29499,10 +29612,79 @@ static void ggml_vk_order_merged_gates(ggml_cgraph * graph, const ggml_backend_g
 // too short for the fusion share the order and the allocator plan of the fused ones. Each crossed producer,
 // consumer or write through an input alias restricts the possible insertion point. Do not
 // reorder anything if there is no legal slot (e.g. an early Z consumer before the state exists).
+template<size_t N, class IsSrcOf>
+static bool ggml_vk_pack_ssm(ggml_cgraph * g, ggml_tensor * (&block)[N], const std::array<int, N> & idx,
+                             int preferred, IsSrcOf is_src_of) {
+    const int end = idx.back();
+    if (end - idx[0] == int(N) - 1) {
+        return true;
+    }
+    int lo = idx[0], hi = end;
+    for (int j = idx[0]; j <= end && lo <= hi; ++j) {
+        if (std::find(idx.begin(), idx.end(), j) != idx.end()) {
+            continue;
+        }
+        ggml_tensor * other = g->nodes[j];
+        // Deferred convolution also updates a history cell through src[2].
+        // Keep it after all earlier readers of that allocation.
+        if (block[N - 1]->op == GGML_OP_GDN_CONV_DEFERRED) {
+            const auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+            const auto * history = base(block[N - 1]->src[2]);
+            for (const auto * src : other->src) {
+                if (src && base(src) == history) {
+                    lo = std::max(lo, j + 1);
+                }
+            }
+        }
+        for (int k = 0; k < int(N); ++k) {
+            if (j < idx[k] && is_src_of(block[k], other)) {
+                lo = std::max(lo, j + 1);
+            } else if (j > idx[k] && is_src_of(other, block[k])) {
+                hi = std::min(hi, j);
+            }
+        }
+    }
+    if (lo > hi) {
+        return false;
+    }
+    // Compact the gap in place, retaining the relative order of *all* outside work.
+    const int anchor = std::max(lo, std::min(preferred, hi));
+    int dst = idx[0], insert = dst;
+    for (int j = dst; j <= end; ++j) {
+        if (std::find(idx.begin(), idx.end(), j) == idx.end()) {
+            g->nodes[dst++] = g->nodes[j];
+            insert += j < anchor;
+        }
+    }
+    std::move_backward(g->nodes + insert, g->nodes + dst, g->nodes + end + 1);
+    std::copy(std::begin(block), std::end(block), g->nodes + insert);
+    return true;
+}
+
 template<class IsSrcOf>
-static void ggml_vk_order_ssm_in_conv(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params, IsSrcOf is_src_of) {
-    for (int end = 5; end < g->n_nodes; ++end) {
+static void ggml_vk_order_ssm_in_conv(ggml_cgraph * g, const ggml_backend_graph_optimize_params * params,
+                                      IsSrcOf is_src_of, bool deferred) {
+    for (int end = 2; end < g->n_nodes; ++end) {
         ggml_tensor * su = g->nodes[end];
+        if (deferred && su->op == GGML_OP_GDN_CONV_DEFERRED && su->src[0]->op == GGML_OP_VIEW &&
+            su->src[0]->src[0]->op == GGML_OP_MUL_MAT) {
+            ggml_tensor * q = su->src[0], * mm = q->src[0];
+            int mid = end - 1;
+            while (mid > 0 && g->nodes[mid] != q) { --mid; }
+            int start = mid - 1;
+            while (start >= 0 && g->nodes[start] != mm) { --start; }
+            ggml_tensor * block[] = { mm, q, su };
+            const std::array<int, 3> idx = { start, mid, end };
+            if (start < 0 || !ggml_vk_ssm_deferred_nodes(g, idx) || !ggml_vk_pack_ssm(g, block, idx, end, is_src_of)) {
+                continue;
+            }
+            if (params && params->add_alloc_dep) {
+                for (ggml_tensor * t : { mm->src[0], mm->src[1], su->src[1], su->src[2], su->src[3], mm }) {
+                    params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, su);
+                }
+            }
+            continue;
+        }
         if (su->op != GGML_OP_UNARY || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU || su->src[0]->op != GGML_OP_SSM_CONV) {
             continue;
         }
@@ -29526,35 +29708,8 @@ static void ggml_vk_order_ssm_in_conv(ggml_cgraph * g, const ggml_backend_graph_
         if (b >= 0 || !ggml_vk_ssm_in_conv_nodes_ok(g, idx, tail_from)) {
             continue;
         }
-        if (end - idx[0] != 5) {
-            int lo = idx[0], hi = end;
-            for (int j = idx[0]; j <= end && lo <= hi; ++j) {
-                if (std::find(idx.begin(), idx.end(), j) != idx.end()) {
-                    continue;
-                }
-                ggml_tensor * other = g->nodes[j];
-                for (int k = 0; k < 6; ++k) {
-                    if (j < idx[k] && is_src_of(block[k], other)) {
-                        lo = std::max(lo, j + 1);
-                    } else if (j > idx[k] && is_src_of(other, block[k])) {
-                        hi = std::min(hi, j);
-                    }
-                }
-            }
-            if (lo > hi) {
-                continue;
-            }
-            // Compact the gap in place, retaining the relative order of *all* outside work.
-            const int anchor = std::max(lo, std::min(idx[3], hi));
-            int dst = idx[0], insert = dst;
-            for (int j = dst; j <= end; ++j) {
-                if (std::find(idx.begin(), idx.end(), j) == idx.end()) {
-                    g->nodes[dst++] = g->nodes[j];
-                    insert += j < anchor;
-                }
-            }
-            std::move_backward(g->nodes + insert, g->nodes + dst, g->nodes + end + 1);
-            std::copy(std::begin(block), std::end(block), g->nodes + insert);
+        if (!ggml_vk_pack_ssm(g, block, idx, idx[3], is_src_of)) {
+            continue;
         }
         if (params && params->add_alloc_dep) {
             for (ggml_tensor * t : { mm->src[0], mm->src[1], cc->src[0], cv->src[1], mm, cc }) {
@@ -30791,7 +30946,7 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
         std::copy(new_order.begin(), new_order.end(), graph->nodes);
     }
     if (!ctx->device->disable_fusion && ctx->device->pipeline_ssm_in_conv && ggml_vk_ssm_in_conv_enabled()) {
-        ggml_vk_order_ssm_in_conv(graph, params, is_src_of);
+        ggml_vk_order_ssm_in_conv(graph, params, is_src_of, ctx->device->pipeline_ssm_deferred != nullptr);
     }
     if (ggml_vk_glue_fusions_enabled(ctx->device)) {
         ggml_vk_order_attn_gate_pack(graph, params, is_src_of);
@@ -32488,6 +32643,11 @@ static bool ggml_backend_vk_ssm_in_conv_supported(ggml_backend_t backend) {
     return static_cast<ggml_backend_vk_context *>(backend->context)->device->pipeline_ssm_in_conv != nullptr;
 }
 
+static bool ggml_backend_vk_ssm_deferred_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->device->pipeline_ssm_deferred != nullptr;
+}
+
 static uint64_t ggml_backend_vk_gdn_l2_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->gdn_l2_count.load(std::memory_order_relaxed);
@@ -33468,6 +33628,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_ssm_in_conv_supported") == 0) {
         return (void *) ggml_backend_vk_ssm_in_conv_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_ssm_deferred_supported") == 0) {
+        return (void *) ggml_backend_vk_ssm_deferred_supported;
     }
     if (strcmp(name, "ggml_backend_vk_gdn_l2_count") == 0) {
         return (void *) ggml_backend_vk_gdn_l2_count;
