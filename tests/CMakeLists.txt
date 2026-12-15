@@ -326,6 +326,7 @@ llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-d
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-dflash-stream-runs ARGS --dflash-stream-runs)
 if (LLAMA_BUILD_TOOLS AND GGML_CPU AND NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if (Python3_Interpreter_FOUND)

@@ -162,7 +162,8 @@ struct llama_memory_i {
     // are planned: ragged ubatches do, and so does a memory that splits a batch by tokens alone (a unified KV cache).
     virtual bool get_any_lengths() const { return get_ragged(); }
 
-    // the most segments that the attention of one ubatch is built in, see llama_ubatch_split_segments
+    // the most segments that the attention of one ubatch is built in, see llama_ubatch_split_segments, or the most
+    // runs of cache streams, see llama_kv_cache::stream_run
     virtual uint32_t get_n_segments_max() const { return 1; }
 
     //
