@@ -24,8 +24,12 @@ layout(local_size_x = 384) in;
 #define PW_COLS GGML_VK_Q8_0_WMMA_PW_COLS
 layout(local_size_x = 256) in;
 #endif
+#ifdef PACKED_F16
+layout(binding = 0) readonly buffer Tiles { uvec4 planes[]; };
+#else
 layout(binding = 0) readonly buffer A_U32 { uint data_a_u32[]; };
 layout(binding = 0) readonly buffer A_U16 { uint16_t data_a_u16[]; };
+#endif
 #ifdef DATA_A_BF16
 layout(binding = 0) readonly buffer A_V4 { uvec4 data_a_v4[]; };
 #endif
@@ -77,7 +81,11 @@ shared uvec4 buf_a[BM * LDS_ROW / LDS_PACK]; // four f16 pairs per 16-byte store
 #define LDS_INDEX(i) (i)
 #endif
 
-#ifdef DATA_A_BF16
+#ifdef PACKED_F16
+struct WeightBlock {
+    uvec4 chunks[QUANT_K / 8];
+};
+#elif defined(DATA_A_BF16)
 const uint BF16_PER_VEC4 = 8, BF16_VEC4 = QUANT_K / BF16_PER_VEC4;
 struct WeightBlock {
     uvec4 words[BF16_VEC4];
@@ -110,7 +118,22 @@ uint weight_row(const uint m0, const uint tile_row) {
 }
 #endif
 
-#ifdef DATA_A_BF16
+#ifdef PACKED_F16
+void fetch_weights(const uint block, const uint m0, out WeightBlock raw) {
+    const uint tile = (m0 / BM) * (p.stride_a / BK) + block / BLOCKS_PER_ROW;
+    [[unroll]] for (uint i = 0; i < QUANT_K / 8; ++i) {
+        raw.chunks[i] = planes[(tile * (QUANT_K / 8) + i) * (BM * BLOCKS_PER_ROW) + WEIGHT_LANE];
+    }
+}
+
+void stage_weights(const WeightBlock raw) {
+    const uint tid = WEIGHT_LANE;
+    const uint dst = (tid / BLOCKS_PER_ROW * LDS_ROW + tid % BLOCKS_PER_ROW * (QUANT_K / 2)) / LDS_PACK;
+    [[unroll]] for (uint i = 0; i < QUANT_K / 8; ++i) {
+        buf_a[LDS_INDEX(dst + i)] = raw.chunks[i];
+    }
+}
+#elif defined(DATA_A_BF16)
 void fetch_weights(const uint block, const uint m0, out WeightBlock raw) {
     const uint tid = WEIGHT_LANE;
     const uint m = weight_row(m0, tid / BLOCKS_PER_ROW);

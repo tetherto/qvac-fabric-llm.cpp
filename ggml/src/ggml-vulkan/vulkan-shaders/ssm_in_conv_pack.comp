@@ -24,7 +24,14 @@ void main() {
     if (row >= p.M) {
         return;
     }
+#ifdef DENSE_WMMA
+    // Dense WMMA assigns two lanes to each row of a 128 x K64 tile.
+    // Each lane fetches four adjacent groups of eight weights, one
+    // vector from each plane. The dispatcher requires whole row tiles.
+    const uint tile = (row / 128) * steps + pair % steps;
+#else
     const uint tile = (row / 32) * steps + pair % steps;
+#endif
     [[unroll]] for (uint plane = 0; plane < 8; ++plane) {
         const uint block = 2 * pair + plane / 4;
         const f16vec4 d = f16vec4(src[block].d);
@@ -32,10 +39,18 @@ void main() {
         [[unroll]] for (uint i = 0; i < 2; ++i) {
             const uint q = (plane % 4) * 4 + 2 * i;
             const int codes = int(pack32(i16vec2(src[block].qs[q], src[block].qs[q + 1])));
+#ifdef DENSE_WMMA
+            const f16vec4 h = f16vec4(unpack8(codes)) * d;
+#else
             const f16vec4 h = fma(f16vec4(unpack8(codes)), d, f16vec4(0));
+#endif
             out8[2*i]     = packFloat2x16(h.xy);
             out8[2*i + 1] = packFloat2x16(h.zw);
         }
+#ifdef DENSE_WMMA
+        planes[(tile * 4 + plane % 4) * 256 + (row % 128) * 2 + plane / 4] = out8;
+#else
         planes[(tile * 8 + plane) * 32 + row % 32] = out8;
+#endif
     }
 }

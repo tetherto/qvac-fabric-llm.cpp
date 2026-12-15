@@ -12520,6 +12520,24 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
     }
 };
 
+// Optional Vulkan test instrumentation distinguishes a cache hit from
+// a correct but unnecessary repack. Output checks also run without hooks.
+struct test_prefill_tiles {
+    uint64_t fills = 0;
+    uint64_t hits  = 0;
+    bool     enabled = false;
+
+    test_prefill_tiles(ggml_backend_t backend, bool ssm) {
+        using read_fn = bool (*)(ggml_backend_t, bool, uint64_t *, uint64_t *);
+        auto read = backend_proc<read_fn>(backend, "ggml_backend_vk_test_prefill_tiles");
+        enabled = read && read(backend, ssm, &fills, &hits);
+    }
+
+    bool matches(const test_prefill_tiles & prior, int new_fills, int new_hits) const {
+        return !enabled || (fills == prior.fills + new_fills && hits == prior.hits + new_hits);
+    }
+};
+
 // A real WEIGHTS allocation lets the Strix Halo path reuse packed tiles.
 // Verify both a second evaluation and a write to that same allocation.
 struct test_ssm_in_conv_cached : test_ssm_in_conv_l2 {
@@ -12546,6 +12564,7 @@ struct test_ssm_in_conv_cached : test_ssm_in_conv_l2 {
         if (!error.empty() || !expected_fusion_delta()) {
             return error;
         }
+        const test_prefill_tiles before(backend, true);
         const auto original = snapshot(z);
         const auto run = [&]() {
             reset_for_replay({});
@@ -12555,11 +12574,18 @@ struct test_ssm_in_conv_cached : test_ssm_in_conv_l2 {
             return "SSM projection changed on reuse";
         }
 
+        const test_prefill_tiles after(backend, true);
+        if (!after.matches(before, 0, 1)) {
+            return "SSM projection failed to reuse packed weights";
+        }
         // The first Z channel follows Q, K and V in the projection.
         const std::vector<uint8_t> zero(conv.w->nb[1], 0);
         ggml_backend_tensor_set(conv.w, zero.data(), conv.c * conv.w->nb[1], zero.size());
         if (!run() || snapshot(z) == original) {
             return "SSM projection reused stale weights";
+        }
+        if (!test_prefill_tiles(backend, true).matches(after, 1, 0)) {
+            return "SSM projection failed to refresh packed weights";
         }
         std::vector<float> first(conv.n);
         ggml_backend_tensor_get_2d(z, first.data(), 0, sizeof(float), conv.n, z->nb[1], sizeof(float));
@@ -26595,6 +26621,56 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     bool expect_no_fusion() override { return has_counter && supported && !takes_wmma(); }
 };
 
+struct test_mul_mat_dense_cached : test_mul_mat {
+    ggml_tensor * result = nullptr;
+    test_mul_mat_dense_cached(int64_t m, int64_t n) :
+        test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",wmma_cache=1"; }
+
+    using test_mul_mat::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        result = test_mul_mat::build_graph(ctx, ctx_weights);
+        return result;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_dense_q8_0_wmma_supported")) {
+            return {};
+        }
+        const bool eligible = m % 128 == 0 && n >= 512;
+        const test_prefill_tiles before(backend, false);
+        auto get = [&]() {
+            std::vector<uint8_t> bytes(ggml_nbytes(result));
+            ggml_backend_tensor_get(result, bytes.data(), 0, bytes.size());
+            return bytes;
+        };
+        const auto initial = get();
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS || get() != initial) {
+            return "dense projection changed on reuse";
+        }
+        const test_prefill_tiles again(backend, false);
+        if (!again.matches(before, 0, eligible)) {
+            return "incorrect dense projection tile reuse";
+        }
+
+        // Clear a row in the second tile. All other output rows stay unchanged.
+        auto * weight = result->src[0];
+        const std::vector<uint8_t> zeros(weight->nb[1], 0);
+        constexpr int row = 131;
+        ggml_backend_tensor_set(weight, zeros.data(), row * weight->nb[1], zeros.size());
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS ||
+                !test_prefill_tiles(backend, false).matches(again, eligible, 0)) {
+            return "incorrect dense projection tile refresh";
+        }
+        auto expected = initial;
+        for (int64_t i = 0; i < n; ++i) {
+            memset(expected.data() + i * result->nb[1] + row * sizeof(float), 0, sizeof(float));
+        }
+        return expected == get() ? "" : "dense projection failed after a weight write";
+    }
+};
+
 // A dense Q8_0 projection past the producer-wave tile's 64 columns that Vulkan runs on its wide variant below K 1024.
 struct test_mul_mat_dense_q8_0_pw_wide : public test_mul_mat_dense_q8_0_wmma {
     static constexpr int64_t pw_narrow_max_n = 64;
@@ -29883,6 +29959,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F16, 67, 1, 1024));
     test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F32, 67, 1, 2048));
     test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F16, 67, 1, 2048));
+    const char * dense_pack = getenv("GGML_VK_Q8_0_WMMA_PACK");
+    if (dense_pack && atoi(dense_pack)) {
+        for (int n : {511, 512, 513}) {
+            test_cases.emplace_back(new test_mul_mat_dense_cached(384, n));
+        }
+        test_cases.emplace_back(new test_mul_mat_dense_cached(385, 513));
+    }
     // the WMMA tile's column bounds on the same projections: 16 stays off it, 17-31 take it on M 2048-8192, 32 on all four
     for (int64_t n : {16, 17, 24, 31, 32}) {
         for (const auto & [m, k] : dense_q8_projections) {

@@ -764,6 +764,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         // RADV GFX11 dense GEMM with activations in WMMA registers
         if (matmul_id_type == MatMulIdType::NONE) {
             string_to_spv("matmul_q8_0_f16_wmma", "mul_mm_q8_0_wmma.comp", base_dict, fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_q8_0_f16_wmma_packed", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"PACKED_F16", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw_wide", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}, {"WMMA_PW_WIDE", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}}), fp16, coopmat, coopmat2, f16acc);
@@ -916,6 +917,7 @@ void process_shaders() {
     string_to_spv("ssm_in_conv_l2", "ssm_in_conv.comp", {{"GDN_L2", "1"}}, true, true);
     string_to_spv("ssm_in_conv_l2_packed", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"PACKED_F16", "1"}}, true, true);
     string_to_spv("ssm_in_conv_pack", "ssm_in_conv_pack.comp", {});
+    string_to_spv("q8_0_wmma_pack", "ssm_in_conv_pack.comp", {{"DENSE_WMMA", "1"}});
     string_to_spv("ssm_in_conv_boundary_l2", "ssm_in_conv_boundary.comp", {{"GDN_L2", "1"}});
     for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
         string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",

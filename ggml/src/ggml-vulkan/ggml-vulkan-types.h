@@ -1063,6 +1063,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_in_conv, pipeline_ssm_in_conv_boundary;
     vk_pipeline pipeline_ssm_in_conv_l2, pipeline_ssm_in_conv_boundary_l2;
     vk_pipeline pipeline_ssm_in_conv_pack, pipeline_ssm_in_conv_l2_packed;
+    vk_pipeline pipeline_q8_0_wmma_pack;
+    vk_pipeline pipeline_q8_0_wmma_packed;
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_hc_pre;
@@ -1925,6 +1927,10 @@ struct vk_weight_tile_cache {
 
     size_t max_entries;
     size_t max_bytes;
+#ifdef GGML_VULKAN_TEST_HOOKS
+    uint64_t fills = 0;
+    uint64_t hits  = 0;
+#endif
     std::map<std::pair<vk_bf16_weight_key, uint32_t>, vk_weight_tiles> weights;
     size_t bytes = 0;
 };
@@ -2006,6 +2012,7 @@ struct ggml_backend_vk_context {
     vk_weight_tile_cache q8_0_tiles  { 256, 1536 };
     vk_weight_tile_cache hc_up_tiles { 128,  192 };
     vk_weight_tile_cache ssm_tiles   {  32, 1536 };
+    vk_weight_tile_cache dense_tiles { 192, 1536 };
 
     struct {
         vk_buffer buffer;

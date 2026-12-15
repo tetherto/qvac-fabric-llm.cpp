@@ -4691,6 +4691,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     create_mm_pipelines(dense_q8_0_wmma_key, {tile}, "matmul_q8_0_f16_wmma", matmul_q8_0_f16_wmma_cm1_len,
                                         matmul_q8_0_f16_wmma_cm1_data, sizeof(vk_mat_mat_push_constants), 3, fixed,
                                         false, true, wmma_subgroup_size, false);
+                    const char * pack = getenv("GGML_VK_Q8_0_WMMA_PACK");
+                    if (pack && atoi(pack) && ggml_vk_is_gfx1151(device)) {
+                        const auto & base = device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_pack, "q8_0_wmma_pack",
+                                                q8_0_wmma_pack_len, q8_0_wmma_pack_data, "main", 2,
+                                                sizeof(vk_ssm_in_conv_push_constants), {128, 1, 1}, {}, 1);
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_packed, "matmul_q8_0_f16_wmma_packed",
+                                                matmul_q8_0_f16_wmma_packed_cm1_len, matmul_q8_0_f16_wmma_packed_cm1_data, "main",
+                                                base->parameter_count, base->push_constant_size, base->wg_denoms, {},
+                                                base->align, false, true, wmma_subgroup_size);
+                    }
                     if (ggml_vk_dense_q8_0_wmma_pw_device(device)) {
                         const auto & base = device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
                         ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_pw, "matmul_q8_0_f16_wmma_pw",
@@ -10795,6 +10806,9 @@ static bool ggml_vk_convrot_gemm_prefers_split_k(const vk_device & device, int64
 
 static vk_hc_pre_epilogue ggml_vk_match_hc_pre(const ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i);
 
+static bool ggml_vk_dense_q8_0_tiles(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                     const ggml_tensor * weight, vk_subbuffer & x);
+
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k,
                                   const ggml_cgraph * graph = nullptr, int node_idx = 0,
                                   vk_buffer src0_override = nullptr, vk_buffer src1_override = nullptr, vk_buffer dst_override = nullptr,
@@ -11231,9 +11245,18 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ggml_vk_dispatch_hc_pre(ctx, subctx, hc_pre, { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
                                 ne01, ne11, ne10, padded_n, exp_slots);
     } else {
+        // Use the same accumulator chain and grid as the ordinary tile. Only
+        // the A loads change. Tiny batches cannot amortize decoding the weights.
+        vk_subbuffer x { d_X, x_buf_offset, x_range };
+        if (ctx->device->pipeline_q8_0_wmma_packed && wmma_map && pipeline == wmma_map->front().unaligned &&
+            !hc_pre.out && !src0_override && !qx_needs_dequant && !use_stream_k && split_k == 1 &&
+            ne11 >= 512 && ggml_is_matrix(src1) && ggml_vk_dense_q8_0_tiles(ctx, subctx, src0, x)) {
+            pipeline = ctx->device->pipeline_q8_0_wmma_packed;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        }
         ggml_vk_matmul(
             ctx, subctx, pipeline,
-            { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+            std::move(x), { d_Y, y_buf_offset, y_range },
             ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, split_k_size },
             ne01, ne11, ne10,
             ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
@@ -11692,8 +11715,37 @@ static vk_buffer ggml_vk_weight_tiles(ggml_backend_vk_context * ctx, vk_context 
         ggml_vk_dispatch_pipeline(ctx, subctx, pack, { x, vk_subbuffer { it->second.tiles, 0, bytes } },
                                   pc, { elements, 1, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
+#ifdef GGML_VULKAN_TEST_HOOKS
+        ++cache.fills;
+    } else {
+        ++cache.hits;
+#endif
     }
     return it->second.tiles;
+}
+
+static bool ggml_vk_dense_q8_0_tiles(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                     const ggml_tensor * weight, vk_subbuffer & x) {
+    const int64_t k = weight->ne[0];
+    const int64_t m = weight->ne[1];
+    if (weight->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(weight) || !ggml_is_contiguous(weight) ||
+        k % wmma_k_step != 0 || m % wmma_tile_m != 0 || k > 8192 || m > 16384) {
+        return false;
+    }
+    const size_t bytes = size_t(k) * m * sizeof(ggml_fp16_t);
+    const uint32_t pairs = uint32_t(k / wmma_k_step * m);
+    const auto & limits = ctx->device->properties.limits;
+    if (bytes > limits.maxStorageBufferRange || CEIL_DIV(pairs, 128u) > limits.maxComputeWorkGroupCount[0]) {
+        return false;
+    }
+    const vk_ssm_in_conv_push_constants pc { uint32_t(m), 0, uint32_t(k), 0, 0 };
+    vk_buffer tiles = ggml_vk_weight_tiles(ctx, subctx, weight, x, ctx->dense_tiles,
+                                           ctx->device->pipeline_q8_0_wmma_pack, pairs, pc, bytes);
+    if (!tiles) {
+        return false;
+    }
+    x = { tiles, 0, bytes };
+    return true;
 }
 
 static vk_buffer ggml_vk_mmvq_tiles(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
@@ -23345,7 +23397,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
             ggml_vk_destroy_buffer(head.buffer);
         }
     }
-    for (auto * cache : { &ctx->q4_k_tiles, &ctx->q8_0_tiles, &ctx->hc_up_tiles, &ctx->ssm_tiles }) {
+    for (auto * cache : { &ctx->q4_k_tiles, &ctx->q8_0_tiles, &ctx->hc_up_tiles, &ctx->ssm_tiles, &ctx->dense_tiles }) {
         for (auto & entry : cache->weights) {
             ggml_vk_destroy_buffer(entry.second.tiles);
         }
@@ -32546,6 +32598,15 @@ static uint64_t ggml_backend_vk_fa_prep_fuse_count(ggml_backend_t backend) {
 }
 
 #ifdef GGML_VULKAN_TEST_HOOKS
+static bool ggml_backend_vk_test_prefill_tiles(ggml_backend_t backend, bool ssm, uint64_t * fills, uint64_t * hits) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    const auto & cache = ssm ? ctx->ssm_tiles : ctx->dense_tiles;
+    *fills = cache.fills;
+    *hits  = cache.hits;
+    return ssm ? bool(ctx->device->pipeline_ssm_in_conv_l2_packed) : bool(ctx->device->pipeline_q8_0_wmma_packed);
+}
+
 static void ggml_backend_vk_test_force_mmid_gemm(ggml_backend_t backend, bool force) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     static_cast<ggml_backend_vk_context *>(backend->context)->test_force_mmid_gemm = force;
@@ -33469,6 +33530,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
         return (void *) ggml_backend_vk_fa_prep_fuse_count;
     }
 #ifdef GGML_VULKAN_TEST_HOOKS
+    if (strcmp(name, "ggml_backend_vk_test_prefill_tiles") == 0) {
+        return (void *) ggml_backend_vk_test_prefill_tiles;
+    }
     if (strcmp(name, "ggml_backend_vk_test_force_mmid_gemm") == 0) {
         return (void *) ggml_backend_vk_test_force_mmid_gemm;
     }
