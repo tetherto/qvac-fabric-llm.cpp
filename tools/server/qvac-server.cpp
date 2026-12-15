@@ -1239,9 +1239,10 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         }
         prepared.body["id_slot"]                    = lease.index;
         prepared.body["qvac_restored_conversation"] = lease.restored_conversation;
-        prepared.body["cache_prompt"] =
+        const bool cache_prompt =
             server->share_cache || !json_value(prepared.body, "qvac_cacheKey", std::string()).empty();
-        const auto req                              = request(prepared.body, stop);
+        prepared.body["cache_prompt"] = cache_prompt;
+        const auto req                = request(prepared.body, stop);
         std::string reasoning_prefix;
         auto        response = server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(),
                                                          admission.get(), reasoning_prefix);
@@ -1356,6 +1357,11 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                     0;
         }
         if (!stop()) {
+            // Legacy single-slot generation reports the state kept after the request.
+            if (server->params.n_parallel == 1 && !lease.rollback && !cache_prompt &&
+                json_value(prepared.body, "qvac_baseCacheKey", std::string()).empty()) {
+                stats->cached_tokens = 0;
+            }
             lease.committed = true;
         }
         token("", 0, user);  // Existing single-response API includes one empty terminal chunk.
