@@ -41252,7 +41252,9 @@ static void ggml_cl_sum_rows_impl(ggml_backend_t backend, const ggml_tensor * sr
 
     cl_kernel kernel;
 
-    const bool is_c4 = ne00 % 4 == 0;
+    const cl_ulong c4_align = 4 * sizeof(float);
+    const bool is_c4 = ne00 % 4 == 0 && offset0 % c4_align == 0 &&
+                       nb01 % c4_align == 0 && nb02 % c4_align == 0 && nb03 % c4_align == 0;
     if (is_c4) {
         kernel = backend_ctx->kernel_sum_rows_f32_4;
     } else {

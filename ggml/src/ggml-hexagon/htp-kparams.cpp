@@ -158,6 +158,28 @@ static bool htp_set_is_inplace(const struct ggml_tensor * op) {
     return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
 }
 
+static bool htp_span_extend(uint64_t * end, int64_t ne, uint64_t nb) {
+    uint64_t span = 0;
+    return ne > 0 && !__builtin_mul_overflow((uint64_t) (ne - 1), nb, &span) && !__builtin_add_overflow(*end, span, end);
+}
+
+static bool htp_region_span_extend(const ggml_tensor & region, uint64_t * end) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (!htp_span_extend(end, region.ne[i], region.nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// every byte SET writes, from its offset to the end of its last element, lies inside dst
+static bool htp_set_fits(const struct ggml_tensor * op) {
+    const ggml_tensor region = htp_set_region(op);
+    uint64_t end = (uint64_t) (uint32_t) ggml_get_op_params_i32(op, 3);
+    return ggml_get_op_params_i32(op, 3) >= 0 && !__builtin_add_overflow(end, (uint64_t) region.nb[0], &end) &&
+           htp_region_span_extend(region, &end) && end <= ggml_nbytes(op);
+}
+
 ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
     size_t stride = 0;
     htp_rows_stride(t->ne, t->nb, &stride);
@@ -6042,7 +6064,7 @@ bool htp_kparams_solve(
         case HTP_OP_CPY:
         case HTP_OP_CPY_FENCE:
             if (op->op == GGML_OP_SET) {
-                if (!htp_set_is_inplace(op)) {
+                if (!htp_set_is_inplace(op) || !htp_set_fits(op)) {
                     return false;
                 }
                 const ggml_tensor region = htp_set_region(op);
