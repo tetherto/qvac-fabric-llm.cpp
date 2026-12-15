@@ -1408,8 +1408,10 @@ if (PARAKEET_BUILD_TESTS)
 
     add_executable(test-clean-mode
         test/test_clean_mode.cpp
+        src/parakeet_coreml_path.cpp
         src/parakeet_ctc.cpp
         src/parakeet_engine.cpp
+        src/parakeet_fit.cpp
         src/parakeet_nemotron.cpp
         src/parakeet_unified.cpp
         src/parakeet_log.cpp

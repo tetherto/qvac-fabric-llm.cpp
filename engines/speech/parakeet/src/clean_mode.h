@@ -8,6 +8,7 @@
 #include "gguf.h"
 
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,9 @@ inline constexpr const char * kCleanModeDownSuffix          = ".down";
 inline constexpr const char * kCleanModeUpSuffix            = ".up";
 inline constexpr const char * kCleanModeLstmInputBias       = "clean.tdt.predict.lstm.0.b_ih";
 inline constexpr const char * kCleanModeJointPredictionBias = "clean.tdt.joint.pred.bias";
+inline constexpr const char * kEncoderBlockPrefix           = "encoder.blk.";
+inline constexpr const char * kEncoderWeightSuffix          = ".weight";
+inline constexpr int          kProjectionDims               = 2;
 
 struct LowRankUpdate {
     ggml_tensor * down = nullptr;
@@ -88,18 +92,63 @@ inline ggml_tensor * require_clean_mode_tensor(ggml_context * weights, const std
     return tensor;
 }
 
-inline LowRankUpdate load_low_rank_update(ggml_context * weights, const std::string & stem) {
-    return LowRankUpdate{require_clean_mode_tensor(weights, stem + kCleanModeDownSuffix),
-                         require_clean_mode_tensor(weights, stem + kCleanModeUpSuffix)};
+inline bool is_matrix(const ggml_tensor * tensor, int64_t columns, int64_t rows) {
+    return tensor->ne[0] == columns && tensor->ne[1] == rows && tensor->ne[2] == 1 && tensor->ne[3] == 1;
 }
 
-inline CleanModeBlock load_clean_mode_block(ggml_context * weights, int layer) {
-    const std::string prefix = kCleanModeBlockPrefix + std::to_string(layer) + ".";
-    CleanModeBlock block;
-    for (const CleanModeSite & site : kCleanModeSites) {
-        block.*site.update = load_low_rank_update(weights, prefix + site.name);
+inline bool low_rank_update_fits(const LowRankUpdate & update, const ggml_tensor * weight, int64_t rank) {
+    const int dims = ggml_n_dims(weight);
+    if (dims < kProjectionDims) return false;
+    const int64_t inputs  = weight->ne[dims - 2];
+    const int64_t outputs = weight->ne[dims - 1];
+    return ggml_nelements(weight) == inputs * outputs &&
+           is_matrix(update.down, inputs, rank) && is_matrix(update.up, rank, outputs);
+}
+
+inline int64_t clean_mode_rank(const gguf_context * gguf) {
+    const int64_t key = gguf_find_key(gguf, kCleanModeRankKey);
+    if (key < 0 || gguf_get_kv_type(gguf, key) != GGUF_TYPE_UINT32 || gguf_get_val_u32(gguf, key) == 0) {
+        throw std::runtime_error(std::string("gguf: ") + kCleanModeRankKey + " must be a positive uint32");
     }
-    return block;
+    return gguf_get_val_u32(gguf, key);
+}
+
+inline LowRankUpdate load_low_rank_update(ggml_context * weights, const std::string & stem,
+                                          const ggml_tensor * weight, int64_t rank) {
+    const LowRankUpdate update{require_clean_mode_tensor(weights, stem + kCleanModeDownSuffix),
+                               require_clean_mode_tensor(weights, stem + kCleanModeUpSuffix)};
+    if (!low_rank_update_fits(update, weight, rank)) {
+        throw std::runtime_error("gguf: Clean Mode pair '" + stem + "' does not fit its weight and rank " +
+                                 std::to_string(rank));
+    }
+    return update;
+}
+
+inline ggml_tensor * require_adapted_weight(ggml_context * weights, const std::string & name) {
+    ggml_tensor * weight = ggml_get_tensor(weights, name.c_str());
+    if (!weight) throw std::runtime_error("gguf: Clean Mode adapts '" + name + "', which the model does not have");
+    return weight;
+}
+
+inline CleanModeBlock load_clean_mode_block(ggml_context * weights, int layer, int64_t rank) {
+    const std::string block = std::to_string(layer) + ".";
+    CleanModeBlock adapted;
+    for (const CleanModeSite & site : kCleanModeSites) {
+        const ggml_tensor * weight =
+            require_adapted_weight(weights, kEncoderBlockPrefix + block + site.name + kEncoderWeightSuffix);
+        adapted.*site.update = load_low_rank_update(weights, kCleanModeBlockPrefix + block + site.name, weight, rank);
+    }
+    return adapted;
+}
+
+inline ggml_tensor * load_clean_mode_bias(ggml_context * weights, const char * name,
+                                          const ggml_tensor * verbatim) {
+    ggml_tensor * bias = require_clean_mode_tensor(weights, name);
+    if (!ggml_are_same_shape(bias, verbatim)) {
+        throw std::runtime_error(std::string("gguf: Clean Mode bias '") + name +
+                                 "' does not have the shape of '" + ggml_get_name(verbatim) + "'");
+    }
+    return bias;
 }
 
 inline ggml_tensor * low_rank_delta(ggml_context * ctx, const LowRankUpdate & update, ggml_tensor * x) {

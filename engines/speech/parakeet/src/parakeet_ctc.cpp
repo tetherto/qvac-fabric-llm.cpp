@@ -2661,25 +2661,23 @@ static void load_transcribepsy_eu_weights(const gguf_context * g,
     gate.mlp3_b = read("mlp.3.bias", 1);
 }
 
-static bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml) {
-    return clean_mode && coreml.use == CoremlOptions::Use::require;
-}
-
 static CoremlOptions coreml_switched_off(CoremlOptions coreml) {
     coreml.use = CoremlOptions::Use::off;
     return coreml;
 }
 
-static void bind_clean_mode_blocks(ggml_context * ctx, std::vector<BlockWeights> & blocks) {
+static void bind_clean_mode_blocks(ggml_context * ctx, std::vector<BlockWeights> & blocks, int64_t rank) {
     for (size_t layer = 0; layer < blocks.size(); ++layer) {
-        blocks[layer].clean = load_clean_mode_block(ctx, static_cast<int>(layer));
+        blocks[layer].clean = load_clean_mode_block(ctx, static_cast<int>(layer), rank);
     }
 }
 
-static void bind_clean_mode_weights(ggml_context * ctx, ParakeetCtcModel & model) {
-    bind_clean_mode_blocks(ctx, model.blocks);
-    model.tdt.lstm.front().b_ih = require_clean_mode_tensor(ctx, kCleanModeLstmInputBias);
-    model.tdt.joint_pred_b      = require_clean_mode_tensor(ctx, kCleanModeJointPredictionBias);
+static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model) {
+    if (model.tdt.lstm.empty()) throw std::runtime_error("gguf: Clean Mode needs a TDT prediction network");
+    bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
+    ggml_tensor *& lstm_input_bias = model.tdt.lstm.front().b_ih;
+    lstm_input_bias        = load_clean_mode_bias(ctx, kCleanModeLstmInputBias, lstm_input_bias);
+    model.tdt.joint_pred_b = load_clean_mode_bias(ctx, kCleanModeJointPredictionBias, model.tdt.joint_pred_b);
     model.clean_mode = true;
 }
 
@@ -3083,7 +3081,7 @@ static int load_from_gguf_impl(const std::string & gguf_path,
                              out_model.encoder_cfg.long_form_context_hint,
                              out_model.model_variant);
     out_model.tdt_minimum_push_chunk_ms = tdt_minimum_push_chunk_ms(
-        static_cast<int>(get_u32(g, kMinimumPushChunkKey, 0)), get_str(g, "general.description", ""));
+        get_u32(g, kMinimumPushChunkKey, 0), get_str(g, "general.description", ""));
     if (out_model.model_type == ParakeetModelType::NEMOTRON) {
         load_nemotron_metadata(g, out_model);
     }
@@ -3309,7 +3307,7 @@ static int load_from_gguf_impl(const std::string & gguf_path,
             PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model that runs its ggml encoder\n");
             return kGgufLoadNoCleanMode;
         }
-        bind_clean_mode_weights(impl->ctx, out_model);
+        bind_clean_mode_weights(g, impl->ctx, out_model);
         if (verbose) PARAKEET_LOG_INFO("parakeet: Clean Mode adapter applied\n");
     }
 

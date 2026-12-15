@@ -1,12 +1,15 @@
 // Model-free checks of TranscribePsy2 Clean Mode: the low-rank term the encoder
 // graph adds equals the matmul with the adapter folded into the weight, a
 // verbatim load leaves the adapter tensors without memory, a block binds every
-// adapted site, and a GGUF without the adapter is rejected.
+// adapted site and refuses pairs and biases whose shapes do not fit the model,
+// a GGUF without the adapter is rejected, and neither the engine nor the fit
+// projection accepts Clean Mode together with a required Core ML sidecar.
 //
 // Exit 0 on success; non-zero with FAIL lines otherwise.
 
 #include "clean_mode.h"
 #include "parakeet/engine.h"
+#include "parakeet/fit.h"
 #include "parakeet_ctc.h"
 
 #include "ggml-cpu.h"
@@ -14,7 +17,9 @@
 #include "gguf.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -35,6 +40,21 @@ constexpr const char * kParakeetArchitecture = "parakeet-ctc";
 constexpr const char * kUnrelatedTensor = "cleanup.weight";
 constexpr const char * kEncoderTensor = "encoder.blk.0.ff1.linear1.weight";
 constexpr const char * kAdapterTensor = "clean.blk.0.ff1.linear1.down";
+constexpr const char * kVerbatimBias = "tdt.predict.lstm.0.b_ih";
+constexpr const char * kRenamedTensor = "renamed";
+constexpr const char * kInvalidArguments = "invalid-arguments";
+constexpr const char * kFitThrew = "threw";
+
+struct PairShape {
+    int down_columns;
+    int down_rows;
+    int up_columns;
+    int up_rows;
+};
+
+constexpr PairShape kFittingPair{kInputs, kRank, kRank, kOutputs};
+constexpr PairShape kPairWithWrongInputs{kInputs + 1, kRank, kRank, kOutputs};
+constexpr PairShape kPairWithWrongOutputs{kInputs, kRank, kRank, kOutputs - 1};
 
 int g_failures = 0;
 
@@ -121,17 +141,43 @@ void verbatim_load_leaves_adapter_without_memory() {
     ggml_free(ctx);
 }
 
+ggml_tensor * named_matrix(ggml_context * ctx, const std::string & name, int columns, int rows) {
+    ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, columns, rows);
+    ggml_set_name(tensor, name.c_str());
+    return tensor;
+}
+
+ggml_tensor * named_vector(ggml_context * ctx, const std::string & name, int length) {
+    ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, length);
+    ggml_set_name(tensor, name.c_str());
+    return tensor;
+}
+
 std::string site_stem(const parakeet::CleanModeSite & site) {
     return std::string(parakeet::kCleanModeBlockPrefix) + std::to_string(kLayer) + "." + site.name;
 }
 
-void add_block_tensors(ggml_context * ctx, const char * omitted_site) {
+std::string site_weight(const parakeet::CleanModeSite & site) {
+    return std::string(parakeet::kEncoderBlockPrefix) + std::to_string(kLayer) + "." + site.name +
+           parakeet::kEncoderWeightSuffix;
+}
+
+const parakeet::CleanModeSite & last_site() {
+    return parakeet::kCleanModeSites.back();
+}
+
+void add_site_tensors(ggml_context * ctx, const parakeet::CleanModeSite & site, const PairShape & pair) {
+    named_matrix(ctx, site_weight(site), kInputs, kOutputs);
+    named_matrix(ctx, site_stem(site) + parakeet::kCleanModeDownSuffix, pair.down_columns, pair.down_rows);
+    named_matrix(ctx, site_stem(site) + parakeet::kCleanModeUpSuffix, pair.up_columns, pair.up_rows);
+}
+
+ggml_context * block_context(const PairShape & last_site_pair) {
+    ggml_context * ctx = ggml_init({kContextBytes, nullptr, true});
     for (const parakeet::CleanModeSite & site : parakeet::kCleanModeSites) {
-        named_tensor(ctx, site_stem(site) + parakeet::kCleanModeDownSuffix);
-        if (omitted_site == nullptr || std::string(omitted_site) != site.name) {
-            named_tensor(ctx, site_stem(site) + parakeet::kCleanModeUpSuffix);
-        }
+        add_site_tensors(ctx, site, &site == &last_site() ? last_site_pair : kFittingPair);
     }
+    return ctx;
 }
 
 bool block_matches_named_tensors(ggml_context * ctx, const parakeet::CleanModeBlock & block) {
@@ -146,28 +192,118 @@ bool block_matches_named_tensors(ggml_context * ctx, const parakeet::CleanModeBl
     return matches;
 }
 
-bool block_load_names_missing_tensor(ggml_context * ctx, const std::string & missing) {
+bool block_load_fails_naming(ggml_context * ctx, int rank, const std::string & named) {
     try {
-        parakeet::load_clean_mode_block(ctx, kLayer);
+        parakeet::load_clean_mode_block(ctx, kLayer, rank);
     } catch (const std::runtime_error & error) {
-        return std::string(error.what()).find(missing) != std::string::npos;
+        return std::string(error.what()).find(named) != std::string::npos;
     }
     return false;
 }
 
 void block_binds_every_adapted_site() {
-    ggml_context * complete = ggml_init({kContextBytes, nullptr, true});
-    add_block_tensors(complete, nullptr);
-    expect(block_matches_named_tensors(complete, parakeet::load_clean_mode_block(complete, kLayer)),
+    ggml_context * complete = block_context(kFittingPair);
+    expect(block_matches_named_tensors(complete, parakeet::load_clean_mode_block(complete, kLayer, kRank)),
            "a block binds the down and up tensors of all eleven sites");
+    const std::string missing_up = site_stem(last_site()) + parakeet::kCleanModeUpSuffix;
+    ggml_set_name(ggml_get_tensor(complete, missing_up.c_str()), kRenamedTensor);
+    expect(block_load_fails_naming(complete, kRank, missing_up), "a missing adapter tensor is reported by name");
     ggml_free(complete);
 
-    const parakeet::CleanModeSite & omitted = parakeet::kCleanModeSites.back();
-    ggml_context * incomplete = ggml_init({kContextBytes, nullptr, true});
-    add_block_tensors(incomplete, omitted.name);
-    expect(block_load_names_missing_tensor(incomplete, site_stem(omitted) + parakeet::kCleanModeUpSuffix),
-           "a missing adapter tensor is reported by name");
-    ggml_free(incomplete);
+    ggml_context * unadaptable = block_context(kFittingPair);
+    ggml_set_name(ggml_get_tensor(unadaptable, site_weight(last_site()).c_str()), kRenamedTensor);
+    expect(block_load_fails_naming(unadaptable, kRank, site_weight(last_site())),
+           "a pair without the weight it adapts is reported by that weight");
+    ggml_free(unadaptable);
+}
+
+void malformed_pair_is_rejected(const PairShape & last_site_pair, int declared_rank,
+                                const parakeet::CleanModeSite & rejected_site, const char * what) {
+    ggml_context * ctx = block_context(last_site_pair);
+    expect(block_load_fails_naming(ctx, declared_rank, site_stem(rejected_site)), what);
+    ggml_free(ctx);
+}
+
+void block_refuses_pairs_that_do_not_fit() {
+    malformed_pair_is_rejected(kPairWithWrongInputs, kRank, last_site(),
+                               "a down matrix with another input width than its weight is rejected");
+    malformed_pair_is_rejected(kPairWithWrongOutputs, kRank, last_site(),
+                               "an up matrix with another output width than its weight is rejected");
+    malformed_pair_is_rejected(kFittingPair, kRank + 1, parakeet::kCleanModeSites.front(),
+                               "a pair of another rank than the declared one is rejected");
+}
+
+void pair_fits_matrix_and_pointwise_weights() {
+    ggml_context * ctx = ggml_init({kContextBytes, nullptr, true});
+    const parakeet::LowRankUpdate update{ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kInputs, kRank),
+                                         ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kRank, kOutputs)};
+    expect(parakeet::low_rank_update_fits(update, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kInputs, kOutputs), kRank),
+           "a pair fits a matrix weight of its input and output widths");
+    expect(parakeet::low_rank_update_fits(update, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kInputs, kOutputs), kRank),
+           "a pair fits a pointwise convolution weight with a unit kernel");
+    expect(!parakeet::low_rank_update_fits(update, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, kInputs, kOutputs), kRank),
+           "a pair does not fit a convolution weight with a wider kernel");
+    expect(!parakeet::low_rank_update_fits(update, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kInputs), kRank),
+           "a pair does not fit a vector");
+    ggml_free(ctx);
+}
+
+bool bias_load_fails_naming(ggml_context * ctx, const ggml_tensor * verbatim, const std::string & named) {
+    try {
+        parakeet::load_clean_mode_bias(ctx, parakeet::kCleanModeLstmInputBias, verbatim);
+    } catch (const std::runtime_error & error) {
+        return std::string(error.what()).find(named) != std::string::npos;
+    }
+    return false;
+}
+
+void bias_must_have_the_verbatim_shape() {
+    ggml_context * ctx = ggml_init({kContextBytes, nullptr, true});
+    const ggml_tensor * verbatim = named_vector(ctx, kVerbatimBias, kOutputs);
+    expect(bias_load_fails_naming(ctx, verbatim, parakeet::kCleanModeLstmInputBias),
+           "a missing Clean Mode bias is reported by name");
+    ggml_tensor * clean = named_vector(ctx, parakeet::kCleanModeLstmInputBias, kOutputs);
+    expect(parakeet::load_clean_mode_bias(ctx, parakeet::kCleanModeLstmInputBias, verbatim) == clean,
+           "a Clean Mode bias of the verbatim shape replaces it");
+    ggml_free(ctx);
+
+    ggml_context * undersized = ggml_init({kContextBytes, nullptr, true});
+    named_vector(undersized, parakeet::kCleanModeLstmInputBias, kOutputs - 1);
+    expect(bias_load_fails_naming(undersized, named_vector(undersized, kVerbatimBias, kOutputs), kVerbatimBias),
+           "an undersized Clean Mode bias is rejected naming the bias it would replace");
+    ggml_free(undersized);
+}
+
+bool rank_is_rejected(gguf_context * gguf) {
+    bool rejected = false;
+    try {
+        parakeet::clean_mode_rank(gguf);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    gguf_free(gguf);
+    return rejected;
+}
+
+gguf_context * gguf_with_rank(uint32_t rank) {
+    gguf_context * gguf = gguf_init_empty();
+    gguf_set_val_u32(gguf, parakeet::kCleanModeRankKey, rank);
+    return gguf;
+}
+
+gguf_context * gguf_with_text_rank() {
+    gguf_context * gguf = gguf_init_empty();
+    gguf_set_val_str(gguf, parakeet::kCleanModeRankKey, "2");
+    return gguf;
+}
+
+void declared_rank_must_be_a_positive_uint32() {
+    gguf_context * declared = gguf_with_rank(kRank);
+    expect(parakeet::clean_mode_rank(declared) == kRank, "the declared rank is read from its key");
+    gguf_free(declared);
+    expect(rank_is_rejected(gguf_init_empty()), "a GGUF without the rank key has no declared rank");
+    expect(rank_is_rejected(gguf_with_rank(0)), "a zero rank is rejected");
+    expect(rank_is_rejected(gguf_with_text_rank()), "a rank of another type is rejected");
 }
 
 std::string write_gguf(bool with_adapter_key) {
@@ -201,6 +337,18 @@ bool engine_refuses_clean_mode(const std::string & path, parakeet::CoremlOptions
     return false;
 }
 
+std::string fit_reason(const std::string & path, parakeet::CoremlOptions::Use coreml_use) {
+    parakeet::FitOptions options;
+    options.model_gguf_path = path;
+    options.clean_mode = true;
+    options.coreml.use = coreml_use;
+    try {
+        return parakeet::fit_params(options).reason;
+    } catch (const std::exception &) {
+        return kFitThrew;
+    }
+}
+
 void gguf_without_adapter_is_rejected() {
     const std::string verbatim = write_gguf(false);
     const std::string adapted = write_gguf(true);
@@ -220,6 +368,10 @@ void gguf_without_adapter_is_rejected() {
            "a Clean Mode load that requires Core ML returns kGgufLoadCleanModeNeedsGgml");
     expect(engine_refuses_clean_mode(adapted, parakeet::CoremlOptions::Use::require),
            "the engine refuses Clean Mode together with a required Core ML sidecar");
+    expect(fit_reason(adapted, parakeet::CoremlOptions::Use::require) == kInvalidArguments,
+           "the fit projection refuses Clean Mode together with a required Core ML sidecar");
+    expect(fit_reason(adapted, parakeet::CoremlOptions::Use::automatic) != kInvalidArguments,
+           "the fit projection accepts the Clean Mode arguments without a required Core ML sidecar");
     std::filesystem::remove(verbatim);
     std::filesystem::remove(adapted);
 }
@@ -230,6 +382,10 @@ int main() {
     low_rank_update_matches_folded_weight();
     verbatim_load_leaves_adapter_without_memory();
     block_binds_every_adapted_site();
+    block_refuses_pairs_that_do_not_fit();
+    pair_fits_matrix_and_pointwise_weights();
+    bias_must_have_the_verbatim_shape();
+    declared_rank_must_be_a_positive_uint32();
     gguf_without_adapter_is_rejected();
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
