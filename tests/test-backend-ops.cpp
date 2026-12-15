@@ -15829,6 +15829,7 @@ struct test_mmid_routed : public Base {
 
     bool has_counter = false;
     bool routed_supported = false;
+    bool vec_taken = false;
 
     std::string vars() override { return Base::vars() + (Routed ? ",routed=1" : ",routed=0"); }
 
@@ -15836,13 +15837,15 @@ struct test_mmid_routed : public Base {
         const auto counter = backend_proc<backend_counter_fn>(backend, Scaled ?
             "ggml_backend_vk_mmid_routed_scale_count" : "ggml_backend_vk_mmid_routed_count");
         has_counter = counter != nullptr;
+        // The vector path takes precedence even when there are enough slots for the routed GEMM.
+        vec_taken = this->type_b == GGML_TYPE_F32 && this->n <= mmid_vec_max_tokens(backend);
         // the type's widest possible slot count: true wherever the backend has a routed pipeline for the type
         routed_supported = mmid_routed_takes(backend, this->type_a, 1, INT32_MAX);
         return counter ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return has_counter && routed_supported && Routed; }
-    bool expect_no_fusion() override { return has_counter && !Routed; }
+    bool expect_fusion() override { return has_counter && routed_supported && Routed && !vec_taken; }
+    bool expect_no_fusion() override { return has_counter && (!Routed || vec_taken); }
 };
 
 template <typename Sample>
@@ -30470,7 +30473,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // Qwen4-35B-A3B gate/up (top-8 of 256) on both sides of one routed row per expert: 31 tokens stay off the route
         test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id, false, false>(GGML_TYPE_Q4_K, GGML_TYPE_F32,
                 256, 8, true, 512, 31, 2048));
-        test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, 32, 2048));
+        // With GGML_VK_MMID_VEC_MAX=32 the first routed width moves to 33.
+        for (int n : {32, 33}) {
+            test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, n, 2048));
+        }
         auto * exact = new test_mmid_routed<test_mul_mat_id_k_decode>(GGML_TYPE_Q6_K);
         exact->prefetch_check = mmid_prefetch_check::none;
         test_cases.emplace_back(exact);
