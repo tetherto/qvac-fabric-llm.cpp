@@ -257,6 +257,20 @@ both prompts in the following warm-device measurements.
 Decode timing covers verification through the batch that emitted the 24th
 token. The CPU clock limits stayed the same across all four runs.
 
+For 64-token decode on the same phone, use `-c 256 -n 64` with the Q4_0 FFN
+draft configuration above. Set `LLAMA_MMAP_NORMAL=1` and
+`GGML_CPU_EXPERT_MMAP_READAHEAD=1` in the Android process environment. A
+same-build comparison on the 72-token counting prompt used normal mmap
+advice in both runs.
+
+| Expert read-ahead | Prefill (tok/s) | Decode (tok/s) | Decode time | Decode major page faults |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 5.204 | 2.934 | 21.814 s | 27,975 |
+| On | 5.475 | 3.016 | 21.219 s | 22,999 |
+
+All 64 token IDs matched. Both runs started and ended at Android thermal
+status 0 with the same sampled CPU clock limits.
+
 ## Multi-Device Execution Modes
 
 The Hexagon backend supports multiple execution and partitioning modes to accommodate different model sizes, memory
@@ -349,6 +363,9 @@ You can also combine row-splitting with layer-splitting across multiple grouped 
 on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs using virtual sessions 0 and 1).
 
 ## Environment variables
+
+- `GGML_CPU_EXPERT_MMAP_READAHEAD=1`
+  On Android, hints the kernel to read selected mmap-backed quantized expert weights ahead of small CPU routed matrix multiplies. Disabled by default.
 
 - `GGML_HEXAGON_DEVICES` (default: not set, defaults to HTP0 session)
   Controls which NPU devices and sessions to allocate. Configurable via `--devices` in `run.py`:

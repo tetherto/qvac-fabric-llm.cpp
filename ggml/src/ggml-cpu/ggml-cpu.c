@@ -39,6 +39,10 @@
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #endif
+#if defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
@@ -1648,6 +1652,11 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+#if defined(__ANDROID__)
+// Set once by ggml_cpu_init() when expert read-ahead is enabled.
+static long ggml_cpu_expert_readahead_page_size;
+#endif
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1779,12 +1788,38 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+#if defined(__ANDROID__)
+    const long page_size = ith == 0 && ggml_cpu_expert_readahead_page_size > 0 &&
+                           !params->use_ref && ids->ne[1] <= 8 && ggml_is_quantized(type) &&
+                           src0->buffer && strcmp(ggml_backend_buffer_name(src0->buffer), "CPU_Mapped") == 0 &&
+                           ggml_is_contiguous(src0) ? ggml_cpu_expert_readahead_page_size : 0;
+    int next_expert_to_hint = 0;
+    int hinted_experts = 0;
+#endif
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
         if (cne1 == 0) {
             continue;
         }
+
+#if defined(__ANDROID__)
+        if (page_size > 0) {
+            // Keep a small read-ahead window over the selected experts in compute order.
+            while (hinted_experts < 3 && next_expert_to_hint < n_as) {
+                const int expert = next_expert_to_hint++;
+                if (matrix_row_counts[expert] == 0) {
+                    continue;
+                }
+                const uintptr_t start = (uintptr_t) src0->data + (size_t) expert * nb02;
+                const uintptr_t aligned = start - start % (size_t) page_size;
+                (void) madvise((void *) aligned, start - aligned + nb02, MADV_WILLNEED);
+                ++hinted_experts;
+            }
+            --hinted_experts;
+        }
+#endif
 
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
@@ -4340,6 +4375,15 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+
+#if defined(__ANDROID__)
+        {
+            const char * env = getenv("GGML_CPU_EXPERT_MMAP_READAHEAD");
+            if (env && strcmp(env, "1") == 0) {
+                ggml_cpu_expert_readahead_page_size = sysconf(_SC_PAGESIZE);
+            }
+        }
+#endif
 
         is_first_call = false;
     }
