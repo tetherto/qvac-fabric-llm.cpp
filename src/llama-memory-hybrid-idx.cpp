@@ -808,6 +808,11 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggm
     return ggml_get_rows(ctx, key_gate, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::scatter_key(ggml_tensor * values, ggml_tensor * idxs) const {
+    GGML_ASSERT(values->ne[0] == key_gate->ne[0]);
+    return ggml_set_rows(ctx, key_gate, ggml_reshape_2d(ctx, values, values->ne[0], ggml_nelements(values)/values->ne[0]), idxs);
+}
+
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const {
     return ggml_set_rows(ctx, pooled, values, idxs);
 }
@@ -842,7 +847,8 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 
 // Which pools this ubatch must re-pool.
 // Pool cache lifecycle:
-// 1. cpy_k writes each token's key | gate into its idx cache row, pooled slot are zeroed.
+// 1. cpy_k writes each token's key | gate into its idx cache row, pooled slot are zeroed (qwen4exp: scatter_key writes the
+//    key only, the slot keeps what it held).
 // 2. This marks the pools the ubatch touches or completes as new, during decode that's one pool every kpool tokens, zero elsewise.
 // 3. The graph pools only the new pools and set_rows each result into the pooled slot of the pool's last member row.
 // 4. All pools are gathered in one get_rows via pool_cells, fresh ones just written, older ones from whatever batch last wrote them.
