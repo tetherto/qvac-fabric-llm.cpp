@@ -3937,6 +3937,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_m
     return res;
 }
 
+// qwen4exp's k-pool upkeep: gather + sum, RMS_NORM + MUL + multi-section ROPE, SET_ROWS (kernel_kpool_rope_multi)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_kpool_rope(ggml_metal_library_t lib, int mode, int n_dims) {
+    GGML_ASSERT((mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_MROPE) && (n_dims == 64 || n_dims == 128 || n_dims == 256));
+
+    char base[256];
+    snprintf(base, 256, "kernel_kpool_rope_%s_q%d", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, false, FC_ROPE + 0);
+        ggml_metal_cv_set_bool(cv, false, FC_ROPE + 1);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, base, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_IM2COL);
 

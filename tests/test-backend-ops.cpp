@@ -16053,6 +16053,141 @@ struct test_rms_norm_rope : public test_case {
     }
 };
 
+// qwen4exp's pooled indexer keys: the f16 key halves of the indexer cache rows (key | pooled) gathered kpool to a pool,
+// summed, RMS_NORM + MUL + multi-section ROPE, and set into the pooled halves of the pools' rows.
+// Metal fuses the chain (GGML_METAL_FUSION_KPOOL_ROPE); other_use keeps it unfused (the sum is read again)
+struct test_kpool_rope : public test_case {
+    const int64_t ne0;    // key width
+    const int64_t kpool;  // members a pool
+    const int64_t n_pool;
+    const int mode;
+    const int n_dims;
+    const ggml_type type_idx; // of the slots (the members are I32, as GET_ROWS takes)
+    const bool other_use;
+
+    static constexpr int64_t n_rows = 96;
+    static constexpr int     n_ctx  = 4096;
+
+    mutable bool has_fusion_label = false;
+
+    std::string label() const {
+        std::string l = "GET_ROWS";
+        if (kpool == 1) {
+            l += "+CONT";
+        }
+        for (int64_t i = 1; i < kpool; ++i) {
+            l += "+ADD";
+        }
+        return l + "+RMS_NORM+MUL+ROPE+SET_ROWS";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, label().c_str());
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label && !other_use;
+    }
+
+    bool expect_no_fusion() override {
+        return has_fusion_label && other_use;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(ne0, kpool, n_pool, mode, n_dims, type_idx, other_use);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KPOOL_ROPE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_kpool_rope(int64_t ne0 = 128, int64_t kpool = 4, int64_t n_pool = 8, int mode = GGML_ROPE_TYPE_IMROPE, int n_dims = 64,
+            ggml_type type_idx = GGML_TYPE_I32, bool other_use = false)
+        : ne0(ne0), kpool(kpool), n_pool(n_pool), mode(mode), n_dims(n_dims), type_idx(type_idx), other_use(other_use) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2*ne0, n_rows);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * key    = ggml_view_2d(ctx, cache, ne0, n_rows, cache->nb[1], 0);
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, ne0, n_rows, cache->nb[1], ne0*ggml_element_size(cache));
+
+        ggml_tensor * members = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool*n_pool);
+        ggml_set_name(members, "members");
+        ggml_tensor * slots = ggml_new_tensor_1d(ctx, type_idx, n_pool);
+        ggml_set_name(slots, "ids");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
+        ggml_set_name(w, "w");
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_pool);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * rows = ggml_get_rows(ctx, key, members);
+        rows = ggml_reshape_3d(ctx, rows, ne0, kpool, n_pool);
+
+        ggml_tensor * sum = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx, rows, ne0, n_pool, rows->nb[2], i*rows->nb[1]);
+            sum = sum ? ggml_add(ctx, sum, slice) : slice;
+        }
+        if (kpool == 1) {
+            sum = ggml_cont(ctx, sum);
+        }
+
+        ggml_tensor * cur = ggml_reshape_3d(ctx, sum, ne0, 1, n_pool);
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f*(float) (kpool*kpool)), w);
+
+        const int np = n_dims/2;
+        int sections[GGML_MROPE_SECTIONS] = { np - 2*(np/3), np/3, np/3, 0 };
+        cur = ggml_rope_multi(ctx, cur, pos, nullptr, n_dims, sections, mode, n_ctx, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        cur = ggml_reshape_2d(ctx, cur, ne0, n_pool);
+
+        ggml_tensor * out = ggml_set_rows(ctx, pooled, cur, slots);
+
+        if (other_use) {
+            // the sum read again: the chain must stay unfused
+            out = ggml_add(ctx, ggml_cast(ctx, out, GGML_TYPE_F32), ggml_scale(ctx, ggml_cont(ctx, ggml_view_2d(ctx, sum, ne0, 1, sum->nb[1], 0)), 0.0f));
+        }
+
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> data(t->ne[0]);
+                for (auto & v : data) {
+                    v = rand() % n_ctx;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "members") == 0) {
+                // any rows, repeats allowed
+                std::vector<int32_t> data(t->ne[0]);
+                for (auto & v : data) {
+                    v = rand() % n_rows;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "ids") == 0) {
+                init_set_rows_row_ids(t, n_rows);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // SWIGLU(split) feeding a MUL_MAT; f16_b asks for F16 precision of the GLU operand, so it is not quantized.
 // fuses: the Vulkan backend runs the pair as one GLU_MUL_MAT group.
 struct test_swiglu_mul_mat : public test_case {
@@ -22521,6 +22656,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(128,  3, 2, mode, true,  GGML_TYPE_F32, GGML_TYPE_I32, true));
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));  // partial rotation: keep
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, -1, true)); // other use: keep
+    }
+    // qwen4exp's pooled indexer keys (GET_ROWS + slice ADDs + RMS_NORM + MUL + ROPE + SET_ROWS)
+    for (int mode : {GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE}) {
+        for (int64_t kp : { 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_kpool_rope(128, kp, 7, mode));
+        }
+        test_cases.emplace_back(new test_kpool_rope(128, 4, 1,  mode, 128, GGML_TYPE_I64));
+        test_cases.emplace_back(new test_kpool_rope(256, 4, 20, mode, 64));
+        test_cases.emplace_back(new test_kpool_rope(128, 4, 5,  mode, 64, GGML_TYPE_I32, true)); // other use: keep
     }
     // multi-section modes over the first n_dims: qwen4exp's Q (16 heads, read from rows interleaved with the gate), K (2) and
     // indexer q (4 x 128), 64 of the dims rotated; full-width and 128-wide rotations, frequency factors, YaRN, and the

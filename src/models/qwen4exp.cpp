@@ -945,11 +945,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (kpool == 1) {
         pooled_new = ggml_cont(ctx0, pooled_new);
     }
+    // the rows as [idx_dim, 1, n_new] before the norm: RMS_NORM, MUL and ROPE then run as one Metal kernel
+    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
     pooled_new = ggml_rms_norm(ctx0, pooled_new, hparams.f_norm_rms_eps*(float) (kpool*kpool));
     pooled_new = ggml_mul(ctx0, pooled_new, model.layers[il].index_k_norm);
     cb(pooled_new, "norm", il);
 
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
     pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
