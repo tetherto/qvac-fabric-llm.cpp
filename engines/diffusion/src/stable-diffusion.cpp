@@ -1337,7 +1337,6 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         delete sd_ctx->sd;
         return SD_FIT_FAILURE;
     }
-    coreml_fit = coreml.active();
 #endif
     const int workload_width = workload->image_gen_params != nullptr ? workload->image_gen_params->width
                                : workload->video_gen_params != nullptr ? workload->video_gen_params->width
@@ -1544,6 +1543,7 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
     }
 
 #ifdef SD_USE_COREML
+    coreml_fit = coreml.active() && !sd_ctx->sd->flux2_ggml_fallback_;
     if (coreml_fit && !coreml.apply(sd_ctx->sd->version, sd_ctx->sd->uses_tae() && !sd_ctx->sd->tae_preview_only(), module_map)) {
         delete sd_ctx->sd;
         return SD_FIT_FAILURE;
