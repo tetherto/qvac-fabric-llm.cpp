@@ -18162,9 +18162,12 @@ struct test_mmvq_id_swiglu : test_vk_glue_fusion {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 1, n);
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n == 2 ? 10 : 8, n);
+        // n == 2 reads strided ids from row 32: 32 rows of 10 ids are 1280 B, a multiple of the largest
+        // Vulkan storage-buffer offset alignment (256 B), so every device can bind the view
+        constexpr int64_t ids_rows_before_view = 32;
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n == 2 ? 10 : 8, n == 2 ? n + ids_rows_before_view : n);
         if (n == 2) {
-            ids = ggml_view_2d(ctx, ids, 8, n, ids->nb[1], sizeof(int32_t));
+            ids = ggml_view_2d(ctx, ids, 8, n, ids->nb[1], ids_rows_before_view * ids->nb[1]);
         }
         auto * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 2048, 512, 12), x, ids);
         auto * up = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 2048, 512, 12), x, ids);
