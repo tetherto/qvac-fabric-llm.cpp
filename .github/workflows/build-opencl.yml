@@ -246,8 +246,8 @@ jobs:
           export OCL_ICD_VENDORS="$RUNNER_TEMP/pocl/etc/OpenCL/vendors"
           export GGML_OPENCL_ALLOW_GENERIC_DEVICE=1
           : > pad.cl
-          # test-backend-ops exits non-zero when no selected case is supported
-          ./test-backend-ops test -o PAD,PAD_REFLECT_1D | tee tbo-no-pad.log || true
+          # With -b, test-backend-ops exits non-zero when no selected case is supported
+          ./test-backend-ops test -b GPUOpenCL -o PAD,PAD_REFLECT_1D | tee tbo-no-pad.log || true
           if ! grep -q "no test case ran: the selected test cases are not supported" tbo-no-pad.log; then
             echo "::error::OpenCL still claims PAD or PAD_REFLECT_1D without pad.cl, see tbo-no-pad.log"
             exit 1
