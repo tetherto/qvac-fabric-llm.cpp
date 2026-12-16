@@ -6,6 +6,7 @@
 struct htp_sum_rows_kernel_params {
     uint32_t n_hvx;
     uint32_t elems_per_hvx;
+    float    row_scale; // 1/ne00 for MEAN, 1 otherwise
 };
 
 #if defined(__cplusplus)

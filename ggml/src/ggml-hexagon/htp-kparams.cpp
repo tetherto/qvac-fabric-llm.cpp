@@ -30,7 +30,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
-        case GGML_OP_SUM_ROWS:        return HTP_OP_SUM_ROWS;
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:            return HTP_OP_SUM_ROWS;
         case GGML_OP_POOL_2D:         return HTP_OP_POOL_2D;
         case GGML_OP_POOL_1D:         return HTP_OP_POOL_1D;
         case GGML_OP_ARGSORT:         return HTP_OP_ARGSORT;
@@ -2154,6 +2155,8 @@ static bool htp_kparams_solve_sum_rows(
     const uint32_t ne00             = src0->ne[0];
     const uint32_t src0_nrows       = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t max_hvx_sess     = htp_session_n_hvx(sess);
+
+    kparams->row_scale = op->op == GGML_OP_MEAN ? 1.0f / (float) ne00 : 1.0f;
 
     if (op->op == GGML_OP_SUM) {
         const uint32_t total_elems = (uint32_t) ggml_nelements(src0);
