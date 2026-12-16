@@ -1056,6 +1056,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_repeat_i32, pipeline_repeat_back_f32;
     vk_pipeline pipeline_repeat_i16;
     vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
+    vk_pipeline pipeline_round_bf16_f32;
     vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
@@ -1876,6 +1877,7 @@ struct ggml_backend_vk_context {
     // Skipped producers (a bias-table SUB or its MUL_MAT, a REPEAT) are not dispatched: their only reader reads their
     // inputs. The matchers refuse a skip when a node before the reader writes an input (alloc deps keep the bias inputs).
     std::vector<const ggml_tensor *> skipped_nodes;
+    bool fused_round_bf16 {};
     bool fused_skip_node {};                   // the current node is one of them
     const ggml_tensor * fused_fa_bias_sub {};  // the current flash attention reads this skipped SUB's inputs
     ggml_tensor * fused_fa_bias_fold {};       // and computes this skipped table MUL_MAT, or runs it first
