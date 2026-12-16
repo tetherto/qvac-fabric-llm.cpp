@@ -104,6 +104,36 @@
 #include <thread>
 #include <vector>
 
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+#include <cerrno>
+#include <new>
+
+extern char ** environ;
+
+// Allocation failure on demand: while t_out_of_memory is set, operator new on
+// this thread throws std::bad_alloc (unwind_oom_child). The replacement serves
+// the whole binary, the statically linked library included; otherwise it is
+// malloc, like the default.
+namespace {
+thread_local bool t_out_of_memory = false;
+}  // namespace
+
+void * operator new(std::size_t n) {
+    if (t_out_of_memory) throw std::bad_alloc();
+    if (void * p = std::malloc(n == 0 ? 1 : n)) return p;
+    throw std::bad_alloc();
+}
+void * operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t) noexcept { std::free(p); }
+#endif
+
 namespace cb = tts_cpp::chatterbox::detail;
 namespace fs = std::filesystem;
 using tts_cpp::CoremlOptions;
@@ -698,6 +728,57 @@ void bound_to_load(const std::string & twin) {
           "through a symlink retargeted after the load, the loaded file is generated");
     set.reset();
     pcm::generation::set_compile_override(nullptr);
+}
+
+// A load that throws records a failed outcome from its probe's destructor,
+// which may run while the load unwinds from an allocation failure: there it
+// must not allocate, since an exception out of it terminates the host. In a
+// child process (unwind_oom_recorded): every allocation on the loading thread
+// fails from inside the load until it has unwound; the failed load is then
+// recorded like any other (the construction group ends failed).
+int unwind_oom_child(const std::string & twin) {
+    unset_coreml_env();
+    temp_dir scratch("unwind-oom");
+    { const auto primed = cb::coreml_s3gen_source_before((scratch.path / "primed.gguf").string()); }
+    const fs::path gguf = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, gguf);
+    try {
+        const auto probe = cb::coreml_s3gen_source_before(gguf.string());
+        t_out_of_memory = true;
+        throw std::bad_alloc();
+    } catch (const std::bad_alloc &) {
+        t_out_of_memory = false;
+    }
+    pcm::generation::set_compile_override(&fake_compile);
+    auto set = cb::s3gen_sidecars::create(gguf.string(), construct_all(scratch.path / "cache"));
+    require(set != nullptr, "a set after the failed load");
+    const std::string group = construct_within(set, 60);
+    check(!group.empty() && !Json::parse(group).at("success").get<bool>(),
+          "a load that unwound from an allocation failure is recorded failed: the construction group ends failed");
+    set.reset();
+    pcm::generation::set_compile_override(nullptr);
+    return g_failures ? 1 : 0;
+}
+
+void unwind_oom_recorded(const std::string & twin) {
+    std::fprintf(stderr, "a load unwinding from an allocation failure: %s\n", twin.c_str());
+    char self[4096];
+    uint32_t size = sizeof(self);
+    require(_NSGetExecutablePath(self, &size) == 0, "this executable's path");
+    std::vector<std::string> args = {self, "--unwind-oom", twin};
+    std::vector<char *> argv;
+    for (std::string & a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    require(::posix_spawn(&pid, self, nullptr, nullptr, argv.data(), environ) == 0, "spawn the child");
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    const std::string how = WIFEXITED(status)     ? "exit " + std::to_string(WEXITSTATUS(status))
+                            : WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status))
+                                                  : "status " + std::to_string(status);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a load unwinding from an allocation failure is recorded and the host survives (child " + how + ")");
 }
 
 // The shared set of a path serves only the weights loaded through it: once
@@ -1326,6 +1407,7 @@ int hermetic(const std::vector<std::string> & twins) {
     if (const std::string h = hift_twin(twins); !h.empty()) {
         ignore_prebuilt_scoped(h);
         bound_to_load(h);
+        unwind_oom_recorded(h);
         rebound_on_replacement(h);
         plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
@@ -2048,7 +2130,7 @@ int degrade_budget(const std::string & s3gen, const std::string & t3, const std:
 int main(int argc, char ** argv) {
     try {
         std::vector<std::string> twins;
-        std::string generated, t3, memory_dir, memory_gguf, degrade, tokens_file, cache_dir, warm;
+        std::string generated, t3, memory_dir, memory_gguf, degrade, tokens_file, cache_dir, warm, unwind_oom;
         int calls = 5, warm_tokens = 200;
         bool ignore_prebuilt = false;
         bool prewarm_all = false;
@@ -2076,9 +2158,19 @@ int main(int argc, char ** argv) {
                 warm_tokens = std::atoi(argv[++i]);
             } else if (a == "--ignore-prebuilt") {
                 ignore_prebuilt = true;
+            } else if (a == "--unwind-oom" && i + 1 < argc) {
+                unwind_oom = argv[++i];
             } else {
                 throw std::runtime_error("unknown argument " + a);
             }
+        }
+        if (!unwind_oom.empty()) {
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+            return unwind_oom_child(unwind_oom);
+#else
+            std::puts("SKIP: built without TTS_CPP_COREML");
+            return SKIP;
+#endif
         }
         if (!warm.empty()) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
