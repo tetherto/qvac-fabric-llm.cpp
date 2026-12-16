@@ -2529,8 +2529,7 @@ if (PARAKEET_BUILD_TESTS)
             # fit_params charges the diarizer sidecars a workload loads. Skips
             # (77) when no `<model>-diarizer-<frames>.mlmodelc` sits beside the GGUF.
             # Built from sources, since it calls helpers the shared library hides.
-            add_executable(test-fit-coreml-diarizers
-                test/test_fit_coreml_diarizers.cpp
+            set(_qvp_fit_coreml_sources
                 src/fit_main.cpp
                 src/parakeet_ctc.cpp
                 src/parakeet_fit.cpp
@@ -2548,13 +2547,17 @@ if (PARAKEET_BUILD_TESTS)
                 ${PARAKEET_COREML_OBJC_SOURCES})
             set_source_files_properties(${PARAKEET_COREML_OBJC_SOURCES}
                 PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-            target_compile_definitions(test-fit-coreml-diarizers PRIVATE PARAKEET_USE_COREML)
-            parakeet_test_use_coreml_runtime(test-fit-coreml-diarizers)
-            target_link_libraries(test-fit-coreml-diarizers PRIVATE ggml parakeet-backend-defs
-                ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
-            target_include_directories(test-fit-coreml-diarizers PRIVATE include src ggml/include)
-            parakeet_apply_backend_defs(test-fit-coreml-diarizers)
-            parakeet_apply_ccache(test-fit-coreml-diarizers)
+            function(parakeet_add_fit_coreml_test target source)
+                add_executable(${target} ${source} ${_qvp_fit_coreml_sources})
+                target_compile_definitions(${target} PRIVATE PARAKEET_USE_COREML)
+                parakeet_test_use_coreml_runtime(${target})
+                target_link_libraries(${target} PRIVATE ggml parakeet-backend-defs
+                    ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
+                target_include_directories(${target} PRIVATE include src ggml/include)
+                parakeet_apply_backend_defs(${target})
+                parakeet_apply_ccache(${target})
+            endfunction()
+            parakeet_add_fit_coreml_test(test-fit-coreml-diarizers test/test_fit_coreml_diarizers.cpp)
             parakeet_register_test(test-fit-coreml-diarizers
                 LABEL    "fixture;coreml"
                 ARGS     "${PARAKEET_TEST_NEMOTRON_DIARIZATION_GGUF}"
@@ -2566,6 +2569,15 @@ if (PARAKEET_BUILD_TESTS)
                 ARGS     "${_qvp_sfsv21_f16_gguf}"
                 REQUIRES "${_qvp_sfsv21_f16_gguf}")
             set_property(TEST test-fit-coreml-diarizers-sortformer PROPERTY SKIP_RETURN_CODE 77)
+
+            # fit_params on an OS without named Core ML functions: no dual-mode
+            # sidecar is charged in Clean Mode. Built from sources for the
+            # test-only switch that hides named functions.
+            parakeet_add_fit_coreml_test(test-fit-coreml-clean-mode test/test_fit_coreml_clean_mode.cpp)
+            parakeet_register_test(test-fit-coreml-clean-mode
+                LABEL    "fixture;coreml"
+                ARGS     "${_qvp_transcribepsy2_clean_gguf}"
+                REQUIRES "${_qvp_transcribepsy2_clean_gguf}")
 
             # DiarizationResult::encoder_used_coreml through the public Engine:
             # true only when every pass of a call ran on a diarizer sidecar.

@@ -270,9 +270,15 @@ treats a sidecar without one (a verbatim-only export) as absent: that stage
 runs on ggml with the adapter, so the transcript is the cleaned-up one either
 way. `coreml.use = require` then needs an encoder sidecar that has the function
 next to the GGUF; without one the engine refuses to load and `fit_params`
-answers `invalid-arguments`. `fit_params` charges an encoder sidecar in Clean
-Mode only when it has the function. A dual-mode bundle needs macOS 15 or
-iOS 18, the deployment target of the verbatim exports too. The
+answers `invalid-arguments`. `fit_params` applies the loader's test to each
+sidecar: in Clean Mode it charges the encoder and the decoder sidecar only when
+that bundle has the function, so a dual-mode decoder beside a verbatim-only
+encoder is charged on its own (the engine loads it, although the lane decode
+needs the encoder sidecar too). A dual-mode bundle needs macOS 15 or iOS 18,
+the deployment target of the verbatim exports too; on an older OS neither the
+engine nor `fit_params` counts a sidecar as serving Clean Mode. As in verbatim
+mode, `fit_params` cannot project an encoder-less GGUF (`model-unreadable`);
+the full GGUF's projection is an upper bound for it. The
 [measurements](performance.md#transcribepsy2-on-the-apple-neural-engine-2026-12)
 cover speed, memory and agreement with ggml Clean Mode.
 

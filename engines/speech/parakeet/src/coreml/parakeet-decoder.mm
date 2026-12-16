@@ -13,6 +13,7 @@
 #endif
 
 #import "coreml/parakeet-decoder.h"
+#include "coreml/parakeet_coreml_functions.h"
 #include "coreml/parakeet_coreml_units.h"
 
 #import <CoreML/CoreML.h>
@@ -274,13 +275,7 @@ struct parakeet_coreml_decoder * parakeet_coreml_decoder_init_function(const cha
         // With no units set, the full TranscribePsy EU decoder (`prefer_cpu`)
         // keeps its measured CPU default on macOS.
         MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
-        if (function_name != nullptr) {
-            if (@available(macOS 15.0, iOS 18.0, *)) {
-                config.functionName = [NSString stringWithUTF8String:function_name];
-            } else {
-                return nullptr;
-            }
-        }
+        if (function_name != nullptr && !parakeet_coreml_select_function(config, function_name)) return nullptr;
         std::string label;
         config.computeUnits = parakeet_coreml_units_for(units, /*prefer_neural_engine=*/true, &label);
         if (prefer_cpu && !TARGET_OS_IPHONE && units == nullptr) {

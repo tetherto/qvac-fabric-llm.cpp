@@ -418,6 +418,32 @@ void check_function_lookup(const std::filesystem::path & bundle) {
            "a bundle without metadata names no function");
 }
 
+struct HiddenNamedFunctions {
+    HiddenNamedFunctions() { parakeet_coreml_hide_named_functions_for_testing(true); }
+    ~HiddenNamedFunctions() { parakeet_coreml_hide_named_functions_for_testing(false); }
+};
+
+// On an OS without named functions a dual-mode bundle serves no Clean Mode,
+// whatever its metadata names.
+void check_named_functions_unavailable(const std::filesystem::path & bundle, const std::string & gguf) {
+    const std::string path = bundle.string();
+    expect(parakeet_coreml_bundle_serves_function(path.c_str(), "clean"),
+           "a dual-mode bundle serves Clean Mode where named functions load");
+    const HiddenNamedFunctions hidden;
+    expect(!parakeet_coreml_named_functions_available() &&
+               parakeet_coreml_bundle_has_function(path.c_str(), "clean") &&
+               !parakeet_coreml_bundle_serves_function(path.c_str(), "clean"),
+           "without named functions a bundle that names Clean Mode does not serve it");
+    std::string log;
+    expect(load_clean_mode_logged(gguf, CoremlOptions::Use::automatic, log) == kGgufLoadNoEncoderWeights &&
+               log.find(kNoCleanFunction) != std::string::npos &&
+               log.find(kFailedEncoderLoad) == std::string::npos,
+           "without named functions a dual-mode sidecar is not loaded for Clean Mode");
+    expect(load_clean_mode_logged(gguf, CoremlOptions::Use::require, log) == kGgufLoadCleanModeNeedsGgml &&
+               clean_mode_conflicts_with_coreml(true, coreml_with_use(CoremlOptions::Use::require), gguf),
+           "without named functions Clean Mode with a required Core ML sidecar is refused");
+}
+
 // A tensor-less TDT GGUF that declares a Clean Mode adapter, next to a stub
 // encoder bundle that holds only metadata.json: the loader decides from the
 // metadata whether the bundle can serve Clean Mode before it loads anything.
@@ -459,6 +485,7 @@ void check_stub_clean_mode_function() {
     expect(!clean_mode_conflicts_with_coreml(true, coreml_with_use(CoremlOptions::Use::require),
                                              gguf.string()),
            "no conflict is reported for a dual-mode encoder sidecar");
+    check_named_functions_unavailable(bundle, gguf.string());
     fs::remove_all(dir);
 }
 

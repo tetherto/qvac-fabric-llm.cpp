@@ -1924,7 +1924,7 @@ static const char * function_argument(const std::string & function) {
 
 static bool sidecar_serves_function(const std::string & path, const std::string & function) {
     return path_is_directory(path) &&
-           (is_default_function(function) || parakeet_coreml_bundle_has_function(path.c_str(), function.c_str()));
+           (is_default_function(function) || parakeet_coreml_bundle_serves_function(path.c_str(), function.c_str()));
 }
 
 static constexpr const char * kCoremlOnlyEnv    = "PARAKEET_COREML_ONLY";
