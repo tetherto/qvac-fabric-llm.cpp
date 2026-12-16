@@ -40,7 +40,7 @@ build/bin/llama-server -m Qwen3.5-2B-Q4_K_M.gguf --coreml-ffn
 
 For 2B, `--coreml-ffn-split 3072x1` and `--coreml-ffn-split 4096x1` remain supported overrides with smaller Core ML partitions. The hidden-dimension rule is specific to the supported Qwen3.5 models, not a general split formula for other model sizes.
 
-For Qwen3.5-4B, 2560 FFN channels stay on Metal and the remaining 6656 run through one Core ML program per layer. `--coreml-ffn-split 3072x1` is a supported override with 6144 Core ML channels. For Qwen3.5-9B, 4096 FFN channels stay on Metal and the remaining 8192 run through one Core ML program per layer. The compiled cache is about 1.6 GB for 4B and 3.2 GB for 9B, and the same amount of memory is resident in addition to the GGUF. 9B is intended for macOS.
+For Qwen3.5-4B, 2560 FFN channels stay on Metal and the remaining 6656 run through one Core ML program per layer. `--coreml-ffn-split 3072x1` is a supported override with 6144 Core ML channels. For Qwen3.5-9B, 4096 FFN channels stay on Metal and the remaining 8192 run through one Core ML program per layer. The compiled cache is about 1.5 GB for 4B and 3.0 GB for 9B, and the same amount of memory is resident in addition to the GGUF. 9B is intended for macOS.
 
 On a MacBook Air M2 (16 GB) with Q4_K_M models, `llama-perplexity` prefill over four 2048-token passes (mean of three alternating runs) went from 208.3 to 315.5 tok/s for 4B with `2560x1` (307.6 tok/s with `3072x1`), and from 114.7 to 180.4 tok/s for 9B. The mean KL divergence from Metal's logits was 4e-4 for 4B and 3e-4 for 9B.
 
@@ -48,7 +48,7 @@ On an M3 Ultra with `Qwen3.8-27B-Q4_0`, `llama-server` prefill of a 4372-token p
 
 ## Batched decode
 
-The Qwen3.5 templates hold two programs per layer that share their weights: one takes 512 rows, the other 64. A batch runs as full 512-row chunks, then 64-row chunks for the rest, so a decode step of 32 to 64 sequences is one 64-row prediction per layer. 0.8B and 2B load both programs. 4B and 9B load only the 64-row program and run every batch in 64-row chunks: the Neural Engine keeps a copy of the weights for each loaded program, and two copies do not fit in 16 GB. The compiled cache is about 180 MB for 0.8B, 580 MB for 2B, 1.5 GB for 4B and 3.0 GB for 9B.
+The Qwen3.5 templates hold two programs per layer that share their weights: one takes 512 rows, the other 64. A batch runs as full 512-row chunks, then 64-row chunks for the rest, so a decode step of 32 to 64 sequences is one 64-row prediction per layer. 0.8B and 2B load both programs. 4B and 9B load only the 64-row program and run every batch in 64-row chunks: the Neural Engine keeps a copy of the weights for each loaded program, and two copies do not fit in 16 GB. The compiled cache is about 180 MB for 0.8B, 580 MB for 2B, 1.5 GB for 4B and 3.0 GB for 9B. A batch that needs more than 64 chunks per layer, which on 4B and 9B means more than 4096 tokens, keeps the normal FFN so the graph stays within its node limit.
 
 Decode reaches the sidecar when a server or application decodes many sequences in one batch, for example `llama-server -np 64 --coreml-ffn`, which batches its slots. Fewer sequences than the threshold, 32 (64 on 0.8B), keep the normal FFN.
 
@@ -99,17 +99,17 @@ For a Qwen3.5-2B context, set `params.metal_channels = 2048` and `params.n_packa
 
 Keep Metal available if sidecar setup fails or its extra memory does not fit the application's budget. Check the configuration API's return value; a failed setup leaves the context's previous configuration intact. Resident sidecar models add memory alongside the GGUF and Metal buffers. An operating-system memory termination cannot be recovered through this API. A prediction error fails the request; callers must discard that request's KV state before retrying.
 
-Qwen3.8-27B supports the 64-layer, 5120-hidden, 17408-FFN shape. `llama_coreml_ffn_default_params` picks 8192 Metal channels and two 4608-channel Core ML programs on chips with more than 16 Neural Engine cores, and 11264 Metal channels and one 6144-channel program otherwise, with a minimum of 256 rows. Each package must use one of these two widths. All supported models require FFN weights on `MTL0`, with no external weight scales, Hadamard transforms or per-weight precision overrides. Single-token decode and smaller batches keep the normal FFN. LoRA adapters, training and eval callbacks also keep the normal FFN; configuration rejects training and eval callbacks. This is a model-specific sidecar, not a general ggml Core ML backend.
+Qwen3.8-27B supports the 64-layer, 5120-hidden, 17408-FFN shape. `llama_coreml_ffn_default_params` picks 8192 Metal channels and two 4608-channel Core ML programs on chips with more than 16 Neural Engine cores, and 11264 Metal channels and one 6144-channel program otherwise, with a minimum of 256 rows. Each package must use one of these two widths. All supported models require FFN weights on `MTL0`, with no external weight scales, Hadamard transforms or per-weight precision overrides. Batches smaller than `min_tokens`, single-token decode included, keep the normal FFN. LoRA adapters, training and eval callbacks also keep the normal FFN; configuration rejects training and eval callbacks. This is a model-specific sidecar, not a general ggml Core ML backend.
 
 To regenerate the weight-free 0.8B template, use coremltools 9.0 and NumPy 1.26.4 in a separate Python environment. The output directory must not exist:
 
 ```sh
-python src/llama-coreml-ffn-templates/make_template.py /tmp/int8-h1024-c2560 --hidden 1024 --channels 2560 --chunk 2048
+python src/llama-coreml-ffn-templates/make_template.py /tmp/int8-h1024-c2560 --hidden 1024 --channels 2560 --chunk 2048 --small-tokens 64
 ```
 
 Copy its `Manifest.json`, `model.mlmodel` and `layout.txt` into `src/llama-coreml-ffn-templates/int8-h1024-c2560/`. The runtime supplies weights from the GGUF and compiles each layer on first use; later loads reuse the compiled cache.
 
-For the 2B `2048x1` split, generate the `int8-h2048-c4096` template with `--hidden 2048 --channels 4096 --chunk 2048`. The `3072x1` and `4096x1` splits use `int8-h2048-c3072` and `int8-h2048-c2048`, respectively, with the matching `--channels` value. The 4B `2560x1` and `3072x1` splits use `int8-h2560-c6656` and `int8-h2560-c6144` (`--hidden 2560`), and the 9B `4096x1` split uses `int8-h4096-c8192` (`--hidden 4096 --channels 8192`).
+For the 2B `2048x1` split, generate the `int8-h2048-c4096` template with `--hidden 2048 --channels 4096 --chunk 2048`. The `3072x1` and `4096x1` splits use `int8-h2048-c3072` and `int8-h2048-c2048`, respectively, with the matching `--channels` value. The 4B `2560x1` and `3072x1` splits use `int8-h2560-c6656` and `int8-h2560-c6144` (`--hidden 2560`), and the 9B `4096x1` split uses `int8-h4096-c8192` (`--hidden 4096 --channels 8192`). Every Qwen3.5 template needs `--small-tokens 64`: the runtime loads its 64-row function.
 
 Each context owns its models, serial worker, events and pending calls. Two contexts may be used independently; calls on one context must follow the existing caller-side synchronization contract. Configuration waits for outstanding graph work, invalidates graphs containing old runtime pointers, and replaces the old sidecar only after successful setup. Cache entries are shared on disk, and concurrent compilation uses separate staging paths. Compiled weights are keyed by the source path, size and modification time, the template program and layout, and the channel range. Do not modify the GGUF while configuring it.
 

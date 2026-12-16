@@ -292,14 +292,14 @@ llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_
         }
         auto load = [&](NSURL * url, MLModelConfiguration * config, int n) {
             NSError * failure = nil;
-            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:config error:&failure];
-            require(model, failure_message(failure, "Core ML FFN load failed"));
+            MLModel * program = [MLModel modelWithContentsOfURL:url configuration:config error:&failure];
+            require(program, failure_message(failure, "Core ML FFN load failed"));
             MLMultiArray * zeros = [[MLMultiArray alloc] initWithShape:@[@(n), @(hidden)] dataType:MLMultiArrayDataTypeFloat32 error:&failure];
             require(zeros, "Core ML FFN warm-up input allocation failed");
             memset(zeros.dataPointer, 0, size_t(n) * hidden * sizeof(float));
             MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": zeros} error:&failure];
-            require(features && [model predictionFromFeatures:features error:&failure], failure_message(failure, "Core ML FFN warm-up failed"));
-            return model;
+            require(features && [program predictionFromFeatures:features error:&failure], failure_message(failure, "Core ML FFN warm-up failed"));
+            return program;
         };
         for (int i = 0; i < n_layer; ++i) {
             @autoreleasepool {
@@ -390,6 +390,9 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
         chunks.push_back({covered, n - covered, rows});
         covered = n;
     }
+    // each chunk adds about 5 graph nodes per layer; 64 chunks (a 4096-token ubatch on 4B and 9B) fit within max_nodes
+    constexpr size_t max_chunks = 64;
+    if (chunks.size() > max_chunks) { return nullptr; }
     auto & layer = *runtime->layers[il];
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> started;
     for (const auto & c : chunks) {
@@ -403,7 +406,7 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
     auto * u = ggml_mul_mat(ctx, ggml_view_2d(ctx, up, up->ne[0], m, up->nb[1], 0), input);
     auto * gpu = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, m, down->ne[1], down->nb[1], 0), ggml_swiglu_split(ctx, g, u));
     ggml_build_forward_expand(graph, gpu);
-    ggml_tensor * ane = nullptr;
+    std::vector<ggml_tensor *> parts;
     for (size_t i = 0; i < chunks.size(); ++i) {
         const auto & c = chunks[i];
         // The identity op waits on the GPU and retains the input until the worker has read it.
@@ -414,7 +417,7 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
             partial = ggml_add(ctx, partial, ggml_view_2d(ctx, finish, hidden, c.size, finish->nb[1], finish->nb[2]));
         }
         if (c.count < c.size) { partial = ggml_view_2d(ctx, partial, hidden, c.count, partial->nb[1], 0); }
-        ane = ane ? ggml_concat(ctx, ane, partial, 1) : partial;
+        parts.push_back(partial);
     }
     if (covered < n) {
         const int64_t first = covered, count = n - first, rest = channels - m;
@@ -422,7 +425,15 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
         auto * gt = ggml_mul_mat(ctx, ggml_view_2d(ctx, gate, hidden, rest, gate->nb[1], m * gate->nb[1]), x);
         auto * ut = ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, rest, up->nb[1], m * up->nb[1]), x);
         auto * dt = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, rest, hidden, down->nb[1], ggml_row_size(down->type, m)), ggml_swiglu_split(ctx, gt, ut));
-        ane = ane ? ggml_concat(ctx, ane, dt, 1) : dt;
+        parts.push_back(dt);
     }
-    return ggml_add(ctx, ggml_add(ctx, gpu, residual), ane);
+    // join neighbours pairwise so each row is copied about log2(parts) times instead of once per later part
+    while (parts.size() > 1) {
+        size_t joined = 0;
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            parts[joined++] = i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i];
+        }
+        parts.resize(joined);
+    }
+    return ggml_add(ctx, ggml_add(ctx, gpu, residual), parts[0]);
 }
