@@ -11,7 +11,11 @@
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
 
-static bool flux2_coreml_load_on_demand([[maybe_unused]] const sd_ctx_params_t& params) {
+const char* flux_coreml_model_path(const char* path) {
+    return path && path[0] != '\0' ? path : std::getenv("SDCPP_FLUX2_COREML_MODEL");
+}
+
+bool flux2_coreml_load_on_demand([[maybe_unused]] const sd_ctx_params_t& params) {
     const char* override_value = std::getenv("SD_COREML_LOAD_ON_DEMAND");
     if (override_value != nullptr && override_value[0] != '\0') {
         return std::strcmp(override_value, "1") == 0;

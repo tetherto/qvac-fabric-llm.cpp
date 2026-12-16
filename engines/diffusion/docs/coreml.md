@@ -15,6 +15,30 @@ cmake --build build --config Release
 
 `SD_COREML` needs an Apple platform. It adds the `--coreml-diffusion` and `--coreml-tae` options to `sd-cli` (`coreml_diffusion_path` and `coreml_tae_decoder_path` in `sd_ctx_params_t`; `coreml_unet_path` is a deprecated alias of `coreml_diffusion_path`, used when that is empty). The UNet runs through `CoreMLUNetRunner` (`src/model/diffusion/coreml_unet_runner.h`), the FLUX.2 denoiser through `FluxCoreMLRunner` (`src/model/diffusion/flux_coreml_runner.h`) and the decoder through `CoreMLTinyImageAutoEncoder` (`src/model/vae/coreml_tae_runner.h`).
 
+### Estimate memory before loading
+
+With `SD_COREML=ON`, pass the same model paths, compiled sidecars and workload to
+`sd_fit_params` as for generation. The dry run reads file sizes and GGML metadata
+without loading an MLModel. It counts each compiled weights file once, including
+every numbered chunk. A multifunction bundle shares weights across resolutions.
+
+The estimate replaces GGML denoiser and text encoder parameters with the corresponding
+Core ML weights. It retains the tiny autoencoder and adds its Core ML decoder. When
+FLUX.2 loads the encoder and denoiser in turn, the larger phase determines the peak.
+When both stay resident, both weight sets count. The planner reports these allocations
+as host memory, including on devices with unified memory.
+
+Workspaces use the GGML dry graphs as a proxy. For the complete FLUX.2-klein trio,
+the workspace has an empirical floor. At 512×512 the median system wired-memory
+increase across three resident runs on an M1 Ultra exceeded the compiled weights
+by about 1,241 MiB. On an iPhone 18 Pro Max the on-demand process peak exceeded
+the larger stage plus decoder weights by about 1,434 MiB. Rounding up to the next
+128 MiB gives 1,280 MiB and 1,536 MiB respectively. The planner credits the VAE
+workspace against this floor. Larger graph estimates take precedence.
+These calibration points cover one workload on two devices. Core ML compilation, device-specific
+buffers and cached allocations can change the observed peak. Missing metadata or
+unsupported layouts yield no estimate. Check the device rows before reserving memory.
+
 ### Regenerate the artifacts
 
 `script/coreml/export_artifacts.py` rebuilds every model file used in the measurements here from the original weights at pinned Hugging Face revisions, running the converters below one step at a time:
