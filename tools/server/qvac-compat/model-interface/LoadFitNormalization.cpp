@@ -1088,7 +1088,8 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
                                    ConfigMap                         configFilemap,
                                    const ModelMetaData &             metadata,
                                    const FinetuneConfigOverrides &   finetuneOverrides,
-                                   const NormalizationDependencies & dependencies) {
+                                   const NormalizationDependencies & dependencies,
+                                   llama_example                     example) {
     NormalizedLoad  result;
     common_params & params = result.params;
 
@@ -1759,7 +1760,7 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
         }
     }
 
-    auto ctxArg = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER, [](int, char **) {});
+    auto ctxArg = common_params_parser_init(params, example, [](int, char **) {});
     // Keep server-specific options but use the addon's default.
     params.sampling.backend_sampling_auto = false;
 

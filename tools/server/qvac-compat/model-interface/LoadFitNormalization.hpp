@@ -171,6 +171,7 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
                                    ConfigMap                         configFilemap,
                                    const ModelMetaData &             metadata,
                                    const FinetuneConfigOverrides &   finetuneOverrides,
-                                   const NormalizationDependencies & dependencies);
+                                   const NormalizationDependencies & dependencies,
+                                   llama_example                     example = LLAMA_EXAMPLE_SERVER);
 
 }  // namespace load_fit_normalization

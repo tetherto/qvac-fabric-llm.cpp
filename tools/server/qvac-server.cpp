@@ -205,14 +205,15 @@ uint64_t parse_image_max_pixels(const std::string & value) {
     return megapixels * pixels_per_megapixel;
 }
 
-load_fit_normalization::NormalizedLoad normalize_load(const std::string & path, load_fit_normalization::ConfigMap config) {
+load_fit_normalization::NormalizedLoad normalize_load(const std::string & path, load_fit_normalization::ConfigMap config,
+                                                      llama_example example = LLAMA_EXAMPLE_SERVER) {
     ModelMetaData metadata;
     metadata.parse(path, "llm-llamacpp");
     return load_fit_normalization::normalizeLoadForFit(
         path, std::move(config), metadata, {},
         load_fit_normalization::productionDependencies([](ggml_log_level level, const char * text, void *) {
             common_log_add(common_log_main(), level, "%s", text);
-        }));
+        }), example);
 }
 
 void configure(qvac_fabric_server & server, const json & config, bool assess_fit = false) {
@@ -2328,7 +2329,7 @@ common_params normalize_browser_fit(const std::string & path, const json & optio
 
     const auto speculative = qvac_service_compat::speculative::parseSpeculativeConfig(config);
     qvac_service_compat::speculative::requireDraftModelFile(speculative);
-    auto params = normalize_load(path, std::move(config)).params;
+    auto params = normalize_load(path, std::move(config), LLAMA_EXAMPLE_COMMON).params;
     qvac_service_compat::speculative::applySpeculativeConfig(speculative, params);
     if (const auto & draft = params.speculative.draft.mparams.path; !draft.empty()) {
         std::error_code error;
