@@ -16,7 +16,7 @@ def load_module(name, filename):
 
 views = load_module("task_views", "task_views.py")
 
-QVAC = "qvac-fabric-speech.cpp"
+QVAC = "qvac-fabric"
 MACHINE = {"host": "spark-d9ca", "machine": "DGX Spark", "url": "https://example.test/spark", "date": "2026-11-08",
            "newest_run": "2026-11-08", "pins": "qvac abc, ggml def"}
 
@@ -161,7 +161,7 @@ class ReportSetTest(unittest.TestCase):
         html = page([weekly(), listed])
         self.assertEqual(re.findall(r'<div class="panel"><h4>(.*?)</h4>', html), ["CPU · JFK 11 s"])
         self.assertIn(f"<h4>{views.QVAC_ONLY_TITLE}</h4>", html)
-        self.assertIn("qvac-fabric-speech.cpp · CPU · JFK 11 s · inference only: 287.0 ms, 559×", html)
+        self.assertIn("qvac-fabric · CPU · JFK 11 s · inference only: 287.0 ms, 559×", html)
 
     def test_coverage_without_a_backend_names_no_backend(self):
         coverage = [{"task": "TTS", "status": "not attempted", "model": "Indic original reference", "engine": "all engines", "backend": "", "reason": "HTTP 401"}]
@@ -182,7 +182,7 @@ class PageTest(unittest.TestCase):
         coverage.append({"task": "ASR", "status": "failed", "model": "Parakeet", "engine": QVAC, "backend": "vulkan", "reason": "run-failed"})
         coverage.append({"task": "Music", "status": "failed", "model": "ACE-Step", "engine": QVAC, "backend": "cpu", "reason": "timeout"})
         html = views.not_measured_html(coverage, ("ASR",))
-        self.assertIn('<span class="pill">not attempted</span> Nemotron · qvac-fabric-speech.cpp on CPU and CUDA: Skipped', html)
+        self.assertIn('<span class="pill">not attempted</span> Nemotron · qvac-fabric on CPU and CUDA: Skipped', html)
         self.assertIn('<span class="pill bad">failed</span> Parakeet', html)
         self.assertNotIn("ACE-Step", html)
         self.assertEqual(views.not_measured_html([], ("ASR",)), "")

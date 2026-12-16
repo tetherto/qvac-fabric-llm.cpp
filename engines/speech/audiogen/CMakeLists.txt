@@ -6,7 +6,7 @@ project(audiogen-cpp LANGUAGES C CXX VERSION 0.1.0)
 # Split out of tts-cpp into its own engine folder so the audiogen backend is
 # a self-contained library, mirroring the per-engine folder layout the repo
 # already uses for tts-cpp / parakeet-cpp. Consumes the same fabric ggml
-# (the ggml/ tree of qvac-fabric-llm.cpp) as the rest of the QVAC speech
+# (the ggml/ tree of qvac-fabric) as the rest of the QVAC speech
 # stack; it needs the custom `snake` and `col2im_1d` ops that live there.
 
 set(CMAKE_CXX_STANDARD 17)
@@ -35,7 +35,7 @@ option(AUDIOGEN_BUILD_LIBRARY     "audiogen-cpp: build the audiogen library (lin
 option(AUDIOGEN_BUILD_EXECUTABLES "audiogen-cpp: build the CLI + per-stage smoke harnesses"        ${AUDIOGEN_STANDALONE_DEFAULT})
 option(AUDIOGEN_BUILD_TESTS       "audiogen-cpp: build the CPU-only unit tests"                     ${AUDIOGEN_STANDALONE_DEFAULT})
 option(AUDIOGEN_INSTALL           "audiogen-cpp: generate install rules"                            ON)
-option(AUDIOGEN_USE_SYSTEM_GGML   "audiogen-cpp: use system-installed GGML (find_package(ggml)) instead of a vendored ggml. Defaults ON: the `qvac-fabric` vcpkg port (the ggml of qvac-fabric-llm.cpp) is the canonical, pre-patched ggml with the custom snake / col2im_1d ops this engine needs." ON)
+option(AUDIOGEN_USE_SYSTEM_GGML   "audiogen-cpp: use system-installed GGML (find_package(ggml)) instead of a vendored ggml. Defaults ON: the `qvac-fabric` vcpkg port is the canonical, pre-patched ggml with the custom snake / col2im_1d ops this engine needs." ON)
 option(AUDIOGEN_CCACHE            "audiogen-cpp: use ccache as compiler launcher if available"      ON)
 
 if (ANDROID OR IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -90,7 +90,7 @@ if (NOT TARGET ggml)
         if (NOT ggml_FOUND)
             message(FATAL_ERROR "audiogen-cpp: system-installed GGML (qvac-fabric) not found. "
                                 "Point -Dggml_DIR=<...>/lib/cmake/ggml at a ggml built from "
-                                "qvac-fabric-llm.cpp ggml/ (needs the snake + col2im_1d ops).")
+                                "qvac-fabric/ggml/ (needs the snake + col2im_1d ops).")
         endif()
         if (NOT TARGET ggml)
             add_library(ggml ALIAS ggml::ggml)

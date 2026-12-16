@@ -1,6 +1,6 @@
 # Performance across modalities and hosts
 
-Part of the [qvac-fabric-speech.cpp documentation](../README.md).
+Part of the [speech-stack documentation](../README.md).
 
 These dated snapshots preserve their original workloads and build versions.
 For full campaigns and reproduction methods, see [Parakeet](../parakeet/docs/performance.md),
@@ -103,7 +103,7 @@ CPU only on Linux; macOS whisper rows run on Metal (`MTL0`).
 | Whisper small | linux | (CPU) | 6122 | 0.557 | 797 |
 | Whisper small | macos | Metal | 564 | 0.0510 | 878 |
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ## Text-to-speech
 
@@ -132,7 +132,7 @@ CI numbers from the published `@qvac/tts-ggml@0.6.2` addon ([run 31603192731](ht
 
 `—` means RTF was not reported in the benchmark artifact.
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ## Music generation & other engines (speech-cpp CI, 2026-09-07)
 
@@ -143,7 +143,7 @@ Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speec
 | Lavasr: lavasr-denoiser-f16 | linux | (CPU) | 4102 | 0.684 | 155 |
 | Lavasr: lavasr-denoiser-f16 | macos | (CPU) | 2090 | 0.348 | 209 |
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ## Apple silicon
 

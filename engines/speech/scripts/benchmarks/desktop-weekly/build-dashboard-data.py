@@ -19,8 +19,9 @@ import json
 import pathlib
 import re
 
+from report_engines import QVAC, canonical_engine
+
 HERE = pathlib.Path(__file__).resolve().parent
-QVAC = "qvac-fabric-speech.cpp"
 TASK_ORDER = ("ASR", "TTS", "TTS cloning", "Music")
 TASK_KEYS = {"ASR": "asr", "TTS": "tts", "TTS cloning": "tts", "Music": "music"}
 TASK_NAMES = {"ASR": "ASR", "TTS": "TTS", "TTS cloning": "voice cloning", "Music": "music"}
@@ -85,7 +86,7 @@ PAIR_SEPARATOR = "/"
 NO_RATIO = "no ratio recorded"
 NOT_RECORDED = "not recorded"
 RULES = [
-    ("Weekly rows and campaign rows are separate", "The weekly rows come from the Sunday run at the branch head of qvac-fabric-llm.cpp, the speech engines and ggml of one commit; the campaign rows keep the build, inputs and dates of the report they come from. Each chart compares rows of one source only: a weekly chart holds QVAC variants, a campaign chart holds QVAC and its competitors as the campaign measured them."),
+    ("Weekly rows and campaign rows are separate", "The weekly rows come from the Sunday run at the branch head of qvac-fabric, the speech engines and ggml of one commit; the campaign rows keep the build, inputs and dates of the report they come from. Each chart compares rows of one source only: a weekly chart holds QVAC variants, a campaign chart holds QVAC and its competitors as the campaign measured them."),
     ("Timing scopes", "ASR, Supertonic and Nemotron rows time inference only. Audio8, MOSS-TTS and ACE-Step rows are whole fresh processes including model load, so their speed is a throughput figure, not a latency. Rows of different scopes are never in one chart."),
     ("Competitor ÷ QVAC time", "In a campaign chart, the competitor's time divided by QVAC's time on the same device, backend and input; above 1 means QVAC took less time. The campaign measured its own QVAC build, so the ratio describes that build, not this week's."),
     ("Reading a move", "A slower cell with unchanged engine and ggml commits points at load from another user that night; a changed commit names what to look at."),
@@ -763,7 +764,15 @@ def report_path(args):
 
 
 def load_report(path):
-    return load_json(path) if pathlib.Path(path).is_file() else {}
+    if not pathlib.Path(path).is_file():
+        return {}
+    report = load_json(path)
+    # Saved exports can predate the current importer. Leave the archive intact.
+    for section in ("rows", "coverage"):
+        for row in report.get(section, []):
+            if "engine" in row:
+                row["engine"] = canonical_engine(row["engine"])
+    return report
 
 
 def main(argv=None):
