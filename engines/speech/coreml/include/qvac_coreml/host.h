@@ -90,7 +90,7 @@ struct PruneRequest {
     std::string mode;                     // routine | scoped | all
     std::optional<int64_t> grace_s;       // routine; unset: 30 days
     std::vector<std::string> dead_paths;  // scoped; a relative path is in the working directory
-    std::string tmp_dir;                  // tests: routine's $TMPDIR sweep ("" -> $TMPDIR)
+    std::string tmp_dir;                  // tests: routine's sweep of compile outputs ("" -> the user temp dir)
     std::optional<int64_t> now_s;         // tests
 };
 

@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -638,27 +639,73 @@ void case_scope() {
     CHECK(r.deleted_artifacts.size() == 1 && env.artifacts() == 0 && env.memos() == 0);
 }
 
-// routine removes compile outputs (qvac-coreml-*.mlmodelc) older than an hour
-// from its tmp_dir only; Env::routine() keeps every test off the host's $TMPDIR.
+// routine removes compile outputs (qvac-coreml-<key32>-*.mlmodelc) from its
+// tmp_dir only, and only of keys this cache root holds for this library: an
+// artifact, or staging it owns. Older than an hour, or at once with staging
+// removed as dead (its compile is over). The directory is shared: another
+// cache root's outputs, another library's and names without a key stay.
+// Env::routine() keeps every test off the host's temp directory.
 void case_tmp_outputs() {
-    Env env;
+    Env env, second;  // two cache roots
+    std::string key, second_key;
+    {
+        PrepareOutcome o = env.prepare(env.source("a.gguf"));
+        PrepareOutcome o2 = second.prepare(second.source("b.gguf", 2.0f));
+        CHECK(ready(o) && ready(o2) && o.key32 != o2.key32);
+        key = o.key32;
+        second_key = o2.key32;
+    }
+    const cache::Layout l = env.layout();
     const std::string tmp = env.td / "tmp";
-    const std::string out = tmp + "/qvac-coreml-1234.abcd.mlmodelc";
+    const std::string out = tmp + "/qvac-coreml-" + key + "-1234-abcd.mlmodelc";
+    const std::string second_out = tmp + "/qvac-coreml-" + second_key + "-1234-abcd.mlmodelc";
+    // Staging of another library, with its compile's output.
+    const std::string their_key(32, 'c');
+    const std::string their_staging = l.staging + "/" + their_key + ".77.ab";
+    write_bytes(their_staging + "/" + cache::STAGING_OWNER_FILE, "other-tpl");
     const std::vector<std::string> other = {tmp + "/qvac-coreml-1234.mlpackage", tmp + "/other.mlmodelc",
-                                            tmp + "/qvac-coreml-gen-x"};
+                                            tmp + "/qvac-coreml-gen-x", tmp + "/qvac-coreml-1234.abcd.mlmodelc",
+                                            tmp + "/qvac-coreml-" + their_key + "-77-ab.mlmodelc"};
     for (const std::string & d : other) fs::create_directories(d);
-    write_bytes(out + "/coremldata.bin", "x");
+    for (const std::string & d : {out, second_out}) write_bytes(d + "/coremldata.bin", "x");
     // A compile output outside this test's tmp_dir (the host's $TMPDIR): never touched.
     TempDir host;
-    const std::string host_out = host / "qvac-coreml-9999.ffff.mlmodelc";
+    const std::string host_out = host / ("qvac-coreml-" + key + "-9999-ffff.mlmodelc");
     fs::create_directories(host_out);
     cache::PrunePolicy r0 = env.routine();
     CHECK(r0.tmp_dir == tmp && !r0.now_s);
-    fs::create_directories(env.layout().root);  // prune returns early without a cache root
     CHECK(cache::prune(env.cache, r0, env.catalog()).tmp == 0 && fs::exists(out));  // in flight
     CHECK(cache::prune(env.cache, env.routine(2 * 3600), env.catalog()).tmp == 1 && !fs::exists(out));
-    for (const std::string & d : other) CHECK(fs::exists(d));
-    CHECK(fs::exists(host_out));
+    for (const std::string & d : other) CHECK_MSG(fs::exists(d), d);
+    CHECK(fs::exists(their_staging) && fs::exists(host_out));
+    // The second root's output stays until the second root prunes the shared directory.
+    CHECK(fs::exists(second_out));
+    cache::PrunePolicy shared = second.routine(2 * 3600);
+    shared.tmp_dir = tmp;
+    CHECK(cache::prune(second.cache, shared, second.catalog()).tmp == 1 && !fs::exists(second_out));
+
+    // A killed compile: its staging (ours, two hours old) and a fresh output,
+    // which Core ML may have named <stem>_<UUID>. Removing the dead staging
+    // takes the output with it; a live attempt's output stays.
+    const std::string dead_key(32, 'd'), live_key(32, 'b');
+    const std::string dead = l.staging + "/" + dead_key + ".42.beef";
+    const std::string live = l.staging + "/" + live_key + ".43.cafe";
+    for (const std::string & d : {dead, live}) write_bytes(d + "/" + cache::STAGING_OWNER_FILE, env.tpl->id());
+    const int64_t two_hours_ago = now_s() - 2 * 3600;
+    struct timespec ts[2];
+    ts[0].tv_sec = ts[1].tv_sec = static_cast<time_t>(two_hours_ago);
+    ts[0].tv_nsec = ts[1].tv_nsec = 0;
+    CHECK(::utimensat(AT_FDCWD, dead.c_str(), ts, 0) == 0);
+    const std::string uuid = "0F9E1D2C-3B4A-5968-7766-554433221100";
+    const std::string dead_out = tmp + "/qvac-coreml-" + dead_key + "-42-beef_" + uuid + ".mlmodelc";
+    const std::string live_out = tmp + "/qvac-coreml-" + live_key + "-43-cafe.mlmodelc";
+    const std::string sibling = tmp + "/qvac-coreml-" + dead_key + "-420-beef.mlmodelc";  // another attempt's
+    for (const std::string & d : {dead_out, live_out, sibling}) write_bytes(d + "/coremldata.bin", "x");
+    const cache::PruneReport rep = cache::prune(env.cache, env.routine(), env.catalog());
+    CHECK_MSG(rep.staging == 1 && rep.tmp == 1,
+              "staging " + std::to_string(rep.staging) + ", tmp " + std::to_string(rep.tmp));
+    CHECK(!fs::exists(dead) && !fs::exists(dead_out));
+    CHECK(fs::exists(live) && fs::exists(live_out) && fs::exists(sibling));
 }
 
 // Core ML compiles <dir>/<stem>.mlpackage into <user temp>/<stem>.mlmodelc, a
@@ -716,9 +763,10 @@ void case_package_stem_per_invocation() {
     const std::vector<std::string> left = {tmp + "/" + stem(pkgs[0]) + ".mlmodelc",
                                            tmp + "/" + stem(pkgs[1]) + "_" + uuid + ".mlmodelc"};
     for (const std::string & d : left) write_bytes(d + "/coremldata.bin", "x");
-    fs::create_directories(env.layout().root);
-    CHECK(cache::prune(env.cache, env.routine(), env.catalog()).tmp == 0);  // in flight
-    CHECK(cache::prune(env.cache, env.routine(2 * 3600), env.catalog()).tmp == 2);
+    // Swept by a routine prune of a cache root that holds the key.
+    const std::string root0 = env.td / "cache-0";
+    CHECK(cache::prune(root0, env.routine(), env.catalog()).tmp == 0);  // in flight
+    CHECK(cache::prune(root0, env.routine(2 * 3600), env.catalog()).tmp == 2);
     for (const std::string & d : left) CHECK(!fs::exists(d));
 }
 
@@ -2409,6 +2457,56 @@ void case_host_prune_failed_removal() {
     CHECK(env.artifacts() == 0);
 }
 
+#if defined(__APPLE__)
+// Every cache root, library and process compiles into the one user temp
+// directory, which $TMPDIR need not name: a routine prune through the host API
+// sweeps there, and only the outputs of keys its own cache root holds.
+void case_host_prune_user_tmp() {
+    char buf[1024];
+    const size_t n = ::confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+    CHECK(n > 0 && n <= sizeof(buf));
+    if (n == 0 || n > sizeof(buf)) return;
+    const std::string user_tmp = buf;
+    // Two cache roots, each holding one artifact. Random weights: keys (and
+    // so output names) this run's alone.
+    std::random_device rd;
+    Env env[2];
+    std::string out[2];
+    for (int i = 0; i < 2; ++i) {
+        const float seed = 1.0f + static_cast<float>(rd() % 1000000) / 1024.0f;
+        PrepareOutcome o = env[i].prepare(env[i].source("w.gguf", seed));
+        CHECK(ready(o));
+        out[i] = user_tmp + "/qvac-coreml-" + o.key32 + "-1-a.mlmodelc";
+        write_bytes(out[i] + "/coremldata.bin", "x");
+    }
+    CHECK(out[0] != out[1]);
+    const char * was = std::getenv("TMPDIR");
+    const std::string saved = was ? was : "";
+    const std::string elsewhere = env[0].td / "elsewhere";
+    fs::create_directories(elsewhere);
+    ::setenv("TMPDIR", elsewhere.c_str(), 1);
+    json j[2];
+    bool gone[2][2] = {};
+    for (int i = 0; i < 2; ++i) {
+        host::PruneRequest r = prune_req(env[i], "routine");
+        r.tmp_dir.clear();
+        r.now_s = now_s() + 2 * 3600;
+        j[i] = host_doc(host::prune_cache_json(host::Library{{env[i].tpl}, {}}, r));
+        for (int k = 0; k < 2; ++k) gone[i][k] = !fs::exists(out[k]);
+    }
+    if (was) {
+        ::setenv("TMPDIR", saved.c_str(), 1);
+    } else {
+        ::unsetenv("TMPDIR");
+    }
+    std::error_code ec;
+    for (const std::string & o : out) fs::remove_all(o, ec);
+    CHECK_MSG(gone[0][0] && j[0]["swept"].value("tmp", -1) == 1, "the first root's output: " + j[0].dump());
+    CHECK_MSG(!gone[0][1], "the first root's prune leaves the second root's output alone");
+    CHECK_MSG(gone[1][1] && j[1]["swept"].value("tmp", -1) == 1, "the second root's output: " + j[1].dump());
+}
+#endif
+
 // A copy of toy template `id` named `as_id`, its template.json edited by `edit`.
 std::shared_ptr<const recipe::Template> toy_copy(const TempDir & td, const std::string & id, const std::string & as_id,
                                                  const std::string & tag, const std::function<void(json &)> & edit) {
@@ -2685,6 +2783,9 @@ int main(int argc, char ** argv) {
                          {"host-prune-ownership", case_host_prune_ownership},
                          {"host-prune-relative-dead-path", case_host_prune_relative_dead_path},
                          {"host-prune-failed-removal", case_host_prune_failed_removal},
+#if defined(__APPLE__)
+                         {"host-prune-user-tmp", case_host_prune_user_tmp},
+#endif
                          {"host-eligibility-toys", case_host_eligibility_toys},
 #endif
                      },

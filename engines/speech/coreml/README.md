@@ -160,15 +160,18 @@ embedded copy. Elsewhere `template_dir` is ignored with a warning.
 
 **On-device compile.** `apple::compile_package()` calls
 `+[MLModel compileModelAtURL:completionHandler:]`. Core ML writes the bundle
-to `$TMPDIR/<package name>.mlmodelc`, a directory every process and every
-cache directory shares. The pipeline gives each attempt its own package name,
-`qvac-coreml-<key>-<pid>-<random>.mlpackage`, so prepares of the same weights
-into different cache directories (each with its own key lock) can compile at
-the same time without meeting there. A process killed mid-compile leaves
-`$TMPDIR/qvac-coreml-<key>-<pid>-<random>.mlmodelc`, which a routine prune
-removes after an hour. The bundle is then renamed into staging, or copied when
-`$TMPDIR` is on another volume. `artifact.json` records the OS build and the
-`coremlc` version read from the compiled `model.mil`. Generation needs
+to `<user temp>/<package name>.mlmodelc`, where the user temp directory
+(`_CS_DARWIN_USER_TEMP_DIR`, which `$TMPDIR` need not name) is one directory
+every process, library and cache directory shares. The pipeline gives each
+attempt its own package name, `qvac-coreml-<key>-<pid>-<random>.mlpackage`, so
+prepares of the same weights into different cache directories (each with its
+own key lock) can compile at the same time without meeting there. A process
+killed mid-compile leaves `<user temp>/qvac-coreml-<key>-<pid>-<random>.mlmodelc`
+(Core ML may add `_<UUID>` to the name), which a routine prune of the cache
+directory holding that key for the library removes after an hour, or with the
+attempt's staging. The bundle is then renamed into staging, or copied when the
+user temp directory is on another volume. `artifact.json` records the OS build
+and the `coremlc` version read from the compiled `model.mil`. Generation needs
 macOS 15. When Core ML rejects the package, the failure is recorded as a
 compile failure: it is retried by the next process, and the same error code from
 another process on the same OS build marks the artifact deterministic (not
@@ -431,8 +434,9 @@ and for options the engine rejects (an unknown `compute_units`).
 
 **Prune.** Sweeps `cache_dir` of this library's entries: artifacts whose
 template id the library embeds or retired, their references (memos) and use
-hints, and leftovers (staging, `$TMPDIR` compile output, failure records,
-quarantine). Other libraries' entries in the same directory are left alone.
+hints, and leftovers (staging, the compile output of keys this cache directory
+holds, failure records, quarantine). Other libraries' entries in the same
+directory, and other cache directories' compile output, are left alone.
 
 | Mode | Deletes |
 |---|---|

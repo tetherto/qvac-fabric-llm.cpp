@@ -175,6 +175,34 @@ bool parse_quarantine_name(const std::string & n, std::string & tid) {
     return false;
 }
 
+// <user temp>/qvac-coreml-<key32>-<pid>-<nonce>[_<UUID>].mlmodelc: what Core ML
+// compiles a prepare's package into.
+bool parse_compile_output_key(const std::string & n, std::string & key) {
+    constexpr std::string_view prefix = "qvac-coreml-", suffix = ".mlmodelc";
+    if (n.size() < prefix.size() + 33 + suffix.size() || n.compare(0, prefix.size(), prefix) != 0 ||
+        n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0 || n[prefix.size() + 32] != '-') {
+        return false;
+    }
+    key = n.substr(prefix.size(), 32);
+    return is_hex32(key);
+}
+
+// The directory Core ML compiles into: the user temp directory, which
+// $TMPDIR need not name.
+std::string compile_tmp_dir() {
+#if defined(__APPLE__)
+    char buf[PATH_MAX];
+    const size_t n = ::confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+    if (n > 0 && n <= sizeof(buf)) {
+        std::string d = buf;
+        while (d.size() > 1 && d.back() == '/') d.pop_back();
+        return d;
+    }
+#endif
+    const char * e = std::getenv("TMPDIR");
+    return e && *e ? e : "/tmp";
+}
+
 int64_t ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -1097,6 +1125,11 @@ struct Pruner {
     int64_t now;
     std::vector<std::string> roots;
     PruneReport rep;
+    // The keys this cache root holds for this library (its artifacts, and
+    // staging it owns), and the compile-output stems of staging removed as
+    // dead: what tmp() may sweep.
+    std::set<std::string> owned_keys;
+    std::set<std::string> dead_stems;
 
     bool old(int64_t t) const { return t >= 0 && now - t > p.grace_s; }
 
@@ -1202,10 +1235,13 @@ struct Pruner {
         if (p.mode == PrunePolicy::Mode::scoped) return;
         for (const std::string & n : list_dir(l.staging)) {
             const std::string dir = l.staging + "/" + n;
-            if (p.mode == PrunePolicy::Mode::routine && !(mtime_s(dir) >= 0 && now - mtime_s(dir) > 3600)) continue;
             // <key32>.<pid>.<rand>; anything else has no key lock to take.
             const std::string key = n.substr(0, 32);
             if (!is_hex32(key) || n.size() <= 32 || n[32] != '.') continue;
+            if (const std::optional<std::string> o = read_text(dir + "/" + STAGING_OWNER_FILE); o && c.owns(*o)) {
+                owned_keys.insert(key);
+            }
+            if (p.mode == PrunePolicy::Mode::routine && !(mtime_s(dir) >= 0 && now - mtime_s(dir) > 3600)) continue;
             KeyLock ex;
             if (KeyLock::take(l, key, KeyLock::Mode::exclusive, ex) != KeyLock::Result::ok) continue;  // in use
             // Under EX: only staging this library owns; an owner that cannot be
@@ -1214,21 +1250,36 @@ struct Pruner {
             if (!owner || !c.owns(*owner)) continue;
             remove_tree(dir);
             ++rep.staging;
+            // Its attempt is over (stale, and its key lock is free): so is its compile.
+            std::string stem = "qvac-coreml-" + n;
+            std::replace(stem.begin(), stem.end(), '.', '-');
+            dead_stems.insert(stem);
         }
+    }
+
+    // Compile outputs of keys this cache root holds for this library, older
+    // than an hour or left by staging removed as dead. Every library, process
+    // and cache root compiles into the same directory: any other output is
+    // left alone.
+    bool of_dead_attempt(const std::string & n) const {
+        for (const std::string & stem : dead_stems) {
+            if (n.size() > stem.size() && n.compare(0, stem.size(), stem) == 0 &&
+                (n[stem.size()] == '.' || n[stem.size()] == '_')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void tmp() {
         if (p.mode != PrunePolicy::Mode::routine) return;
-        std::string dir = p.tmp_dir;
-        if (dir.empty()) {
-            const char * e = std::getenv("TMPDIR");
-            dir = e && *e ? e : "/tmp";
-        }
+        const std::string dir = p.tmp_dir.empty() ? compile_tmp_dir() : p.tmp_dir;
         for (const std::string & n : list_dir(dir)) {
-            if (n.rfind("qvac-coreml-", 0) != 0 || n.size() < 9 || n.compare(n.size() - 9, 9, ".mlmodelc") != 0) continue;
+            std::string key;
+            if (!parse_compile_output_key(n, key) || owned_keys.count(key) == 0) continue;
             const std::string pth = dir + "/" + n;
             const int64_t t = mtime_s(pth);
-            if (t >= 0 && now - t > 3600) {
+            if ((t >= 0 && now - t > 3600) || of_dead_attempt(n)) {
                 remove_tree(pth);
                 ++rep.tmp;
             }
@@ -1307,6 +1358,7 @@ PruneReport prune(const std::string & cache_dir, const PrunePolicy & policy, con
     if (policy.mode == PrunePolicy::Mode::scoped) pr.roots = scope_roots(policy.dead_paths);
     std::set<std::string> seen;
     pr.artifacts(seen);
+    pr.owned_keys = seen;
     pr.orphan_memos(seen);
     pr.staging();
     pr.tmp();
