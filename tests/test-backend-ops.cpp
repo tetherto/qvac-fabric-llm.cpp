@@ -22539,6 +22539,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // FLASH_ATTN_EXT causes GPU shader hangs on NVIDIA T4 (Turing) scalar FA path
     if (!getenv("GGML_SKIP_FLASH_ATTN")) {
+        // Short decoder caches and the Metal vector kernel's single-tile boundary.
+        for (int kv : {16, 32, 33}) {
+            for (int nb : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, kv, nb));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {2, 1}, kv, nb, true, true));
+            }
+        }
+
         // EmbeddingGemma 2 head sizes and scale, with two packed sequences and symmetric attention.
         for (int64_t n : {65, 128}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {2, 1}, n, n, true, false, 0.0f, 0.0f, GGML_PREC_F32,

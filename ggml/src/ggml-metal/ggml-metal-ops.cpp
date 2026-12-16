@@ -5936,7 +5936,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 }
             }
         } else {
-            nwg = 32;
+            // A single KV tile needs no partial results or second reduction dispatch.
+            nwg = ne11_attn <= ncpsg ? 1 : 32;
             nsg = 1;
             while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
                 nsg *= 2;
