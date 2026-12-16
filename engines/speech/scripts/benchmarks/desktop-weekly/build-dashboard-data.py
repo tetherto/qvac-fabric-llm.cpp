@@ -19,8 +19,9 @@ import json
 import pathlib
 import re
 
+from report_engines import QVAC, canonical_engine
+
 HERE = pathlib.Path(__file__).resolve().parent
-QVAC = "qvac-fabric"
 TASK_ORDER = ("ASR", "TTS", "TTS cloning", "Music")
 TASK_KEYS = {"ASR": "asr", "TTS": "tts", "TTS cloning": "tts", "Music": "music"}
 TASK_NAMES = {"ASR": "ASR", "TTS": "TTS", "TTS cloning": "voice cloning", "Music": "music"}
@@ -763,7 +764,15 @@ def report_path(args):
 
 
 def load_report(path):
-    return load_json(path) if pathlib.Path(path).is_file() else {}
+    if not pathlib.Path(path).is_file():
+        return {}
+    report = load_json(path)
+    # Saved exports can predate the current importer. Leave the archive intact.
+    for section in ("rows", "coverage"):
+        for row in report.get(section, []):
+            if "engine" in row:
+                row["engine"] = canonical_engine(row["engine"])
+    return report
 
 
 def main(argv=None):
