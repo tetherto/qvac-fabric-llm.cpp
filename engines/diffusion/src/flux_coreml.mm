@@ -11,11 +11,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
 
+#include "core/util.h"
 #include "coreml_utils.h"
 
 // One fixed-shape denoiser. A multifunction model has one per resolution, all sharing the same weights.
@@ -285,6 +287,10 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
         result->automatic_compute_units = !override_units || !*override_units;
         result->compute_units           = sd_coreml::compute_units_from_env();
         for (const std::string& chunk : paths) {
+            if (sd_get_metadata_only_read() && std::filesystem::path(chunk).extension() != ".mlmodelc") {
+                *error = "FLUX.2 fit requires a compiled Core ML bundle";
+                return nullptr;
+            }
             NSURL* url = sd_coreml::compiled_model_url(chunk, "coreml flux");
             if (!url) {
                 *error = "could not compile " + chunk;
@@ -320,6 +326,10 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool sha
                 const auto shapes = flux_coreml_detail::single_function_input_shapes(result->urls);
                 f.latent = shapes.latent;
                 f.reference = shapes.reference;
+                if (!f.latent && sd_get_metadata_only_read()) {
+                    *error = "cannot inspect the FLUX.2 input shapes without loading the model";
+                    return nullptr;
+                }
             }
             if (!f.latent && !flux_coreml_detail::load_function(result.get(), f, error))
                 return nullptr;
@@ -352,6 +362,20 @@ std::vector<FluxCoreMLInputs> flux_coreml_input_shapes(FluxCoreMLModel* model) {
             shape.reference = flux_shape(function.reference);
         inputs.push_back(shape);
     }
+    return inputs;
+}
+
+std::optional<std::vector<FluxCoreMLInputs>> flux_coreml_inspect_inputs(const char* path) {
+    std::string error;
+    std::unique_ptr<FluxCoreMLModel, decltype(&flux_coreml_close)> model(
+        flux_coreml_open(path, &error, true), flux_coreml_close);
+    if (!model) {
+        LOG_ERROR("Core ML FLUX.2 model inspection failed: %s", error.c_str());
+        return std::nullopt;
+    }
+    auto inputs = flux_coreml_input_shapes(model.get());
+    if (inputs.empty())
+        return std::nullopt;
     return inputs;
 }
 

@@ -32,6 +32,7 @@ struct FluxCoreMLInputs {
 
 FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool shapes_only = false);
 std::vector<FluxCoreMLInputs> flux_coreml_input_shapes(FluxCoreMLModel* model);
+std::optional<std::vector<FluxCoreMLInputs>> flux_coreml_inspect_inputs(const char* path);
 void flux_coreml_close(FluxCoreMLModel* model);
 bool flux_coreml_predict(FluxCoreMLModel* model,
                          const FluxCoreMLTensor& latent,

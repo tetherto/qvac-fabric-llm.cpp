@@ -10,8 +10,10 @@
 #include <sstream>
 #include <string>
 
-#include "flux_coreml.h"
 #include "model/diffusion/flux.hpp"
+#ifdef SD_USE_COREML
+#include "flux_coreml.h"
+#endif
 
 // Capture real invocations for comparison with another denoiser backend.
 // SDCPP_FLUX_CAPTURE_DIR writes the first call. Set SDCPP_FLUX_CAPTURE_ALL=1
@@ -166,21 +168,15 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
 
     bool loads_on_demand() const { return coreml_requested && load_on_demand; }
     bool is_coreml_requested() const { return coreml_requested; }
-    std::optional<std::vector<FluxCoreMLInputs>> input_shapes() {
 #ifdef SD_USE_COREML
+    std::optional<std::vector<FluxCoreMLInputs>> input_shapes() {
         if (coreml)
             return flux_coreml_input_shapes(coreml);
-        if (coreml_requested) {
-            std::string error;
-            std::unique_ptr<FluxCoreMLModel, decltype(&flux_coreml_close)> model(
-                flux_coreml_open(coreml_path.c_str(), &error, true), flux_coreml_close);
-            if (model)
-                return flux_coreml_input_shapes(model.get());
-            LOG_ERROR("Core ML FLUX.2 model inspection failed: %s", error.c_str());
-        }
-#endif
+        if (coreml_requested)
+            return flux_coreml_inspect_inputs(coreml_path.c_str());
         return std::nullopt;
     }
+#endif
 
     bool is_coreml_ready() const {
 #ifdef SD_USE_COREML

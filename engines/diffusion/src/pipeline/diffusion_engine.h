@@ -238,6 +238,8 @@ public:
 
     bool refresh_model_sources();
 
+    bool prepare_flux2_fit(const sd_ctx_params_t& params);
+
     bool select_flux2_image_backend(const FluxCoreMLInputs& inputs,
                                     const std::optional<FluxCoreMLInputs>& hires_inputs,
                                     bool coreml_compatible);
