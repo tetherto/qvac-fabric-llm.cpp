@@ -130,6 +130,11 @@ add_test(NAME test-flash-attention-auto COMMAND test-flash-attention-auto)
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures
 if(SD_COREML AND NOT SD_BUILD_SHARED_LIBS)
+    add_executable(test-coreml-fit test-coreml-fit.cpp)
+    target_link_libraries(test-coreml-fit PRIVATE stable-diffusion)
+    add_test(NAME test-coreml-fit COMMAND test-coreml-fit)
+    target_compile_definitions(test-upscaler-fit PRIVATE SD_USE_COREML)
+
     add_executable(test-coreml coreml/test_coreml.cpp)
     target_include_directories(test-coreml PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src/core")
     target_link_libraries(test-coreml PRIVATE stable-diffusion)
