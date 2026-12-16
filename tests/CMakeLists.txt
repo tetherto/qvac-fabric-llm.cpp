@@ -930,6 +930,10 @@ if (LLAMA_MTMD)
         # images filling the bound in other shapes fit the reserve.
         llama_build_and_test(test-mtmd-warmup-size.cpp LINK mtmd)
         target_include_directories(test-mtmd-warmup-size PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
+        foreach(mode IN ITEMS untiled tiled)
+            llama_test(test-mtmd-warmup-size NAME test-mtmd-mergeable-pair-${mode} LABEL behavior
+                ARGS ${mode} ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+        endforeach()
     endif()
 endif()
 

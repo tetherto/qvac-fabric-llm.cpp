@@ -2191,6 +2191,8 @@ struct mtmd_tokenizer {
 
             // TODO @ngxson : this is quite hacky because preprocessor only support batch with one single element, that need to be fixed in the future (e.g. by changing the preprocessor interface always take single input)
 
+            // A group of two bitmaps was already selected for temporal merging.
+            const bool is_video = bitmaps.size() > 1 || bitmaps[0]->is_video_frame();
             mtmd_image_preproc_out preproc_out;
 
             for (const auto * bmp : bitmaps) {
@@ -2211,7 +2213,7 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
+                mtmd_image_preproc_out tmp_preproc_out = is_video
                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
                     : ctx->image_preproc->preprocess(img_u8);
 
@@ -2361,7 +2363,7 @@ struct mtmd_tokenizer {
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = false;
-                batch_f32.is_video = bitmaps[0]->is_video_frame();
+                batch_f32.is_video = is_video;
                 batch_f32.grid_x = preproc_out.grid_x;
                 batch_f32.grid_y = preproc_out.grid_y;
                 // qwen3vl multi-tile: the preprocessor prepends the overview thumbnail as entries[0]
