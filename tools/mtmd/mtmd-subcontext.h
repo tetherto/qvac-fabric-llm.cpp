@@ -47,6 +47,7 @@ struct mtmd_subctx_params {
     std::string coreml_ffn_cache;
     std::string mmproj_path;
     std::string audio_code_predictor_coreml_model;
+    std::string audio_speaker_coreml_model;
     bool audio_code_predictor_coreml_required = false;
 };
 
@@ -211,6 +212,9 @@ struct mtmd_subcontext {
     std::unique_ptr<mtmd_qwen3tts_coreml, void (*)(mtmd_qwen3tts_coreml *)> qwen3tts_coreml{nullptr, nullptr};
     std::atomic<mtmd_audio_code_predictor_coreml_status> qwen3tts_coreml_status{MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF};
     bool audio_code_predictor_coreml_required = false;
+
+    std::unique_ptr<mtmd_qwen3tts_speaker, void (*)(mtmd_qwen3tts_speaker *)> speaker_coreml{nullptr, nullptr};
+    std::atomic<bool> speaker_used_coreml{false};
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);

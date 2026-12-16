@@ -1,8 +1,18 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct mtmd_model;
+struct mtmd_qwen3tts_speaker;
+struct mtmd_image_f32;
+
+mtmd_qwen3tts_speaker * mtmd_qwen3tts_speaker_load(const char * path, const std::string & mmproj_path,
+                                                  int n_embd, std::string & error);
+void mtmd_qwen3tts_speaker_free(mtmd_qwen3tts_speaker * speaker);
+bool mtmd_qwen3tts_speaker_encode(mtmd_qwen3tts_speaker & speaker, const mtmd_image_f32 & mel,
+                                  std::vector<float> & out, std::string & error);
+
 struct mtmd_qwen3tts_coreml;
 struct mtmd_subctx_encode_params;
 

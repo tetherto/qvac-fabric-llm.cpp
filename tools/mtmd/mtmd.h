@@ -179,6 +179,9 @@ struct mtmd_context_params {
     // an empty string disables the sidecar. The sidecar must match the GGUF projector.
     const char * audio_code_predictor_coreml_model;
     bool audio_code_predictor_coreml_required; // fail initialization or generation if the sidecar is unavailable
+
+    // Optional compiled speaker encoder. NULL reads MTMD_QWEN3TTS_COREML_SPEAKER, "" disables it.
+    const char * audio_speaker_coreml_model;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -552,6 +555,9 @@ enum mtmd_audio_code_predictor_coreml_status {
     MTMD_AUDIO_CODE_PREDICTOR_COREML_ACTIVE,   // at least one prediction completed
     MTMD_AUDIO_CODE_PREDICTOR_COREML_FALLBACK, // unavailable or failed; strict mode stops instead of falling back
 };
+
+// True if the most recent Qwen3-TTS speaker encoding used Core ML.
+MTMD_API bool mtmd_audio_speaker_used_coreml(const mtmd_context * ctx);
 
 MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
 

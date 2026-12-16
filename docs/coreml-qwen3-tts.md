@@ -1,10 +1,30 @@
 # Qwen3-TTS on Core ML
 
-On Apple Silicon, libmtmd can run the Qwen3-TTS code predictor through Core ML with `CPU_AND_NE` compute units. The code predictor generates the 15 acoustic codes following each talker code. The talker, speaker encoder, and streaming waveform decoder use their selected GGML backends.
+On Apple Silicon, libmtmd can run the Qwen3-TTS code predictor through Core ML with `CPU_AND_NE` compute units. The code predictor generates the 15 acoustic codes following each talker code. The optional speaker encoder uses the CPU and GPU independently of the predictor. The talker and waveform decoder use their selected GGML backends.
 
-Build with `-DMTMD_QWEN3TTS_COREML=ON`. An empty `MTMD_QWEN3TTS_COREML` follows `LLAMA_COREML` on each configure. The sidecar requires macOS 15 or iOS 18 and an available Apple Neural Engine.
+Build with `-DMTMD_QWEN3TTS_COREML=ON`. An empty `MTMD_QWEN3TTS_COREML` follows `LLAMA_COREML` on each configure. Both sidecars require macOS 15 or iOS 18. The predictor also requires an available Apple Neural Engine.
 
-## Export and run
+## Speaker encoder
+
+Export from the projector you will load, using Python 3.11 or newer with coremltools, torch and numpy. The FP32 model accepts the actual mel length and pools over the entire reference. It expects 128 mel bins and 5 to 2,812 frames (up to 30 seconds at 24 kHz with a hop of 256). Shorter inputs cannot support the native reflection padding and are rejected. Longer inputs accepted by the caller use GGML for that request. No input is truncated to fit the sidecar.
+
+```sh
+python tools/mtmd/export_qwen3tts_speaker.py "$MMPROJ" speaker.mlpackage
+xcrun coremlcompiler compile speaker.mlpackage .
+MTMD_QWEN3TTS_COREML_SPEAKER="$PWD/speaker.mlmodelc" \
+  build/bin/llama-tts -m "$TALKER" --mmproj "$MMPROJ" \
+    --tts-speaker-file "$REFERENCE" -p "Hello from Core ML." --output out.wav
+```
+
+Set `mtmd_context_params.audio_speaker_coreml_model` to a compiled path, an empty string to disable, or NULL to read the environment variable. In tts-cpp, set `EngineOptions::speaker_coreml_model_path` explicitly. Leave the predictor path empty to keep generation on GGML. A missing model, projector fingerprint mismatch or invalid prediction falls back to the selected GGML backend. Check `mtmd_audio_speaker_used_coreml()` or `Engine::speaker_used_coreml()` after encoding. Small floating-point differences can change sampled audio even with the same seed.
+
+```sh
+QWEN3_TTS_TEST_MODEL="$TALKER" QWEN3_TTS_TEST_MMPROJ="$MMPROJ" \
+QWEN3_TTS_TEST_COREML_SPEAKER="$PWD/speaker.mlmodelc" \
+  ctest --test-dir build -R '^test-qwen3tts-speaker-coreml$' --output-on-failure
+```
+
+## Code predictor
 
 Use Python 3.11 or later with `coremltools`, `torch`, and `numpy`. Export from the same GGUF projector file that libmtmd will load, including its quantization. The sidecar uses FP16 weights and compute. Each prediction evaluates the prefix and projects only the requested acoustic head. Re-export and compile any older sidecar to use this contract. The exporter embeds the projector's SHA-256 in the compiled model metadata so a sidecar created from different weights is rejected.
 

@@ -145,7 +145,12 @@ is called. It has no effect while the engine is idle. File loading and decoding
 run to completion before cancellation takes effect. The engine can serve
 another request after either form of cancellation.
 
-On Apple builds, set `MTMD_QWEN3TTS_COREML=ON` and use
+On Apple builds, set `MTMD_QWEN3TTS_COREML=ON`. Use
+`tools/mtmd/export_qwen3tts_speaker.py` and set `EngineOptions::speaker_coreml_model_path`
+to the compiled speaker model. The speaker encoder falls back to GGML on failure.
+Check `speaker_used_coreml()` after encoding a voice reference.
+
+To enable the code predictor independently, use
 `tools/mtmd/export_qwen3tts_coreml.py` to export a code predictor from the exact
 projector GGUF. Pass the compiled `.mlmodelc` in
 `EngineOptions::coreml_model_path`. Set `coreml_required` to make a sidecar

@@ -22,6 +22,7 @@ struct EngineOptions {
     std::string backends_dir;
     std::string coreml_model_path; // compiled code predictor built for codec_path
     bool coreml_required = false;
+    std::string speaker_coreml_model_path; // optional compiled speaker encoder, falls back to GGML
 };
 
 struct SynthesisOptions {
@@ -71,6 +72,7 @@ public:
     int sample_rate() const noexcept;
     const char * backend_name() const noexcept;
     CoreMLStatus coreml_status() const noexcept;
+    bool speaker_used_coreml() const noexcept;
     bool supports_instructions() const noexcept;
     bool supports_reference_transcript() const noexcept;
     std::vector<std::string> voices() const;

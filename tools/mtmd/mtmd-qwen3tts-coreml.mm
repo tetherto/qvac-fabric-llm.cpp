@@ -47,9 +47,10 @@ bool has_feature(NSDictionary<NSString *, MLFeatureDescription *> * features,
            [feature.multiArrayConstraint.shape isEqualToArray:shape];
 }
 
-void verify_fingerprint(MLModel * model, const std::string & mmproj_path) {
+void verify_fingerprint(MLModel * model, const std::string & mmproj_path,
+                        NSString * key = contract_key, NSString * version = contract_version) {
     NSDictionary * metadata = model.modelDescription.metadata[MLModelCreatorDefinedKey];
-    require([metadata[contract_key] isEqual:contract_version], "unsupported Qwen3-TTS Core ML contract");
+    require([metadata[key] isEqual:version], "unsupported Qwen3-TTS Core ML contract");
 
     NSString * expected = metadata[fingerprint_key];
     require([expected isKindOfClass:NSString.class] && expected.length == 64, "missing Core ML projector fingerprint");
@@ -288,4 +289,98 @@ bool mtmd_qwen3tts_coreml_predict(mtmd_qwen3tts_coreml & predictor, mtmd_subctx_
         error = reason ? reason : "Core ML code predictor exception";
     }
     return false;
+}
+
+struct mtmd_qwen3tts_speaker {
+    MLModel * model = nil;
+    int n_embd;
+    NSRange frames;
+    bool reported = false;
+};
+
+mtmd_qwen3tts_speaker * mtmd_qwen3tts_speaker_load(const char * path, const std::string & mmproj_path,
+                                                  int n_embd, std::string & error) {
+    @autoreleasepool {
+        @try {
+            try {
+                if (@available(macOS 15.0, iOS 18.0, *)) {
+                    auto speaker = std::make_unique<mtmd_qwen3tts_speaker>();
+                    NSURL * url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+                    require([url.pathExtension isEqualToString:@"mlmodelc"], "expected a compiled .mlmodelc speaker model");
+                    MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
+                    config.computeUnits = MLComputeUnitsCPUAndGPU;
+                    NSError * failure = nil;
+                    MLModel * model = [MLModel modelWithContentsOfURL:url configuration:config error:&failure];
+                    require(model != nil, "cannot load Core ML speaker", failure);
+                    verify_fingerprint(model, mmproj_path, @"qwen3tts_speaker_contract", @"1");
+
+                    MLModelDescription * desc = model.modelDescription;
+                    MLMultiArrayConstraint * input = desc.inputDescriptionsByName[@"mels"].multiArrayConstraint;
+                    require(input && input.dataType == MLMultiArrayDataTypeFloat32 &&
+                            input.shape.count == 3 && input.shape[0].intValue == 1 && input.shape[1].intValue == 128 &&
+                            input.shapeConstraint.type == MLMultiArrayShapeConstraintTypeRange &&
+                            input.shapeConstraint.sizeRangeForDimension.count == 3 &&
+                            has_feature(desc.outputDescriptionsByName, @"speaker_embedding", @[@1, @(n_embd)]),
+                            "unexpected Core ML speaker features");
+                    speaker->model = model;
+                    speaker->n_embd = n_embd;
+                    speaker->frames = input.shapeConstraint.sizeRangeForDimension[2].rangeValue;
+                    return speaker.release();
+                }
+                error = "requires macOS 15 or iOS 18";
+            } catch (const std::exception & e) {
+                error = e.what();
+            }
+        } @catch (NSException * e) {
+            error = e.reason ? e.reason.UTF8String : "Core ML speaker load exception";
+        }
+        return nullptr;
+    }
+}
+
+void mtmd_qwen3tts_speaker_free(mtmd_qwen3tts_speaker * speaker) {
+    delete speaker;
+}
+
+bool mtmd_qwen3tts_speaker_encode(mtmd_qwen3tts_speaker & speaker, const mtmd_image_f32 & mel,
+                                  std::vector<float> & out, std::string & error) {
+    const int frames = mel.nx();
+    if (mel.ny() != 128 || frames <= 4 || !NSLocationInRange(frames, speaker.frames)) {
+        return false;
+    }
+    @autoreleasepool {
+        @try {
+            try {
+                const auto & data = mel.get_ro_buf();
+                require(data.size() == 128 * size_t(frames), "invalid speaker mel buffer");
+                NSError * failure = nil;
+                MLMultiArray * mels = [[MLMultiArray alloc] initWithShape:@[@1, @128, @(frames)]
+                    dataType:MLMultiArrayDataTypeFloat32 error:&failure];
+                require(mels != nil, "cannot allocate speaker input", failure);
+                std::copy(data.begin(), data.end(), static_cast<float *>(mels.dataPointer));
+                auto * inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"mels": mels} error:&failure];
+                require(inputs != nil, "cannot bind speaker input", failure);
+                id<MLFeatureProvider> result = [speaker.model predictionFromFeatures:inputs error:&failure];
+                require(result != nil, "Core ML speaker prediction failed", failure);
+                MLMultiArray * row = [result featureValueForName:@"speaker_embedding"].multiArrayValue;
+                require(has_shape(row, @[@1, @(speaker.n_embd)]) && row.strides[1].intValue == 1,
+                        "invalid Core ML speaker output");
+                const float * values = static_cast<const float *>(row.dataPointer);
+                require(std::all_of(values, values + speaker.n_embd, [](float x) { return std::isfinite(x); }) &&
+                        std::any_of(values, values + speaker.n_embd, [](float x) { return x != 0; }),
+                        "invalid Core ML speaker values");
+                out.assign(values, values + speaker.n_embd);
+                if (!speaker.reported) {
+                    LOG_INF("%s: Qwen3-TTS Core ML speaker encoder ran with CPU_AND_GPU compute units\n", __func__);
+                    speaker.reported = true;
+                }
+                return true;
+            } catch (const std::exception & e) {
+                error = e.what();
+            }
+        } @catch (NSException * e) {
+            error = e.reason ? e.reason.UTF8String : "Core ML speaker prediction exception";
+        }
+        return false;
+    }
 }

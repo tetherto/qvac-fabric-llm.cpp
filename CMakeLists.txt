@@ -4,7 +4,7 @@ include(CheckIncludeFileCXX)
 
 option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma, Qwen FFN and Qwen3.5 vision FFN sidecars)" OFF)
 # Empty values follow LLAMA_COREML on each configure.
-set(MTMD_QWEN3TTS_COREML "" CACHE STRING "mtmd: build the Qwen3-TTS Core ML code predictor (ON, OFF, or empty to follow LLAMA_COREML)")
+set(MTMD_QWEN3TTS_COREML "" CACHE STRING "mtmd: build the Qwen3-TTS Core ML sidecars (ON, OFF, or empty to follow LLAMA_COREML)")
 if (MTMD_QWEN3TTS_COREML STREQUAL "")
     set(MTMD_QWEN3TTS_COREML ${LLAMA_COREML})
 endif()

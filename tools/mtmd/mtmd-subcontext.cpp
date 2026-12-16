@@ -163,6 +163,19 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
     if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN) {
         init_qwen3tts_coreml(params);
     }
+    if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && !params.audio_speaker_coreml_model.empty()) {
+        std::string error;
+#ifdef MTMD_USE_QWEN3TTS_COREML
+        auto * speaker = mtmd_qwen3tts_speaker_load(params.audio_speaker_coreml_model.c_str(),
+                                                   params.mmproj_path, model.n_mmproj_embd(), error);
+        speaker_coreml = { speaker, mtmd_qwen3tts_speaker_free };
+#else
+        error = "build with MTMD_QWEN3TTS_COREML=ON to use the sidecar";
+#endif
+        if (!speaker_coreml) {
+            LOG_WRN("%s: Core ML speaker unavailable (%s), using GGML\n", __func__, error.c_str());
+        }
+    }
 
     auto batch = get_dummy_batch();
     if (model.modality != MTMD_MODALITY_GEN_AUDIO) {
@@ -790,6 +803,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
         return true;
     };
+
+#ifdef MTMD_USE_QWEN3TTS_COREML
+    if (speaker_coreml) {
+        speaker_used_coreml = false;
+        if (n_batch_cur == 1 && params->out_embd && !imgs.entries[0].is_placeholder()) {
+            std::string error;
+            if (mtmd_qwen3tts_speaker_encode(*speaker_coreml, imgs.entries[0], *params->out_embd, error)) {
+                speaker_used_coreml = true;
+                return true;
+            }
+            // A length outside the model range only falls back for this request.
+            if (!error.empty()) {
+                LOG_WRN("%s: Core ML speaker failed (%s), using GGML\n", __func__, error.c_str());
+                speaker_coreml.reset();
+            }
+        }
+    }
+#endif
 
     // Explicit sequential mode.
     if (model.proj_type == PROJECTOR_TYPE_QWEN3VL && n_batch_cur > 1 && !imgs.is_video && model.hparams.image_tile_mode == MTMD_IMAGE_TILE_MODE_SEQUENTIAL) {
