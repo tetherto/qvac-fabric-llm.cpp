@@ -130,7 +130,10 @@ struct FitOptions {
     // projection charges (FitResult::coreml). Only presence of the adjacent
     // sidecars and these options matter; the projection never reads the
     // Core ML cache or warm hints, so it is identical before and after the
-    // first load.
+    // first load. An encoder-less GGUF is projected when the metadata of
+    // its encoder sidecar says the load would hand it the encoder
+    // (FitCoreml::required); otherwise it is "model-unreadable", as the
+    // load fails.
     CoremlOptions coreml;
 
     // Same semantics as EngineOptions::clean_mode: charges the Clean Mode
@@ -155,6 +158,10 @@ struct FitCoreml {
     bool        validated = false;    // the envelope was measured (memory.validated_for)
     std::string disabled_reason;      // "" when Core ML is enabled; "build", "use=off", PARAKEET_COREML_DISABLE, ...
     std::string encoder_route;        // "prebuilt" | "none"
+    // The model cannot run without its encoder sidecar (an encoder-less GGUF):
+    // there is no ggml route, ggml_only_fits is false, and the engine never
+    // resolves use = off for memory.
+    bool        required = false;
 };
 
 // Projected bytes on the resolved compute device.

@@ -68,6 +68,11 @@
 //                         use = off
 //   encoderless-use-off   an encoder-less GGUF with use = off fails to load
 //                         with kGgufLoadNoEncoderWeights (rc=17), as today
+//   encoderless-fit       fit_params projects an encoder-less GGUF next to
+//                         its sidecar: no ggml encoder graphs, the sidecar
+//                         charged and reported as required
+//   encoderless-budget    a memory budget the sidecar's charge exceeds does
+//                         not turn Core ML off: there is no ggml route
 //   eu-labels             TranscribePsy EU reports the program each dispatch
 //                         ran on: with the gate programs removed the gate runs
 //                         on ggml and the main pass on Core ML, so the call is
@@ -533,6 +538,8 @@ constexpr const char * kNeuralEngineInputs =
 constexpr const char * kDualModeFunctions = R"(,"functions":[{"name":"main"},{"name":"clean"}])";
 constexpr const char * kInvalidArguments = "invalid-arguments";
 constexpr const char * kNoEncoderRoute = "none";
+constexpr const char * kPrebuiltEncoderRoute = "prebuilt";
+constexpr const char * kModelUnreadable = "model-unreadable";
 constexpr uint64_t kNeuralEngineTransientDivisor = 4;
 
 void write_encoder_metadata(const fs::path & bundle, const char * functions) {
@@ -836,6 +843,27 @@ void case_encoderless(const std::string & gguf) {
                require ? "owner-push-stream: use = require refuses windows over the owner's capacity"
                        : "owner-push-stream: automatic refuses them too (no ggml encoder weights)");
     }
+
+    parakeet::FitOptions projection;
+    projection.model_gguf_path = gguf;
+    projection.n_gpu_layers = engine_options(gguf, off()).n_gpu_layers;
+    const parakeet::FitResult fit = parakeet::fit_params(projection);
+    std::printf("       encoder-less fit: %s route=%s ggml=%llu coreml=%llu\n", fit.reason.c_str(),
+                fit.coreml.encoder_route.c_str(), (unsigned long long) fit.ggml_required_bytes,
+                (unsigned long long) fit.coreml.bytes);
+    expect(fit.status != parakeet::FitStatus::Error && fit.coreml.required && !fit.ggml_only_fits &&
+               fit.coreml.encoder_route == kPrebuiltEncoderRoute && fit.coreml.bytes > 0 &&
+               fit.device.encoder_compute_bytes == 0,
+           "encoderless-fit: the projection charges the sidecar, no ggml encoder, and reports Core ML as required");
+    projection.coreml = off();
+    expect(parakeet::fit_params(projection).reason == kModelUnreadable,
+           "encoderless-fit: with use = off the projection is model-unreadable, as the load fails");
+
+    CoremlOptions tight = coreml_ready_options();
+    tight.memory_budget_bytes = (int64_t) fit.ggml_required_bytes;
+    parakeet::Engine budgeted(engine_options(gguf, tight));
+    expect(budgeted.encoder_on_coreml(),
+           "encoderless-budget: a budget below the sidecar's charge keeps the encoder on Core ML");
 }
 
 }  // namespace

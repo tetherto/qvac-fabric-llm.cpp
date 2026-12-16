@@ -609,7 +609,10 @@ struct GgufLoadMeasure {
 // parsing, and tensor wiring, but every allocation a real load makes is
 // *sized* into `out_measure` instead of performed, and no tensor data is ever
 // read (weight upload, mel filterbank/window, Core ML sidecar, and the
-// Sortformer CPU head copy are all skipped). On success every weight tensor
+// Sortformer CPU head copy are all skipped). An encoder-less GGUF loads when
+// `coreml` and the metadata of its encoder sidecar say the real load's
+// sidecar would own the encoder (model_encoder_owned_by_coreml then holds,
+// and the ggml encoder cannot be measured). On success every weight tensor
 // is marked externally-allocated (dummy non-NULL `data`), so the model can
 // build and measure compute graphs -- ggml_gallocr then excludes the weights
 // from the measured compute buffers -- but it must NEVER be used for
@@ -621,7 +624,8 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
                                  const std::string & backend = "auto",
-                                 bool                clean_mode = false);
+                                 bool                clean_mode = false,
+                                 const CoremlOptions & coreml = {});
 
 // Measure the compute buffer the offline encoder graph at `n_mel_frames`
 // would allocate on the model's active backend, without allocating or

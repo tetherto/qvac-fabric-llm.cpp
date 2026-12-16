@@ -786,6 +786,8 @@ if (PARAKEET_BUILD_TESTS)
     set(_qvp_transcribepsy_eu_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu.gguf")
     set(_qvp_transcribepsy2_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b.f16.gguf")
     set(_qvp_transcribepsy2_clean_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode.f16.gguf")
+    # strip-encoder-gguf.py over the Clean Mode GGUF.
+    set(_qvp_transcribepsy2_clean_coreml_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-coreml.gguf")
     set(_qvp_transcribepsy2_folded_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-clean-folded.f16.gguf")
     set(_qvp_transcribepsy_coreml_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml.gguf")
     set(_qvp_transcribepsy_coreml_encoder "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml-encoder.mlmodelc")
@@ -2570,14 +2572,15 @@ if (PARAKEET_BUILD_TESTS)
                 REQUIRES "${_qvp_sfsv21_f16_gguf}")
             set_property(TEST test-fit-coreml-diarizers-sortformer PROPERTY SKIP_RETURN_CODE 77)
 
-            # fit_params on an OS without named Core ML functions: no dual-mode
-            # sidecar is charged in Clean Mode. Built from sources for the
-            # test-only switch that hides named functions.
+            # fit_params on an OS without named Core ML functions (no dual-mode
+            # sidecar is charged in Clean Mode) and for the encoder-less GGUF
+            # (projected when its sidecar would own the encoder). Built from
+            # sources for the test-only switch that hides named functions.
             parakeet_add_fit_coreml_test(test-fit-coreml-clean-mode test/test_fit_coreml_clean_mode.cpp)
             parakeet_register_test(test-fit-coreml-clean-mode
                 LABEL    "fixture;coreml"
-                ARGS     "${_qvp_transcribepsy2_clean_gguf}"
-                REQUIRES "${_qvp_transcribepsy2_clean_gguf}")
+                ARGS     "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_clean_coreml_gguf}"
+                REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_clean_coreml_gguf}")
 
             # DiarizationResult::encoder_used_coreml through the public Engine:
             # true only when every pass of a call ran on a diarizer sidecar.

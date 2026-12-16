@@ -276,9 +276,21 @@ that bundle has the function, so a dual-mode decoder beside a verbatim-only
 encoder is charged on its own (the engine loads it, although the lane decode
 needs the encoder sidecar too). A dual-mode bundle needs macOS 15 or iOS 18,
 the deployment target of the verbatim exports too; on an older OS neither the
-engine nor `fit_params` counts a sidecar as serving Clean Mode. As in verbatim
-mode, `fit_params` cannot project an encoder-less GGUF (`model-unreadable`);
-the full GGUF's projection is an upper bound for it. The
+engine nor `fit_params` counts a sidecar as serving Clean Mode.
+
+`fit_params` also projects the encoder-less GGUF, in either mode, when the
+metadata of the encoder sidecar next to it says the load would hand it the
+encoder: Core ML enabled, an offline CTC, RNN-T or TDT model other than full
+TranscribePsy EU, a sidecar that serves the mode and, for TDT, the fixed-window
+Neural Engine export. The projection then holds no ggml encoder graph, charges
+the sidecar's fp16 weights from the encoder geometry (the GGUF has no encoder
+tensors to count), and sets `coreml.required`: there is no ggml route, so
+`ggml_only_fits` is false and a memory budget never turns Core ML off. The
+top-level verdict covers the ggml side, as for every prebuilt sidecar, and
+`coreml.fits` is the one that includes the sidecars; its envelope is the
+unmeasured default, about four times the 428 MB the 0.6B model was measured
+at. Where the load would fail (no such sidecar, `use = off`, Clean Mode with a
+verbatim-only encoder sidecar) the projection answers `model-unreadable`. The
 [measurements](performance.md#transcribepsy2-on-the-apple-neural-engine-2026-12)
 cover speed, memory and agreement with ggml Clean Mode.
 

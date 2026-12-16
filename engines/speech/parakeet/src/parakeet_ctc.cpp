@@ -2076,6 +2076,36 @@ static parakeet_coreml_context * init_eu_coreml_owner(
     return english;
 }
 
+static constexpr const char * kTdtModelType = "tdt";
+static constexpr int kFixedWindowExportKind = 1;
+static constexpr int kOtherExportKind = 0;
+
+static std::string gguf_model_type(const gguf_context * g) {
+    return get_str(g, "parakeet.model.type", "ctc");
+}
+
+static bool gguf_supports_coreml_only_encoder(const gguf_context * g) {
+    const std::string type = gguf_model_type(g);
+    return (type == kTdtModelType || type == "ctc" || type == "rnnt") && gguf_encoder_is_offline(g);
+}
+
+// What the owner load below establishes by loading, read from the bundle's
+// metadata for the memory-fit projection, which never loads Core ML: the
+// sidecar serves the function and, for a TDT model, is the fixed-window
+// export (the one with a validated seam policy). TranscribePsy EU's route
+// programs are checked against each other only once loaded, so its
+// encoder-less GGUF is not projected.
+static bool coreml_sidecar_would_own_encoder(const gguf_context * g, const std::string & gguf_path,
+                                             const CoremlOptions & coreml, const std::string & function) {
+    if (!resolve_parakeet_coreml(coreml).enabled()) return false;
+    if (get_str(g, "parakeet.model_variant", "") == kTranscribePsyEuVariant) return false;
+    if (!gguf_supports_coreml_only_encoder(g)) return false;
+    const std::string path = coreml_encoder_sidecar_path(gguf_path);
+    if (!sidecar_serves_function(path, function)) return false;
+    return gguf_model_type(g) != kTdtModelType ||
+           parakeet_coreml_encoder_export_kind(path.c_str()) == kFixedWindowExportKind;
+}
+
 // Loads the encoder sidecar before weight allocation so the `encoder.*`
 // tensors can be skipped. Only the offline fixed-capacity families qualify
 // (the same ones coreml_encoder_eligibility pads); returns null, after logging
@@ -2093,8 +2123,8 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
     }
     if (get_str(g, "parakeet.model_variant", "") == "transcribepsy-250m-eu")
         return init_eu_coreml_owner(g, gguf_path, loader_units(coreml), impl);
-    const std::string type = get_str(g, "parakeet.model.type", "ctc");
-    if ((type != "tdt" && type != "ctc" && type != "rnnt") || !gguf_encoder_is_offline(g)) {
+    const std::string type = gguf_model_type(g);
+    if (!gguf_supports_coreml_only_encoder(g)) {
         PARAKEET_LOG_WARN("parakeet: a Core ML-only encoder needs an offline CTC, RNN-T or TDT "
                           "model; '%s' keeps its ggml encoder\n", type.c_str());
         return nullptr;
@@ -2112,7 +2142,7 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
     // full GGUF gets the background encoder slot and an encoder-less one is
     // rejected, as after the load. A bundle whose metadata is missing,
     // unreadable or does not list its inputs is loaded to find out.
-    if (type == "tdt" && parakeet_coreml_encoder_export_kind(path.c_str()) == 0) {
+    if (type == kTdtModelType && parakeet_coreml_encoder_export_kind(path.c_str()) == kOtherExportKind) {
         PARAKEET_LOG_WARN("parakeet: TDT sidecar has no validated seam policy; native encoder "
                           "weights are required for oversized inputs and push streaming\n");
         return nullptr;
@@ -2874,8 +2904,9 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     // only with its encoder sidecar, which then has to load before allocation
     // so the `encoder.*` tensors get no memory. PARAKEET_COREML_ONLY requests the
     // same for a full GGUF when its sidecar preserves the required routing.
-    // The memory-fit projection never loads Core ML and cannot project an
-    // encoder-less GGUF.
+    // The memory-fit projection never loads Core ML: for an encoder-less GGUF
+    // it reads from the sidecar's metadata whether that load would own the
+    // encoder.
     const bool gguf_has_encoder = gguf_has_encoder_weights(g);
 #ifdef PARAKEET_USE_COREML
     if (!measure && coreml_must_own_encoder(gguf_has_encoder)) {
@@ -2891,6 +2922,10 @@ static int load_from_gguf_impl(const std::string & gguf_path,
             parakeet_coreml_free(impl->ctx_coreml);
             impl->ctx_coreml = nullptr;
         }
+    }
+    if (measure && !gguf_has_encoder) {
+        impl->coreml_owns_encoder =
+            coreml_sidecar_would_own_encoder(g, gguf_path, coreml, impl->coreml_function);
     }
 #endif
     if (!gguf_has_encoder && !impl->coreml_owns_encoder) {
@@ -3451,10 +3486,11 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
                                  const std::string & backend,
-                                 bool                clean_mode) {
+                                 bool                clean_mode,
+                                 const CoremlOptions & coreml) {
     out_measure = GgufLoadMeasure{};
     return load_from_gguf_impl(gguf_path, out_model, n_threads, n_gpu_layers,
-                               verbose, &out_measure, backend, /*coreml=*/{},
+                               verbose, &out_measure, backend, coreml,
                                /*memory_degraded=*/false, clean_mode);
 }
 
