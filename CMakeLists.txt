@@ -3,12 +3,16 @@ project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
 option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma, Qwen FFN and Qwen3.5 vision FFN sidecars)" OFF)
-# empty follows LLAMA_COREML on every configure; an option() default would stay at its first cached value
+# Empty values follow LLAMA_COREML on each configure.
+set(MTMD_QWEN3TTS_COREML "" CACHE STRING "mtmd: build the Qwen3-TTS Core ML code predictor (ON, OFF, or empty to follow LLAMA_COREML)")
+if (MTMD_QWEN3TTS_COREML STREQUAL "")
+    set(MTMD_QWEN3TTS_COREML ${LLAMA_COREML})
+endif()
 set(LLAMA_COREML_FFN "" CACHE STRING "llama: build optional in-graph Core ML FFN support (ON, OFF, or empty to follow LLAMA_COREML)")
 if (LLAMA_COREML_FFN STREQUAL "")
     set(LLAMA_COREML_FFN ${LLAMA_COREML})
 endif()
-if (LLAMA_COREML OR LLAMA_COREML_FFN)
+if (LLAMA_COREML OR LLAMA_COREML_FFN OR MTMD_QWEN3TTS_COREML)
     if (NOT APPLE)
         message(FATAL_ERROR "Core ML requires macOS 15 or iOS 18")
     endif()
@@ -65,6 +69,7 @@ option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
 option(FABRIC_BUILD_DIFFUSION "fabric: build the diffusion engine against Fabric ggml" OFF)
 option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
+option(TTS_CPP_QWEN3_TTS "tts-cpp: build Qwen3-TTS with the Fabric llama and mtmd libraries" OFF)
 option(FABRIC_BUILD_TRANSLATION "fabric: build the translation engines (engines/translation/) against the shared ggml" OFF)
 set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
 
@@ -183,6 +188,9 @@ option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
 
 # specific extras
 option(LLAMA_MTMD "llama: multimodal support" ${LLAMA_BUILD_TOOLS})
+if (FABRIC_BUILD_SPEECH AND TTS_CPP_QWEN3_TTS AND BUILD_LLAMA)
+    set(LLAMA_MTMD ON)
+endif()
 
 # 3rd party libs
 option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
@@ -308,6 +316,9 @@ if (FABRIC_BUILD_SPEECH)
         enable_testing()
     endif()
     add_subdirectory(engines/speech)
+    if (TARGET qvac-conversation-adapters)
+        set(LLAMA_BUILD_COMMON ON)
+    endif()
 endif()
 
 if (BUILD_LLAMA)
@@ -359,7 +370,7 @@ endif()
 # mtmd is already built by the tools/ subdirectory above; this hook only fires
 # when LLAMA_BUILD_TOOLS is OFF to avoid double-adding the target.
 option(LLAMA_BUILD_MTMD "llama: build tools/mtmd library standalone" OFF)
-if (LLAMA_BUILD_MTMD AND NOT (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS))
+if (LLAMA_BUILD_MTMD AND NOT TARGET mtmd)
     add_subdirectory(tools/mtmd)
 endif()
 

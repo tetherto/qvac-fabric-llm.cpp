@@ -485,7 +485,7 @@ std::vector<Message> remove_prompt_example(const std::vector<Message> & messages
 void generate_reply_attempt(LanguageModel & model, const std::vector<Message> & messages,
                     const PipelineConfig & config, Cancellation & stop,
                     ReplyFlow & flow, bool & limited, bool protect_capabilities,
-                    const std::string & previous_example, bool & echoed_example) {
+                    const std::string & previous_example, bool & echoed_example, bool allow_actions) {
     std::size_t published_chars = 0;
     bool capability_repaired = false;
     SegmentStream stream(config, [&](const SpeechSegment & incoming) {
@@ -516,7 +516,10 @@ void generate_reply_attempt(LanguageModel & model, const std::vector<Message> & 
         limited = accepted < token.size() || generated_chars == config.max_output_chars;
         return stream.append(token.substr(0, accepted)) && !limited && flow.wait_generation_turn();
     };
-    if (!stop.cancelled()) model.generate(messages, tokens, stop);
+    if (!stop.cancelled()) {
+        if (allow_actions) model.generate_turn(messages, tokens, stop);
+        else model.generate(messages, tokens, stop);
+    }
     if (!stop.cancelled() && !echoed_example) stream.finish();
 }
 
@@ -526,13 +529,13 @@ void generate_reply(LanguageModel & model, const std::vector<Message> & messages
     const auto example = protect_capabilities ? previous_prompt_example(messages) : std::string{};
     bool echoed_example = false;
     generate_reply_attempt(model, messages, config, stop, flow, limited, protect_capabilities,
-                           example, echoed_example);
+                           example, echoed_example, protect_capabilities);
     if (echoed_example && !stop.cancelled()) {
         const auto retry = remove_prompt_example(messages, example);
         echoed_example = false;
         limited = false;
         generate_reply_attempt(model, retry, config, stop, flow, limited, protect_capabilities,
-                               {}, echoed_example);
+                               {}, echoed_example, false);
     }
     flow.finish_generation();
 }

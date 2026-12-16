@@ -2,6 +2,8 @@
 #include "reply_language.h"
 #include "host_context.h"
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +16,7 @@ constexpr int maximum_asr_stream_milliseconds = 30000;
 constexpr int maximum_asr_language_gate_milliseconds = 20000;
 constexpr int minimum_interjection_output_chars = 32;
 constexpr int milliseconds_per_second = 1000;
+constexpr std::streamoff maximum_chat_template_bytes = 1024 * 1024;
 int integer(const std::string & value, int minimum, int maximum) {
     std::size_t parsed = 0;
     long number = 0;
@@ -37,6 +40,20 @@ void add_integer(Setters & setters, const std::string & flag, int & target, int 
 void add_size(Setters & setters, const std::string & flag, std::size_t & target, int minimum, int maximum) {
     setters[flag] = [&target, minimum, maximum](const std::string & value) { target = static_cast<std::size_t>(integer(value, minimum, maximum)); };
 }
+std::string read_chat_template(const std::string & path) {
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0 || size > maximum_chat_template_bytes) {
+        throw std::invalid_argument("Expected a readable, nonempty Jinja template file of at most 1 MiB");
+    }
+    std::string contents(static_cast<std::size_t>(size), '\0');
+    file.seekg(0);
+    if (!file.read(contents.data(), static_cast<std::streamsize>(size))) {
+        throw std::invalid_argument("Could not read chat template file");
+    }
+    return contents;
+}
+
 void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--asr", o.recognizer.engine);
     add_string(setters, "--asr-model", o.recognizer.model_path);
@@ -46,11 +63,22 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--asr-backend", o.recognizer.backend);
     add_string(setters, "--vad-model", o.recognizer.vad_model_path);
     add_string(setters, "--speech-vad-model", o.speech_vad_model);
+    add_string(setters, "--amphionlive-yield-model", o.amphionlive.yield_path);
+    add_string(setters, "--amphionlive-encoder-model", o.amphionlive.encoder_path);
+    add_string(setters, "--amphionlive-backend", o.amphionlive.backend);
+    setters["--amphionlive-yield-threshold"] = [&o](const std::string & value) {
+        o.amphionlive.threshold = real(value, 0.000001f, 0.999999f);
+    };
     setters["--asr-min-rms"] = [&o](const std::string & v) { o.recognizer.minimum_rms = real(v, 0, 1); };
     add_string(setters, "--language", o.recognizer.language);
     add_string(setters, "--llm-model", o.language_model.model_path);
+    add_string(setters, "--tool-workspace", o.tool_workspace);
+    add_string(setters, "--tool-replace-document", o.tool_replace_document);
     add_string(setters, "--llm-name", o.language_model.display_name);
     add_string(setters, "--chat-template", o.language_model.chat_template);
+    setters["--chat-template-file"] = [&o](const std::string & path) {
+        o.language_model.chat_template = read_chat_template(path);
+    };
     add_string(setters, "--tts", o.synthesizer.engine);
     add_string(setters, "--tts-model", o.synthesizer.model_path);
     add_string(setters, "--tts-backend", o.synthesizer.backend);
@@ -70,9 +98,11 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--audio8-codec-encoder", o.synthesizer.audio8_codec_encoder_path);
     setters["--backends-dir"] = [&o](const std::string & v) {
         o.recognizer.backends_dir = o.language_model.backends_dir = o.synthesizer.backends_dir = v;
+        o.amphionlive.backends_dir = v;
     };
     setters["--threads"] = [&o](const std::string & v) {
         o.recognizer.threads = o.language_model.threads = o.synthesizer.threads = integer(v, 1, 1024);
+        o.amphionlive.threads = o.recognizer.threads;
     };
     add_integer(setters, "--llm-gpu-layers", o.language_model.gpu_layers, -1, 1000);
     add_integer(setters, "--asr-gpu-layers", o.recognizer.gpu_layers, 0, 1000);
@@ -118,6 +148,7 @@ void add_audio_options(Setters & setters, Options & o) {
     add_integer(setters, "--silence-ms", o.capture.silence_ms, 100, 10000);
     add_integer(setters, "--min-speech-ms", o.capture.minimum_speech_ms, 20, 5000);
     add_integer(setters, "--interruption-speech-ms", o.capture.interruption_speech_ms, 20, 5000);
+    add_integer(setters, "--playback-barge-in-ms", o.capture.playback_barge_in_ms, 0, 5000);
     add_integer(setters, "--speech-preroll-ms", o.capture.speech_preroll_ms, 0, 5000);
     setters["--speech-vad-threshold"] = [&o](const std::string & v) { o.capture.speech_probability_threshold = real(v, 0.01f, 0.99f); };
     add_integer(setters, "--max-utterance-ms", o.capture.maximum_utterance_ms, 1000, 120000);
@@ -147,9 +178,18 @@ void validate_synthesis_options(const SynthesizerConfig & config) {
 }
 void validate_options(const Options & o) {
     if (o.help || o.list_devices) return;
+    if (o.amphionlive.encoder_path.empty() != o.amphionlive.yield_path.empty()) {
+        throw std::invalid_argument("AmphionLive requires both --amphionlive-yield-model and --amphionlive-encoder-model");
+    }
+    if (!o.amphionlive.yield_path.empty() && (!o.interruption || !o.play || !o.text.empty() || !o.input_wav.empty())) {
+        throw std::invalid_argument("AmphionLive barge-in requires duplex microphone input and playback");
+    }
     if (!o.input_wav.empty() && !o.text.empty()) throw std::invalid_argument("Choose either --input-wav or --text");
     if (o.language_model.model_path.empty()) throw std::invalid_argument("--llm-model must name a decoder-only GGUF");
     if (o.recognizer.model_path.empty() && o.text.empty()) throw std::invalid_argument("--asr-model is required for audio input");
+    if (!o.tool_replace_document.empty() && o.tool_workspace.empty()) {
+        throw std::invalid_argument("--tool-replace-document requires --tool-workspace");
+    }
     validate_synthesis_options(o.synthesizer);
     if (o.pipeline.system_prompt.empty()) throw std::invalid_argument("--system-prompt must contain conversation style instructions");
     if (o.pipeline.voice_controls && o.synthesizer.engine != "parler") throw std::invalid_argument("--voice-controls requires --tts parler");
@@ -183,6 +223,8 @@ Options parse_options(int argc, const char * const * argv) {
         else if (flag == "--control-stdin") o.control_stdin = true;
         else if (flag == "--no-interruption") o.interruption = false;
         else if (flag == "--assistant-interruption") o.assistant_interruption = true;
+        else if (flag == "--desktop-tools") o.desktop_tools = true;
+        else if (flag == "--asr-fast-final") o.asr_fast_final = true;
         else if (flag == "--fixed-vad-threshold") o.capture.adaptive_threshold = false;
         else if (flag == "--no-play" || flag == "--no-playback") o.play = false;
         else if (flag == "--voice-controls") o.pipeline.voice_controls = true;
@@ -234,7 +276,11 @@ Models and hardware:
   --asr-min-rms X                 Minimum active 20 ms frame RMS before ASR (default: 0.001; 0 disables)
   --llm-model FILE                Decoder-only GGUF weights
   --llm-name TEXT                 Optional assistant/model display name
-  --chat-template NAME            Override model chat template
+  --desktop-tools                 Enable tool calls to open Calculator, Calendar, or Notes on macOS
+  --tool-workspace DIRECTORY      Enable file tools in the supplied directory
+  --tool-replace-document NAME    Authorize replacing this workspace filename for the session
+  --chat-template TEMPLATE        Override with Jinja source or a legacy built-in name
+  --chat-template-file FILE       Override with a Jinja template file
   --tts ENGINE                    supertonic|pocket|parler|chatterbox|cosyvoice|audio8
   --tts-model FILE                TTS weights; LM for Audio8/CosyVoice, T3 for Chatterbox
   --tts-language CODE             Synthesis language (default: en)
@@ -292,6 +338,12 @@ Conversation and limits:
   --speech-vad-model PATH         Silero GGML speech/noise classifier for live input
   --speech-vad-threshold N        Speech probability threshold (default: 0.6)
   --interruption-speech-ms N      Confirmed speech before interruption (default: 200)
+  --playback-barge-in-ms N        Extra speech confirmation during playback (default: 0, legacy)
+  --amphionlive-yield-model FILE  Experimental AmphionLive 1.7B yield head GGUF
+  --amphionlive-encoder-model FILE  Fabric Nemotron 3.5 streaming encoder GGUF
+  --amphionlive-backend NAME      Barge-in ggml backend (default: cpu)
+  --amphionlive-yield-threshold P  Learned yield probability threshold (default: 0.005)
+  --asr-fast-final                Skip the batch pass when native streaming ASR repeats its last hypothesis
   --speech-preroll-ms N           Retained input before neural speech onset (default: 1500)
   --vad-threshold X               Calibrated microphone threshold cap (default: 0.012; fixed with --fixed-vad-threshold)
   --silence-ms N                  End turn after silence (default: 1500)

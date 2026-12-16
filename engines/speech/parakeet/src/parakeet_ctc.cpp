@@ -2566,7 +2566,8 @@ static void load_conformer_block_weights(ggml_context * ctx, const ParakeetCtcMo
 // Binds the ggml encoder's weights: the subsampling stack and the conformer
 // blocks. Every tensor is required, so a GGUF without encoder weights fails
 // here unless Core ML owns the encoder and the caller skipped this.
-static void load_encoder_weights(ParakeetCtcModel::Impl * impl, ParakeetCtcModel & out_model) {
+static void load_encoder_weights(ParakeetCtcModel::Impl * impl, ParakeetCtcModel & out_model,
+                                 bool allow_qkv_stack) {
     ggml_context * ctx = impl->ctx;
     out_model.subsampling.conv0_w    = require_tensor(ctx, "encoder.subsampling.conv0.weight");
     out_model.subsampling.conv0_b    = maybe_tensor(ctx, "encoder.subsampling.conv0.bias");
@@ -2584,8 +2585,9 @@ static void load_encoder_weights(ParakeetCtcModel::Impl * impl, ParakeetCtcModel
     // Use converter-pre-stacked encoder.blk.*.attn.qkv on GPU when the wide
     // M=3*n_embd matmul helps; keep unstacked Q/K/V on CPU for cache locality.
     // (Heuristic: stacked wins where separate matmuls under-fill the device;
-    // Metal stays unstacked here.)
+    // Metal stays unstacked here.) Clean Mode adapts Q, K and V separately.
     const bool gate_qkv_stack =
+        allow_qkv_stack &&
         impl->backend_active &&
         !backend_is_cpu(impl->backend_active) &&
         !backend_is_metal(impl->backend_active);
@@ -2659,6 +2661,26 @@ static void load_transcribepsy_eu_weights(const gguf_context * g,
     gate.mlp3_b = read("mlp.3.bias", 1);
 }
 
+static CoremlOptions coreml_switched_off(CoremlOptions coreml) {
+    coreml.use = CoremlOptions::Use::off;
+    return coreml;
+}
+
+static void bind_clean_mode_blocks(ggml_context * ctx, std::vector<BlockWeights> & blocks, int64_t rank) {
+    for (size_t layer = 0; layer < blocks.size(); ++layer) {
+        blocks[layer].clean = load_clean_mode_block(ctx, static_cast<int>(layer), rank);
+    }
+}
+
+static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model) {
+    if (model.tdt.lstm.empty()) throw std::runtime_error("gguf: Clean Mode needs a TDT prediction network");
+    bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
+    ggml_tensor *& lstm_input_bias = model.tdt.lstm.front().b_ih;
+    lstm_input_bias        = load_clean_mode_bias(ctx, kCleanModeLstmInputBias, lstm_input_bias);
+    model.tdt.joint_pred_b = load_clean_mode_bias(ctx, kCleanModeJointPredictionBias, model.tdt.joint_pred_b);
+    model.clean_mode = true;
+}
+
 // Shared body of load_from_gguf and load_from_gguf_metadata_only. When
 // `measure` is non-null the load is metadata-only: every allocation the real
 // path makes is sized into `measure` instead of performed and no tensor data
@@ -2671,11 +2693,20 @@ static int load_from_gguf_impl(const std::string & gguf_path,
                                GgufLoadMeasure   * measure,
                                const std::string & backend = "auto",
                                const CoremlOptions & coreml = {},
-                               bool memory_degraded = false) {
+                               bool memory_degraded = false,
+                               bool clean_mode = false) {
+    if (clean_mode_conflicts_with_coreml(clean_mode, coreml)) {
+        PARAKEET_LOG_ERROR("gguf: Clean Mode runs on ggml and cannot be combined with a required "
+                           "Core ML sidecar\n");
+        return kGgufLoadCleanModeNeedsGgml;
+    }
     auto impl = std::make_shared<ParakeetCtcModel::Impl>();
 #ifdef PARAKEET_USE_COREML
     // Resolved once; a metadata-only load never touches Core ML.
-    if (!measure) impl->coreml = std::make_unique<CoremlSidecars>(coreml, nullptr, memory_degraded);
+    if (!measure) {
+        impl->coreml = std::make_unique<CoremlSidecars>(clean_mode ? coreml_switched_off(coreml) : coreml,
+                                                        nullptr, memory_degraded);
+    }
 #else
     (void) coreml;
     (void) memory_degraded;
@@ -2796,6 +2827,13 @@ static int load_from_gguf_impl(const std::string & gguf_path,
 
     gguf_context * g = impl->gguf;
     impl->affine_weights = load_packed_affine(g, impl->ctx);
+
+    if (clean_mode && !gguf_has_clean_mode(g)) {
+        PARAKEET_LOG_ERROR("gguf: %s holds no Clean Mode adapter; convert the checkpoint with "
+                           "--clean-mode embed\n", gguf_path.c_str());
+        return kGgufLoadNoCleanMode;
+    }
+    if (!clean_mode) leave_clean_mode_tensors_unallocated(impl->ctx);
 
     // A Parakeet GGUF without encoder weights (the Core ML distributions) runs
     // only with its encoder sidecar, which then has to load before allocation
@@ -3042,6 +3080,8 @@ static int load_from_gguf_impl(const std::string & gguf_path,
                              out_model.encoder_cfg.long_form_window_hint,
                              out_model.encoder_cfg.long_form_context_hint,
                              out_model.model_variant);
+    out_model.tdt_minimum_push_chunk_ms = tdt_minimum_push_chunk_ms(
+        get_u32(g, kMinimumPushChunkKey, 0), get_str(g, "general.description", ""));
     if (out_model.model_type == ParakeetModelType::NEMOTRON) {
         load_nemotron_metadata(g, out_model);
     }
@@ -3185,7 +3225,7 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     // allocated and may be absent from the file altogether, and nothing reads
     // them: build_encoder_graph_cached refuses the ggml encoder in that state.
     if (!owns_encoder) {
-        load_encoder_weights(impl.get(), out_model);
+        load_encoder_weights(impl.get(), out_model, /*allow_qkv_stack=*/!clean_mode);
     }
 
     if (out_model.model_variant == "transcribepsy-250m-eu")
@@ -3260,6 +3300,15 @@ static int load_from_gguf_impl(const std::string & gguf_path,
         load_transducer_weights(
             impl->ctx, "tdt",
             out_model.encoder_cfg.tdt_pred_rnn_layers, out_model.tdt);
+    }
+
+    if (clean_mode) {
+        if (out_model.model_type != ParakeetModelType::TDT || owns_encoder) {
+            PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model that runs its ggml encoder\n");
+            return kGgufLoadNoCleanMode;
+        }
+        bind_clean_mode_weights(g, impl->ctx, out_model);
+        if (verbose) PARAKEET_LOG_INFO("parakeet: Clean Mode adapter applied\n");
     }
 
     if (out_model.model_type == ParakeetModelType::NEMOTRON) {
@@ -3354,9 +3403,10 @@ int load_from_gguf(const std::string & gguf_path, ParakeetCtcModel & out_model,
 
 int load_from_gguf(const std::string & gguf_path, ParakeetCtcModel & out_model,
                    int n_threads, int n_gpu_layers, bool verbose, const std::string & backend,
-                   const CoremlOptions & coreml, bool memory_degraded) {
+                   const CoremlOptions & coreml, bool memory_degraded, bool clean_mode) {
     return load_from_gguf_impl(gguf_path, out_model, n_threads, n_gpu_layers,
-                               verbose, /*measure=*/nullptr, backend, coreml, memory_degraded);
+                               verbose, /*measure=*/nullptr, backend, coreml, memory_degraded,
+                               clean_mode);
 }
 
 int load_from_gguf_metadata_only(const std::string & gguf_path,
@@ -3365,10 +3415,12 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  int                 n_gpu_layers,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
-                                 const std::string & backend) {
+                                 const std::string & backend,
+                                 bool                clean_mode) {
     out_measure = GgufLoadMeasure{};
     return load_from_gguf_impl(gguf_path, out_model, n_threads, n_gpu_layers,
-                               verbose, &out_measure, backend);
+                               verbose, &out_measure, backend, /*coreml=*/{},
+                               /*memory_degraded=*/false, clean_mode);
 }
 
 size_t model_weights_buffer_bytes(const ParakeetCtcModel & m) {
@@ -4116,6 +4168,15 @@ ggml_tensor * maybe_add_bias(ggml_context * ctx, ggml_tensor * x, ggml_tensor * 
     return bias ? ggml_add(ctx, x, bias) : x;
 }
 
+ggml_tensor * adapted_projection(ggml_context * ctx, ggml_tensor * weight, ggml_tensor * bias,
+                                 const LowRankUpdate & update, ggml_tensor * x) {
+    return maybe_add_bias(ctx, add_low_rank_update(ctx, affine_mul_mat(ctx, weight, x), update, x), bias);
+}
+
+ggml_tensor * position_projection(ggml_context * ctx, const BlockWeights & W, ggml_tensor * pos_emb) {
+    return add_low_rank_update(ctx, affine_mul_mat(ctx, W.attn_pos_w, pos_emb), W.clean.attn_pos, pos_emb);
+}
+
 // The second linear carries the headroom: an early block's feed-forward can
 // exceed the F16 range there (TranscribePsy's block 0 peaks near 76k on
 // speech), while the encoder's other matmuls stay far below it.
@@ -4123,12 +4184,13 @@ ggml_tensor * conformer_ff_graph(ggml_context * ctx, ggml_tensor * x,
                                  ggml_tensor * norm_w, ggml_tensor * norm_b,
                                  ggml_tensor * l1_w,  ggml_tensor * l1_b,
                                  ggml_tensor * l2_w,  ggml_tensor * l2_b,
-                                 float eps, float l2_headroom) {
+                                 float eps, float l2_headroom,
+                                 const LowRankUpdate & l1_update, const LowRankUpdate & l2_update) {
     x = layer_norm_affine(ctx, x, norm_w, norm_b, eps);
-    x = maybe_add_bias(ctx, affine_mul_mat(ctx, l1_w, x), l1_b);
+    x = maybe_add_bias(ctx, add_low_rank_update(ctx, affine_mul_mat(ctx, l1_w, x), l1_update, x), l1_b);
     x = ggml_silu(ctx, x);
-    x = maybe_add_bias(ctx, affine_mul_mat_with_headroom(ctx, l2_w, x, l2_headroom), l2_b);
-    return x;
+    ggml_tensor * projected = affine_mul_mat_with_headroom(ctx, l2_w, x, l2_headroom);
+    return maybe_add_bias(ctx, add_low_rank_update(ctx, projected, l2_update, x), l2_b);
 }
 
 // Transformer-XL relative shift as a view: bd is [P (position), T (query), H] and the
@@ -4225,9 +4287,9 @@ ggml_tensor * rel_pos_mha_graph(ggml_context * ctx, ggml_tensor * xn,
         k = ggml_view_3d(ctx, qkv, HD, H, T, HD * f, row_stride, 1 * (size_t) n_embd * f);
         v = ggml_view_3d(ctx, qkv, HD, H, T, HD * f, row_stride, 2 * (size_t) n_embd * f);
     } else {
-        q = maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_q_w, xn), W.attn_q_b);
-        k = maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_k_w, xn), W.attn_k_b);
-        v = maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_v_w, xn), W.attn_v_b);
+        q = adapted_projection(ctx, W.attn_q_w, W.attn_q_b, W.clean.attn_q, xn);
+        k = adapted_projection(ctx, W.attn_k_w, W.attn_k_b, W.clean.attn_k, xn);
+        v = adapted_projection(ctx, W.attn_v_w, W.attn_v_b, W.clean.attn_v, xn);
         if (cap) { cap->qkv = q; cap->k_raw = k; cap->v_raw = v; }
         q = ggml_reshape_3d(ctx, q, HD, H, T);
         k = ggml_reshape_3d(ctx, k, HD, H, T);
@@ -4238,7 +4300,7 @@ ggml_tensor * rel_pos_mha_graph(ggml_context * ctx, ggml_tensor * xn,
     // permutes a (HD, H, 2T-1) tensor as before, the unfused path takes it pre-permuted.
     ggml_tensor * p = attn.flash_attn ? pos_proj : nullptr;
     if (!pos_proj) {
-        p = affine_mul_mat(ctx, W.attn_pos_w, pos_emb);
+        p = position_projection(ctx, W, pos_emb);
         p = ggml_reshape_3d(ctx, p, HD, H, pos_emb->ne[1]);
     }
 
@@ -4299,7 +4361,7 @@ ggml_tensor * rel_pos_mha_flash_graph(ggml_context * ctx, const RelPosAttnInputs
         ggml_tensor * heads = ggml_reshape_3d(ctx, attn_out, HD, T, H);
         flat = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3)), HD * H, T);
     }
-    return maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_out_w, flat), W.attn_out_b);
+    return adapted_projection(ctx, W.attn_out_w, W.attn_out_b, W.clean.attn_out, flat);
 }
 
 // Query rows [i0, i0+n) only meet relative positions [T-i0-n, 2T-2-i0], so per block the
@@ -4412,7 +4474,7 @@ ggml_tensor * rel_pos_mha_unfused_graph(ggml_context * ctx, const RelPosAttnInpu
     if (use_blocked_attn) {
         ggml_tensor * v_for_mm = ggml_cont(ctx, ggml_permute(ctx, v_perm, 1, 0, 2, 3));
         ggml_tensor * flat = attn_context_blocked(ctx, k_perm_mm, p_perm_mm, v_for_mm, q_u, q_v, att_mask, scale, T, H, HD);
-        ggml_tensor * out = maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_out_w, flat), W.attn_out_b);
+        ggml_tensor * out = adapted_projection(ctx, W.attn_out_w, W.attn_out_b, W.clean.attn_out, flat);
         if (cap) cap->out = out;
         return out;
     }
@@ -4454,7 +4516,7 @@ ggml_tensor * rel_pos_mha_unfused_graph(ggml_context * ctx, const RelPosAttnInpu
     ggml_tensor * merged   = ggml_cont(ctx, ggml_permute(ctx, attn_v, 0, 2, 1, 3));
     ggml_tensor * flat     = ggml_reshape_2d(ctx, merged, HD * H, T);
 
-    ggml_tensor * out = maybe_add_bias(ctx, affine_mul_mat(ctx, W.attn_out_w, flat), W.attn_out_b);
+    ggml_tensor * out = adapted_projection(ctx, W.attn_out_w, W.attn_out_b, W.clean.attn_out, flat);
 
     if (cap) {
         cap->ac      = ac;
@@ -4538,8 +4600,7 @@ ggml_tensor * conformer_conv_graph(ggml_context * ctx, ggml_tensor * xn,
           pw1_w_2d->ne[0] == d_model && pw1_w_2d->ne[1] == 2 * d_model)) {
         pw1_w_2d = ggml_reshape_2d(ctx, pw1_w_2d, d_model, 2 * d_model);
     }
-    ggml_tensor * y = affine_mul_mat(ctx, pw1_w_2d, xn);
-    y = maybe_add_bias(ctx, y, W.conv_pw1_b);
+    ggml_tensor * y = adapted_projection(ctx, pw1_w_2d, W.conv_pw1_b, W.clean.conv_pw1, xn);
 
     // Conformer GLU: split (2*d_model, T, B) along the channel axis into two
     // halves, then y = half1 * sigmoid(half2). The gated op reads both halves
@@ -4577,7 +4638,7 @@ ggml_tensor * conformer_conv_graph(ggml_context * ctx, ggml_tensor * xn,
             y = ggml_add(ctx, y, W.conv_bn_shift);
         }
         y = ggml_silu(ctx, y);
-        return maybe_add_bias(ctx, affine_mul_mat(ctx, W.conv_pw2_w, y), W.conv_pw2_b);
+        return adapted_projection(ctx, W.conv_pw2_w, W.conv_pw2_b, W.clean.conv_pw2, y);
     }
 
     ggml_tensor * yt = ggml_cont(ctx, ggml_permute(ctx, y, 1, 0, 2, 3));
@@ -4628,10 +4689,7 @@ ggml_tensor * conformer_conv_graph(ggml_context * ctx, ggml_tensor * xn,
           pw2_w_2d->ne[0] == d_model && pw2_w_2d->ne[1] == d_model)) {
         pw2_w_2d = ggml_reshape_2d(ctx, pw2_w_2d, d_model, d_model);
     }
-    y = affine_mul_mat(ctx, pw2_w_2d, y);
-    y = maybe_add_bias(ctx, y, W.conv_pw2_b);
-
-    return y;
+    return adapted_projection(ctx, pw2_w_2d, W.conv_pw2_b, W.clean.conv_pw2, y);
 }
 
 ggml_tensor * conformer_block_graph(ggml_context * ctx, ggml_tensor * x,
@@ -4651,7 +4709,8 @@ ggml_tensor * conformer_block_graph(ggml_context * ctx, ggml_tensor * x,
     ggml_tensor * y = conformer_ff_graph(ctx, x,
                                          W.norm_ff1_w, W.norm_ff1_b,
                                          W.ff1_l1_w,   W.ff1_l1_b,
-                                         W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom);
+                                         W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom,
+                                         W.clean.ff1_l1, W.clean.ff1_l2);
     y = ggml_scale(ctx, y, 0.5f);
     x = ggml_add(ctx, residual, y);
 
@@ -4670,7 +4729,8 @@ ggml_tensor * conformer_block_graph(ggml_context * ctx, ggml_tensor * x,
     y = conformer_ff_graph(ctx, x,
                            W.norm_ff2_w, W.norm_ff2_b,
                            W.ff2_l1_w,   W.ff2_l1_b,
-                           W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom);
+                           W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom,
+                                         W.clean.ff2_l1, W.clean.ff2_l2);
     y = ggml_scale(ctx, y, 0.5f);
     x = ggml_add(ctx, residual, y);
 
@@ -4894,7 +4954,7 @@ size_t pos_proj_cache_bytes(const ParakeetCtcModel & model, int n_layers, int T)
 // One layer's projection (attn_pos_w x pe) copied into `dst`, permuted to (HD, 2T-1, H) when asked.
 ggml_tensor * pos_proj_node(ggml_context * ctx, const BlockWeights & W, ggml_tensor * pe,
                             ggml_tensor * dst, int H, int HD, bool permuted) {
-    ggml_tensor * p = affine_mul_mat(ctx, W.attn_pos_w, pe);
+    ggml_tensor * p = position_projection(ctx, W, pe);
     p = ggml_reshape_3d(ctx, p, HD, H, pe->ne[1]);
     return ggml_cpy(ctx, permuted ? ggml_permute(ctx, p, 0, 2, 1, 3) : p, dst);
 }
@@ -4921,7 +4981,7 @@ bool alloc_pos_proj_tensors(EncoderGraph & g, ggml_backend_t backend, int n_laye
 
 bool compute_pos_proj_cache(const ParakeetCtcModel & model, EncoderGraph & g, ggml_backend_t backend,
                             int n_layers, int H, int HD, int L, bool permuted) {
-    const size_t n_nodes = (size_t) n_layers * 4 + 2;
+    const size_t n_nodes = (size_t) n_layers * (4 + kCleanModeNodesPerSite) + 2;
     ggml_init_params params = { ggml_tensor_overhead() * (n_nodes + 1) + ggml_graph_overhead_custom(n_nodes, false),
                                 nullptr, true };
     ggml_context * ctx = ggml_init(params);
@@ -5154,7 +5214,8 @@ static int build_encoder_graph_cached(const ParakeetCtcModel & model,
             ggml_tensor * y = conformer_ff_graph(gctx, x,
                                                  W.norm_ff1_w, W.norm_ff1_b,
                                                  W.ff1_l1_w,   W.ff1_l1_b,
-                                                 W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom);
+                                                 W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom,
+                                         W.clean.ff1_l1, W.clean.ff1_l2);
             y = ggml_scale(gctx, y, 0.5f);
             x = ggml_add(gctx, residual, y);
             g.post_ff1_0_node = x;
@@ -5243,7 +5304,8 @@ static int build_encoder_graph_cached(const ParakeetCtcModel & model,
             y = conformer_ff_graph(gctx, x,
                                    W.norm_ff2_w, W.norm_ff2_b,
                                    W.ff2_l1_w,   W.ff2_l1_b,
-                                   W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom);
+                                   W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom,
+                                         W.clean.ff2_l1, W.clean.ff2_l2);
             y = ggml_scale(gctx, y, 0.5f);
             x = ggml_add(gctx, residual, y);
             g.post_ff2_0_node = x;
@@ -6594,7 +6656,8 @@ static int build_substage_graph(const ParakeetCtcModel & model,
         ggml_tensor * y = conformer_ff_graph(g.ctx, x,
                                              W.norm_ff1_w, W.norm_ff1_b,
                                              W.ff1_l1_w,   W.ff1_l1_b,
-                                             W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom);
+                                             W.ff1_l2_w,   W.ff1_l2_b, eps, ff_headroom,
+                                         W.clean.ff1_l1, W.clean.ff1_l2);
         y = ggml_scale(g.ctx, y, 0.5f);
         x = ggml_add(g.ctx, r, y);
     }
@@ -6618,7 +6681,8 @@ static int build_substage_graph(const ParakeetCtcModel & model,
         ggml_tensor * y = conformer_ff_graph(g.ctx, x,
                                              W.norm_ff2_w, W.norm_ff2_b,
                                              W.ff2_l1_w,   W.ff2_l1_b,
-                                             W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom);
+                                             W.ff2_l2_w,   W.ff2_l2_b, eps, ff_headroom,
+                                         W.clean.ff2_l1, W.clean.ff2_l2);
         y = ggml_scale(g.ctx, y, 0.5f);
         x = ggml_add(g.ctx, r, y);
     }

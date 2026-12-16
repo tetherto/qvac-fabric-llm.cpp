@@ -382,7 +382,10 @@ The compiled sidecar must sit next to the GGUF and use this name:
 
 For example, both `parakeet-tdt-0.6b-v3.f16.gguf` and
 `parakeet-tdt-0.6b-v3.q8_0.gguf` resolve to
-`parakeet-tdt-0.6b-v3-encoder.mlmodelc`.
+`parakeet-tdt-0.6b-v3-encoder.mlmodelc`. An `-imat` qualifier goes with the
+quant tag: `transcribepsy2-0.6b-q4_0-imat.gguf` resolves to
+`transcribepsy2-0.6b-encoder.mlmodelc`. A model loaded in
+[Clean Mode](models.md#transcribepsy2) uses no sidecar.
 Sortformer v2.1 may also load
 `diar_streaming_sortformer_4spk-v2.1-encoder.mlmodelc` for exact-shape batch
 inference and
@@ -630,7 +633,10 @@ TranscribePsy publishes ready-made
 ([qvac/TranscribePsy-250M-EU-sub-coreml](https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-coreml);
 `scripts/download-all-models.sh transcribepsy` fetches them) and that
 `export-encoder-coreml-ane.py` / `export-decoder-coreml-ane.py` export from any
-offline TDT GGUF. Both sit next to the GGUF under the usual derived names:
+offline TDT GGUF, with or without block biases (TDT 0.6B-v3 and
+TranscribePsy2-0.6B are trained without them;
+[TranscribePsy2 recipe](models.md#transcribepsy2-on-core-ml)). Both sit next to
+the GGUF under the usual derived names:
 
 ```text
 <model>.gguf

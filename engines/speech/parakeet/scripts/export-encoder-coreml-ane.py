@@ -151,14 +151,17 @@ class AneEncoder(torch.nn.Module):
     def _buf(self, name, tensor):
         self.register_buffer(name, tensor.contiguous().float())
 
+    def _optional_buf(self, name, tensor):
+        if tensor is None:
+            self.register_buffer(name, None)
+        else:
+            self._buf(name, tensor)
+
     def _conv1x1(self, name, weight, bias=None, scale=1.0):
         # F.linear weight is [out, in]; a 1x1 conv wants [out, in, 1, 1].
         out_f, in_f = weight.shape
         self._buf(f"{name}_w", (weight * scale).reshape(out_f, in_f, 1, 1))
-        if bias is not None:
-            self._buf(f"{name}_b", bias * scale)
-        else:
-            self.register_buffer(f"{name}_b", None)
+        self._optional_buf(f"{name}_b", None if bias is None else bias * scale)
 
     def _norm(self, name, weights, prefix):
         # Channel-axis affine operands are [1, C, 1, 1] so they broadcast
@@ -215,7 +218,7 @@ class AneEncoder(torch.nn.Module):
                       weights.get(f"{p}.conv.pw2.bias"))
         dw = weights[f"{p}.conv.dw.weight"]           # [C, 1, k]
         self._buf(f"b{i}_conv_dw_w", dw.unsqueeze(2))  # [C, 1, 1, k]
-        self._buf(f"b{i}_conv_dw_b", weights[f"{p}.conv.dw.bias"])
+        self._optional_buf(f"b{i}_conv_dw_b", weights.get(f"{p}.conv.dw.bias"))
         if self.conv_layer_norm:
             self._norm(f"b{i}_conv_norm", weights, f"{p}.conv.norm")
         else:

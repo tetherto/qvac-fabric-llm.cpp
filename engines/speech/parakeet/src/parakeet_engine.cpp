@@ -854,6 +854,7 @@ static bool coreml_memory_degraded(const EngineOptions & opts) {
         fit.long_form_context_frames = opts.long_form_context_frames;
         fit.backend = opts.backend;
         fit.coreml = opts.coreml;
+        fit.clean_mode = opts.clean_mode;
         const FitResult r = fit_params(fit);
         if (r.status == FitStatus::Error) return false;
         totals.ggml_required_bytes = r.ggml_required_bytes;
@@ -908,7 +909,17 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(std::make_unique<Impl>()) {
                                   opts.verbose,
                                   opts.backend,
                                   opts.coreml,
-                                  coreml_memory_degraded(opts));
+                                  coreml_memory_degraded(opts),
+                                  opts.clean_mode);
+    if (rc == kGgufLoadNoCleanMode) {
+        throw std::runtime_error("parakeet::Engine: '" + opts.model_gguf_path +
+                                 "' cannot run Clean Mode: it needs a TDT GGUF converted with "
+                                 "--clean-mode embed");
+    }
+    if (rc == kGgufLoadCleanModeNeedsGgml) {
+        throw std::runtime_error("parakeet::Engine: Clean Mode runs on ggml and cannot be combined "
+                                 "with coreml.use = require");
+    }
     if (rc != 0) {
         throw std::runtime_error("parakeet::Engine: failed to load GGUF '" +
                                  opts.model_gguf_path +
@@ -2290,6 +2301,7 @@ struct StreamSession::Impl {
     StreamingOptions    opts;
     int auto_language_gate_ms = kTranscribePsyEuGateSeconds * 1000;
     StreamingCallback   on_segment;
+    EncoderFrameCallback on_encoder_frames;
 
     int chunk_samples           = 0;
     int left_context_samples    = 0;
@@ -2403,7 +2415,8 @@ void StreamSession::Impl::drain_nemotron(bool finalize) {
             model.mel_cfg.n_mels,
             last_chunk,
             state,
-            result);
+            result,
+            bool(on_encoder_frames));
 
         if (rc != 0) {
             throw std::runtime_error(
@@ -2411,7 +2424,9 @@ void StreamSession::Impl::drain_nemotron(bool finalize) {
                 "(rc=" + std::to_string(rc) + ")");
         }
 
-        emit_native_segment(
+        if (on_encoder_frames) {
+            on_encoder_frames(result.encoder_raw.data(), result.encoder_frames, model.encoder_cfg.d_model);
+        } else emit_native_segment(
             start_encoder_frame,
             state.emitted_encoder_frames,
             result.new_token_ids,
@@ -2928,6 +2943,14 @@ void StreamSession::finalize() {
     pimpl_->flush_remainder();
 }
 
+void StreamSession::set_encoder_callback(EncoderFrameCallback callback) {
+    if (!pimpl_ || !pimpl_->nemotron_state || !callback || pimpl_->total_pcm_seen ||
+        pimpl_->finalized || pimpl_->cancelled) {
+        throw std::invalid_argument("Encoder-only streaming requires a fresh Nemotron stream and a callback");
+    }
+    pimpl_->on_encoder_frames = std::move(callback);
+}
+
 void StreamSession::cancel() {
     if (!pimpl_) return;
     pimpl_->cancel_session();
@@ -2946,7 +2969,8 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     auto opts = resolve_transcription_stream_options(pimpl_->model, requested);
     if (pimpl_->model.model_type == ParakeetModelType::TDT &&
         pimpl_->model.model_variant != "transcribepsy-250m-eu") {
-        opts.chunk_ms = resolve_tdt_push_chunk_ms(requested.chunk_ms);
+        opts.chunk_ms = resolve_tdt_push_chunk_ms(requested.chunk_ms,
+                                                  pimpl_->model.tdt_minimum_push_chunk_ms);
     }
     if (opts.sample_rate != pimpl_->model.mel_cfg.sample_rate) {
         throw std::runtime_error(
@@ -3021,9 +3045,11 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     }
 
     const int sr = opts.sample_rate;
-    impl->chunk_samples           = sr * opts.chunk_ms / 1000;
-    impl->left_context_samples    = sr * opts.left_context_ms / 1000;
-    impl->right_lookahead_samples = sr * opts.right_lookahead_ms / 1000;
+    impl->chunk_samples           = stream_samples(sr, opts.chunk_ms);
+    impl->left_context_samples    = stream_samples(sr, opts.left_context_ms);
+    impl->right_lookahead_samples = stream_samples(sr, opts.right_lookahead_ms);
+    const int window_samples = stream_window_samples(impl->left_context_samples, impl->chunk_samples,
+                                                     impl->right_lookahead_samples);
 
     // Under use = require every full window has to run on the Core ML
     // encoder. A stream whose windows it cannot serve (for example an offline
@@ -3031,8 +3057,6 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     // here, before any audio, instead of at its first full window. Nemotron
     // and Unified streams run their own cache-aware steps, not these windows.
     if (!impl->nemotron_state && !impl->unified_state) {
-        const int window_samples = impl->left_context_samples + impl->chunk_samples +
-                                   impl->right_lookahead_samples;
         model_coreml_check_stream_window(
             pimpl_->model, 1 + window_samples / pimpl_->model.mel_cfg.hop_length,
             &pimpl_->cancel_flag);

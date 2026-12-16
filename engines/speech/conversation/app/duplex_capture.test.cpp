@@ -1,18 +1,26 @@
+#include "../src/amphionlive_queue.h"
 #include "duplex_capture.h"
 #include "live_input.h"
 #include "conversation/pipeline.h"
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+#include "conversation/amphionlive_barge_in.h"
+#include "speech_classifier.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 using namespace qvac::conversation::app;
 using namespace qvac::conversation;
 namespace {
 constexpr std::size_t frame_samples = capture_sample_rate / 50;
 constexpr double tau = 6.283185307179586;
+constexpr int replay_gate_ms = 400;
+constexpr int milliseconds_per_second = 1000;
 
 void require(bool condition, const char * message) {
     if (!condition) throw std::runtime_error(message);
@@ -56,6 +64,166 @@ void test_quiet_first_words() {
     const auto first_word = std::find_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.0001f; });
     require(first_word != turn.samples.end(), "Quiet first word must remain in captured PCM");
     require(turn.samples.size() < static_cast<std::size_t>(capture_sample_rate * 2), "Closing silence is trimmed for quiet ASR input");
+}
+
+void test_playback_barge_in() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 200;
+    options.playback_barge_in_ms = 400;
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const auto playback = tone(0.1f, 300);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    for (int frame = 0; frame < 13; ++frame) {
+        const auto update = processor.push(speech.data(), speech.size());
+        require(!update.interrupted && !update.speech_started, "A short overlap must not interrupt or open ASR");
+    }
+    require(!feed(processor, quiet, 10).completed, "A short overlap must not become a user turn on silence");
+    for (int frame = 0; frame < 13; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Separate overlaps must not accumulate");
+    }
+    feed(processor, quiet, 2);
+    for (int frame = 0; frame < 6; ++frame) processor.push(speech.data(), speech.size());
+    const auto update = processor.push(speech.data(), speech.size());
+    require(update.interrupted && update.speech_started && !update.live_samples.empty() &&
+            update.interruption_onset != AudioClock::time_point{}, "Sustained speech should interrupt with its onset retained");
+    require(feed(processor, quiet, 10).speech_end != AudioClock::time_point{}, "The accepted turn should retain its speech end");
+
+    processor.set_responding(true);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    feed(processor, speech, 13);
+    processor.set_responding(false);
+    require(!feed(processor, quiet, 10).completed, "Playback ending must not promote a short overlap into a turn");
+
+    processor.set_responding(true);
+    for (int frame = 0; frame < 9; ++frame) processor.push(speech.data(), speech.size());
+    require(processor.push(speech.data(), speech.size()).interrupted, "Speech before playback should use the original confirmation");
+}
+
+void test_learned_barge_in_accepts_a_short_candidate(int silence_ms) {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = silence_ms;
+    constexpr int short_candidate_frames = 8; // 160 ms, below the normal capture minimum.
+    constexpr int pending_quiet_frames = 6; // The score arrives after a 100 ms endpoint.
+    bool fire = false;
+    int requests = 0;
+    options.playback_yield = [&](const float *, std::size_t, bool active) -> AmphionLiveDecision {
+        if (active) ++requests;
+        if (active && fire) return {1.0f};
+        return {};
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
+    for (int frame = 0; frame < short_candidate_frames; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Learned mode ignored the inactive score");
+    }
+    require(requests == short_candidate_frames, "Overlap PCM was not offered to the learned gate");
+    const auto pending = feed(processor, quiet, pending_quiet_frames);
+    require(!pending.interrupted && !pending.completed, "Capture published an overlap before the learned decision");
+    fire = true;
+    const auto cut = processor.push(quiet.data(), quiet.size());
+    require(cut.interrupted && cut.speech_started && !cut.live_samples.empty(),
+            "A delayed learned score should interrupt and retain the short overlap");
+    const auto completed = cut.completed ? cut : feed(processor, quiet, silence_ms / 20 + 1);
+    require(completed.completed && !completed.discarded &&
+            completed.samples.size() >= short_candidate_frames * speech.size(),
+            "Learning-based interruption lost the user's next turn");
+}
+
+void test_learned_barge_in_keeps_speech_after_pending_endpoint() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 100;
+    bool accept = false;
+    options.playback_yield = [&](const float *, std::size_t, bool active) -> AmphionLiveDecision {
+        return active && accept ? AmphionLiveDecision{1.0f} : AmphionLiveDecision{};
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto onset = tone(0.15f, 200);
+    const auto resumed = tone(0.19f, 300);
+    const auto when_accepted = tone(0.20f, 350);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(onset.data(), onset.size(), capture_sample_rate);
+    feed(processor, onset, 8);
+    require(!feed(processor, quiet, 6).completed, "Capture finished before the learned score");
+    require(!processor.push(resumed.data(), resumed.size()).completed, "Resumed speech did not reopen the endpoint");
+    accept = true;
+    const auto cut = processor.push(when_accepted.data(), when_accepted.size());
+    require(cut.interrupted && cut.speech_started && !cut.completed, "A learned cut did not start streaming resumed speech");
+    const auto contains_resumed = [&](const std::vector<float> & audio) {
+        return std::search(audio.begin(), audio.end(), resumed.begin(), resumed.end()) != audio.end();
+    };
+    require(contains_resumed(cut.live_samples), "Streaming ASR missed speech resumed before the score");
+    const auto complete = feed(processor, quiet, 5);
+    require(complete.completed && contains_resumed(complete.samples), "Final capture missed speech resumed before the score");
+}
+
+void test_encoder_backlog_falls_back_to_duration() {
+    constexpr int queued_frames = 3;
+    constexpr int onset_frames = 10;
+    qvac::conversation::detail::AmphionLiveQueue queue(frame_samples * queued_frames);
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.playback_yield = [&](const float * pcm, std::size_t count, bool active) {
+        return queue.push(pcm, count, active);
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    qvac::conversation::detail::AmphionLiveQueue::Frame stalled;
+    require(queue.take(stalled) && !stalled.active, "Idle PCM was not processed before the stall");
+    processor.set_responding(true);
+    processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
+    require(!processor.push(speech.data(), speech.size()).interrupted, "Overlap stopped before its duration threshold");
+    require(queue.take(stalled) && stalled.active, "The stalled encoder never received the candidate");
+    for (int frame = 1; frame < onset_frames - 1; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Backlog accepted sub-threshold speech");
+    }
+    queue.publish(stalled.generation, 1.0f);
+    const auto cut = processor.push(speech.data(), speech.size());
+    require(cut.interrupted && cut.speech_started && !cut.playback_yield_score,
+            "Backlog failed to fall back to duration or exposed a stale score");
+    const auto turn = feed(processor, quiet, options.silence_ms / 20 + 1);
+    require(turn.completed && !turn.samples.empty(), "Capture did not complete after encoder saturation");
+}
+
+void test_scoring_resumes_after_slow_encoder_reset() {
+    constexpr std::size_t capacity = 4;
+    const float pcm[capacity] = {};
+    qvac::conversation::detail::AmphionLiveQueue queue(capacity);
+    using Frame = qvac::conversation::detail::AmphionLiveQueue::Frame;
+    Frame frame;
+    queue.push(pcm, capacity, false);
+    queue.push(pcm, capacity, false);
+    queue.push(pcm, 1, false);
+    require(queue.take(frame) && frame.discontinuity, "A backlog did not schedule encoder recovery");
+    // Feed several queue windows while the worker is still priming.
+    constexpr int stalled_windows = 5;
+    for (int i = 0; i < stalled_windows; ++i) {
+        require(queue.push(pcm, capacity, true).duration_fallback, "Recovery stopped offering duration fallback");
+    }
+    queue.resume_after_reset();
+    require(!queue.push(pcm, 1, true).duration_fallback, "Slow recovery scheduled another reset");
+    require(queue.take(frame) && frame.active && !frame.discontinuity && frame.samples.size() == 1,
+            "Recovery replayed stale PCM or reset again");
+    queue.publish(frame.generation, 0.8f);
+    require(queue.push(pcm, 0, true).score.value_or(0.0f) == 0.8f, "Learned scoring did not resume");
 }
 
 class CaptureLengthRecognizer final : public Recognizer {
@@ -720,11 +888,93 @@ void test_forced_endpoint_can_leave_barge_in_unguarded() {
     options.interjection_guard_max_ms = 400;
     rejects([&] { DuplexCaptureProcessor invalid(options); });
 }
+void run_replay(const std::vector<float> & mic, const std::vector<float> & playback,
+                CaptureOptions options, const char * label) {
+    const std::vector<float> quiet(frame_samples);
+    DuplexCaptureProcessor processor(options);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    const auto replay_start = AudioClock::now();
+    std::optional<float> max_score;
+    for (std::size_t offset = 0; offset < mic.size(); offset += frame_samples) {
+        const auto count = std::min(frame_samples, mic.size() - offset);
+        const auto milliseconds = (offset + count) * milliseconds_per_second / capture_sample_rate;
+        if (options.playback_yield) std::this_thread::sleep_until(replay_start + std::chrono::milliseconds(milliseconds));
+        processor.record_playback(playback.data() + offset, count, capture_sample_rate);
+        const auto update = processor.push(mic.data() + offset, count);
+        if (update.playback_yield_score) max_score = std::max(max_score.value_or(0.0f), *update.playback_yield_score);
+        if (update.interrupted) {
+            std::cout << label << ": interrupted at " << milliseconds << " ms from WAV start\n";
+            if (max_score) std::cout << "Peak yield probability: " << *max_score << '\n';
+            return;
+        }
+    }
+    std::cout << label << ": no interruption\n";
+    if (max_score) std::cout << "Peak yield probability: " << *max_score << '\n';
 }
 
-int main() {
+void use_replay_classifier(CaptureOptions & options, const std::string & path) {
+    if (path.empty() || path == "-") return;
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+    auto classifier = make_speech_classifier(path);
+    options.speech_probability = [classifier](const float * pcm, std::size_t count) {
+        return classifier->process(pcm, count);
+    };
+    options.speech_probability_reset = [classifier] { classifier->reset(); };
+#else
+    throw std::invalid_argument("This replay executable was built without the Silero adapter");
+#endif
+}
+
+void replay_files(int argc, const char * const * argv) {
+    const std::string mode = argv[1];
+    const bool learned = mode == "--replay-amphionlive";
+    if ((mode != "--replay" && !learned) || (learned ? argc < 6 || argc > 8 : argc < 4 || argc > 5)) {
+        throw std::invalid_argument("Usage: test-conversation-duplex-capture --replay MIC.wav PLAYBACK.wav [SILERO.bin]\n"
+            "       test-conversation-duplex-capture --replay-amphionlive MIC.wav PLAYBACK.wav ENCODER.gguf HEAD.gguf [SILERO.bin|-] [BACKEND]");
+    }
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    const int classifier_arg = learned ? 6 : 4;
+    if (argc > classifier_arg) use_replay_classifier(options, argv[classifier_arg]);
+    const auto mic = read_audio_file(argv[2], options.maximum_utterance_ms);
+    const auto playback = read_audio_file(argv[3], options.maximum_utterance_ms);
+    if (mic.empty() || mic.size() != playback.size()) {
+        throw std::invalid_argument("Replay requires nonempty microphone and playback tracks on the same timeline");
+    }
+    run_replay(mic, playback, options, "Legacy");
+    options.playback_barge_in_ms = replay_gate_ms;
+    run_replay(mic, playback, options, "Playback gate (400 ms)");
+    if (learned) {
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+        AmphionLiveConfig config;
+        config.encoder_path = argv[4];
+        config.yield_path = argv[5];
+        if (argc > 7) config.backend = argv[7];
+        options.playback_barge_in_ms = 0;
+        options.playback_yield = make_amphionlive_barge_in(config);
+        run_replay(mic, playback, options, "AmphionLive");
+#else
+        throw std::invalid_argument("This replay executable was built without AmphionLive");
+#endif
+    }
+}
+}
+
+int main(int argc, char ** argv) {
     try {
+        if (argc > 1) {
+            replay_files(argc, argv);
+            return 0;
+        }
         test_quiet_first_words();
+        test_playback_barge_in();
+        test_learned_barge_in_accepts_a_short_candidate(600);
+        test_learned_barge_in_accepts_a_short_candidate(100);
+        test_learned_barge_in_keeps_speech_after_pending_endpoint();
+        test_encoder_backlog_falls_back_to_duration();
+        test_scoring_resumes_after_slow_encoder_reset();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();

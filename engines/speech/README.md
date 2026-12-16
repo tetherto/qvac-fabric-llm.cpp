@@ -48,8 +48,14 @@ These standard TDT sidecars retain native weights even with
 `PARAKEET_COREML_ONLY=1`; incompatible encoder-less GGUFs fail at load time.
 Standard TDT push streams default to 30-second chunks and reject smaller explicit
 chunks to prevent phrase loss. Small PCM writes and final tail flushing remain
-supported; full TranscribePsy EU retains its separate streaming policy. See the
+supported; full TranscribePsy EU retains its separate streaming policy, and
+TranscribePsy2 streams from 2-second chunks. See the
 [Parakeet streaming contract](parakeet/docs/api.md).
+
+TranscribePsy2-0.6B's optional Clean Mode, which drops fillers and repeated
+words, ships inside the GGUF as a low-rank adapter and is switched on at load
+with `--clean-mode` or `EngineOptions::clean_mode`; see
+[TranscribePsy2](parakeet/docs/models.md#transcribepsy2).
 
 The standard TDT ggml encoder masks right-padding in attention and convolution,
 so padding cannot alter valid encoder frames. Offline TDT still re-encodes

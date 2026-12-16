@@ -46,6 +46,8 @@ struct NmtBackendInterface {
   ggml_backend_buffer_type_t (*deviceBufferType)(ggml_backend_dev_t device);
 };
 
+bool nmtDefaultAllowOpenCl();
+
 // Select the same GPU for compute and weight buffers. gpuDevice is an ordinal
 // within the eligible family inventory, which lists dedicated GPUs first.
 // mainGpu overrides legacy selectors and addresses a raw registry index or GPU
@@ -65,7 +67,8 @@ struct NmtBackendInterface {
 ggml_backend_dev_t nmtSelectGpuDevice(
     bool useGpu, const std::string& gpuBackend, int gpuDevice,
     const char* logPrefix, const NmtMainGpu& mainGpu = {},
-    bool legacyGpuSelection = false);
+    bool legacyGpuSelection = false,
+    bool allowDefaultOpenCl = nmtDefaultAllowOpenCl());
 
 ggml_backend_dev_t nmtSelectGpuDevice(
     const NmtBackendInterface& backend, bool useGpu,

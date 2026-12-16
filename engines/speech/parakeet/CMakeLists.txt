@@ -784,6 +784,9 @@ if (PARAKEET_BUILD_TESTS)
     set(_qvp_tdt_coreml     "${PARAKEET_TEST_MODEL_DIR}/parakeet-tdt-0.6b-v3-encoder.mlmodelc")
     set(_qvp_transcribepsy_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub.gguf")
     set(_qvp_transcribepsy_eu_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu.gguf")
+    set(_qvp_transcribepsy2_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b.f16.gguf")
+    set(_qvp_transcribepsy2_clean_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode.f16.gguf")
+    set(_qvp_transcribepsy2_folded_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-clean-folded.f16.gguf")
     set(_qvp_transcribepsy_coreml_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml.gguf")
     set(_qvp_transcribepsy_coreml_encoder "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml-encoder.mlmodelc")
     set(_qvp_eou_q8_gguf   "${PARAKEET_TEST_MODEL_DIR}/parakeet_realtime_eou_120m-v1.q8_0.gguf")
@@ -960,6 +963,12 @@ if (PARAKEET_BUILD_TESTS)
         EXE      test-parakeet-streaming
         ARGS     "--model" "${_qvp_rnnt_q8_gguf}" "--wav" "${_qvp_jfk_wav}"
         REQUIRES "${_qvp_rnnt_q8_gguf}" "${_qvp_jfk_wav}")
+    # TranscribePsy2 streams from 2 s push chunks; other offline TDT models keep the 30 s guard.
+    parakeet_register_test(test-streaming-transcribepsy2
+        LABEL    "fixture"
+        EXE      test-parakeet-streaming
+        ARGS     "--model" "${_qvp_transcribepsy2_gguf}" "--wav" "${_qvp_jfk_wav}"
+        REQUIRES "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}")
     if (PARAKEET_COREML)
         parakeet_register_test(test-streaming-tdt-coreml-owner
             LABEL    "fixture;coreml"
@@ -1397,6 +1406,39 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_apply_ccache(test-gguf-encoder-weights)
     parakeet_register_test(test-gguf-encoder-weights LABEL "cpu")
 
+    add_executable(test-clean-mode
+        test/test_clean_mode.cpp
+        src/parakeet_coreml_path.cpp
+        src/parakeet_ctc.cpp
+        src/parakeet_engine.cpp
+        src/parakeet_fit.cpp
+        src/parakeet_nemotron.cpp
+        src/parakeet_unified.cpp
+        src/parakeet_log.cpp
+        src/parakeet_tdt.cpp
+        src/parakeet_eou.cpp
+        src/parakeet_sortformer.cpp
+        src/parakeet_diarization_v3.cpp
+        src/mel_preprocess.cpp
+        src/sentencepiece_bpe.cpp
+        src/energy_vad.cpp)
+    target_link_libraries(test-clean-mode PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-clean-mode PRIVATE src include ggml/include)
+    parakeet_apply_backend_defs(test-clean-mode)
+    parakeet_apply_ccache(test-clean-mode)
+    parakeet_register_test(test-clean-mode LABEL "cpu")
+
+    # TranscribePsy2-0.6B converted three ways at f16: --clean-mode embed, fold and omit.
+    add_executable(test-clean-mode-parity test/test_clean_mode_parity.cpp)
+    target_link_libraries(test-clean-mode-parity PRIVATE qvac-parakeet)
+    parakeet_apply_ccache(test-clean-mode-parity)
+    parakeet_register_test(test-clean-mode-parity
+        LABEL    "fixture"
+        ARGS     "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_folded_gguf}"
+                 "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}"
+        REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_folded_gguf}"
+                 "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}")
+
     add_executable(bench-nemotron-quantization test/bench_nemotron_quantization.cpp)
     target_link_libraries(bench-nemotron-quantization PRIVATE qvac-parakeet)
     parakeet_apply_ccache(bench-nemotron-quantization)
@@ -1771,7 +1813,7 @@ if (PARAKEET_BUILD_TESTS)
                                 test_dump_unified_reference test_inspect_nemotron_checkpoint
                                 test_fixture_coverage test_verify_gguf_roundtrip
                                 test_transcribepsy_eu_skip_guard test_strip_encoder_gguf
-                                test_eu_shared_coreml)
+                                test_eu_shared_coreml test_clean_mode)
             add_test(NAME ${script}
                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/${script}.py")
             set_tests_properties(${script} PROPERTIES LABELS "unit"
