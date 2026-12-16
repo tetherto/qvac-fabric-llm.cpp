@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 
 struct server_context_impl; // private implementation
 struct mtmd_helper_video_decoder; // see mtmd-helper.h
@@ -115,6 +116,10 @@ struct server_context {
 
 // forward declarations
 struct server_res_generator;
+
+struct server_image_preflight_error : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
 
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);

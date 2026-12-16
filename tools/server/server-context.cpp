@@ -6169,16 +6169,16 @@ std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const se
     }
     common_chat_session session;
     auto prepared = qvac_prepare_chat(req, files, session, reasoning_prefix, tool_definitions_dropped);
-    if (admission && ctx_server.mctx) {
+    if (ctx_server.mctx) {
         for (const auto & file : files) {
             mtmd_helper_media_meta info;
             const auto limit = ctx_server.init_opt.max_image_pixels;
             if (mtmd_helper_get_media_meta(file.data(), file.size(), ctx_server.init_opt, &info) != 0 ||
                 (info.type == MTMD_HELPER_MEDIA_TYPE_IMAGE && (info.width == 0 || info.height == 0))) {
-                throw std::invalid_argument("[ImagePixelLimit] Unsupported or corrupt image: cannot determine dimensions before decoding.");
+                throw server_image_preflight_error("[ImagePixelLimit] Unsupported or corrupt image: cannot determine dimensions before decoding.");
             }
             if (info.type == MTMD_HELPER_MEDIA_TYPE_IMAGE && limit && uint64_t(info.width) * info.height > limit) {
-                throw std::invalid_argument(string_format(
+                throw server_image_preflight_error(string_format(
                     "[ImagePixelLimit] Image %u x %u exceeds the %" PRIu64 " MP limit. Increase image-max-megapixels to allow larger images.",
                     info.width, info.height, limit / 1000000));
             }
