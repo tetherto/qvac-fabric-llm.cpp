@@ -134,8 +134,10 @@ struct FitOptions {
     CoremlOptions coreml;
 
     // Same semantics as EngineOptions::clean_mode: charges the Clean Mode
-    // adapter and its graph, and no Core ML sidecar. With coreml.use = require
-    // the projection reports "invalid-arguments", as construction throws.
+    // adapter and its graph, and the encoder sidecar only when it is a
+    // dual-mode one. With coreml.use = require and no dual-mode encoder
+    // sidecar the projection reports "invalid-arguments", as construction
+    // throws.
     bool clean_mode = false;
 };
 

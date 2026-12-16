@@ -54,6 +54,16 @@ struct parakeet_coreml_load_error;
 struct parakeet_coreml_context * parakeet_coreml_init_with_units_error(
     const char * path_mlmodelc, const char * units, struct parakeet_coreml_load_error * error);
 
+// The same load for one function of a multifunction bundle (macOS 15 and
+// iOS 18 or later); a null `function_name` loads the bundle's default.
+struct parakeet_coreml_context * parakeet_coreml_init_function_with_units_error(
+    const char * path_mlmodelc, const char * function_name, const char * units,
+    struct parakeet_coreml_load_error * error);
+
+// True when the bundle's metadata.json names `function_name` among its
+// functions, read without loading it. Only a multifunction bundle names any.
+bool parakeet_coreml_bundle_has_function(const char * path_mlmodelc, const char * function_name);
+
 // True when the bundle is the fixed-window Neural Engine export (its
 // metadata declares the pad_mask / key_bias inputs), read without loading
 // it: its default compute units are cpu_and_ane, every other export's are all.

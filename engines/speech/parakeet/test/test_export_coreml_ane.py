@@ -2,8 +2,9 @@
 """Model-free checks for the Neural Engine Core ML exporters.
 
 Covers the pure helpers of export-encoder-coreml-ane.py (frame arithmetic and
-the channel-axis LayerNorm the ANE graph uses) and the TDT decoder graph of
-export-decoder-coreml-ane.py against its scalar reference on random weights.
+the channel-axis LayerNorm the ANE graph uses), the TDT decoder graph of
+export-decoder-coreml-ane.py against its scalar reference on random weights,
+and the Clean Mode function both exporters add to a dual-mode package.
 """
 
 import importlib.util
@@ -53,6 +54,14 @@ DECODER = load("export-decoder-coreml-ane.py", "export_decoder_coreml_ane")
 REFERENCE = load("ref-encoder-from-gguf.py", "ref_encoder_from_gguf")
 GENERIC = load("export-encoder-coreml.py", "export_encoder_coreml")
 EXPERIMENT = load("export-transcribepsy-eu-coreml-experiment.py", "export_eu_coreml_experiment")
+CLEAN_MODE = ENCODER.CLEAN_MODE
+CLEAN_MODE_RANK = 3
+MULTIFUNCTION_MACOS = 15
+PALETTIZED_WIDTH = 48
+
+
+def runs_multifunction_predictions():
+    return sys.platform == "darwin" and int(platform.mac_ver()[0].split(".")[0]) >= MULTIFUNCTION_MACOS
 
 
 def toy_encoder_weights(d_model=8, n_layers=2, n_heads=2, n_mels=8, channels=4, ff_dim=16,
@@ -382,6 +391,131 @@ class EncoderGraphTests(unittest.TestCase):
         self.assertTrue(ENCODER.check_parity(model, REFERENCE, weights, self.meta))
 
 
+def with_clean_mode_pairs(weights, meta, rank=CLEAN_MODE_RANK):
+    """`weights` plus a random Clean Mode pair for every site of every layer."""
+    torch.manual_seed(5)
+    adapted = REFERENCE.BiasTolerantWeights(weights)
+    for layer in range(meta["parakeet.encoder.n_layers"]):
+        for site in CLEAN_MODE.ENCODER_SITES:
+            outputs, inputs = weights[f"encoder.blk.{layer}.{site}.weight"].shape
+            stem = CLEAN_MODE.pair_stem(layer, site)
+            adapted[stem + CLEAN_MODE.DOWN_SUFFIX] = torch.randn(rank, inputs) * 0.3
+            adapted[stem + CLEAN_MODE.UP_SUFFIX] = torch.randn(outputs, rank) * 0.3
+    return adapted
+
+
+def encoder_inputs(model, mel):
+    inputs, count = ENCODER.window_inputs(model, mel)
+    return {name: value.numpy().astype(np.float16)
+            for name, value in zip(EXPERIMENT.INPUT_NAMES, inputs)}, count
+
+
+class CleanModeEncoderTests(unittest.TestCase):
+    WINDOW = 64
+
+    def setUp(self):
+        verbatim, self.meta = toy_encoder_weights()
+        self.verbatim = REFERENCE.BiasTolerantWeights(verbatim)
+        self.weights = with_clean_mode_pairs(verbatim, self.meta)
+        self.model = ENCODER.AneEncoder(REFERENCE, self.weights, self.meta, self.WINDOW,
+                                        clean_mode=True).eval()
+
+    def test_clean_graph_matches_the_encoder_with_the_adapter_folded_in(self):
+        self.assertTrue(ENCODER.check_parity(self.model, REFERENCE, self.weights, self.meta))
+
+    def test_folded_weights_add_the_low_rank_product_at_every_site(self):
+        folded = CLEAN_MODE.clean_encoder_weights(self.weights)
+        for layer in range(self.meta["parakeet.encoder.n_layers"]):
+            for site in CLEAN_MODE.ENCODER_SITES:
+                name = f"encoder.blk.{layer}.{site}.weight"
+                down, up = CLEAN_MODE.low_rank_pair(self.weights, layer, site)
+                torch.testing.assert_close(folded[name], self.weights[name] + up @ down)
+        torch.testing.assert_close(folded["encoder.subsampling.out.weight"],
+                                   self.weights["encoder.subsampling.out.weight"])
+
+    def test_verbatim_graph_ignores_an_embedded_adapter(self):
+        mel = torch.randn(8, self.WINDOW)
+        from_embedded = ENCODER.AneEncoder(REFERENCE, self.weights, self.meta, self.WINDOW).eval()
+        plain = ENCODER.AneEncoder(REFERENCE, self.verbatim, self.meta, self.WINDOW).eval()
+        torch.testing.assert_close(ENCODER.ane_encoder_frames(from_embedded, mel),
+                                   ENCODER.ane_encoder_frames(plain, mel))
+        clean = ENCODER.ane_encoder_frames(self.model, mel)
+        self.assertGreater(ENCODER.relative_error(clean, ENCODER.ane_encoder_frames(plain, mel)),
+                           ENCODER.PARITY_REL_TOLERANCE)
+
+    def test_clean_graph_keeps_every_verbatim_weight(self):
+        plain = ENCODER.AneEncoder(REFERENCE, self.verbatim, self.meta, self.WINDOW).eval()
+        clean = dict(self.model.named_buffers())
+        for name, buffer in plain.named_buffers():
+            if "pos_proj" not in name:
+                torch.testing.assert_close(clean[name], buffer)
+        pairs = [name for name in clean if ENCODER.is_clean_pair_weight(name)]
+        self.assertEqual(len(pairs),
+                         2 * len(ENCODER.CLEAN_SITE_CONVS) * self.meta["parakeet.encoder.n_layers"])
+
+    def test_clean_mode_needs_an_embedded_adapter_and_no_eu_route(self):
+        with self.assertRaisesRegex(ValueError, "--clean-mode embed"):
+            ENCODER.AneEncoder(REFERENCE, self.verbatim, self.meta, self.WINDOW, clean_mode=True)
+        ENCODER.validate_clean_mode(True, None)
+        ENCODER.validate_clean_mode(False, "en")
+        with self.assertRaisesRegex(ValueError, "--eu-route"):
+            ENCODER.validate_clean_mode(True, "en")
+
+    def test_palettization_leaves_the_low_rank_pairs_uncompressed(self):
+        import coremltools as ct
+
+        if not hasattr(ct, "convert"):
+            self.skipTest("coremltools is not installed")
+        weights, meta = toy_encoder_weights(d_model=PALETTIZED_WIDTH, n_layers=1, ff_dim=PALETTIZED_WIDTH)
+        adapted = with_clean_mode_pairs(weights, meta, rank=PALETTIZED_WIDTH)
+        model = ENCODER.AneEncoder(REFERENCE, adapted, meta, self.WINDOW, clean_mode=True).eval()
+        args = types.SimpleNamespace(precision="fp16", nbits=4, palettize_workers=1)
+        converted = ENCODER.converted_encoder(model, args)
+        pairs = set(ENCODER.clean_pair_convs(converted))
+        self.assertEqual(len(pairs), 2 * len(ENCODER.CLEAN_SITE_CONVS))
+        weight_sources = {op.name: op.inputs["weight"].op.op_type
+                          for op in converted._mil_program.functions["main"].operations
+                          if op.op_type == "conv"}
+        self.assertEqual({weight_sources[name] for name in pairs}, {"const"})
+        self.assertIn("constexpr_lut_to_dense",
+                      {source for name, source in weight_sources.items() if name not in pairs})
+
+    @unittest.skipUnless(runs_multifunction_predictions(),
+                         "Multifunction Core ML predictions require macOS 15+")
+    def test_dual_mode_package_shares_weights_and_serves_both_functions(self):
+        import coremltools as ct
+
+        if not hasattr(ct, "convert"):
+            self.skipTest("coremltools is not installed")
+        args = types.SimpleNamespace(precision="fp16", nbits=0, palettize_workers=1)
+        plain = ENCODER.AneEncoder(REFERENCE, self.weights, self.meta, self.WINDOW).eval()
+        mel = torch.randn(8, self.WINDOW)
+        with tempfile.TemporaryDirectory() as directory:
+            sources = CLEAN_MODE.save_sources(ENCODER.converted_encoder(plain, args),
+                                              ENCODER.converted_encoder(self.model, args), directory)
+            package = Path(directory) / "dual.mlpackage"
+            stored = CLEAN_MODE.merge_sources(sources, {"parakeet.note": "kept"}, package)
+            separate = sum(CLEAN_MODE.weight_bytes(source) for source in sources.values())
+            self.assertLess(stored, separate)
+            metadata = ct.models.MLModel(str(package), skip_model_load=True).user_defined_metadata
+            self.assertEqual(metadata[CLEAN_MODE.FUNCTION_METADATA_KEY], CLEAN_MODE.CLEAN_FUNCTION)
+            self.assertEqual(metadata["parakeet.note"], "kept")
+            for function, clean_mode in ((CLEAN_MODE.VERBATIM_FUNCTION, False),
+                                         (CLEAN_MODE.CLEAN_FUNCTION, True)):
+                loaded = ct.models.MLModel(str(package), function_name=function,
+                                           compute_units=ct.ComputeUnit.CPU_ONLY)
+                inputs, count = encoder_inputs(plain, mel)
+                got = torch.from_numpy(loaded.predict(inputs)["encoder_out"][0, :, 0, :count].T.copy())
+                want = ENCODER.reference_frames(REFERENCE, self.weights, self.meta, mel,
+                                                 clean_mode=clean_mode)
+                self.assertLess(ENCODER.relative_error(got, want), 0.01, function)
+            default = ct.models.MLModel(str(package), compute_units=ct.ComputeUnit.CPU_ONLY)
+            inputs, count = encoder_inputs(plain, mel)
+            got = torch.from_numpy(default.predict(inputs)["encoder_out"][0, :, 0, :count].T.copy())
+            want = ENCODER.reference_frames(REFERENCE, self.weights, self.meta, mel)
+            self.assertLess(ENCODER.relative_error(got, want), 0.01)
+
+
 def toy_tdt_weights(h_pred=4, h_joint=3, d_enc=5, vocab=6, n_durations=3, layers=2):
     torch.manual_seed(1)
     weights = {}
@@ -437,6 +571,39 @@ class DecoderExporterTests(unittest.TestCase):
     def test_default_lanes_and_width(self):
         self.assertEqual(DECODER.DEFAULT_LANES, 16)
         self.assertEqual(DECODER.DEFAULT_WIDTH, 1)
+
+
+class CleanModeDecoderTests(unittest.TestCase):
+    def setUp(self):
+        self.weights, meta = toy_tdt_weights()
+        torch.manual_seed(7)
+        self.weights[CLEAN_MODE.GGUF.GGUF_LSTM_INPUT_BIAS] = torch.randn(16) * 0.1
+        self.weights[CLEAN_MODE.GGUF.GGUF_JOINT_PREDICTION_BIAS] = torch.randn(3) * 0.1
+        self.geom = DECODER.TdtGeometry(self.weights, meta)
+
+    def test_clean_weights_swap_only_the_two_adapted_biases(self):
+        clean = CLEAN_MODE.clean_decoder_weights(self.weights)
+        swapped = {CLEAN_MODE.LSTM_INPUT_BIAS: CLEAN_MODE.GGUF.GGUF_LSTM_INPUT_BIAS,
+                   CLEAN_MODE.JOINT_PREDICTION_BIAS: CLEAN_MODE.GGUF.GGUF_JOINT_PREDICTION_BIAS}
+        self.assertEqual(set(swapped), {"tdt.predict.lstm.0.b_ih", "tdt.joint.pred.bias"})
+        for name, tensor in self.weights.items():
+            torch.testing.assert_close(clean[name], self.weights[swapped.get(name, name)])
+
+    def test_clean_graph_matches_its_scalar_reference_and_differs_from_verbatim(self):
+        clean = CLEAN_MODE.clean_decoder_weights(self.weights)
+        model = DECODER.AneTdtDecoder(clean, self.geom, lanes=3, width=1).eval()
+        self.assertTrue(DECODER.check_parity(model, clean, self.geom))
+        verbatim = DECODER.AneTdtDecoder(self.weights, self.geom, lanes=3, width=1).eval()
+        self.assertGreater(float((model.bias0 - verbatim.bias0).abs().max()), 0.0)
+        self.assertGreater(float((model.j_enc_b - verbatim.j_enc_b).abs().max()), 0.0)
+        torch.testing.assert_close(model.bias1, verbatim.bias1)
+
+    def test_adapter_detection(self):
+        verbatim, _ = toy_tdt_weights()
+        self.assertTrue(CLEAN_MODE.has_adapter(self.weights))
+        self.assertFalse(CLEAN_MODE.has_adapter(verbatim))
+        with self.assertRaisesRegex(ValueError, "--clean-mode embed"):
+            CLEAN_MODE.require_adapter(verbatim)
 
 
 class DecoderPalettizationTests(unittest.TestCase):

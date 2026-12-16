@@ -213,6 +213,10 @@ bool bundle_present(const std::string & bundle) {
     return std::filesystem::is_directory(bundle, ec);
 }
 
+bool bundle_serves_mode(const std::string & bundle, bool clean_mode) {
+    return !clean_mode || parakeet_coreml_bundle_has_function(bundle.c_str(), kCleanModeCoremlFunction);
+}
+
 #endif
 
 // Today's diarizer charge (FitResult::coreml_bytes, part of the top-level
@@ -414,7 +418,7 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
         return programs;
     }
     const std::string encoder = coreml_encoder_sidecar_path(gguf);
-    add(encoder, floor, 1, slot_units(encoder));
+    if (bundle_serves_mode(encoder, opts.clean_mode)) add(encoder, floor, 1, slot_units(encoder));
     if (sortformer_v21) {
         // The bypass bundle holds only the block stack, beside the encoder slot.
         const std::string bypass = coreml_bypass_encoder_sidecar_path(gguf);
@@ -585,23 +589,17 @@ void project_nemotron_diarization(const ParakeetCtcModel & model, const GgufLoad
 
 }  // namespace
 
-static FitOptions with_clean_mode_on_ggml(FitOptions opts) {
-    if (opts.clean_mode) opts.coreml.use = CoremlOptions::Use::off;
-    return opts;
-}
-
 static bool has_invalid_arguments(const FitOptions & opts) {
     return opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f) ||
-           clean_mode_conflicts_with_coreml(opts.clean_mode, opts.coreml);
+           clean_mode_conflicts_with_coreml(opts.clean_mode, opts.coreml, opts.model_gguf_path);
 }
 
-FitResult fit_params(const FitOptions & requested) {
+FitResult fit_params(const FitOptions & opts) {
     FitResult r;
-    if (has_invalid_arguments(requested)) {
+    if (has_invalid_arguments(opts)) {
         r.reason = "invalid-arguments";
         return r;
     }
-    const FitOptions opts = with_clean_mode_on_ggml(requested);
 
     if (!opts.backends_dir.empty()) {
         set_backends_directory(opts.backends_dir);

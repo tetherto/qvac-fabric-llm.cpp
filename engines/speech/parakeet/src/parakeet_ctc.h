@@ -559,13 +559,15 @@ constexpr int kGgufLoadNoEncoderWeights = 17;
 // holds no Clean Mode adapter, or it is not a TDT model with encoder weights.
 constexpr int kGgufLoadNoCleanMode = 18;
 
-// load_from_gguf result for a Clean Mode request that also requires Core ML:
-// Clean Mode runs on ggml, so the two cannot be combined.
+// load_from_gguf result for a Clean Mode request that also requires Core ML
+// where no encoder sidecar next to the GGUF carries the Clean Mode function.
 constexpr int kGgufLoadCleanModeNeedsGgml = 19;
 
-inline bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml) {
-    return clean_mode && coreml.use == CoremlOptions::Use::require;
-}
+// True for that request: Clean Mode with coreml.use = require runs only from
+// a dual-mode encoder sidecar (scripts/export-encoder-coreml-ane.py
+// --clean-mode), which no build without Core ML can load.
+bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml,
+                                      const std::string & gguf_path);
 
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel  & out_model,
@@ -583,8 +585,8 @@ int load_from_gguf(const std::string & gguf_path,
 // environment. `memory_degraded` resolves use = off with the reason "memory"
 // (the Core ML-inclusive fit failed where the ggml-only one passed).
 // `clean_mode` loads the model with its Clean Mode adapter applied
-// (EngineOptions::clean_mode); the Core ML sidecars hold the verbatim weights,
-// so it also resolves use = off.
+// (EngineOptions::clean_mode); a Core ML sidecar then serves only through its
+// Clean Mode function, and one without it counts as absent.
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel & out_model,
                    int n_threads, int n_gpu_layers, bool verbose,

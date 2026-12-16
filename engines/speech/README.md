@@ -54,7 +54,8 @@ TranscribePsy2 streams from 2-second chunks. See the
 
 TranscribePsy2-0.6B's optional Clean Mode, which drops fillers and repeated
 words, ships inside the GGUF as a low-rank adapter and is switched on at load
-with `--clean-mode` or `EngineOptions::clean_mode`; see
+with `--clean-mode` or `EngineOptions::clean_mode`; Core ML sidecars exported
+with `--clean-mode` serve both modes from one bundle. See
 [TranscribePsy2](parakeet/docs/models.md#transcribepsy2).
 
 The standard TDT ggml encoder masks right-padding in attention and convolution,

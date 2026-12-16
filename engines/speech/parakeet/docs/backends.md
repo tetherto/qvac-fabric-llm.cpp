@@ -385,7 +385,8 @@ For example, both `parakeet-tdt-0.6b-v3.f16.gguf` and
 `parakeet-tdt-0.6b-v3-encoder.mlmodelc`. An `-imat` qualifier goes with the
 quant tag: `transcribepsy2-0.6b-q4_0-imat.gguf` resolves to
 `transcribepsy2-0.6b-encoder.mlmodelc`. A model loaded in
-[Clean Mode](models.md#transcribepsy2) uses no sidecar.
+[Clean Mode](models.md#clean-mode-on-core-ml) resolves the same names and uses
+a sidecar only when it was exported with `--clean-mode`.
 Sortformer v2.1 may also load
 `diar_streaming_sortformer_4spk-v2.1-encoder.mlmodelc` for exact-shape batch
 inference and
@@ -694,6 +695,12 @@ python parakeet/scripts/export-decoder-coreml-ane.py \
   --out  parakeet/models/transcribepsy-250m-eu-sub-decoder.mlpackage \
   --compile-dir parakeet/models --nbits-out 6 --check
 ```
+
+Both exporters take `--clean-mode` for a GGUF that embeds the TranscribePsy2
+Clean Mode adapter and then write a
+[dual-mode bundle](models.md#clean-mode-on-core-ml): the verbatim graph as the
+default function `main` and the adapted one as `clean`, sharing the base
+weights.
 
 To create the encoder-less EU-sub GGUF accompanying these sidecars, use
 [`strip-encoder-gguf.py`](models.md#transcribepsy) after exporting from the full

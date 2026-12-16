@@ -16,7 +16,12 @@ The exported graph:
     invalid encoder frames and `key_bias` masks invalid attention keys, so
     a partially filled window uses the same graph and padding never reaches
     a valid frame through a convolution kernel;
-  - stores palettized weights (6-bit by default; --nbits 0 for fp16).
+  - stores palettized weights (6-bit by default; --nbits 0 for fp16);
+  - with --clean-mode, from a TranscribePsy2 GGUF that embeds the Clean Mode
+    adapter, becomes a dual-mode package (coreml_clean_mode.py): the default
+    function `main` is the verbatim graph and the function `clean` adds the
+    adapter's low-rank term next to each adapted projection, kept fp16. Both
+    share the verbatim weights, so the package grows by the adapter alone.
 
 The output approximates the ggml encoder but is not bit-identical (fp16
 throughout, palettized weights, different accumulation order).
@@ -49,6 +54,7 @@ operations on the GPU.
 import argparse
 import importlib.util
 import math
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -80,12 +86,36 @@ KEY_BIAS_PAD = -1.0e4
 PALETTIZE_GROUP_SIZE = 16
 
 
-def load_reference_encoder(scripts_dir):
-    path = scripts_dir / "ref-encoder-from-gguf.py"
-    spec = importlib.util.spec_from_file_location("parakeet_ref_encoder", str(path))
+def load_script(scripts_dir, filename, module_name):
+    spec = importlib.util.spec_from_file_location(module_name, str(Path(scripts_dir) / filename))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_reference_encoder(scripts_dir):
+    return load_script(scripts_dir, "ref-encoder-from-gguf.py", "parakeet_ref_encoder")
+
+
+CLEAN_MODE = load_script(Path(__file__).resolve().parent, "coreml_clean_mode.py",
+                         "parakeet_coreml_clean_mode")
+
+MACARON_SCALE = 0.5
+BYTES_PER_MIB = 2 ** 20
+CLEAN_SITE_CONVS = {
+    "ff1.linear1": ("ff1_l1", 1.0),
+    "ff1.linear2": ("ff1_l2", MACARON_SCALE),
+    "attn.q": ("attn_q", 1.0),
+    "attn.k": ("attn_k", 1.0),
+    "attn.v": ("attn_v", 1.0),
+    "attn.out": ("attn_out", 1.0),
+    "conv.pw1": ("conv_pw1", 1.0),
+    "conv.pw2": ("conv_pw2", 1.0),
+    "ff2.linear1": ("ff2_l1", 1.0),
+    "ff2.linear2": ("ff2_l2", MACARON_SCALE),
+}
+CLEAN_DOWN_TAG = "_down"
+CLEAN_UP_TAG = "_up"
 
 
 def conv_out_len(length, k=3, s=2, p=1):
@@ -113,9 +143,13 @@ def channel_norm(x, gamma, beta, eps):
 class AneEncoder(torch.nn.Module):
     """FastConformer encoder over a fixed window, in [1, C, 1, T] throughout."""
 
-    def __init__(self, ref, weights, meta, window_mel_frames, eps=1e-5, eu_route=None):
+    def __init__(self, ref, weights, meta, window_mel_frames, eps=1e-5, eu_route=None,
+                 clean_mode=False):
         super().__init__()
         self.eu_route = validate_eu_route(meta, eu_route)
+        self.clean_mode = bool(clean_mode)
+        if self.clean_mode:
+            CLEAN_MODE.require_adapter(weights)
         self.ref = ref
         self.d_model = int(meta["parakeet.encoder.d_model"])
         self.n_layers = int(meta["parakeet.encoder.n_layers"])
@@ -200,7 +234,7 @@ class AneEncoder(torch.nn.Module):
             self._conv1x1(f"b{i}_{tag}_l1", weights[f"{p}.{tag}.linear1.weight"],
                           weights.get(f"{p}.{tag}.linear1.bias"))
             self._conv1x1(f"b{i}_{tag}_l2", weights[f"{p}.{tag}.linear2.weight"],
-                          weights.get(f"{p}.{tag}.linear2.bias"), scale=0.5)
+                          weights.get(f"{p}.{tag}.linear2.bias"), scale=MACARON_SCALE)
 
         for tag in ("q", "k", "v", "out"):
             self._conv1x1(f"b{i}_attn_{tag}", weights[f"{p}.attn.{tag}.weight"],
@@ -210,7 +244,9 @@ class AneEncoder(torch.nn.Module):
         # [H, hd, 1, T] view, v is consumed against the packed [1, C, 1, T] q.
         self._buf(f"b{i}_bias_u", weights[f"{p}.attn.pos_bias_u"].reshape(self.n_heads, self.head_dim, 1, 1))
         self._buf(f"b{i}_bias_v", weights[f"{p}.attn.pos_bias_v"].reshape(1, self.d_model, 1, 1))
-        self._buf(f"b{i}_pos_proj", self._pos_proj(weights, f"{p}.attn.pos.weight"))
+        self._buf(f"b{i}_pos_proj", self._pos_proj(self._pos_weight(weights, i)))
+        if self.clean_mode:
+            self._register_clean_pairs(weights, i)
 
         self._conv1x1(f"b{i}_conv_pw1", weights[f"{p}.conv.pw1.weight"],
                       weights.get(f"{p}.conv.pw1.bias"))
@@ -225,20 +261,35 @@ class AneEncoder(torch.nn.Module):
             self._buf(f"b{i}_conv_bn_s", weights[f"{p}.conv.bn.scale"].view(1, -1, 1, 1))
             self._buf(f"b{i}_conv_bn_t", weights[f"{p}.conv.bn.shift"].view(1, -1, 1, 1))
 
-    def _pos_proj(self, weights, key):
+    def _pos_weight(self, weights, i):
+        if self.clean_mode:
+            return CLEAN_MODE.adapted_weight(weights, i, CLEAN_MODE.POSITION_SITE)
+        return weights[f"encoder.blk.{i}.attn.pos.weight"]
+
+    def _pos_proj(self, weight):
         # The relative-position table depends only on the (fixed) window length,
         # so its projection is a compile-time constant and the per-layer
         # projection matmul disappears from the graph entirely.
         t = self.enc_frames
         pe = self.ref.sinusoidal_rel_pe(t, self.d_model)        # [1, 2t-1, d_model]
-        proj = F.linear(pe[0], weights[key])                    # [2t-1, d_model]
+        proj = F.linear(pe[0], weight)                          # [2t-1, d_model]
         return proj.reshape(2 * t - 1, self.n_heads, self.head_dim).permute(1, 0, 2)
+
+    def _register_clean_pairs(self, weights, i):
+        for site, (tag, scale) in CLEAN_SITE_CONVS.items():
+            down, up = CLEAN_MODE.low_rank_pair(weights, i, site)
+            self._conv1x1(f"b{i}_{tag}{CLEAN_DOWN_TAG}", down)
+            self._conv1x1(f"b{i}_{tag}{CLEAN_UP_TAG}", up, scale=scale)
 
     # -- forward -----------------------------------------------------------
 
     def _conv(self, x, name, **kw):
         bias = getattr(self, f"{name}_b", None)
-        return F.conv2d(x, getattr(self, f"{name}_w"), bias, **kw)
+        y = F.conv2d(x, getattr(self, f"{name}_w"), bias, **kw)
+        down = getattr(self, f"{name}{CLEAN_DOWN_TAG}_w", None)
+        if down is None:
+            return y
+        return y + F.conv2d(F.conv2d(x, down), getattr(self, f"{name}{CLEAN_UP_TAG}_w"))
 
     def _norm_apply(self, x, name):
         return channel_norm(x, getattr(self, f"{name}_g"), getattr(self, f"{name}_b"), self.eps)
@@ -390,10 +441,13 @@ def relative_error(got, want):
     return float(torch.sqrt((diff * diff).sum() / (want.double() ** 2).sum()))
 
 
-def reference_frames(ref, weights, meta, mel_2d, valid_mel=None, eu_route=None):
+def reference_frames(ref, weights, meta, mel_2d, valid_mel=None, eu_route=None, clean_mode=False):
     """Reference encoder frames for the audio frames of `mel_2d` (all of them,
-    or the first `valid_mel`), as [T, d_model]."""
+    or the first `valid_mel`), as [T, d_model]; in Clean Mode, of the encoder
+    with the adapter folded into its weights."""
     audio = mel_2d if valid_mel is None else mel_2d[:, :valid_mel]
+    if clean_mode:
+        weights = CLEAN_MODE.clean_encoder_weights(weights)
     if eu_route == "gate":
         meta = dict(meta, **{"parakeet.encoder.n_layers": int(meta["parakeet.eu.gate_layer"]) + 1})
     with torch.inference_mode():
@@ -403,7 +457,7 @@ def reference_frames(ref, weights, meta, mel_2d, valid_mel=None, eu_route=None):
 def compare_with_reference(model, ref, weights, meta, mel_2d, label, valid_mel=None):
     """True when the graph's valid frames match the reference on the audio
     frames of `mel_2d` (all of them, or the first `valid_mel`)."""
-    want = reference_frames(ref, weights, meta, mel_2d, valid_mel, model.eu_route)
+    want = reference_frames(ref, weights, meta, mel_2d, valid_mel, model.eu_route, model.clean_mode)
     got = ane_encoder_frames(model, mel_2d, valid_mel)
     if got.shape != want.shape:
         print(f"[check] FAIL {label} shape: ane={tuple(got.shape)} ref={tuple(want.shape)}")
@@ -433,11 +487,38 @@ def check_parity(model, ref, weights, meta, seed=0):
     return ok
 
 
+def is_clean_pair_weight(name):
+    return CLEAN_DOWN_TAG + "_w" in name or CLEAN_UP_TAG + "_w" in name
+
+
+def clean_pair_convs(mlmodel):
+    """Names of the convs that apply a Clean Mode low-rank pair."""
+    return [op.name
+            for function in mlmodel._mil_program.functions.values()
+            for op in function.operations
+            if op.op_type == "conv" and is_clean_pair_weight(op.inputs["weight"].name)]
+
+
+def release_closed_kmeans_pool(workers):
+    """coremltools closes its k-means worker pool after one compression and
+    keeps the closed pool, so a second compression in the same process (the
+    Clean Mode function) fails unless the pool is released first."""
+    if workers <= 1:
+        return
+    from coremltools.optimize.coreml import _quantization_passes
+
+    _quantization_passes.palettize_weights._compress_pool = None
+
+
 def palettize(mlmodel, nbits, workers=1):
+    """Palettize every weight but the Clean Mode pairs, which stay fp16: the
+    verbatim weights then compress exactly as in a verbatim export, which is
+    what lets a dual-mode package store them once."""
     from coremltools.optimize.coreml import (
         OpPalettizerConfig, OptimizationConfig, palettize_weights,
     )
 
+    release_closed_kmeans_pool(workers)
     config = OptimizationConfig(
         global_config=OpPalettizerConfig(
             nbits=nbits,
@@ -445,7 +526,8 @@ def palettize(mlmodel, nbits, workers=1):
             granularity="per_grouped_channel",
             group_size=PALETTIZE_GROUP_SIZE,
             num_kmeans_workers=workers,
-        )
+        ),
+        op_name_configs={name: None for name in clean_pair_convs(mlmodel)},
     )
     return palettize_weights(mlmodel, config)
 
@@ -508,53 +590,27 @@ def validate_fixed_precision(precision, nbits):
         raise ValueError("FP32 correctness exports require --nbits 0")
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", type=Path, required=True)
-    ap.add_argument("--eu-route", choices=["en", "other", "gate"],
-                    help="required for full TranscribePsy EU: bare trunk, CAFE adapters, or gate tap")
-    ap.add_argument("--out", type=Path, required=True, help="output .mlpackage path")
-    ap.add_argument("--scripts", type=Path, default=Path(__file__).resolve().parent)
-    ap.add_argument("--window-mel-frames", type=int, default=DEFAULT_WINDOW_MEL_FRAMES,
-                    help=f"fixed mel length of one window (default {DEFAULT_WINDOW_MEL_FRAMES}, "
-                         "= 15 s at hop 160)")
-    ap.add_argument("--precision", choices=["fp16", "fp32"], default="fp16",
-                    help="fp16 for ANE; fp32 for masked CPU/GPU correctness exports")
-    ap.add_argument("--nbits", type=int, default=6, choices=[0, 2, 3, 4, 6, 8],
-                    help="weight palettization bit width; 0 keeps uncompressed weights (default 6)")
-    ap.add_argument("--palettize-workers", type=int, default=1,
-                    help="parallel k-means workers (default 1; more workers use more RAM)")
-    ap.add_argument("--compile-dir", type=Path, default=None,
-                    help="if set, compile the .mlpackage to a .mlmodelc here and report op placement")
-    ap.add_argument("--check", action="store_true",
-                    help="verify the ANE graph against the reference encoder before converting, "
-                         "and stop if it does not match")
-    args = ap.parse_args()
-    if args.palettize_workers <= 0:
-        ap.error("--palettize-workers must be positive")
+def validate_clean_mode(clean_mode, eu_route):
+    if clean_mode and eu_route is not None:
+        raise ValueError("--clean-mode exports TranscribePsy2; it cannot be used with --eu-route")
 
-    try:
-        validate_fixed_precision(args.precision, args.nbits)
-    except ValueError as exc:
-        ap.error(str(exc))
 
-    ref = load_reference_encoder(args.scripts)
-    weights, meta = ref.load_gguf(args.gguf)
-    validate_eu_route(meta, args.eu_route)
-    if args.eu_route == "gate" and args.window_mel_frames < EU_GATE_WINDOW_MEL_FRAMES:
-        args.window_mel_frames = EU_GATE_WINDOW_MEL_FRAMES
-
-    model = AneEncoder(ref, weights, meta, args.window_mel_frames, eu_route=args.eu_route).eval()
-    print(f"[export] d_model={model.d_model} layers={model.n_layers} heads={model.n_heads} "
+def checked_encoder(ref, weights, meta, args, clean_mode):
+    """The graph of one function, or None when --check finds it off the reference."""
+    model = AneEncoder(ref, weights, meta, args.window_mel_frames, eu_route=args.eu_route,
+                       clean_mode=clean_mode).eval()
+    print(f"[export] {'Clean Mode' if clean_mode else 'verbatim'} graph: d_model={model.d_model} "
+          f"layers={model.n_layers} heads={model.n_heads} "
           f"head_dim={model.head_dim} n_mels={model.n_mels} "
           f"conv_norm={'layer_norm' if model.conv_layer_norm else 'batch_norm'}")
     print(f"[export] window: {model.window_mel_frames} mel frames -> {model.enc_frames} encoder frames "
           f"({model.window_mel_frames * 160 / 16000.0:.2f} s at hop 160)")
-
     if args.check and not check_parity(model, ref, weights, meta):
-        return 1
+        return None
+    return model
 
+
+def converted_encoder(model, args):
     mel = torch.zeros(1, model.n_mels, 1, model.window_mel_frames)
     mel_mask = torch.ones(1, 1, 1, model.window_mel_frames)
     pad_mask = torch.ones(1, 1, 1, model.enc_frames)
@@ -581,29 +637,120 @@ def main():
         compute_precision=precision,
         minimum_deployment_target=ct.target.iOS18,
     )
+    if not args.nbits:
+        return mlmodel
+    mlmodel = palettize(mlmodel, args.nbits, args.palettize_workers)
+    print(f"[export] palettized weights to {args.nbits}-bit "
+          f"(per_grouped_channel, group_size={PALETTIZE_GROUP_SIZE})")
+    return mlmodel
 
-    if args.nbits:
-        mlmodel = palettize(mlmodel, args.nbits, args.palettize_workers)
-        print(f"[export] palettized weights to {args.nbits}-bit "
-              f"(per_grouped_channel, group_size={PALETTIZE_GROUP_SIZE})")
 
-    if args.eu_route is not None:
-        mlmodel.user_defined_metadata["parakeet.model_variant"] = EU_VARIANT
-        mlmodel.user_defined_metadata["parakeet.eu.route"] = args.eu_route
-        mlmodel.user_defined_metadata["parakeet.encoder.precision"] = args.precision
-        mlmodel.user_defined_metadata["parakeet.encoder.n_layers"] = str(model.n_layers)
+def compile_package(package, compile_dir):
+    import subprocess
+    subprocess.run(["xcrun", "coremlc", "compile", str(package), str(compile_dir)], check=True)
+    print(f"[export] compiled .mlmodelc into {compile_dir}")
+    return Path(compile_dir) / (Path(package).stem + ".mlmodelc")
 
-    mlmodel.save(str(args.out))
-    print(f"[export] saved {args.out}")
 
-    if args.compile_dir is not None:
-        import subprocess
-        subprocess.run(["xcrun", "coremlc", "compile", str(args.out), str(args.compile_dir)],
-                       check=True)
-        compiled = Path(args.compile_dir) / (args.out.stem + ".mlmodelc")
-        print(f"[export] compiled .mlmodelc into {args.compile_dir}")
-        report_compute_placement(compiled)
+def report_function_placements(sources, directory):
+    """Op placement of each function of a dual-mode package, read from the
+    function's own single-function package: a compute plan covers only a
+    package's default function."""
+    for function, source in sources.items():
+        print(f"[export] function {function}:")
+        report_compute_placement(compile_package(source, directory))
 
+
+def save_dual_mode_package(verbatim, clean, out, compile_dir):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
+        sources = CLEAN_MODE.save_sources(verbatim, clean, temporary)
+        stored = CLEAN_MODE.merge_sources(sources, verbatim.user_defined_metadata, out)
+        print(f"[export] saved {out}: functions {' and '.join(sources)}, "
+              f"{stored / BYTES_PER_MIB:.1f} MiB of weights")
+        if compile_dir is not None:
+            compile_package(out, compile_dir)
+            report_function_placements(sources, temporary)
+
+
+def save_package(verbatim, clean, out, compile_dir):
+    """Save the export (dual-mode when `clean` is given), compile it when asked
+    and report where its operations run."""
+    if clean is not None:
+        save_dual_mode_package(verbatim, clean, out, compile_dir)
+        return
+    verbatim.save(str(out))
+    print(f"[export] saved {out}")
+    if compile_dir is not None:
+        report_compute_placement(compile_package(out, compile_dir))
+
+
+def parsed_arguments():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--gguf", type=Path, required=True)
+    ap.add_argument("--eu-route", choices=["en", "other", "gate"],
+                    help="required for full TranscribePsy EU: bare trunk, CAFE adapters, or gate tap")
+    ap.add_argument("--out", type=Path, required=True, help="output .mlpackage path")
+    ap.add_argument("--scripts", type=Path, default=Path(__file__).resolve().parent)
+    ap.add_argument("--window-mel-frames", type=int, default=DEFAULT_WINDOW_MEL_FRAMES,
+                    help=f"fixed mel length of one window (default {DEFAULT_WINDOW_MEL_FRAMES}, "
+                         "= 15 s at hop 160)")
+    ap.add_argument("--precision", choices=["fp16", "fp32"], default="fp16",
+                    help="fp16 for ANE; fp32 for masked CPU/GPU correctness exports")
+    ap.add_argument("--nbits", type=int, default=6, choices=[0, 2, 3, 4, 6, 8],
+                    help="weight palettization bit width; 0 keeps uncompressed weights (default 6)")
+    ap.add_argument("--palettize-workers", type=int, default=1,
+                    help="parallel k-means workers (default 1; more workers use more RAM)")
+    ap.add_argument("--compile-dir", type=Path, default=None,
+                    help="if set, compile the .mlpackage to a .mlmodelc here and report op placement")
+    ap.add_argument("--check", action="store_true",
+                    help="verify the ANE graph against the reference encoder before converting, "
+                         "and stop if it does not match")
+    ap.add_argument("--clean-mode", action="store_true",
+                    help="write a dual-mode package from a GGUF that embeds the Clean Mode adapter: "
+                         "function main transcribes verbatim, function clean in Clean Mode")
+    args = ap.parse_args()
+    if args.palettize_workers <= 0:
+        ap.error("--palettize-workers must be positive")
+
+    try:
+        validate_fixed_precision(args.precision, args.nbits)
+        validate_clean_mode(args.clean_mode, args.eu_route)
+    except ValueError as exc:
+        ap.error(str(exc))
+    return args
+
+
+def exported_modes(clean_mode):
+    return (False, True) if clean_mode else (False,)
+
+
+def tag_eu_route(mlmodel, args, n_layers):
+    if args.eu_route is None:
+        return
+    mlmodel.user_defined_metadata["parakeet.model_variant"] = EU_VARIANT
+    mlmodel.user_defined_metadata["parakeet.eu.route"] = args.eu_route
+    mlmodel.user_defined_metadata["parakeet.encoder.precision"] = args.precision
+    mlmodel.user_defined_metadata["parakeet.encoder.n_layers"] = str(n_layers)
+
+
+def main():
+    args = parsed_arguments()
+    ref = load_reference_encoder(args.scripts)
+    weights, meta = ref.load_gguf(args.gguf)
+    validate_eu_route(meta, args.eu_route)
+    if args.eu_route == "gate" and args.window_mel_frames < EU_GATE_WINDOW_MEL_FRAMES:
+        args.window_mel_frames = EU_GATE_WINDOW_MEL_FRAMES
+
+    exported = [checked_encoder(ref, weights, meta, args, clean_mode)
+                for clean_mode in exported_modes(args.clean_mode)]
+    if None in exported:
+        return 1
+    verbatim = converted_encoder(exported[0], args)
+    tag_eu_route(verbatim, args, exported[0].n_layers)
+    clean = converted_encoder(exported[1], args) if args.clean_mode else None
+    save_package(verbatim, clean, args.out, args.compile_dir)
     return 0
 
 
