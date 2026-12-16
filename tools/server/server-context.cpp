@@ -1159,6 +1159,7 @@ private:
     std::vector<server_slot> slots;
     std::string              qvac_load_error;
     bool                     qvac_load_order = false;
+    bool                     qvac_browser_load = false;
     std::vector<uint64_t> qvac_decode_counts;
 
     int trace = 0;        // env: LLAMA_TRACE
@@ -1277,9 +1278,6 @@ private:
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
-
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
@@ -1287,9 +1285,19 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
-        // the automatic backend sampling reserve holds one chain per slot with one output each
         const bool is_embedding = params_base.embedding ||
             (params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params_base.pooling_type != LLAMA_POOLING_TYPE_NONE);
+        const bool plain_browser_decoder = qvac_browser_load && !has_mmproj && !has_spec && !is_embedding &&
+            std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](common_speculative_type type) { return type == COMMON_SPECULATIVE_TYPE_NONE; });
+        // Plain browser loads historically let the context reserve a batch of logits rows.
+        // Keep that reservation in both the auto-fit projection and the loaded context.
+        if (!plain_browser_decoder) {
+            params_base.n_outputs_max = output_limits.total;
+        }
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
+        // the automatic backend sampling reserve holds one chain per slot with one output each
         params_base.sampling.backend_sampling_auto = params_base.sampling.backend_sampling_auto && !has_spec &&
             output_limits.per_seq == 1 && !is_embedding && params_base.coreml_model.empty();
 
@@ -5848,8 +5856,9 @@ bool server_context::load_model(common_params & params) {
     return impl->load_model(params);
 }
 
-bool server_context::qvac_load_model(common_params & params) {
+bool server_context::qvac_load_model(common_params & params, bool browser) {
     impl->qvac_load_order = true;
+    impl->qvac_browser_load = browser;
     return impl->load_model(params);
 }
 

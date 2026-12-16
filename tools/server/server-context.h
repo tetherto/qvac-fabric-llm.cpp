@@ -73,7 +73,7 @@ struct server_context {
     // load the model and initialize llama_context
     // returns true on success
     bool load_model(common_params & params);
-    bool        qvac_load_model(common_params & params);
+    bool        qvac_load_model(common_params & params, bool browser = false);
     std::string qvac_last_load_error() const;
 
     // this function will block main thread until termination

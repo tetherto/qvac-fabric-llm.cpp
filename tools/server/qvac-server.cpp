@@ -1406,7 +1406,7 @@ static qvac_fabric_server * create_service(const char * config, size_t size, boo
                                          { "backend",   result->backend_device }
             });
         }
-        if (!result->context->qvac_load_model(result->params)) {
+        if (!result->context->qvac_load_model(result->params, cooperative)) {
             const auto detail = result->context->qvac_last_load_error();
             throw std::runtime_error(detail.empty() ? "server model load failed" : detail);
         }
