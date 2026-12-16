@@ -1,0 +1,9 @@
+{
+  "galaxy-s25": {
+    "platform": "Android",
+    "target": "android",
+    "model": "Samsung Galaxy S25",
+    "model_operator": "EQUALS",
+    "skip_families": "moss-tts-f16,moss-tts-q8_0,moss-tts-clone-f16"
+  }
+}

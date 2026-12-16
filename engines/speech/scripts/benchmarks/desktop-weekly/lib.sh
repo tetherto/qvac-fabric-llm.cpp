@@ -21,6 +21,9 @@ readonly DEFAULT_DEVICE_MODEL_MEMORY_PERCENT=50
 readonly DEFAULT_ANDROID_BENCH_DIR="/data/local/tmp/speech-bench"
 readonly PERCENT=100
 readonly DEFAULT_ADB="adb"
+readonly REGISTRY_PREFIX="qvac_models_compiled/ggml"
+readonly MIN_CELL_MINUTES=5
+readonly BUDGET_STATUS="budget"
 readonly DEVICE_COOL_POLL_SECONDS="${DEVICE_COOL_POLL_SECONDS:-20}"
 readonly DEVICE_COOL_THERMAL_STATUS=0
 readonly REFERENCE_ASR_BUILD="reference-asr"
@@ -81,6 +84,8 @@ load_config() {
   COREML_PYTHON="${COREML_PYTHON:-}"
   FAMILIES_JSON="${FAMILIES_JSON:-$TOOLS_DIR/families.json}"
   TARGET="${TARGET:-$TARGET_HOST}"
+  REFERENCE_ASR_STATIC="${REFERENCE_ASR_STATIC:-0}"
+  EXTRA_PATH="${EXTRA_PATH:-}"
   GPU_LOCK="${GPU_LOCK:-$(default_bench_lock)}"
   MACHINE_NAME="${MACHINE_NAME:-$(hostname -s)}"
   ANDROID_OPENCL_DIR="${ANDROID_OPENCL_DIR:-}"
@@ -152,9 +157,9 @@ export_gpu_selection() {
 
 setup_path() {
   if [ "$OS_NAME" = "Darwin" ]; then
-    export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH="${EXTRA_PATH:+$EXTRA_PATH:}/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   else
-    export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$CUDA_HOME/bin"
+    export PATH="${EXTRA_PATH:+$EXTRA_PATH:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$CUDA_HOME/bin"
   fi
 }
 
@@ -396,9 +401,20 @@ update_sources() {
   log "engine $(repo_head_line "$ENGINE_SRC") ggml $(repo_head_line "$GGML_SRC") from $(ggml_ref_source)"
 }
 
+reference_asr_is_static() { [ "$REFERENCE_ASR_STATIC" = 1 ]; }
+
+reference_asr_ggml_options() {
+  if reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF"; fi
+}
+
+engine_build_options() {
+  if [ "$1" = "$REFERENCE_ASR_BUILD" ] && reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS=-static"; fi
+}
+
 ggml_backend_options() {
   case "$1" in
-    cpu|"$REFERENCE_ASR_BUILD") echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
+    cpu) echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
+    "$REFERENCE_ASR_BUILD") echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF $(reference_asr_ggml_options)" ;;
     cuda) echo "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     vulkan) echo "-DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_METAL=OFF" ;;
     metal) echo "-DGGML_METAL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF" ;;
@@ -470,7 +486,7 @@ configure_engine() {
   local dir="$BUILDS_DIR/$1" log_dir="$2"
   discard_engine_build_of_another_source "$1"
   cmake -S "$ENGINE_SRC" -B "$dir/speech" -G "$(cmake_generator)" -DCMAKE_BUILD_TYPE=Release -DSPEECH_BUILD_TESTS=OFF \
-    -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") > "$log_dir/speech-configure.log" 2>&1
+    -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") $(engine_build_options "$1") > "$log_dir/speech-configure.log" 2>&1
 }
 
 build_engine() {
@@ -506,7 +522,7 @@ build_backend_binaries() {
 
 reference_asr_binary() { echo "$BUILDS_DIR/$REFERENCE_ASR_BUILD/speech/bin/$REFERENCE_ASR_TARGET"; }
 
-reference_asr_signature() { echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") source=$ENGINE_SRC"; }
+reference_asr_signature() { echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") source=$ENGINE_SRC static=$REFERENCE_ASR_STATIC"; }
 
 reference_asr_is_current() {
   [ -x "$(reference_asr_binary)" ] && [ "$(cat "$(build_marker "$REFERENCE_ASR_BUILD")" 2>/dev/null)" = "$(reference_asr_signature)" ]
@@ -674,6 +690,29 @@ release_target_storage() {
   if target_is_android; then device_shell rm -rf "$(device_models_mirror)"; fi
 }
 
+stop_target_processes() {
+  if target_is_android; then device_shell pkill -f "$ANDROID_BENCH_DIR/" || true; fi
+}
+
+has_run_deadline() { [ -n "${RUN_DEADLINE_EPOCH:-}" ]; }
+
+run_minutes_left() { echo $(( (RUN_DEADLINE_EPOCH - $(epoch_now)) / SECONDS_PER_MINUTE )); }
+
+run_budget_spent() { has_run_deadline && [ "$(run_minutes_left)" -lt "$MIN_CELL_MINUTES" ]; }
+
+cell_timeout_minutes() {
+  local limit
+  limit="$(family_field "$1" timeout_minutes)"
+  if has_run_deadline && [ "$(run_minutes_left)" -lt "$limit" ]; then limit="$(run_minutes_left)"; fi
+  echo "$limit"
+}
+
+skip_cell_over_budget() {
+  local family="$1" backend="$2" out="$3"
+  log "skip $family on $backend (the run's time budget is spent)"
+  write_failed_result "$family" "$backend" "$BUDGET_STATUS" "$out"
+}
+
 family_spec_signature() {
   jq -c --arg f "$1" '.[$f] | {binary, args, models, provision, correctness, audio_duration_seconds}' "$FAMILIES_JSON"
 }
@@ -746,17 +785,18 @@ run_family() {
   signature="$(cell_signature "$family" "$backend")"
   if cell_is_reusable "$out" "$signature"; then log "skip $family on $backend (result present with the same inputs)"; return 0; fi
   if [ -e "$out" ]; then log "rerun $family on $backend (inputs changed)"; discard_cell "$out"; fi
+  if run_budget_spent; then skip_cell_over_budget "$family" "$backend" "$out"; return 0; fi
   evict_page_cache
   wait_for_target_ready
   log "run $family on $backend"
   write_host_load "$(host_load_file "$out")"
   start_gpu_sampler "$results/$family.gpu.csv"
-  run_with_deadline "$(family_field "$family" timeout_minutes)" run_family_driver "$family" "$backend" "$out" > "$results/$family.log" 2>&1
+  run_with_deadline "$(cell_timeout_minutes "$family")" run_family_driver "$family" "$backend" "$out" > "$results/$family.log" 2>&1
   status=$?
   stop_gpu_sampler
-  release_target_storage
-  if [ "$status" -eq "$DEADLINE_EXIT_CODE" ]; then write_failed_result "$family" "$backend" "timeout" "$out"; fi
+  if [ "$status" -eq "$DEADLINE_EXIT_CODE" ]; then stop_target_processes; write_failed_result "$family" "$backend" "timeout" "$out"; fi
   if [ ! -e "$out" ]; then write_failed_result "$family" "$backend" "driver-failed" "$out"; fi
+  release_target_storage
   echo "$signature" > "$out.sig"
   log "done $family on $backend: $(jq -r '[.status, .backend, .wall_ms_median] | map(tostring) | join(" ")' "$out")"
 }

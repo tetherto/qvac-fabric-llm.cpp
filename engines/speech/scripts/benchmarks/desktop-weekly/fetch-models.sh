@@ -3,7 +3,6 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 readonly REGISTRY_CLIENT_PACKAGE="@qvac/registry-client"
-readonly REGISTRY_PREFIX="qvac_models_compiled/ggml"
 readonly HF_BASE="https://huggingface.co"
 readonly CURL_RETRIES=20
 readonly VENV_PACKAGES="gguf==0.18.0 numpy>=2.0,<3"
@@ -11,6 +10,7 @@ readonly VENV_PACKAGES="gguf==0.18.0 numpy>=2.0,<3"
 load_config
 setup_path
 REGISTRY_CLIENT_VERSION="${REGISTRY_CLIENT_VERSION:-0.7.0}"
+REGISTRY_URLS_FILE="${REGISTRY_URLS_FILE:-}"
 STORE="$MODELS_DIR/store"
 FAMILIES_ROOT="$MODELS_DIR/families"
 VENV="$MODELS_VENV"
@@ -71,8 +71,26 @@ ensure_venv() {
     touch "$VENV/READY"
 }
 
+registry_url() { jq -r --arg key "$1" '.[$key] // empty' "$REGISTRY_URLS_FILE"; }
+
+download_registry_key() {
+  local key="$1" name url
+  name="$(basename "$key")"
+  url="$(registry_url "$key")"
+  [ -n "$url" ] || { log "no URL listed for registry key $key"; return 1; }
+  log "download registry key $key"
+  rm -f "${STORE:?}/${name:?}.part"
+  curl -fsSL --retry "$CURL_RETRIES" --retry-all-errors -o "$STORE/$name.part" "$url" && mv "$STORE/$name.part" "$STORE/$name"
+}
+
+download_registry_keys() {
+  local key
+  for key in "$@"; do download_registry_key "$key" || true; done
+}
+
 fetch_registry_keys() {
   [ $# -gt 0 ] || return 0
+  if [ -n "$REGISTRY_URLS_FILE" ]; then download_registry_keys "$@"; return 0; fi
   ensure_registry_client || { note_failure "registry client install"; return 1; }
   REGISTRY_CLIENT="$CLIENT_DIR/node_modules/$REGISTRY_CLIENT_PACKAGE" node "$TOOLS_DIR/fetch-registry.js" "$STORE" "$@"
 }
