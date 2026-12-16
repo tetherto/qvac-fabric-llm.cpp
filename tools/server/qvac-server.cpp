@@ -649,18 +649,21 @@ void cache_file(qvac_fabric_server &                 server,
     cache_task(server, std::move(task));
 }
 
-void save_slot(qvac_fabric_server & server, int index, bool explicit_save = false) {
-    auto & slot = server.slots.at(index);
+template <typename Writer>
+bool save_cache_file(qvac_fabric_server & server, qvac_service_slot & slot, int index, bool explicit_save,
+                     const Writer & write) {
     if (slot.key.empty() || !slot.dirty || (!explicit_save && slot.ephemeral)) {
-        return;
+        return true;
     }
     if (!explicit_save && server.saved_keys.count(slot.key) && !std::filesystem::exists(utf8_path(slot.key))) {
-        return;
+        return true;
     }
     const auto temporary =
         slot.key + ".qvac-tmp-" + std::to_string(reinterpret_cast<uintptr_t>(&server)) + "-" + std::to_string(index);
     try {
-        cache_file(server, index, SERVER_TASK_TYPE_SLOT_SAVE, temporary);
+        if (!write(temporary)) {
+            return false;
+        }
         const auto from = utf8_path(temporary);
         const auto to   = utf8_path(slot.key);
 #ifdef _WIN32
@@ -680,9 +683,28 @@ void save_slot(qvac_fabric_server & server, int index, bool explicit_save = fals
         server.donor_files.record_write(slot.key);
     }
     slot.dirty = false;
+    return true;
 }
 
-void save_ram(qvac_fabric_server & server, int index, qvac_ram_entry & entry, bool explicit_save = false) {
+void save_slot(qvac_fabric_server & server, int index, bool explicit_save = false) {
+    save_cache_file(server, server.slots.at(index), index, explicit_save, [&](const auto & temporary) {
+        cache_file(server, index, SERVER_TASK_TYPE_SLOT_SAVE, temporary);
+        return true;
+    });
+}
+
+bool save_ram(qvac_fabric_server & server, int index, qvac_ram_entry & entry, bool explicit_save = false) {
+    if (server.cooperative) {
+        const auto write_snapshot = [&](const std::string & temporary) {
+            return server.context->qvac_save_cache_snapshot(*entry.state, temporary);
+        };
+        if (save_cache_file(server, entry.slot, -1, explicit_save, write_snapshot)) {
+            return true;
+        }
+    }
+    if (index < 0) {
+        return false;
+    }
     auto &     slot     = server.slots.at(index);
     const auto previous = slot;
     auto       before   = snapshot(server, index);
@@ -698,6 +720,7 @@ void save_ram(qvac_fabric_server & server, int index, qvac_ram_entry & entry, bo
         slot = previous;
         throw;
     }
+    return true;
 }
 
 void evict_slot(qvac_fabric_server & server, int index) {
@@ -783,6 +806,9 @@ bool try_cache_operation(qvac_fabric_server & server, const std::string & key, b
         if (discard) {
             server.ram.erase(ram);
             server.saved_keys.erase(key);
+            return true;
+        }
+        if (save_ram(server, -1, *ram, true)) {
             return true;
         }
         for (size_t i = 0; i < server.slots.size(); ++i) {
@@ -993,11 +1019,24 @@ struct cache_lease {
     qvac_fabric_server &                             server;
     int                                              index = -1;
     std::shared_ptr<const server_prompt_cache_state> before;
+    std::shared_ptr<const server_prompt_cache_state> anchor;
     std::list<qvac_ram_entry>                       borrowed_ram;
     qvac_service_slot                                previous;
     bool                                             rollback              = false;
     bool                                             committed             = false;
     bool                                             restored_conversation = false;
+    bool                                             own_conversation = false;
+    bool                                             donor_adopted = false;
+    bool                                             anchor_taken = false;
+
+    void anchor_reconciled_state() {
+        if (rollback && own_conversation && !donor_adopted) {
+            const auto retained = !borrowed_ram.empty() ? borrowed_ram.front().state :
+                                  previous.key == server.slots[index].key ? before : nullptr;
+            anchor = server.context->cooperative_cache_anchor(index, retained);
+            anchor_taken = true;
+        }
+    }
 
     void offer_cooperative_donors(const std::string & key, const server_tokens & tokens, bool prefill) {
         const size_t current = server.context->cooperative_cache_prefix(index, tokens, prefill);
@@ -1045,7 +1084,7 @@ struct cache_lease {
             if (!trimmable && shared < prompt.tokens.size()) {
                 prefix = 0;
                 for (const auto & checkpoint : prompt.checkpoints) {
-                    if (checkpoint->n_tokens <= shared) {
+                    if (checkpoint->n_tokens >= 0 && size_t(checkpoint->n_tokens) <= shared) {
                         prefix = std::max(prefix, size_t(checkpoint->n_tokens));
                     }
                 }
@@ -1063,6 +1102,7 @@ struct cache_lease {
                 cache_file(server, index, SERVER_TASK_TYPE_SLOT_RESTORE, file.path, std::move(reference), file.words);
                 if (server.context->cooperative_cache_prefix(index, tokens, prefill) > best) {
                     restored_conversation = true;
+                    donor_adopted = true;
                     server.saved_keys.insert(file.path);
                     return;
                 }
@@ -1079,6 +1119,7 @@ struct cache_lease {
                 restore(server, index, std::move(donor));
                 if (server.context->cooperative_cache_prefix(index, tokens, prefill) > current) {
                     restored_conversation = true;
+                    donor_adopted = true;
                     return;
                 }
             } catch (const std::exception & e) {
@@ -1206,6 +1247,7 @@ struct cache_lease {
                 slot.key   = key;
                 slot.dirty = ram_dirty;
             }
+            own_conversation = !key.empty() && restored_conversation;
             if (server.cooperative && tokens && server.share_cache) {
                 server.donor_files.note(key);
                 server.donor_files.note(requested_base);
@@ -1249,16 +1291,25 @@ struct cache_lease {
         }
         if (rollback && !committed) {
             try {
-                // A different evicted key may already have moved to another slot.
-                const bool keep_previous = !server.cooperative || previous.key.empty() || previous.key == slot.key;
-                restore(server, index, keep_previous ? std::move(before) : nullptr);
-                slot = keep_previous ? previous : qvac_service_slot{};
+                if (anchor_taken) {
+                    restore(server, index, anchor);
+                    if (!anchor) {
+                        slot = {};
+                    }
+                } else {
+                    // A different evicted key may already have moved to another slot.
+                    const bool keep_previous = !server.cooperative || previous.key.empty() || previous.key == slot.key;
+                    restore(server, index, keep_previous ? std::move(before) : nullptr);
+                    slot = keep_previous ? previous : qvac_service_slot{};
+                }
             } catch (const std::exception & e) {
                 LOG_ERR("cache rollback failed: %s\n", e.what());
                 slot.key.clear();
                 slot.dirty = false;
             }
-            server.ram.splice(server.ram.end(), borrowed_ram);
+            if (!anchor_taken) {
+                server.ram.splice(server.ram.end(), borrowed_ram);
+            }
         } else if (committed || !rollback) {
             slot.dirty = true;
         }
@@ -1414,6 +1465,7 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
     item.cache = cache;
     auto hooks = std::make_shared<server_task_cache_hooks>();
     hooks->named = cache->named || !base.empty();
+    hooks->prefill = prefill;
     hooks->select_slot = [&server, key, base] {
         const int existing = key.empty() ? -1 : find_cache_slot(server, key);
         if (existing >= 0) {
@@ -1422,6 +1474,13 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
         for (size_t i = 0; i < server.slots.size(); ++i) {
             if (server.slots[i].key.empty() && server.context->cooperative_slot_empty(int(i))) {
                 return int(i);
+            }
+        }
+        if (!key.empty()) {
+            for (size_t i = 0; i < server.slots.size(); ++i) {
+                if (server.slots[i].key.empty() && server.context->cooperative_slot_idle(int(i))) {
+                    return int(i);
+                }
             }
         }
         const int donor = base.empty() ? -1 : find_cache_slot(server, base);
@@ -1441,13 +1500,20 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
             task.params.qvac_restored_conversation = cache->lease->restored_conversation;
         }
     };
+    hooks->anchor_slot = [cache] {
+        if (cache->lease) {
+            cache->lease->anchor_reconciled_state();
+        }
+    };
     hooks->release_slot = [&server, cache](bool completed, bool prefill_completed) {
         if (cache->lease) {
             auto & lease = *cache->lease;
             lease.committed = completed || (cache->cancelled && prefill_completed && !cache->prefill);
             if (lease.rollback && !lease.committed) {
                 const auto key = json_value(cache->options.body, "qvac_cacheKey", std::string());
-                if (!lease.borrowed_ram.empty()) {
+                if (lease.anchor_taken) {
+                    cache->rollback_tokens = lease.anchor ? lease.anchor->prompt.n_tokens() : 0;
+                } else if (!lease.borrowed_ram.empty()) {
                     cache->rollback_tokens = lease.borrowed_ram.front().state->prompt.n_tokens();
                 } else {
                     cache->rollback_tokens = lease.before && lease.previous.key == key ? lease.before->prompt.n_tokens() : 0;

@@ -116,6 +116,7 @@ struct server_prompt_cache_state {
     server_prompt_data data;
     std::vector<uint8_t> qvac_spec;
     std::shared_ptr<server_state_files> qvac_files;
+    bool qvac_trim_only = false;
 
     size_t size() const {
         size_t res =

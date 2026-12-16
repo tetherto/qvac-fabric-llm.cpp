@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstddef>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -2975,24 +2976,25 @@ private:
         return hash;
     }
 
-    bool save_qvac_checkpoints(const std::string & filepath, const server_slot & slot, size_t & written) const {
+    bool save_qvac_checkpoints(const std::string & filepath, const server_prompt & prompt, size_t & written) const {
         written = 0;
-        if (slot.prompt.checkpoints.empty()) {
+        if (prompt.checkpoints.empty()) {
             return true;
         }
-        std::ofstream out(filepath, std::ios::binary | std::ios::app);
+        const auto path = std::filesystem::u8path(filepath);
+        std::ofstream out(path, std::ios::binary | std::ios::app);
         uint64_t      hash     = 1469598103934665603ULL;
         auto          metadata = [&](const void * data, size_t size) {
             ckpt_write(out, data, size, written);
             hash = qvac_hash(hash, data, size);
         };
-        const uint32_t version = 2, count = uint32_t(slot.prompt.checkpoints.size());
+        const uint32_t version = 2, count = uint32_t(prompt.checkpoints.size());
         metadata(&QVAC_CKPT_MAGIC, sizeof(uint32_t));
         metadata(&version, sizeof(version));
         metadata(&count, sizeof(count));
-        for (const auto & checkpoint : slot.prompt.checkpoints) {
+        for (const auto & checkpoint : prompt.checkpoints) {
             const auto & cur    = *checkpoint;
-            auto         prefix = slot.prompt.tokens.clone();
+            auto         prefix = prompt.tokens.clone();
             prefix.keep_first(cur.n_tokens);
             const auto     packed = prefix.qvac_serialize();
             const int32_t  n_past = prefix.pos_next();
@@ -3273,6 +3275,29 @@ private:
     }
 
     // returns false to decline the task, it is offered again after the decode is done
+    std::shared_ptr<server_prompt_cache_state> qvac_snapshot_slot(const server_slot & slot, bool disk) const {
+        if (!slot.prompt.n_tokens()) {
+            return nullptr;
+        }
+        std::shared_ptr<server_prompt_cache_state> state;
+        if (disk && qvac_checkpoint_directory) {
+            state = std::make_shared<server_prompt_cache_state>();
+            state->prompt = slot.prompt.clone();
+            state->qvac_files = std::make_shared<server_state_files>(qvac_checkpoint_directory);
+            if (!state->qvac_files->save(ctx_tgt, ctx_dft, slot.id)) {
+                throw std::runtime_error("unable to write disk cache snapshot");
+            }
+        } else {
+            server_prompt_cache snapshot(0, 0);
+            if (!slot.prompt_save(snapshot)) {
+                throw std::runtime_error("unable to snapshot cache");
+            }
+            state = std::make_shared<server_prompt_cache_state>(std::move(snapshot.states.back()));
+        }
+        common_speculative_get_state(spec.get(), slot.id, state->qvac_spec);
+        return state;
+    }
+
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
@@ -3547,9 +3572,15 @@ private:
                     auto result = std::make_unique<server_task_result_qvac_cache>();
                     result->id = task.id;
                     try {
-                        if (task.qvac_restore) {
+                        const auto & state = task.qvac_state;
+                        if (task.qvac_restore && state && state->qvac_trim_only) {
+                            if (slot->prompt.tokens.get_common_prefix(state->prompt.tokens) != state->prompt.tokens.size()) {
+                                throw std::runtime_error("cache rollback prefix is no longer resident");
+                            }
+                            slot->mem.seq_rm(slot->id, state->prompt.tokens.pos_next(), -1);
+                            slot->prompt = state->prompt.clone();
+                        } else if (task.qvac_restore) {
                             slot->prompt_clear();
-                            const auto & state = task.qvac_state;
                             if (state && state->prompt.n_tokens()) {
                                 if (state->qvac_files) {
                                     if (!state->qvac_files->load(ctx_tgt, ctx_dft, slot->id)) {
@@ -3573,26 +3604,7 @@ private:
                                 common_speculative_set_state(spec.get(), slot->id, state->qvac_spec);
                             }
                         } else {
-                            if (slot->prompt.n_tokens()) {
-                                std::shared_ptr<server_prompt_cache_state> state;
-                                if (task.qvac_disk_snapshot && qvac_checkpoint_directory) {
-                                    state             = std::make_shared<server_prompt_cache_state>();
-                                    state->prompt     = slot->prompt.clone();
-                                    state->qvac_files = std::make_shared<server_state_files>(qvac_checkpoint_directory);
-                                    if (!state->qvac_files->save(ctx_tgt, ctx_dft, slot->id)) {
-                                        throw std::runtime_error("unable to write disk cache snapshot");
-                                    }
-                                } else {
-                                    server_prompt_cache snapshot(0, 0);
-                                    if (!slot->prompt_save(snapshot)) {
-                                        throw std::runtime_error("unable to snapshot cache");
-                                    }
-                                    state =
-                                        std::make_shared<server_prompt_cache_state>(std::move(snapshot.states.back()));
-                                }
-                                common_speculative_get_state(spec.get(), slot->id, state->qvac_spec);
-                                result->state = std::move(state);
-                            }
+                            result->state = qvac_snapshot_slot(*slot, task.qvac_disk_snapshot);
                         }
                     } catch (const std::exception & e) { send_error(task, e.what(), ERROR_TYPE_SERVER); break; }
                     queue_results.send(std::move(result));
@@ -3636,7 +3648,7 @@ private:
                     }
 
                     size_t nwrite_ckpt = 0;
-                    if (!(task.params.qvac_contract && !spec ? save_qvac_checkpoints(filepath, *slot, nwrite_ckpt) :
+                    if (!(task.params.qvac_contract && !spec ? save_qvac_checkpoints(filepath, slot->prompt, nwrite_ckpt) :
                                                                save_slot_checkpoints(filepath, *slot, nwrite_ckpt))) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
@@ -4470,12 +4482,14 @@ private:
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     const auto & input_tokens = slot.task->tokens;
+                    const bool prefill_only = slot.task->cache_hooks && slot.task->cache_hooks->prefill;
+                    const bool starting_prompt = slot.state == SLOT_STATE_STARTED;
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
-                    if (slot.state == SLOT_STATE_STARTED) {
+                    if (starting_prompt) {
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4541,8 +4555,7 @@ private:
                                 return;
                             }
                         } else {
-                            const bool prefill = slot.task->cache_hooks && slot.task->params.n_predict == 0;
-                            if (slot.task->n_tokens() > slot.n_ctx || (!prefill && slot.task->n_tokens() == slot.n_ctx)) {
+                            if (slot.task->n_tokens() > slot.n_ctx || (!prefill_only && slot.task->n_tokens() == slot.n_ctx)) {
                                 send_error(slot,
                                            slot.task->params.qvac_contract ? [&] {
                                                const auto cached = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -4658,7 +4671,7 @@ private:
                             const int n_prefix = n_past;
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
-                            const bool has_new_tokens = (n_past < slot.task->n_tokens());
+                            const bool has_new_tokens = prefill_only || n_past < slot.task->n_tokens();
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -4756,7 +4769,7 @@ private:
                         }
 
                         // [TAG_PROMPT_LOGITS]
-                        if (n_past == slot.task->n_tokens() && n_past > 0) {
+                        if (!prefill_only && n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
@@ -4781,6 +4794,24 @@ private:
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
+                        if (slot.task->cache_hooks) {
+                            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                            if (prefill_only && n_past == slot.task->n_tokens()) {
+                                slot.stats.update_prompt_last();
+                                slot.stop = STOP_TYPE_LIMIT;
+                                slot.state = SLOT_STATE_DONE_PROMPT;
+                                send_final_response(slot);
+                                slot.release();
+                                return;
+                            }
+                            try {
+                                slot.task->cache_hooks->anchor_slot();
+                            } catch (const std::exception & error) {
+                                send_error(slot, error.what(), ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                        }
                     } // end of SLOT_STATE_STARTED
 
                     if (!slot.can_split()) {
@@ -4799,7 +4830,9 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (!starting_prompt || !slot.task->cache_hooks) {
+                        slot.mem.seq_rm(slot.id, p0, -1);
+                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -5904,6 +5937,25 @@ bool server_context::cooperative_cache_trimmable() const {
     return !impl->qvac_untrimmable() && impl->n_swa == 0;
 }
 
+std::shared_ptr<const server_prompt_cache_state> server_context::cooperative_cache_anchor(
+        int id, const std::shared_ptr<const server_prompt_cache_state> & retained) const {
+    const auto * slot = impl->get_slot_by_id(id);
+    if (!slot || !slot->prompt.n_tokens()) {
+        return nullptr;
+    }
+    if (cooperative_cache_trimmable() && !impl->spec) {
+        auto state = std::make_shared<server_prompt_cache_state>();
+        state->prompt = slot->prompt.clone();
+        state->qvac_trim_only = true;
+        return state;
+    }
+    if (retained && retained->prompt.n_tokens() == slot->prompt.n_tokens() &&
+        retained->prompt.tokens.get_common_prefix(slot->prompt.tokens) == slot->prompt.tokens.size()) {
+        return retained;
+    }
+    return impl->qvac_snapshot_slot(*slot, true);
+}
+
 size_t server_context::cooperative_cache_prefix(int id, const server_tokens & tokens, bool prefill) const {
     const auto * slot = impl->get_slot_by_id(id);
     if (!slot) {
@@ -5930,11 +5982,43 @@ size_t server_context::cooperative_cache_prefix(int id, const server_tokens & to
     }
     size_t reusable = 0;
     for (const auto & checkpoint : slot->prompt.checkpoints) {
-        if (checkpoint->n_tokens <= prefix) {
+        if (checkpoint->n_tokens >= 0 && size_t(checkpoint->n_tokens) <= prefix) {
             reusable = std::max(reusable, size_t(checkpoint->n_tokens));
         }
     }
     return reusable;
+}
+
+bool server_context::qvac_save_cache_snapshot(const server_prompt_cache_state & state,
+                                              const std::string & filepath) const {
+    if (impl->ctx_dft || impl->spec || state.qvac_files) {
+        return false;
+    }
+    // The host buffer from llama_context::state_seq_get_data begins with a
+    // buffer marker and source sequence ID. GGSQ files carry the payload alone.
+    constexpr uint32_t buffer_magic = 0xaf143cd8;
+    constexpr size_t buffer_header_size = sizeof(buffer_magic) + sizeof(llama_seq_id);
+    const auto & data = state.data.main;
+    if (data.size() <= buffer_header_size ||
+        std::memcmp(data.data(), &buffer_magic, sizeof(buffer_magic)) != 0) {
+        return false;
+    }
+    const auto packed = state.prompt.tokens.qvac_serialize();
+    const uint32_t header[] = {
+        LLAMA_STATE_SEQ_MAGIC, LLAMA_STATE_SEQ_VERSION, uint32_t(packed.size() / sizeof(llama_token))
+    };
+    const auto path = std::filesystem::u8path(filepath);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(header), sizeof(header));
+    out.write(packed.data(), std::streamsize(packed.size()));
+    out.write(reinterpret_cast<const char *>(data.data() + buffer_header_size),
+              std::streamsize(data.size() - buffer_header_size));
+    out.close();
+    size_t checkpoint_bytes = 0;
+    if (!out || !impl->save_qvac_checkpoints(filepath, state.prompt, checkpoint_bytes)) {
+        throw std::runtime_error("unable to write cache snapshot");
+    }
+    return true;
 }
 
 void server_context::terminate() {

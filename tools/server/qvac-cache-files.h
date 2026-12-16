@@ -4,6 +4,7 @@
 
 #include "qvac-cache-ledger.h"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -32,6 +33,8 @@ class file_index {
         }
     };
     std::list<entry> files;
+    inline static std::atomic<uint64_t> write_epoch{0};
+    uint64_t checked_epoch = 0;
 
     auto find(const std::string & path) {
         return std::find_if(files.begin(), files.end(), [&](const entry & file) { return file.path == path; });
@@ -123,9 +126,7 @@ public:
 
     void record_write(const std::string & path) {
         note(path);
-        for (auto & file : files) {
-            file.check_due = true;
-        }
+        write_epoch.fetch_add(1, std::memory_order_relaxed);
         if (!files.empty() && files.front().path == path) {
             // Two writes in the same filesystem clock tick can have the same size.
             files.front().size = 0;
@@ -142,9 +143,12 @@ public:
     }
 
     match longest_prefix(const Ledger & prompt, const std::string & exclude, bool trimmable, size_t minimum) {
+        const auto epoch = write_epoch.load(std::memory_order_relaxed);
+        const bool check_all = epoch != checked_epoch;
+        checked_epoch = epoch;
         size_t bytes = 0;
         for (auto it = files.begin(); it != files.end(); ++it) {
-            if (it->path != exclude && it->check_due) {
+            if (it->path != exclude && (check_all || it->check_due)) {
                 refresh(*it);
             }
             bytes += it->bytes();

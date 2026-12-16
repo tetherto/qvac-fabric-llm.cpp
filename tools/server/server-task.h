@@ -177,8 +177,10 @@ struct server_task;
 // run on the cooperative context owner.
 struct server_task_cache_hooks {
     bool named = false;
+    bool prefill = false;
     std::function<int()> select_slot;
     std::function<void(server_task &, int)> prepare_slot;
+    std::function<void()> anchor_slot;
     std::function<void(bool completed, bool prefill_completed)> release_slot;
 };
 

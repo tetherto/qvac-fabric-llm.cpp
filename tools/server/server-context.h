@@ -84,6 +84,9 @@ struct server_context {
     bool cooperative_slot_empty(int id) const;
     bool cooperative_cache_trimmable() const;
     size_t cooperative_cache_prefix(int id, const server_tokens & tokens, bool prefill) const;
+    std::shared_ptr<const server_prompt_cache_state> cooperative_cache_anchor(
+        int id, const std::shared_ptr<const server_prompt_cache_state> & retained) const;
+    bool qvac_save_cache_snapshot(const server_prompt_cache_state & state, const std::string & filepath) const;
 
     // terminate main loop (will unblock start_loop)
     void terminate();
