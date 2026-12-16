@@ -411,6 +411,8 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     static constexpr int   ref_enc_n_head     = 8;
     static constexpr float ref_enc_eps        = 1e-5f;
     static constexpr float ref_enc_rope_theta = 10000.0f;
+    // power of two, so the rescale is exact
+    static constexpr float htp_ffn_down_in_scale = 1.0f / 32.0f;
 
     // sampling params, fixed at graph-build time (GEN_CODE only)
     int   top_k;
@@ -431,6 +433,8 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         int   top_k;
         float top_p;
         float temp;
+        // scale for the FFN down-projection input, so the intermediate fits in F16 on backends that convert it
+        float ffn_down_in_scale = 1.0f;
         ggml_tensor * positions = nullptr;
         ggml_tensor * attention_mask = nullptr;
 
