@@ -301,7 +301,7 @@ struct mtmd_image_tokens {
     uint32_t ny = 0; // number of tokens in y direction
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
     uint32_t image_idx = 0; // 0-based position of this image among image chunks in the prompt(used by pos == MTMD_POS_TYPE_HUNYUANVL)
-    uint32_t n_temporal_merge = 1; // for qwen-vl style temporal merge
+    uint32_t n_temporal_merge = 1; // frame merge factor for this chunk
     uint32_t grid_x = 1;
     uint32_t grid_y = 1;
     uint32_t n_tokens() const {
@@ -335,6 +335,11 @@ struct mtmd_image_tokens {
     mtmd_image_f32_batch batch_f32; // preprocessed image patches (one entry per tile)
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
+    void set_temporal_merge(uint32_t model_temporal_merge) {
+        // Persist the effective factor so cached chunks retain the same token count.
+        n_temporal_merge = batch_f32.is_video ? model_temporal_merge : 1;
+    }
+
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
         for (const auto & entry : batch_f32.entries) {
@@ -353,9 +358,11 @@ struct mtmd_image_tokens {
         return { (uint32_t) e.nx() * nx / ref.nx(), (uint32_t) e.ny() * ny / ref.ny() };
     }
 
-    bool can_batch_with(const mtmd_image_tokens & other) {
-        // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+    bool can_batch_with(const mtmd_image_tokens & other) const {
+        // Video and tiled chunks carry their own layout. Only batch independent still images.
+        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS &&
+            !batch_f32.is_video && !other.batch_f32.is_video &&
+            grid_x == 1 && grid_y == 1 && other.grid_x == 1 && other.grid_y == 1;
     }
 
     mtmd_image_tokens clone() {
@@ -2038,19 +2045,17 @@ struct mtmd_tokenizer {
                 // Build one image chunk from a batch with explicit grid dims, then append it.
                 auto emit_image_chunk = [&](mtmd_image_f32_batch && b, int gx, int gy) {
                     GGML_ASSERT(!b.entries.empty());
+                    const int model_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
                     size_t n_tokens = 0;
                     for (const auto & entry : b.entries) {
                         n_tokens += ctx->ctx_v->model.n_output_tokens(&entry);
-                        if (ctx->ctx_v->model.n_temporal_merge() == 2 && gx == 1 && gy == 1) {
+                        if (b.is_video && model_temporal_merge == 2 && gx == 1 && gy == 1) {
                             // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                             break;
                         }
                     }
 
                     mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
-                    // [QWEN_VIDEO] improve this in the future
-                    image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
-
                     if (mtmd_decode_use_mrope(ctx)) {
                         // for Qwen2VL/Qwen3VL, set full-image grid dims for M-RoPE decoding
                         const int tile_nx = ctx->ctx_v->model.n_output_tokens_x(&b.entries[0]);
@@ -2079,6 +2084,7 @@ struct mtmd_tokenizer {
                         GGML_ASSERT(n_tokens == (size_t)image_tokens->n_tokens());
                     }
                     image_tokens->batch_f32 = std::move(b);
+                    image_tokens->set_temporal_merge(model_temporal_merge);
                     image_tokens->id = bitmaps[0]->id; // optional
 
                     LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
@@ -4379,10 +4385,18 @@ mtmd_input_chunks * mtmd_test_create_input_chunks() {
         tiled->pos = MTMD_POS_TYPE_MROPE;
         tiled->grid_x = grid.first;
         tiled->grid_y = grid.second;
-        tiled->n_temporal_merge = 2;
         tiled->batch_f32.entries.resize(std::max(2u, grid.first * grid.second));
-        tiled->id = "tiled_image";
+        tiled->set_temporal_merge(2);
+        const bool untiled = grid.first == 1 && grid.second == 1;
+        tiled->id = untiled ? "still_image_batch" : "tiled_image";
         chunks->entries.push_back({MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(tiled), nullptr});
+        if (untiled) {
+            auto frames = std::make_unique<mtmd_image_tokens>(chunks->entries.back().tokens_image->clone());
+            frames->batch_f32.is_video = true;
+            frames->set_temporal_merge(2);
+            frames->id = "video_frame_pair";
+            chunks->entries.push_back({MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(frames), nullptr});
+        }
     }
 
     return chunks;
