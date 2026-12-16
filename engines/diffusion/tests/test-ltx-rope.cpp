@@ -85,11 +85,43 @@ static bool dispatch_values_match(const std::vector<float>& actual, const std::v
     for (size_t i = 0; i < actual.size(); ++i) {
         const float error = std::abs(actual[i] - expected[i]);
         if (!std::isfinite(error) || error > kDispatchTolerance) {
-            std::fprintf(stderr, "LTX CUDA RoPE mismatch at %zu: %g vs %g\n", i, actual[i], expected[i]);
+            std::fprintf(stderr, "LTX RoPE mismatch at %zu: %g vs %g\n", i, actual[i], expected[i]);
             return false;
         }
     }
     return true;
+}
+
+static std::vector<float> numerical_split_half(const std::vector<float>& input,
+                                                const std::vector<float>& positions) {
+    std::vector<float> expected(input.size());
+    const int64_t half = kDispatchHeadDim / 2;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const int64_t d = i % kDispatchHeadDim;
+        const int64_t position = (i / kDispatchHeadDim) % kDispatchLength;
+        const int64_t head_batch = i / (kDispatchHeadDim * kDispatchLength);
+        const int64_t head = head_batch % kDispatchHeads;
+        const int64_t batch = head_batch / kDispatchHeads;
+        const int64_t pair = d % half;
+        const int64_t offset = kDispatchHeadDim * (head + kDispatchHeads * (position + kDispatchLength * batch));
+        const int64_t matrix = 4 * (pair + half * position) + (d < half ? 0 : 2);
+        expected[i] = input[offset + pair] * positions[matrix] +
+                      input[offset + pair + half] * positions[matrix + 1];
+    }
+    return expected;
+}
+
+static bool selects_metal_fallback(ggml_backend_t backend, ggml_context* ctx,
+                                   ggml_tensor* out, ggml_tensor* x, ggml_tensor* pe) {
+#ifdef SD_GGML_HAS_ROPE_FLUX_EXT
+    if (ggml_backend_supports_op(backend, ggml_rope_flux_ext(ctx, x, pe, true))) {
+        return false;
+    }
+#endif
+    return out->op == GGML_OP_RESHAPE && out->src[0]->op == GGML_OP_CONCAT &&
+           ggml_is_contiguous(out) && out->ne[0] == kDispatchHeadDim &&
+           out->ne[1] == kDispatchLength && out->ne[2] == kDispatchHeads * kDispatchBatches &&
+           out->ne[3] == 1;
 }
 
 static bool compute_dispatch(ggml_backend_t backend, ggml_context* ctx, ggml_tensor* x,
@@ -112,14 +144,15 @@ static bool compute_dispatch(ggml_backend_t backend, ggml_context* ctx, ggml_ten
         ggml_backend_tensor_get(expected, reference.data(), 0, ggml_nbytes(expected));
     }
     ggml_backend_buffer_free(buffer);
-    return computed && dispatch_values_match(result, reference);
+    return computed && dispatch_values_match(result, reference) &&
+           dispatch_values_match(result, numerical_split_half(input, positions));
 }
 
-static bool test_cuda_dispatch() {
+static bool test_dispatch(const char* backend_name, bool fused) {
     ggml_backend_load_all();
-    auto backend = ggml_backend_init_by_name("CUDA0", nullptr);
+    auto backend = ggml_backend_init_by_name(backend_name, nullptr);
     if (!backend) {
-        std::fprintf(stderr, "LTX dispatch test requires CUDA0\n");
+        std::fprintf(stderr, "LTX dispatch test requires %s\n", backend_name);
         return false;
     }
     auto ctx = ggml_init({kDispatchContextBytes, nullptr, true});
@@ -132,9 +165,10 @@ static bool test_cuda_dispatch() {
     runner.backend = backend;
     runner.ggml_ctx = ctx;
     auto actual = LTXV::apply_rope(&runner, x, pe, false);
-    const bool selected = selects_split_half(actual, x, pe);
+    const bool selected = fused ? selects_split_half(actual, x, pe) :
+                                 selects_metal_fallback(backend, ctx, actual, x, pe);
     if (!selected) {
-        std::fprintf(stderr, "LTX CUDA caller did not select direct split-half RoPE\n");
+        std::fprintf(stderr, "LTX %s caller selected an unexpected RoPE path\n", backend_name);
     }
     auto expected = copy_based_rope(ctx, x, pe);
     const bool ok = selected && compute_dispatch(backend, ctx, x, pe, actual, expected, positions);
@@ -144,7 +178,7 @@ static bool test_cuda_dispatch() {
 }
 
 #else
-static bool test_cuda_dispatch() {
+static bool test_dispatch(const char*, bool) {
     std::fprintf(stderr, "LTX dispatch test requires Flux RoPE support\n");
     return false;
 }
@@ -152,7 +186,10 @@ static bool test_cuda_dispatch() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--cuda") == 0) {
-        return test_cuda_dispatch() ? 0 : 1;
+        return test_dispatch("CUDA0", true) ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--metal") == 0) {
+        return test_dispatch("MTL0", false) ? 0 : 1;
     }
     const auto video = LTXV::build_video_rope_matrix(
         4, 3, 2, 4096, 32, 24.f, 10000.f, {20, 2048, 2048}, {8, 32, 32}, false, true);

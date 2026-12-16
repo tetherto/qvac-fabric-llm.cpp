@@ -31,7 +31,8 @@ on:
       'tests/**',
       'ggml/src/*',
       'ggml/src/ggml-cpu/**',
-      'ggml/src/ggml-metal/**'
+      'ggml/src/ggml-metal/**',
+      'engines/diffusion/**'
     ]
 
 cache-mode: none
@@ -75,6 +76,13 @@ jobs:
         run: |
           git lfs install
           GG_BUILD_METAL=1 bash ./ci/run.sh ~/results/llama.cpp/$RUNNER_NAME ~/mnt/llama.cpp
+
+      - name: Test LTX split-half RoPE fallback
+        if: ${{ !cancelled() }}
+        run: |
+          cmake -S . -B build-ci-ltx-rope -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_TESTS=ON -DSD_TEST_METAL=ON -DSD_BUILD_EXAMPLES=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-ci-ltx-rope --target test-ltx-rope -j 3
+          ctest --test-dir build-ci-ltx-rope -R '^test-ltx-rope-metal$' --no-tests=error --output-on-failure
 
       - name: Test SIGLU and masked attention independently
         if: ${{ !cancelled() }}
