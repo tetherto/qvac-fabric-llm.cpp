@@ -2458,6 +2458,44 @@ typedef struct {
     float    cal[12]; // GGML_SPEC_TREE_CAL_MAX
 } ggml_metal_kargs_spec_tree;
 
+// GGML_OP_TREE_WALK
+#define GGML_METAL_TREE_ROWS_MAX 256
+
+typedef struct {
+    int32_t n_rows;
+    int32_t n_steps;
+    int32_t cnt_a;
+    int32_t cnt_m;
+    int32_t sentinel;
+    int32_t off;
+    int32_t s_row;
+    int32_t s_step;
+    int32_t H;
+    int32_t has_tv;
+    int32_t has_hv;
+    int32_t has_base;
+    int64_t n_base;   // elements of base
+    int32_t step0;
+    int32_t step_inc;
+} ggml_metal_kargs_tree_walk;
+
+// GGML_OP_TREE_MASK
+typedef struct {
+    int32_t n_rows;
+    int32_t depth_filter;
+    int64_t n_cols;
+    int64_t n_mask_rows; // ne1*ne2*ne3
+} ggml_metal_kargs_tree_mask;
+
+// GGML_OP_NGRAM_HASH
+typedef struct {
+    int32_t n_gram;
+    int32_t n_heads;
+    int32_t per_gram;
+    int32_t eos;
+    int64_t n_tokens;
+} ggml_metal_kargs_ngram_hash;
+
 // GGML_OP_SPEC_ACCEPT
 #define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
 

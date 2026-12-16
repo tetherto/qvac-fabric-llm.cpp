@@ -1744,6 +1744,147 @@ static inline int32_t spec_accept_walk(
     return len;
 }
 
+// GGML_OP_NGRAM_HASH: a token a thread
+kernel void kernel_ngram_hash(
+        constant ggml_metal_kargs_ngram_hash & args,
+        device const int32_t * win,
+        device const int32_t * hp,
+        device       int32_t * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t i = (int64_t) tgpig*ntg + tiitg;
+    if (i >= args.n_tokens) {
+        return;
+    }
+    const int32_t n_gram = args.n_gram;
+    device const int32_t * w = win + i*n_gram;
+    device const int32_t * vocab = hp + 2*n_gram;
+    device const int32_t * offs  = vocab + args.n_heads;
+
+    int64_t c[16];
+    c[0] = w[0];
+    bool cut = false;
+    for (int32_t s = 1; s < n_gram; ++s) {
+        const int32_t t = cut ? -1 : w[s];
+        cut = cut || t < 0 || t == args.eos;
+        c[s] = cut ? args.eos : t;
+    }
+    for (int32_t n = 2; n <= n_gram; ++n) {
+        ulong mixed = 0;
+        for (int32_t j = 0; j < n; ++j) {
+            const ulong mult = (ulong) (uint) hp[2*j] | ((ulong) (uint) hp[2*j + 1] << 32);
+            const ulong v = (ulong) c[j] * mult;
+            mixed = j == 0 ? v : mixed ^ v;
+        }
+        for (int32_t g = 0; g < args.per_gram; ++g) {
+            const int32_t hi = (n - 2)*args.per_gram + g;
+            dst[i*args.n_heads + hi] = (int32_t) (mixed % (ulong) (uint) vocab[hi] + (ulong) (uint) offs[hi]);
+        }
+    }
+}
+
+// GGML_OP_TREE_WALK: one threadgroup; the copy of base, then a thread a (row, step)
+kernel void kernel_tree_walk(
+        constant ggml_metal_kargs_tree_walk & args,
+        device const int32_t * par,
+        device const int32_t * tv,
+        device const int32_t * hv,
+        device const int32_t * base,
+        device       int32_t * dst,
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    if (args.has_base) {
+        for (int64_t i = tiitg; i < args.n_base; i += ntg.x) {
+            dst[i] = base[i];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    for (int32_t x = tiitg; x < args.n_rows*args.n_steps; x += ntg.x) {
+        const int32_t r  = x / args.n_steps;
+        const int32_t j  = x % args.n_steps;
+        const int32_t st = args.step0 + j*args.step_inc;
+
+        int32_t cnt = INT_MAX;
+        if (args.cnt_m > 0) {
+            int32_t depth = 0;
+            for (int32_t e = r; par[e] >= 0; e = par[e]) {
+                ++depth;
+            }
+            cnt = (args.cnt_a + depth) % args.cnt_m;
+        }
+
+        int32_t v = args.sentinel;
+        if (st < cnt) {
+            int32_t e = r;
+            int32_t k = 0;
+            for (int32_t q = 0; q < st; ++q) {
+                if (e >= 0 && par[e] >= 0) {
+                    e = par[e];
+                } else {
+                    e = -1;
+                    ++k;
+                }
+            }
+            if (e >= 0) {
+                v = args.has_tv ? tv[e] : e;
+            } else if (args.has_hv) {
+                v = k <= args.H ? hv[args.H - k] : args.sentinel;
+            } else {
+                v = -1;
+            }
+        }
+        dst[args.off + r*args.s_row + j*args.s_step] = v;
+    }
+}
+
+// GGML_OP_TREE_MASK: a column of the mask a thread, copied, then the entries of tree rows by ancestry
+template <typename T>
+kernel void kernel_tree_mask(
+        constant ggml_metal_kargs_tree_mask & args,
+        device const T       * mask,
+        device const int32_t * par,
+        device const int32_t * cols,
+        device       T       * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t c = (int64_t) tgpig*ntg + tiitg;
+    if (c >= args.n_cols) {
+        return;
+    }
+    for (int64_t i = 0; i < args.n_mask_rows; ++i) {
+        dst[i*args.n_cols + c] = mask[i*args.n_cols + c];
+    }
+
+    // the tree row whose cell is this column, if any
+    int32_t u = -1;
+    for (int32_t k = 0; k < args.n_rows; ++k) {
+        if (cols[k] == c) {
+            u = k;
+        }
+    }
+    if (u < 0) {
+        return;
+    }
+    int32_t du = 0;
+    for (int32_t e = u; par[e] >= 0; e = par[e]) {
+        ++du;
+    }
+    const bool depth_ok = args.depth_filter < 0 || du == args.depth_filter;
+    for (int32_t i = 0; i < args.n_rows; ++i) {
+        bool anc = false;
+        for (int32_t a = i; a >= 0; a = par[a]) {
+            anc = anc || a == u;
+        }
+        dst[(int64_t) i*args.n_cols + c] = anc && depth_ok ? T(0.0f) : T(-INFINITY);
+    }
+}
+
+template [[host_name("kernel_tree_mask_f32")]] kernel void kernel_tree_mask<float>(constant ggml_metal_kargs_tree_mask &, device const float *, device const int32_t *, device const int32_t *, device float *, uint, uint, uint);
+template [[host_name("kernel_tree_mask_f16")]] kernel void kernel_tree_mask<half> (constant ggml_metal_kargs_tree_mask &, device const half  *, device const int32_t *, device const int32_t *, device half  *, uint, uint, uint);
+
 // GGML_OP_SPEC_TREE: common_speculative_lattice_tree on the device, one threadgroup a sequence. The estimates of every
 // (row, predecessor) pair first, a thread a pair summing in the host's order; then the best-first selection in one
 // simdgroup (a frontier array instead of a heap, the same order: path estimate, then row, candidate, parent); then the

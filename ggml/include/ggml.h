@@ -528,6 +528,13 @@ extern "C" {
         // the best-first speculative token tree of a DFlash2 selector lattice, on the device. See ggml_spec_tree
         GGML_OP_SPEC_TREE,
 
+        // index tables and masks of a token tree verify from its parents, on the device. See ggml_tree_walk, ggml_tree_mask
+        GGML_OP_TREE_WALK,
+        GGML_OP_TREE_MASK,
+
+        // the per-layer embedding rows of hashed token n-grams (Qwen4), see ggml_ngram_hash
+        GGML_OP_NGRAM_HASH,
+
         GGML_OP_COUNT,
     };
 
@@ -2744,6 +2751,55 @@ extern "C" {
             int32_t               n_nodes,
             const float         * cal,
             int32_t               n_cal);
+
+    // the tables of a token tree verify that look back along each token's path (GGML_OP_TREE_WALK): conv windows,
+    // n-gram predecessors, cache cells of a tail. Row r walks steps[j] steps back: to its parent while it has one, then
+    // past the root into the history, steps[j] = step0 + j*step_inc. The value is tv[e] at tree row e (e itself when tv
+    // is NULL), k steps past the root hv[H - k] (-1 when hv is NULL). With cnt_m > 0 only steps[j] < (cnt_a + depth(r)) %
+    // cnt_m are walked, the others are sentinel
+    //   parents: I32 [n_rows] the parent row of each row, -1 at the root
+    //   tv:      I32 [n_rows] or NULL
+    //   hv:      I32 [H] or NULL
+    //   base:    NULL: the result is I32 [n_steps, n_rows]; else a copy of base (I32, contiguous) with value (r, j) at
+    //            element off + r*s_row + j*s_step
+    GGML_API struct ggml_tensor * ggml_tree_walk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * parents,
+            struct ggml_tensor  * tv,
+            struct ggml_tensor  * hv,
+            struct ggml_tensor  * base,
+            int32_t               step0,
+            int32_t               step_inc,
+            int32_t               n_steps,
+            int32_t               cnt_a,
+            int32_t               cnt_m,
+            int32_t               sentinel,
+            int64_t               off,
+            int64_t               s_row,
+            int64_t               s_step);
+
+    // a copy of mask (F16 or F32 [n_cols, >= n_rows], contiguous) where row i < n_rows sees column cols[u] of tree row u
+    // (cols[u] >= 0) iff u is an ancestor of i or i itself, and depth(u) == depth_filter when depth_filter >= 0: 0 there,
+    // -INF at the other such columns (GGML_OP_TREE_MASK)
+    GGML_API struct ggml_tensor * ggml_tree_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * parents,
+            struct ggml_tensor  * cols,
+            int32_t               depth_filter);
+
+    // the per-layer embedding rows of hashed token n-grams (GGML_OP_NGRAM_HASH), llm_graph_input_qwen4exp_ple on the device
+    //   win: I32 [n_gram, n_tokens] a token, then its predecessors 1 .. n_gram - 1 back (< 0: missing)
+    //   hp:  I32 [2*n_gram + 2*n_heads] the multipliers (u64, low then high words), then the head vocab sizes, the offsets
+    // an EOS or a missing predecessor reads as EOS from there back; for n = 2 .. n_gram the n-gram's hash
+    // (xor of token*multiplier) picks the rows of heads (n - 2)*per_gram .. : hash % vocab + offset.
+    // result: I32 [n_heads, n_tokens], n_heads = (n_gram - 1)*per_gram
+    GGML_API struct ggml_tensor * ggml_ngram_hash(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * win,
+            struct ggml_tensor  * hp,
+            int32_t               per_gram,
+            int32_t               eos);
 
     GGML_API struct ggml_tensor * ggml_spec_accept(
             struct ggml_context * ctx,

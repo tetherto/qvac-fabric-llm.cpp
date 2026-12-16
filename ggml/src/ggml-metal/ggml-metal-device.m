@@ -2116,6 +2116,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_fps_supported(op);
         case GGML_OP_SPEC_ACCEPT:
             return op->op_params[1] <= GGML_METAL_SPEC_ACCEPT_K1_MAX;
+        case GGML_OP_NGRAM_HASH:
+            return true;
+        case GGML_OP_TREE_WALK:
+            return ggml_nelements(op->src[0]) <= GGML_METAL_TREE_ROWS_MAX && (op->src[3] == NULL || ggml_nelements(op->src[3]) <= INT32_MAX);
+        case GGML_OP_TREE_MASK:
+            return ggml_nelements(op->src[1]) <= GGML_METAL_TREE_ROWS_MAX;
         case GGML_OP_SPEC_TREE:
             {
                 const int64_t K = op->op_params[0];

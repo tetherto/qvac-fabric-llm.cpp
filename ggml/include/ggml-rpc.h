@@ -52,7 +52,7 @@ extern "C" {
 // its first id instead.
 #ifdef  __cplusplus
 static_assert(GGML_MAX_NAME == 160, "GGML_MAX_NAME has changed - update RPC_PROTO_MAJOR_VERSION");
-static_assert(GGML_OP_COUNT == 135, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
+static_assert(GGML_OP_COUNT == 138, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
 static_assert(GGML_TYPE_TBQ3_0 == 52, "GGML_TYPE_TBQ3_0 has moved - update RPC_PROTO_MAJOR_VERSION");
 #endif
 
