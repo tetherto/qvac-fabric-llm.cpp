@@ -654,6 +654,9 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 
 // Get memory usage of the current model in bytes, per backend device
 // Note: this is an unstable API, used internally by fit_params; it WILL be removed or changed without deprecation
+// For Qwen-VL projectors, which encode an image whole at up to image_max_tokens, the compute memory
+// covers that many tokens only when ctx_params.image_max_tokens is set; otherwise it covers one
+// image_size tile, while the returned image_max_tokens is the model's own bound.
 #ifdef __cplusplus
 struct mtmd_memory_usage {
     std::map<ggml_backend_dev_t, size_t> backend_mem_usage;
