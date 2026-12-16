@@ -161,6 +161,7 @@ main() {
   prepare_run_dir
   STARTED="$(utc_now)"
   log "start $(run_name) backends=$(resolve_backends)"
+  target_is_reachable || fail "the phone does not answer on adb (ANDROID_SERIAL=${ANDROID_SERIAL:-unset})"
   take_run_lock || fail "another weekly.sh run holds $(run_lock_dir) ($(run_lock_holder))"
   keep_awake
   if [ "$UPDATE" = 1 ]; then update_sources || fail "source update failed"; fi

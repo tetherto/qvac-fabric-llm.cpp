@@ -106,6 +106,7 @@ main() {
   use_bundle_tools
   apply_shard
   adopt_bundle
+  target_is_reachable || { echo "run-bundle.sh: the phone does not answer on adb" >&2; exit 1; }
   mkdir -p "$OUT/logs" "$OUT/results"
   OUT="$(cd "$OUT" && pwd)"
   start_budget

@@ -716,6 +716,9 @@ assert_phone_locks_itself() {
   if BACKENDS=cuda needs_gpu_lease; then fail "a phone run asked for a host GPU lease"; fi
   [ "$(memory_sampler_kind)" = "none" ] || fail "a phone run samples the host GPU: $(memory_sampler_kind)"
   [ "$(machine_name)" = "test-phone" ] || fail "machine name: $(machine_name)"
+  target_is_reachable || fail "a phone that answers on adb counts as unreachable"
+  if ADB=/nonexistent/adb target_is_reachable 2> /dev/null; then fail "a phone without adb counts as reachable"; fi
+  case "$(build_signature cpu)" in *"target=android backend=cpu"*) ;; *) fail "phone build signature: $(build_signature cpu)" ;; esac
 }
 
 assert_phone_fit_rule() {
@@ -752,6 +755,7 @@ check_phone_target() {
     assert_phone_storage_and_heat
     assert_phone_machine_info ) || exit 1
   [ "$(families_fitting_target small,large)" = "small,large" ] || fail "the fit rule filtered a host run"
+  case "$(build_signature cpu)" in *"target="*) fail "a host build signature changed: $(build_signature cpu)" ;; esac
   ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
 }
 

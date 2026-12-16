@@ -428,9 +428,11 @@ ggml_backend_options() {
 build_signature() {
   echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC")" \
     "engine_source=$ENGINE_SRC ggml_source=$(ggml_cmake_source)" \
-    "target=$TARGET backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
+    "$(target_signature)backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
     "prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
 }
+
+target_signature() { if ! target_is_host; then echo "target=$TARGET "; fi; }
 
 build_marker() { echo "${BUILDS_DIR:?}/${1:?}/BUILT"; }
 
@@ -646,6 +648,10 @@ export_target_environment() {
 
 device_shell() { "$ADB" shell "$@" < /dev/null; }
 
+device_is_reachable() { [ "$(device_shell echo reachable 2>/dev/null)" = "reachable" ]; }
+
+target_is_reachable() { target_is_host || device_is_reachable; }
+
 device_thermal_status() {
   device_shell dumpsys thermalservice 2>/dev/null | sed -n 's/^Thermal Status: *\([0-9][0-9]*\).*/\1/p' | head -n 1
 }
@@ -765,9 +771,13 @@ busy_percent_from_top() { sed -n 's/.* \([0-9.]*\)% idle.*/\1/p' | awk 'END{if (
 
 darwin_busy_percent() { top -l 2 -s "$HOST_LOAD_WINDOW_SECONDS" -n 0 2>/dev/null | grep "CPU usage" | tail -n 1 | busy_percent_from_top; }
 
-host_busy_percent() { case "$OS_NAME" in Darwin) darwin_busy_percent ;; *) linux_busy_percent ;; esac; }
+reads_load_from_proc() { target_is_android || [ "$OS_NAME" != "Darwin" ]; }
 
-load_average_one() { case "$OS_NAME" in Darwin) sysctl -n vm.loadavg | awk '{print $2}' ;; *) read_proc /proc/loadavg | awk '{print $1}' ;; esac; }
+host_busy_percent() { if reads_load_from_proc; then linux_busy_percent; else darwin_busy_percent; fi; }
+
+load_average_one() {
+  if reads_load_from_proc; then read_proc /proc/loadavg | awk '{print $1}'; else sysctl -n vm.loadavg | awk '{print $2}'; fi
+}
 
 online_cpus() { if target_is_android; then device_shell nproc; else getconf _NPROCESSORS_ONLN; fi; }
 
