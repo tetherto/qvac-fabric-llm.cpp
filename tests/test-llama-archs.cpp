@@ -1219,6 +1219,86 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
+// Rewrite a saved qwen35 model with the merged input weights that convert_hf_to_gguf.py writes for
+// Qwen3.5 (attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha = [ssm_beta | ssm_alpha]).
+// The generated models never hold them (they are skipped for virtual models), so without this
+// file the merged layout, and its strided views of the projections, go untested.
+// The converter merges only unquantized checkpoints (a pre-quantized one keeps both halves, with
+// their scales), and those carry no per-tensor scales at all, so this file drops every scale the
+// generated model holds, not only those of the merged halves: it is the layout a conversion writes.
+static void save_qwen35_merged_inputs(const std::string & src_path, const std::string & dst_path) {
+    ggml_context * src_data = nullptr;
+    gguf_context_ptr src(gguf_init_from_file(src_path.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &src_data }));
+    GGML_ASSERT(src && src_data);
+    ggml_context_ptr src_data_ptr(src_data);
+
+    const int64_t n_tensors = gguf_get_n_tensors(src.get());
+    ggml_init_params params = { (size_t) n_tensors * ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true };
+    ggml_context_ptr merged_meta(ggml_init(params));
+    std::vector<std::vector<uint8_t>> merged_data;
+    merged_data.reserve(n_tensors);
+
+    gguf_context_ptr dst(gguf_init_empty());
+    gguf_set_kv(dst.get(), src.get());
+
+    // [first | second] concatenated along the output rows, under the merged name
+    const auto merge = [&](ggml_tensor * first, ggml_tensor * second, const std::string & name) {
+        GGML_ASSERT(first->type == second->type && first->ne[0] == second->ne[0]);
+        GGML_ASSERT(ggml_is_contiguous(first) && ggml_is_contiguous(second));
+        ggml_tensor * t = ggml_new_tensor_2d(merged_meta.get(), first->type, first->ne[0], first->ne[1] + second->ne[1]);
+        ggml_set_name(t, name.c_str());
+        auto & data = merged_data.emplace_back(ggml_nbytes(first) + ggml_nbytes(second));
+        memcpy(data.data(), first->data, ggml_nbytes(first));
+        memcpy(data.data() + ggml_nbytes(first), second->data, ggml_nbytes(second));
+        t->data = data.data();
+        gguf_add_tensor(dst.get(), t);
+    };
+
+    // the per-tensor scales of a pre-quantized checkpoint: weight, input and KV cache
+    const auto is_scale = [](const std::string & name) {
+        const std::string suffix = name.substr(name.rfind('.') + 1);
+        return suffix == "scale" || suffix == "input_scale" || suffix == "k_scale" || suffix == "v_scale";
+    };
+
+    int n_merged = 0;
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const std::string name = gguf_get_tensor_name(src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(src_data, name.c_str());
+        GGML_ASSERT(t);
+        if (is_scale(name)) {
+            continue;
+        }
+
+        // blk.<il>.<part>.<suffix>
+        const size_t il_end   = name.rfind("blk.", 0) == 0 ? name.find('.', 4) : std::string::npos;
+        const size_t part_end = il_end == std::string::npos ? std::string::npos : name.find('.', il_end + 1);
+        if (part_end != std::string::npos) {
+            const std::string blk    = name.substr(0, il_end + 1);
+            const std::string part   = name.substr(il_end + 1, part_end - il_end - 1);
+            const std::string suffix = name.substr(part_end + 1);
+            const auto get = [&](const char * p) { return ggml_get_tensor(src_data, (blk + p + ".weight").c_str()); };
+            const bool qkv_pair  = get("attn_qkv") && get("attn_gate");
+            const bool beta_pair = get("ssm_beta") && get("ssm_alpha");
+            const bool in_qkv    = qkv_pair  && (part == "attn_qkv" || part == "attn_gate");
+            const bool in_beta   = beta_pair && (part == "ssm_beta" || part == "ssm_alpha");
+            if (in_qkv || in_beta) {
+                // the merged weight replaces both halves
+                if (suffix == "weight" && part == "attn_qkv") {
+                    merge(t, get("attn_gate"), blk + "attn_qkv_gate.weight");
+                    ++n_merged;
+                } else if (suffix == "weight" && part == "ssm_beta") {
+                    merge(t, get("ssm_alpha"), blk + "ssm_beta_alpha.weight");
+                    ++n_merged;
+                }
+                continue;
+            }
+        }
+        gguf_add_tensor(dst.get(), t);
+    }
+    GGML_ASSERT(n_merged > 0);
+    GGML_ASSERT(gguf_write_to_file(dst.get(), dst_path.c_str(), false));
+}
+
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
     struct user_data_t {
         struct {
@@ -1270,6 +1350,11 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             llama_model_save_to_file(model.get(), path.c_str());
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
+            if (arch == LLM_ARCH_QWEN35 && !moe) {
+                const std::string merged_path = dir + "/" + llama_arch_name(arch) + "-dense-merged.gguf";
+                LOG_INF("%s: '%s dense, merged inputs' -> %s\n", __func__, llama_arch_name(arch), merged_path.c_str());
+                save_qwen35_merged_inputs(path, merged_path);
+            }
         }
     }
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
