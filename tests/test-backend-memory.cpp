@@ -164,6 +164,26 @@ void check_gpu(ggml_backend_t cpu) {
     ggml_backend_free(gpu);
 }
 
+void check_empty_tensor_allocation(ggml_backend_t cpu) {
+    constexpr int capacity = 4;
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 2 + ggml_graph_overhead_custom(capacity, false),
+                                  nullptr, true}));
+    check(ctx != nullptr, "empty tensor fixture context allocation failed");
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 0);
+    auto * output = ggml_sqr(ctx.get(), input);
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    ggml_build_forward_expand(graph, output);
+
+    // The same empty tensor is initialized as a graph leaf and as a node source.
+    ggml_gallocr_ptr alloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu)));
+    check(ggml_gallocr_alloc_graph(alloc.get(), graph), "empty graph allocation failed");
+    auto * buffer = input->buffer;
+    check(buffer != nullptr && ggml_backend_buffer_get_size(buffer) == 0 && input->data == nullptr,
+          "empty graph did not use a dummy buffer");
+    check(ggml_gallocr_alloc_graph(alloc.get(), graph) && input->buffer == buffer,
+          "allocating the same empty graph did not reuse its dummy buffer");
+}
+
 void check_copy_prefix_cpu() {
     constexpr int capacity = 8;
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
@@ -861,6 +881,7 @@ int main(int argc, char ** argv) try {
     }
     auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     check(cpu != nullptr, "CPU backend unavailable");
+    check_empty_tensor_allocation(cpu);
     check_host(cpu);
     Probe probe;
     check_shared_buffers(cpu, probe);
