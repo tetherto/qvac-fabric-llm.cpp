@@ -27,17 +27,87 @@ namespace sd::fit_params {
         return true;
     }
 
-    static bool read_weights(const char* path, Layout layout, size_t& bytes) {
+    // Registry fit stubs have file lengths but no executable metadata. The
+    // catalog's component list must describe every chunk, including the last.
+    static bool matches_catalog(NSURL* manifest, const std::vector<std::string>& parts) {
+        NSData* data = [NSData dataWithContentsOfURL:manifest];
+        id set = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![set isKindOfClass:NSDictionary.class] || ![set[@"files"] isKindOfClass:NSArray.class])
+            return false;
+        NSMutableDictionary<NSString*, NSNumber*>* sizes = [NSMutableDictionary dictionary];
+        for (id file in set[@"files"]) {
+            if (![file isKindOfClass:NSDictionary.class] || ![file[@"key"] isKindOfClass:NSString.class] ||
+                ![file[@"expectedSize"] isKindOfClass:NSNumber.class])
+                return false;
+            NSString* key = file[@"key"];
+            if ([key hasSuffix:@"/weights/weight.bin"]) {
+                if (sizes[key] != nil)
+                    return false;
+                sizes[key] = file[@"expectedSize"];
+            }
+        }
+        if (sizes.count != parts.size())
+            return false;
+        for (const auto& part : parts) {
+            NSString* key = [@(part.c_str()).lastPathComponent stringByAppendingString:@"/weights/weight.bin"];
+            std::error_code error;
+            const auto size = fs::file_size(fs::path(part) / "weights/weight.bin", error);
+            if (error || sizes[key] == nil || [sizes[key] unsignedLongLongValue] != size)
+                return false;
+        }
+        return true;
+    }
+
+    static bool has_flux_output(MLModelDescription* description) {
+        MLFeatureDescription* output = description.outputDescriptionsByName[@"output"];
+        return output && output.type == MLFeatureTypeMultiArray;
+    }
+
+    static bool complete_flux_export(const std::vector<std::string>& parts) {
+        NSURL* last = [NSURL fileURLWithPath:@(parts.back().c_str())];
+        NSURL* manifest = [last.URLByDeletingLastPathComponent URLByAppendingPathComponent:@".coreml-bundle.json"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:manifest.path])
+            return matches_catalog(manifest, parts);
+        // Contiguous numbering alone cannot detect a missing trailing chunk.
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            const auto functions = sd_coreml::list_functions(last);
+            if (!functions.empty()) {
+                return std::all_of(functions.begin(), functions.end(), [](const auto& function) {
+                    return has_flux_output(function.description);
+                });
+            }
+            MLModelAsset* asset = [MLModelAsset modelAssetWithURL:last error:nil];
+            if (!asset)
+                return false;
+            __block bool valid = false;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            [asset modelDescriptionWithCompletionHandler:^(MLModelDescription* description, NSError*) {
+                valid = has_flux_output(description);
+                dispatch_semaphore_signal(done);
+            }];
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            return valid;
+        }
+        return false;
+    }
+
+    static bool read_weights(const char* path, Layout layout, size_t& bytes, std::vector<std::string>* chunks = nullptr) {
         if (!path || !*path) {
             return true;
         }
         if (layout == Layout::Single || (layout == Layout::Either && fs::is_regular_file(fs::path(path) / "coremldata.bin"))) {
             return add_weights(path, bytes);
         }
-        const auto parts = sd_coreml::find_chunks(path, "coreml fit");
-        return !parts.empty() && std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
-            return add_weights(part, bytes);
-        });
+        auto parts = sd_coreml::find_chunks(path, "coreml fit");
+        if (parts.empty())
+            return false;
+        for (const auto& part : parts) {
+            if (!add_weights(part, bytes))
+                return false;
+        }
+        if (chunks)
+            *chunks = std::move(parts);
+        return true;
     }
 
     static size_t replace_graph(Modules& modules, SDBackendModule id) {
@@ -58,8 +128,9 @@ namespace sd::fit_params {
                     params.coreml_diffusion_path = params.coreml_unet_path;
                 }
                 on_demand = flux2_coreml_load_on_demand(params);
+                cpu_only  = params.preferred_gpu_backend == SD_BACKEND_PREF_CPU;
                 cpu_vae   = params.backend && std::strcmp(params.backend, "vae=cpu") == 0;
-                return read_weights(params.coreml_diffusion_path, Layout::Either, denoiser) &&
+                return read_weights(params.coreml_diffusion_path, Layout::Either, denoiser, &denoiser_chunks) &&
                        read_weights(params.coreml_te_path, Layout::Chunks, encoder) &&
                        read_weights(params.coreml_tae_decoder_path, Layout::Single, decoder);
             } catch (const std::exception& e) {
@@ -69,17 +140,16 @@ namespace sd::fit_params {
         }
     }
 
-    bool CoreMLMemory::read_flux_override(const sd_ctx_params_t& params) {
-        if (denoiser) {
-            return true;
+    bool CoreMLMemory::resolve_flux(const sd_ctx_params_t& params) {
+        if (!denoiser) {
+            auto resolved                  = params;
+            resolved.coreml_diffusion_path = flux_coreml_model_path(nullptr);
+            if (resolved.coreml_diffusion_path && *resolved.coreml_diffusion_path && !read(resolved))
+                return false;
         }
-        const char* path = flux_coreml_model_path(nullptr);
-        if (!path || !*path) {
-            return true;
+        @autoreleasepool {
+            return denoiser_chunks.empty() || complete_flux_export(denoiser_chunks);
         }
-        auto resolved                  = params;
-        resolved.coreml_diffusion_path = path;
-        return read(resolved);
     }
 
     bool CoreMLMemory::active() const {
@@ -103,16 +173,25 @@ namespace sd::fit_params {
             // Keep the higher projection for larger shapes. See docs/coreml.md.
             constexpr size_t mib  = 1024 * 1024;
             const size_t resident = on_demand ? std::max(denoiser, encoder) : denoiser + encoder;
-            // The planner already charges the VAE workspace separately.
+            // Only credit workspace guaranteed to remain after placement.
             const size_t pipeline_floor  = (on_demand ? 1536 : 1280) * mib;
-            const size_t workspace_floor = pipeline_floor - std::min(pipeline_floor, vae.compute_bytes);
+            const size_t workspace       = !cpu_only && !cpu_vae && vae.compute_bytes_tiled > 0
+                                               ? std::min(vae.compute_bytes, vae.compute_bytes_tiled)
+                                               : vae.compute_bytes;
+            const size_t workspace_floor = pipeline_floor - std::min(pipeline_floor, workspace);
             peak                         = std::max(peak, resident + workspace_floor);
         }
         // The tiny VAE stays available for encoding. Attach the fixed host charge once,
         // outside the graph buffers that the placement planner can time-share or offload.
         vae.module = SDBackendModule::VAE;
         vae.host_bytes += peak + decoder;
-        if (cpu_vae) {
+        // The separate upscaler is added after this context's placement.
+        if (cpu_only) {
+            for (auto& entry : modules) {
+                entry.second.runtime_on_cpu  = true;
+                entry.second.fixed_residency = true;
+            }
+        } else if (cpu_vae) {
             vae.runtime_on_cpu  = true;
             vae.fixed_residency = true;
         }

@@ -21,6 +21,12 @@ With `SD_COREML=ON`, pass the same model paths, compiled sidecars and workload t
 `sd_fit_params` as for generation. The dry run reads file sizes and GGML metadata
 without loading an MLModel. It counts each compiled weights file once, including
 every numbered chunk. A multifunction bundle shares weights across resolutions.
+For chunked FLUX.2 denoisers, the last stage must expose the output of each
+function (macOS 15 or iOS 18 and later). When staging sparse files for a
+pre-download check, include the catalog's `.coreml-bundle.json` in the chunk
+directory. Its `files` array supplies each weights file's relative `key` and
+`expectedSize`. Without a complete manifest or readable final-stage metadata,
+the fitter cannot verify the last chunk and returns no estimate.
 
 The estimate replaces GGML denoiser and text encoder parameters with the corresponding
 Core ML weights. It retains the tiny autoencoder and adds its Core ML decoder. When
@@ -33,11 +39,17 @@ the workspace has an empirical floor. At 512×512 the median system wired-memory
 increase across three resident runs on an M1 Ultra exceeded the compiled weights
 by about 1,241 MiB. On an iPhone 18 Pro Max the on-demand process peak exceeded
 the larger stage plus decoder weights by about 1,434 MiB. Rounding up to the next
-128 MiB gives 1,280 MiB and 1,536 MiB respectively. The planner credits the VAE
-workspace against this floor. Larger graph estimates take precedence.
+128 MiB gives 1,280 MiB and 1,536 MiB respectively. The planner credits only the smaller VAE
+workspace when tiling is possible. Larger graph estimates take precedence.
+A GPU upscaler retains its own GPU budget check when diffusion runs on CPU.
 These calibration points cover one workload on two devices. Core ML compilation, device-specific
 buffers and cached allocations can change the observed peak. Missing metadata or
 unsupported layouts yield no estimate. Check the device rows before reserving memory.
+
+To exercise the real-model fit tests, set `SD_TEST_FLUX2_DIR` for
+`test-coreml-fit` and `test-upscaler-fit`. The directory needs the five-chunk
+`flux2-denoiser-512.mlmodelc-set`, `flux-2-klein-4b.safetensors`,
+`qwen_3_4b.safetensors` and `flux2-vae.safetensors`.
 
 ### Regenerate the artifacts
 
