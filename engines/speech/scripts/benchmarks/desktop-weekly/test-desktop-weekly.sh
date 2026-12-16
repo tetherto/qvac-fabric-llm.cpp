@@ -675,6 +675,83 @@ check_weekly_helpers() {
   ok "weekly.sh clears stale outputs, drops failed rows for a rerun and attaches only existing files"
 }
 
+make_fake_phone() {
+  local phone="$1"
+  mkdir -p "$phone/proc" "$phone/bin" "$phone/models/families/small" "$phone/models/families/large"
+  printf 'MemTotal:        8192 kB\n' > "$phone/proc/meminfo"
+  printf '1.50 1.00 0.50 1/100 1\n' > "$phone/proc/loadavg"
+  cat > "$phone/bin/dumpsys" <<'STUB'
+#!/bin/sh
+case "$1" in
+  thermalservice) echo "Thermal Status: ${FAKE_THERMAL_STATUS:-0}" ;;
+  SurfaceFlinger) echo "GLES: Test GPU" ;;
+esac
+STUB
+  cat > "$phone/bin/getprop" <<'STUB'
+#!/bin/sh
+case "$1" in
+  ro.product.model) echo "Test Phone" ;;
+  ro.build.version.release) echo "16" ;;
+  *) echo "value" ;;
+esac
+STUB
+  chmod +x "$phone/bin/dumpsys" "$phone/bin/getprop"
+  head -c 1048576 /dev/zero > "$phone/models/families/small/model.gguf"
+  head -c 6291456 /dev/zero > "$phone/models/families/large/model.gguf"
+}
+
+use_fake_phone() {
+  local phone="$1"
+  export ADB="$HERE/../mobile-weekly/test-support/adb" FAKE_DEVICE_PROC="$phone/proc" FAKE_DEVICE_BIN="$phone/bin"
+  export TARGET=android ANDROID_SERIAL=PHONE1 MACHINE_NAME=test-phone ANDROID_BENCH_DIR="$phone/bench"
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/models" MEMORY_SAMPLER=auto
+  load_config
+}
+
+assert_phone_locks_itself() {
+  nvidia-smi() { echo 4242; }
+  [ "$(resolve_backends)" = "cpu,opencl" ] || fail "phone backends: $(resolve_backends)"
+  [ "$GPU_LOCK" = "/tmp/phone-bench-PHONE1.lock" ] || fail "phone lock path: $GPU_LOCK"
+  if gpu_busy; then fail "a busy host GPU blocked a phone run"; fi
+  if BACKENDS=cuda needs_gpu_lease; then fail "a phone run asked for a host GPU lease"; fi
+  [ "$(memory_sampler_kind)" = "none" ] || fail "a phone run samples the host GPU: $(memory_sampler_kind)"
+  [ "$(machine_name)" = "test-phone" ] || fail "machine name: $(machine_name)"
+}
+
+assert_phone_fit_rule() {
+  [ "$(device_model_budget_mib)" = 4 ] || fail "device model budget: $(device_model_budget_mib)"
+  [ "$(families_fitting_target small,large 2> "$TMP/fit.err")" = "small" ] || fail "fit rule kept: $(families_fitting_target small,large 2>/dev/null)"
+  grep -Eq "skip large \(models of [67] MiB exceed the device budget of 4 MiB\)" "$TMP/fit.err" || fail "fit rule log: $(cat "$TMP/fit.err")"
+}
+
+assert_phone_storage_and_heat() {
+  mkdir -p "$(device_models_mirror)"
+  release_target_storage
+  [ ! -e "$(device_models_mirror)" ] || fail "release_target_storage left the pushed models on the device"
+  [ -z "$(wait_for_cool_device)" ] || fail "a cool device made the run wait"
+  DEVICE_COOL_WAIT_MINUTES=0
+  FAKE_THERMAL_STATUS=2 wait_for_cool_device | grep -q "still warm" || fail "a warm device past the wait limit was not logged"
+  [ "$(load_average_one)" = "1.50" ] || fail "load average is not read from the device: $(load_average_one)"
+}
+
+assert_phone_machine_info() {
+  bash "$HERE/machine-info.sh" > "$TMP/phone-machine.json" || fail "machine-info.sh failed for a phone"
+  jq -e '.os == "Android" and .hostname == "test-phone" and .device.model == "Test Phone" and .gpu.name == "Test GPU"
+    and .memory_gib != null and .os_version == "Android 16 (value)"' "$TMP/phone-machine.json" > /dev/null ||
+    fail "phone machine.json: $(cat "$TMP/phone-machine.json")"
+}
+
+check_phone_target() {
+  make_fake_phone "$TMP/phone"
+  ( use_fake_phone "$TMP/phone"
+    assert_phone_locks_itself
+    assert_phone_fit_rule
+    assert_phone_storage_and_heat
+    assert_phone_machine_info ) || exit 1
+  [ "$(families_fitting_target small,large)" = "small,large" ] || fail "the fit rule filtered a host run"
+  ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
+}
+
 check_info_scripts() {
   bash "$HERE/machine-info.sh" > "$TMP/machine.json" || fail "machine-info.sh failed"
   [ "$(jq -r .hostname "$TMP/machine.json")" = "$(hostname -s)" ] || fail "machine.json hostname"
@@ -788,6 +865,7 @@ main() {
   check_resume_keeps_load_samples
   check_weekly_helpers
   check_info_scripts
+  check_phone_target
   check_override_pins
   check_nvcc_release
   check_input_validation

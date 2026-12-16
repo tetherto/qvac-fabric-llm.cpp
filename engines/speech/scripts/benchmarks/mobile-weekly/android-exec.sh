@@ -10,11 +10,12 @@ readonly HOST_RUNTIME="${ANDROID_BENCH_RUNTIME_DIR:-}"
 readonly DEVICE_LIBRARY_PATH="/vendor/lib64"
 readonly OUTPUT_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 readonly TIME_VERBOSE_FLAG="-v"
+readonly ADB_TOOL="${ADB:-adb}"
 
 DEVICE_COMMAND=()
 PULL_BACK=()
 
-device_shell() { adb shell "$@" < /dev/null; }
+device_shell() { "$ADB_TOOL" shell "$@" < /dev/null; }
 
 quote_for_device() {
   local quoted="${1//\'/\'\\\'\'}"
@@ -31,7 +32,7 @@ push_to_device() {
   local host="$1" device
   device="$(device_path "$host")"
   device_shell "mkdir -p $(quote_for_device "$(dirname "$device")")"
-  adb push --sync "$host" "$device" > /dev/null
+  "$ADB_TOOL" push --sync "$host" "$device" > /dev/null
 }
 
 prepare_output_path() {
@@ -81,20 +82,20 @@ build_device_command() {
 
 push_runner() {
   device_shell "mkdir -p $(quote_for_device "$DEVICE_RUNTIME")"
-  adb push --sync "$TOOLS_DIR/device-run.sh" "$DEVICE_RUNNER" > /dev/null
+  "$ADB_TOOL" push --sync "$TOOLS_DIR/device-run.sh" "$DEVICE_RUNNER" > /dev/null
 }
 
 push_runtime_libraries() {
   [ -d "$HOST_RUNTIME" ] || return 0
-  adb push --sync "$HOST_RUNTIME/." "$DEVICE_RUNTIME/" > /dev/null
+  "$ADB_TOOL" push --sync "$HOST_RUNTIME/." "$DEVICE_RUNTIME/" > /dev/null
 }
 
 pull_one_output() {
   local host="$1" device
   device="$(device_path "$host")"
   device_shell "[ -e $(quote_for_device "$device") ]" || return 0
-  if [ -d "$host" ]; then adb pull "$device/." "$host/" > /dev/null
-  else adb pull "$device" "$host" > /dev/null; fi
+  if [ -d "$host" ]; then "$ADB_TOOL" pull "$device/." "$host/" > /dev/null
+  else "$ADB_TOOL" pull "$device" "$host" > /dev/null; fi
 }
 
 pull_outputs() {

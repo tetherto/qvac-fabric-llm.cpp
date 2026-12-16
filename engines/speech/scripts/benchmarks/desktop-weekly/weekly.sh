@@ -171,6 +171,8 @@ main() {
   export SELECTED_FAMILIES="$FAMILIES"
   apply_quick_iterations
   bash "$TOOLS_DIR/fetch-models.sh" "$FAMILIES" > "$RUN_DIR/logs/fetch-models.log" 2>&1 || log "fetch-models.sh reported errors"
+  FAMILIES="$(families_fitting_target "$FAMILIES")"
+  export SELECTED_FAMILIES="$FAMILIES"
   bash "$TOOLS_DIR/machine-info.sh" > "$RUN_DIR/machine.json"
   acquire_gpu_lock || fail "GPU busy for $LOCK_WAIT_HOURS hours"
   bench_all_backends "$FAMILIES" "$RUN_DIR"

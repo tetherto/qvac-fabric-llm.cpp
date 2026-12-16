@@ -16,6 +16,10 @@ readonly DEFAULT_GPU_LOCK="/tmp/gpu-bench.lock"
 readonly DEVICE_LOCK_PREFIX="/tmp/phone-bench"
 readonly DEFAULT_DEVICE_NAME="default"
 readonly MEMORY_SAMPLER_NONE="none"
+readonly DEFAULT_DEVICE_MODEL_MEMORY_PERCENT=50
+readonly DEFAULT_ANDROID_BENCH_DIR="/data/local/tmp/speech-bench"
+readonly PERCENT=100
+readonly DEFAULT_ADB="adb"
 readonly DEVICE_COOL_POLL_SECONDS="${DEVICE_COOL_POLL_SECONDS:-20}"
 readonly DEVICE_COOL_THERMAL_STATUS=0
 readonly REFERENCE_ASR_BUILD="reference-asr"
@@ -80,6 +84,9 @@ load_config() {
   MACHINE_NAME="${MACHINE_NAME:-$(hostname -s)}"
   ANDROID_OPENCL_DIR="${ANDROID_OPENCL_DIR:-}"
   DEVICE_COOL_WAIT_MINUTES="${DEVICE_COOL_WAIT_MINUTES:-$DEFAULT_DEVICE_COOL_WAIT_MINUTES}"
+  DEVICE_MODEL_MEMORY_PERCENT="${DEVICE_MODEL_MEMORY_PERCENT:-$DEFAULT_DEVICE_MODEL_MEMORY_PERCENT}"
+  ANDROID_BENCH_DIR="${ANDROID_BENCH_DIR:-$DEFAULT_ANDROID_BENCH_DIR}"
+  ADB="${ADB:-$DEFAULT_ADB}"
   SRC_DIR="$BENCH_HOME/src"
   BUILDS_DIR="$BENCH_HOME/builds"
   RUNS_DIR="$BENCH_HOME/runs"
@@ -89,7 +96,7 @@ load_config() {
   REGISTRY_CLIENT_DIR="$BENCH_HOME/registry-client"
   MODELS_VENV="$BENCH_HOME/venv"
   adopt_gpu_lease
-  export BENCH_HOME CONFIG_FILE MODELS_DIR FAMILIES_JSON BACKENDS
+  export BENCH_HOME CONFIG_FILE MODELS_DIR FAMILIES_JSON BACKENDS ANDROID_BENCH_DIR ADB
 }
 
 target_is_android() { [ "$TARGET" = "$TARGET_ANDROID" ]; }
@@ -614,7 +621,7 @@ export_target_environment() {
   export LD_LIBRARY_PATH="$BUILDS_DIR/$REFERENCE_ASR_BUILD/ggml-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 }
 
-device_shell() { adb shell "$@" < /dev/null; }
+device_shell() { "$ADB" shell "$@" < /dev/null; }
 
 device_thermal_status() {
   device_shell dumpsys thermalservice 2>/dev/null | sed -n 's/^Thermal Status: *\([0-9][0-9]*\).*/\1/p' | head -n 1
@@ -632,6 +639,38 @@ wait_for_cool_device() {
 
 wait_for_target_ready() {
   if target_is_android; then wait_for_cool_device; fi
+}
+
+device_memory_mib() { device_shell cat /proc/meminfo | awk -v kib="$KIB_PER_MIB" '/^MemTotal:/ { printf "%d", $2 / kib }'; }
+
+device_model_budget_mib() { echo $(( $(device_memory_mib) * DEVICE_MODEL_MEMORY_PERCENT / PERCENT )); }
+
+family_model_mib() { du -Lsm "$MODELS_DIR/families/$1" 2>/dev/null | cut -f1; }
+
+family_fits_device() {
+  local family="$1" budget="$2" size
+  size="$(family_model_mib "$family")"
+  if [ "${size:-0}" -le "$budget" ]; then return 0; fi
+  log "skip $family (models of $size MiB exceed the device budget of $budget MiB)" >&2
+  return 1
+}
+
+print_families_fitting_device() {
+  local budget="$2" family
+  for family in $(split_list "$1"); do
+    if family_fits_device "$family" "$budget"; then echo "$family"; fi
+  done
+}
+
+families_fitting_target() {
+  if target_is_host; then echo "$1"; return 0; fi
+  print_families_fitting_device "$1" "$(device_model_budget_mib)" | paste -sd, -
+}
+
+device_models_mirror() { echo "$ANDROID_BENCH_DIR/host$MODELS_DIR"; }
+
+release_target_storage() {
+  if target_is_android; then device_shell rm -rf "$(device_models_mirror)"; fi
 }
 
 family_spec_signature() {
@@ -714,6 +753,7 @@ run_family() {
   run_with_deadline "$(family_field "$family" timeout_minutes)" run_family_driver "$family" "$backend" "$out" > "$results/$family.log" 2>&1
   status=$?
   stop_gpu_sampler
+  release_target_storage
   if [ "$status" -eq "$DEADLINE_EXIT_CODE" ]; then write_failed_result "$family" "$backend" "timeout" "$out"; fi
   if [ ! -e "$out" ]; then write_failed_result "$family" "$backend" "driver-failed" "$out"; fi
   echo "$signature" > "$out.sig"
