@@ -485,6 +485,8 @@ build_host_backend() {
 }
 
 build_android_backend() {
+  discard_ggml_build_of_another_source "$1"
+  discard_engine_build_of_another_source "$1"
   bash "$MOBILE_TOOLS_DIR/build-android.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
     --out "$BUILDS_DIR" --backend "$1" --targets "$(cmake_targets)" --opencl-dir "$ANDROID_OPENCL_DIR" --jobs "$(build_jobs)" \
     > "$2/android-build.log" 2>&1
