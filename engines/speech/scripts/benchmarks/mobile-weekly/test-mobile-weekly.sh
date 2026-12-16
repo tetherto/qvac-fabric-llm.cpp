@@ -2,6 +2,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+DESKTOP="$HERE/../desktop-weekly"
+ENGINE="$(cd "$HERE/../../.." && pwd)"
+SUPPORT="$HERE/test-support"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 PASS=0
@@ -14,7 +17,7 @@ ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 
 check_scripts_parse() {
   local script
-  for script in "$HERE"/*.sh "$HERE/test-support/adb"; do bash -n "$script" || fail "$script does not parse"; done
+  for script in "$HERE"/*.sh "$SUPPORT"/*; do bash -n "$script" || fail "$script does not parse"; done
   sh -n "$HERE/device-run.sh" || fail "device-run.sh does not parse as a POSIX shell script"
   ok "every script parses"
 }
@@ -78,12 +81,173 @@ check_build_rejects_unknown_backend() {
   ok "the Android build rejects a backend it does not support"
 }
 
+family_spec() {
+  jq -n --arg binary "$1" --argjson minutes "$2" --arg platform "${3:-}" \
+    '{cmake_target: "x", bench_kind: "time-wrapped", binary: $binary, models: [], args: [], audio_duration_seconds: 1.0,
+      task: "ASR", model_label: "Tool", weights: "none", runs: 1, warmup: 0, cpu_runs: 1, cpu_warmup: 0,
+      timeout_minutes: $minutes, provision: []} + (if $platform == "" then {} else {platform: $platform} end)'
+}
+
+write_plan_fixtures() {
+  jq -n --argjson a "$(family_spec bin/a 20)" --argjson b "$(family_spec bin/b 20)" --argjson c "$(family_spec bin/c 90)" \
+    --argjson d "$(family_spec bin/d 20 Darwin)" '{"_comment": "test", a: $a, b: $b, c: $c, d: $d}' > "$TMP/plan-families.json"
+  cat > "$TMP/plan-devices.json" <<'DEVICES'
+{
+  "phone-one": {"platform": "Android", "target": "android", "model": "Phone One", "model_operator": "EQUALS"},
+  "phone-two": {"platform": "Android", "target": "android", "model": "Phone Two", "model_operator": "EQUALS", "skip_families": "b"}
+}
+DEVICES
+}
+
+plan() {
+  CONFIG_FILE="$TMP/none" BENCH_HOME="$TMP/plan-home" FAMILIES_JSON="$TMP/plan-families.json" DEVICES_JSON="$TMP/plan-devices.json" \
+    bash "$HERE/plan-shards.sh" "$@"
+}
+
+check_plan_packs_shards() {
+  write_plan_fixtures
+  plan --shard-minutes 60 > "$TMP/plan.json" || fail "plan-shards.sh failed"
+  [ "$(jq -c '[.[] | select(.machine == "phone-one") | .families]' "$TMP/plan.json")" = '["a,b","c"]' ] ||
+    fail "shards of phone-one: $(cat "$TMP/plan.json")"
+  [ "$(jq -c '[.[] | select(.machine == "phone-two") | .families]' "$TMP/plan.json")" = '["a","c"]' ] ||
+    fail "a device's skip_families was not honoured: $(cat "$TMP/plan.json")"
+  jq -e 'all(.[]; .model != null and .platform == "Android" and (has("skip_families") | not))' "$TMP/plan.json" > /dev/null ||
+    fail "plan rows lack the device fields"
+  [ "$(plan --devices phone-one --families c | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
+  if plan --families "a;id" 2> /dev/null; then fail "an unknown family was accepted"; fi
+  if plan --devices other 2> /dev/null; then fail "an unknown device was accepted"; fi
+  if plan --shard-minutes 0 2> /dev/null; then fail "a zero shard size was accepted"; fi
+  ok "the planner packs families into shards by timeout, per device, and accepts only known names"
+}
+
+check_presign_lists_present_keys() {
+  jq -n --argjson spec "$(family_spec bin/a 20)" \
+    '{a: ($spec + {provision: [{registry: "group/2026/a.gguf"}, {registry: "group/2026/missing.gguf"}, {fixture: "x.wav"}]})}' > "$TMP/presign-families.json"
+  PATH="$SUPPORT:$PATH" CONFIG_FILE="$TMP/none" BENCH_HOME="$TMP/plan-home" FAMILIES_JSON="$TMP/presign-families.json" MODEL_S3_BUCKET=bucket \
+    bash "$HERE/presign-registry.sh" a > "$TMP/urls.json" 2> "$TMP/presign.err" || fail "presign-registry.sh failed"
+  [ "$(jq -r 'keys | join(",")' "$TMP/urls.json")" = "group/2026/a.gguf" ] || fail "presigned keys: $(cat "$TMP/urls.json")"
+  jq -e '."group/2026/a.gguf" | startswith("https://signed.example/bucket/qvac_models_compiled/ggml/group/2026/a.gguf")' "$TMP/urls.json" > /dev/null ||
+    fail "presigned URL: $(cat "$TMP/urls.json")"
+  grep -q "missing.gguf is not in the model bucket" "$TMP/presign.err" || fail "a missing object was not reported"
+  ok "registry files in the bucket get a download URL and a missing one is reported"
+}
+
+check_models_download_from_urls() {
+  local home="$TMP/fetch-home"
+  mkdir -p "$home" "$TMP/remote"
+  echo "weights" > "$TMP/remote/a.gguf"
+  jq -n --arg url "file://$TMP/remote/a.gguf" '{"group/2026/a.gguf": $url}' > "$TMP/fetch-urls.json"
+  if CONFIG_FILE="$TMP/none" BENCH_HOME="$home" FAMILIES_JSON="$TMP/presign-families.json" REGISTRY_URLS_FILE="$TMP/fetch-urls.json" \
+    bash "$DESKTOP/fetch-models.sh" a > "$TMP/fetch.log" 2>&1; then fail "a registry file without a URL did not count as a failure"; fi
+  [ "$(cat "$home/models/families/a/a.gguf")" = "weights" ] || fail "the listed registry file was not downloaded: $(cat "$TMP/fetch.log")"
+  [ "$(cat "$home/models/store/a.gguf.source")" = "registry qvac_models_compiled/ggml/group/2026/a.gguf" ] || fail "download origin record"
+  grep -q "no URL listed for registry key group/2026/missing.gguf" "$TMP/fetch.log" || fail "the unlisted key was not logged"
+  if grep -q "file://" "$TMP/fetch.log"; then fail "a download URL was written to the log"; fi
+  ok "with a URL list, registry files are downloaded from it and the URLs stay out of the log"
+}
+
+make_fake_device() {
+  mkdir -p "$TMP/device-bin" "$TMP/tmp"
+  printf '#!/bin/sh\necho "Thermal Status: 0"\necho "GLES: Test GPU"\n' > "$TMP/device-bin/dumpsys"
+  printf '#!/bin/sh\necho "value"\n' > "$TMP/device-bin/getprop"
+  chmod +x "$TMP/device-bin/dumpsys" "$TMP/device-bin/getprop"
+}
+
+make_fake_bundle() {
+  local bundle="$1"
+  mkdir -p "$bundle/home/builds/cpu/speech/bin" "$bundle/home/src/speech/engines"
+  ln -s "$ENGINE" "$bundle/home/src/speech/engines/speech"
+  printf '#!/bin/sh\nsleep 0.1\n' > "$bundle/home/builds/cpu/speech/bin/tool"
+  chmod +x "$bundle/home/builds/cpu/speech/bin/tool"
+  jq -n --argjson spec "$(family_spec bin/tool 20)" '{"tool-family": $spec}' > "$bundle/home/families.json"
+  printf 'TARGET=android\nBACKENDS=cpu\nFAMILIES_JSON="$BENCH_HOME/families.json"\n' > "$bundle/home/config.env"
+  echo '{"families": "tool-family", "backends": "cpu"}' > "$bundle/bundle.json"
+  echo '{"engine": {"sha": "abc"}, "ggml": {"sha": "abc"}}' > "$bundle/source-pins.json"
+}
+
+run_bundle() {
+  env -u CONFIG_FILE -u BENCH_HOME TMPDIR="$TMP/tmp" ADB="$SUPPORT/adb" FAKE_DEVICE_BIN="$TMP/device-bin" ANDROID_BENCH_DIR="$TMP/device" \
+    bash "$HERE/run-bundle.sh" --bundle "$TMP/bundle" "$@"
+}
+
+check_bundle_runs_on_a_device() {
+  make_fake_device
+  make_fake_bundle "$TMP/bundle"
+  run_bundle --machine test-phone --out "$TMP/bundle-out" > "$TMP/bundle.log" 2>&1 || fail "run-bundle.sh failed: $(cat "$TMP/bundle.log")"
+  [ "$(jq -r .status "$TMP/bundle-out/results/cpu/tool-family.json")" = "ok" ] ||
+    fail "bundle cell: $(cat "$TMP/bundle-out/results/cpu/tool-family.json") $(cat "$TMP/bundle-out/results/cpu/tool-family.log")"
+  [ "$(jq -r .runner "$TMP/bundle-out/results/cpu/tool-family.json")" = "test-phone-cpu" ] || fail "bundle runner name"
+  jq -e '.machine == "test-phone" and .families == "tool-family" and .backends == "cpu"' "$TMP/bundle-out/run.json" > /dev/null || fail "run.json"
+  [ "$(jq -r .engine.sha "$TMP/bundle-out/pins.json")" = "abc" ] || fail "pins.json does not carry the bundle's source pins"
+  [ "$(jq -r .hostname "$TMP/bundle-out/machine.json")" = "test-phone" ] || fail "machine.json"
+  tar -tzf "$TMP/bundle-out/speech-bench-results.tar.gz" | grep -q "run.json" || fail "the results archive lacks run.json"
+  ok "a bundle runs its families on the device and archives results, pins and the machine description"
+}
+
+check_bundle_honours_shard_and_budget() {
+  echo '{"machine": "shard-phone", "families": "tool-family", "budget_minutes": 0}' > "$TMP/shard.json"
+  run_bundle --shard "$TMP/shard.json" --out "$TMP/budget-out" > "$TMP/budget.log" 2>&1 || fail "run-bundle.sh --shard failed"
+  [ "$(jq -r .status "$TMP/budget-out/results/cpu/tool-family.json")" = "budget" ] || fail "a cell started after the time budget"
+  [ "$(jq -r .machine "$TMP/budget-out/run.json")" = "shard-phone" ] || fail "the shard file's machine name was ignored"
+  ok "a shard file names the machine and families, and cells past the time budget are reported instead of started"
+}
+
+archive_shard() {
+  local name="$1" family="$2" shard="$TMP/shard-$1"
+  mkdir -p "$shard/results/cpu" "$shard/logs" "$TMP/downloads/$name"
+  echo '{"status": "ok"}' > "$shard/results/cpu/$family.json"
+  echo "log" > "$shard/logs/fetch-models.log"
+  echo '{"hostname": "phone"}' > "$shard/machine.json"
+  echo '{}' > "$shard/families.json"
+  jq -n --arg family "$family" '{engine: {sha: "abc"}, models: [{name: "shared.gguf"}, {name: ($family + ".gguf")}]}' > "$shard/pins.json"
+  jq -n --arg family "$family" --arg started "$3" --arg finished "$4" \
+    '{machine: "phone", started: $started, finished: $finished, backends: "cpu", requested_families: $family, families: $family}' > "$shard/run.json"
+  tar -czf "$TMP/downloads/$name/run_speech-bench-results.tar.gz" -C "$shard" .
+}
+
+check_collect_merges_shards() {
+  archive_shard one a 2026-01-01T10:00:00Z 2026-01-01T10:30:00Z
+  archive_shard two b 2026-01-01T09:00:00Z 2026-01-01T11:00:00Z
+  bash "$HERE/collect-results.sh" --from "$TMP/downloads" --out "$TMP/collected" || fail "collect-results.sh failed"
+  [ -f "$TMP/collected/phone/results/cpu/a.json" ] && [ -f "$TMP/collected/phone/results/cpu/b.json" ] || fail "shard results were not merged"
+  jq -e '.families == "a,b" and .started == "2026-01-01T09:00:00Z" and .finished == "2026-01-01T11:00:00Z"' "$TMP/collected/phone/run.json" > /dev/null ||
+    fail "merged run.json: $(cat "$TMP/collected/phone/run.json")"
+  [ "$(jq -r '[.models[].name] | join(",")' "$TMP/collected/phone/pins.json")" = "a.gguf,b.gguf,shared.gguf" ] || fail "merged pins"
+  [ -f "$TMP/collected/phone/logs/shard-1/fetch-models.log" ] && [ -f "$TMP/collected/phone/logs/shard-2/fetch-models.log" ] || fail "shard logs"
+  if bash "$HERE/collect-results.sh" --from "$TMP/device-bin" --out "$TMP/collected-none" 2> /dev/null; then fail "an empty download passed"; fi
+  ok "shard archives merge into one result tree per phone"
+}
+
+check_trigger_saves_reports() {
+  local home="$TMP/mobile-home" run
+  mkdir -p "$TMP/gh-results/test-phone" "$home"
+  tar -xzf "$TMP/bundle-out/speech-bench-results.tar.gz" -C "$TMP/gh-results/test-phone"
+  MOBILE_HOME="$home" CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_RESULTS="$TMP/gh-results" \
+    RUN_LOOKUP_SECONDS=0 bash "$HERE/trigger.sh" --families tool-family --label ci --no-mail > "$TMP/trigger.log" 2>&1 ||
+    fail "trigger.sh failed: $(cat "$TMP/trigger.log")"
+  run="$home/test-phone/runs/$(date +%F)-ci"
+  [ -f "$run/DONE" ] && [ -f "$run/report.md" ] || fail "no saved report under $run: $(cat "$TMP/trigger.log")"
+  jq -e '.counts.ok == 1 and .counts.expected == 1' "$run/summary.json" > /dev/null || fail "summary counts: $(jq -c .counts "$run/summary.json")"
+  grep -q "test-phone" "$run/report.md" || fail "the report does not name the phone"
+  grep -q "workflow run speech-benchmark-mobile.yml .*-f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
+    fail "dispatch arguments: $(cat "$TMP/gh.log")"
+  grep -q "run download 4242" "$TMP/gh.log" || fail "the run found by its request id was not downloaded"
+  ok "the trigger starts the workflow, downloads its results and saves a report per phone on this machine"
+}
+
 main() {
   check_scripts_parse
   check_device_runner_measures
   check_wrapper_mirrors_paths
   check_wrapper_version
   check_build_rejects_unknown_backend
+  check_plan_packs_shards
+  check_presign_lists_present_keys
+  check_models_download_from_urls
+  check_bundle_runs_on_a_device
+  check_bundle_honours_shard_and_budget
+  check_collect_merges_shards
+  check_trigger_saves_reports
   echo "all $PASS checks passed"
 }
 

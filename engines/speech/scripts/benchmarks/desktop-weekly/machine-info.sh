@@ -93,7 +93,12 @@ android_memory_gib() {
 android_gpu_name() { device_shell dumpsys SurfaceFlinger 2>/dev/null | sed -n 's/^GLES: *//p' | head -n 1 | tr -d '\r'; }
 
 ndk_revision() {
+  if [ -n "${ANDROID_NDK_REVISION:-}" ]; then echo "$ANDROID_NDK_REVISION"; return 0; fi
   sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2>/dev/null
+}
+
+android_tools_json() {
+  tools_json | jq --arg ndk "$(ndk_revision)" '. + {ndk: $ndk, compiler: ("Android NDK " + $ndk + " clang")}'
 }
 
 android_device_json() {
@@ -105,9 +110,9 @@ android_machine_json() {
   jq -n --arg hostname "$(machine_name)" --arg os_version "$(android_os_version)" --arg kernel "$(device_shell uname -r | tr -d '\r')" \
     --arg arch "$(device_property ro.product.cpu.abi)" --arg cpu "$(device_property ro.soc.model)" --argjson cpus "$(online_cpus)" \
     --argjson memory "$(android_memory_gib)" --arg gpu "$(android_gpu_name)" --argjson device "$(android_device_json)" \
-    --argjson tools "$(tools_json)" --arg ndk "$(ndk_revision)" --arg collected "$(utc_now)" \
+    --argjson tools "$(android_tools_json)" --arg collected "$(utc_now)" \
     '{hostname:$hostname, os:"Android", os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
-      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:($tools + {ndk:$ndk}), collected:$collected}'
+      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:$tools, collected:$collected}'
 }
 
 host_machine_json() {

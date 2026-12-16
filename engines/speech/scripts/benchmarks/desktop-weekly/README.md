@@ -265,9 +265,9 @@ and that requantized cuts follow their source. Families run in the order of the 
 
 ## Mobile
 
-The matrix and the report are host-agnostic: a mobile lane would keep `families.json` and `report.py`, replace the
-build and run steps with the Android or iOS harnesses, and feed `summary.json` rows from the device. AWS Device
-Farm can host that lane later; nothing here assumes a particular device host beyond `run-family.sh`.
+A phone is a remote target of the same tools: `TARGET=android` in `config.env` cross-builds the engines with the
+Android NDK and runs every cell on the phone over adb, with the same `families.json`, driver, summary and report.
+`../mobile-weekly/README.md` describes that lane and the AWS Device Farm workflow built on it.
 
 ## Tests
 

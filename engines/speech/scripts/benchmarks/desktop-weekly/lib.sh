@@ -11,7 +11,7 @@ readonly DEFAULT_ANDROID_BACKENDS="cpu,opencl"
 readonly TARGET_HOST="host"
 readonly TARGET_ANDROID="android"
 readonly ANDROID_PLATFORM_NAME="Android"
-readonly MOBILE_TOOLS_DIR="$TOOLS_DIR/../mobile-weekly"
+readonly MOBILE_TOOLS_SUBDIR="scripts/benchmarks/mobile-weekly"
 readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
 readonly DEFAULT_GPU_LOCK="/tmp/gpu-bench.lock"
 readonly DEVICE_LOCK_PREFIX="/tmp/phone-bench"
@@ -108,6 +108,8 @@ load_config() {
 target_is_android() { [ "$TARGET" = "$TARGET_ANDROID" ]; }
 
 target_is_host() { [ "$TARGET" = "$TARGET_HOST" ]; }
+
+mobile_tools_dir() { echo "$ENGINE_SRC/$MOBILE_TOOLS_SUBDIR"; }
 
 device_lock() { echo "$DEVICE_LOCK_PREFIX-${ANDROID_SERIAL:-$DEFAULT_DEVICE_NAME}.lock"; }
 
@@ -511,7 +513,7 @@ build_host_backend() {
 build_android_backend() {
   discard_ggml_build_of_another_source "$1"
   discard_engine_build_of_another_source "$1"
-  bash "$MOBILE_TOOLS_DIR/build-android.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
+  bash "$(mobile_tools_dir)/build-android.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
     --out "$BUILDS_DIR" --backend "$1" --targets "$(cmake_targets)" --opencl-dir "$ANDROID_OPENCL_DIR" --jobs "$(build_jobs)" \
     > "$2/android-build.log" 2>&1
 }
@@ -633,7 +635,7 @@ run_family_driver() {
 
 export_target_environment() {
   target_is_android || return 0
-  export BENCH_TIME_COMMAND="$MOBILE_TOOLS_DIR/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
+  export BENCH_TIME_COMMAND="$(mobile_tools_dir)/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
   export BENCH_REFERENCE_ASR_BINARY="$(reference_asr_binary)"
   export LD_LIBRARY_PATH="$BUILDS_DIR/$REFERENCE_ASR_BUILD/ggml-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 }

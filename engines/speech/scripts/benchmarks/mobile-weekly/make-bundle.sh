@@ -100,6 +100,7 @@ write_bundle_config() {
 TARGET=$TARGET
 BACKENDS=$(resolve_backends)
 FAMILIES_JSON="\$BENCH_HOME/families.json"
+ANDROID_NDK_REVISION=$(sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2> /dev/null)
 CONFIG
 }
 

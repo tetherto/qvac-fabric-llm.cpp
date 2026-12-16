@@ -752,6 +752,20 @@ check_phone_target() {
   ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
 }
 
+check_run_budget() {
+  ( [ "$(cell_timeout_minutes parakeet-tdt)" = 20 ] || fail "cell timeout without a run deadline"
+    if run_budget_spent; then fail "a run without a deadline reported a spent budget"; fi
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + 10 * SECONDS_PER_MINUTE + 30 ))
+    [ "$(cell_timeout_minutes parakeet-tdt)" = 10 ] || fail "cell timeout was not capped by the run deadline: $(cell_timeout_minutes parakeet-tdt)"
+    if run_budget_spent; then fail "ten minutes left counted as a spent budget"; fi
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + SECONDS_PER_MINUTE ))
+    run_budget_spent || fail "one minute left did not count as a spent budget"
+    mkdir -p "$TMP/budget"
+    run_family parakeet-tdt cpu "$TMP/budget" > "$TMP/budget.log" 2>&1
+    [ "$(jq -r .status "$TMP/budget/parakeet-tdt.json")" = "budget" ] || fail "a cell past the run deadline was started" ) || exit 1
+  ok "a run deadline caps each cell's timeout and cells past it are reported as over budget"
+}
+
 check_info_scripts() {
   bash "$HERE/machine-info.sh" > "$TMP/machine.json" || fail "machine-info.sh failed"
   [ "$(jq -r .hostname "$TMP/machine.json")" = "$(hostname -s)" ] || fail "machine.json hostname"
@@ -866,6 +880,7 @@ main() {
   check_weekly_helpers
   check_info_scripts
   check_phone_target
+  check_run_budget
   check_override_pins
   check_nvcc_release
   check_input_validation

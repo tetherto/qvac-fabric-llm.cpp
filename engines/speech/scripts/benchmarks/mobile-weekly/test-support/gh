@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly FAKE_RUN_ID=4242
+
+argument_after() {
+  local flag="$1"
+  shift
+  while [ $# -gt 1 ]; do
+    if [ "$1" = "$flag" ]; then echo "$2"; return 0; fi
+    shift
+  done
+}
+
+download() { cp -R "$FAKE_GH_RESULTS/." "$(argument_after --dir "$@")/"; }
+
+main() {
+  echo "$*" >> "$FAKE_GH_LOG"
+  case "$1 $2" in
+    "workflow run") return 0 ;;
+    "run list") echo "$FAKE_RUN_ID" ;;
+    "run watch") return 0 ;;
+    "run download") download "$@" ;;
+    *) echo "fake gh: unsupported $1 $2" >&2; return 2 ;;
+  esac
+}
+
+main "$@"
