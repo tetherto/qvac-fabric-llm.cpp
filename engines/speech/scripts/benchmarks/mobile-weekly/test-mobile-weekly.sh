@@ -11,6 +11,10 @@ PASS=0
 readonly SLEEP_MILLISECONDS=300
 readonly WALL_CEILING_MILLISECONDS=3000
 readonly TOOL_EXIT_CODE=5
+readonly IOS_MISSING_RESULT_EXIT_CODE=125
+readonly IOS_FIRST_BUILD_ID=100
+readonly IOS_SECOND_BUILD_ID=200
+readonly IOS_WORK_DIR="Documents/speech-bench"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
@@ -235,6 +239,152 @@ check_trigger_saves_reports() {
   ok "the trigger starts the workflow, downloads its results and saves a report per phone on this machine"
 }
 
+make_fake_ios_app() {
+  local app="$TMP/ios-build/SpeechBenchHost.app"
+  make_fake_tool
+  mkdir -p "$app/Frameworks"
+  cp "$TMP/build/bin/tool" "$app/Frameworks/tool.bundle"
+  echo "$1" > "$app/build-id"
+}
+
+run_through_ios_wrapper() {
+  TMPDIR="$TMP/out" XCRUN="$SUPPORT/xcrun" FAKE_IOS_ROOT="$TMP/ios-$IOS_TRANSPORT" FAKE_XCRUN_LOG="$TMP/xcrun-$IOS_TRANSPORT.log" \
+    IOS_BENCH_TRANSPORT="$IOS_TRANSPORT" IOS_BENCH_DEVICE=test-phone IOS_BENCH_APP="$TMP/ios-build/SpeechBenchHost.app" \
+    bash "$HERE/ios-exec.sh" "$@"
+}
+
+ios_work_dir() { echo "$TMP/ios-$IOS_TRANSPORT/data/$IOS_WORK_DIR"; }
+
+run_fake_tool_on_ios() {
+  local code=0
+  rm -f "$TMP/out/result.json"
+  run_through_ios_wrapper "$@" "$TMP/build/bin/tool" --model "$TMP/models/model.gguf" --out "$TMP/out/result.json" --level 3 \
+    > "$TMP/ios.out" 2> "$TMP/ios.err" || code=$?
+  echo "$code"
+}
+
+check_ios_run_round_trip() {
+  [ "$(run_fake_tool_on_ios -v)" = "$TOOL_EXIT_CODE" ] || fail "ios-exec.sh ($IOS_TRANSPORT) did not return the tool's exit code: $(cat "$TMP/ios.err")"
+  [ "$(cat "$TMP/out/result.json")" = "weights" ] || fail "the output written on the $IOS_TRANSPORT did not come back"
+  [ "$(cat "$TMP/ios.out")" = "level 3" ] || fail "plain arguments changed on the $IOS_TRANSPORT: $(cat "$TMP/ios.out")"
+  [ -f "$(ios_work_dir)/host$TMP/models/model.gguf" ] || fail "the model was not pushed under the $IOS_TRANSPORT mirror"
+  grep -q '^Remote wall clock (ms): [0-9]' "$TMP/ios.err" || fail "no wall clock from the $IOS_TRANSPORT in the wrapper's stderr"
+  grep -q '^Maximum resident set size (kbytes): [0-9]' "$TMP/ios.err" || fail "no peak memory from the $IOS_TRANSPORT in the wrapper's stderr"
+}
+
+check_ios_wrapper_mirrors_paths() {
+  IOS_TRANSPORT=simulator
+  make_fake_ios_app "$IOS_FIRST_BUILD_ID"
+  check_ios_run_round_trip
+  ok "the iOS wrapper pushes inputs into the app's container, pulls outputs back and keeps the exit code"
+}
+
+check_ios_wrapper_accepts_darwin_time_flag() {
+  [ "$(run_fake_tool_on_ios -l)" = "$TOOL_EXIT_CODE" ] || fail "the -l flag of the macOS time command was not accepted: $(cat "$TMP/ios.err")"
+  [ "$(cat "$TMP/ios.out")" = "level 3" ] || fail "the -l flag reached the program: $(cat "$TMP/ios.out")"
+  ok "the iOS wrapper also accepts the flag run-family.sh passes to time on macOS"
+}
+
+check_ios_wrapper_resolves_linked_output_directory() {
+  local code=0
+  ln -s "$TMP/out" "$TMP/out-link"
+  rm -f "$TMP/out/result.json"
+  run_through_ios_wrapper "$TMP/build/bin/tool" --model "$TMP/models/model.gguf" --out "$TMP/out-link/result.json" --level 3 \
+    > /dev/null 2>&1 || code=$?
+  [ "$code" = "$TOOL_EXIT_CODE" ] || fail "run with a linked output directory returned $code"
+  [ "$(cat "$TMP/out/result.json")" = "weights" ] || fail "an output named through a link to the temporary directory did not come back"
+  ok "an output that does not exist yet is recognised through a symbolic link to the temporary directory"
+}
+
+installs_logged() { grep -c "simctl install" "$TMP/xcrun-simulator.log" || true; }
+
+check_ios_wrapper_installs_changed_app() {
+  local before
+  before="$(installs_logged)"
+  run_fake_tool_on_ios > /dev/null
+  [ "$(installs_logged)" = "$before" ] || fail "an unchanged app was installed again"
+  make_fake_ios_app "$IOS_SECOND_BUILD_ID"
+  run_fake_tool_on_ios > /dev/null
+  [ "$(cat "$TMP/ios-simulator/app/build-id")" = "$IOS_SECOND_BUILD_ID" ] || fail "a rebuilt app was not installed"
+  ok "the iOS wrapper installs the host app only when its build differs from the installed one"
+}
+
+check_ios_wrapper_reports_missing_result() {
+  local code
+  code="$(FAKE_IOS_LAUNCH_FAILS=1 run_fake_tool_on_ios)"
+  [ "$code" = "$IOS_MISSING_RESULT_EXIT_CODE" ] || fail "a run whose app never started returned $code"
+  grep -q "did not report a result" "$TMP/ios.err" || fail "the missing result was not explained: $(cat "$TMP/ios.err")"
+  [ ! -s "$TMP/ios.out" ] || fail "output of an earlier run was replayed: $(cat "$TMP/ios.out")"
+  [ ! -e "$TMP/out/result.json" ] || fail "an output of an earlier run was pulled back"
+  ok "a launch that produces no result fails with an explanation and replays nothing from an earlier run"
+}
+
+check_ios_wrapper_reports_interrupted_program() {
+  local code
+  code="$(FAKE_IOS_PROGRAM_CRASHES=1 run_fake_tool_on_ios)"
+  [ "$code" = "$IOS_MISSING_RESULT_EXIT_CODE" ] || fail "a program that stopped without an exit code returned $code"
+  grep -q "stopped before it reported an exit code" "$TMP/ios.err" || fail "the interruption was not explained: $(cat "$TMP/ios.err")"
+  [ "$(cat "$TMP/ios.out")" = "level 3" ] || fail "the output written before the interruption was lost"
+  code="$(run_through_ios_wrapper "$TMP/build/bin/absent" 2> "$TMP/ios.err" || echo $?)"
+  [ "$code" != 0 ] && grep -q "cannot load program absent" "$TMP/ios.err" || fail "a program the app does not host: code '$code', $(cat "$TMP/ios.err")"
+  ok "a program that stops without an exit code, and a program the app does not host, fail with what they printed"
+}
+
+check_ios_wrapper_maintenance() {
+  run_through_ios_wrapper --release "$TMP/models" || fail "ios-exec.sh --release failed"
+  [ ! -e "$(ios_work_dir)/host$TMP/models" ] || fail "released model files are still in the app's container"
+  [ "$(run_through_ios_wrapper --probe | sed -n 's/^physical_memory_kib //p')" -gt 0 ] || fail "--probe reports no device memory"
+  run_through_ios_wrapper --probe | grep -q '^thermal_state [0-9]' || fail "--probe reports no thermal state"
+  ok "the iOS wrapper releases mirrored files and reports the phone's memory and thermal state"
+}
+
+check_ios_wrapper_version() {
+  [ "$(run_through_ios_wrapper --version)" = "ios-exec" ] || fail "ios-exec.sh --version"
+  if run_through_ios_wrapper 2> /dev/null; then fail "ios-exec.sh accepted an empty command"; fi
+  if IOS_TRANSPORT=carrier-pigeon run_through_ios_wrapper "$TMP/build/bin/tool" 2> "$TMP/ios.err"; then fail "an unknown transport was accepted"; fi
+  grep -q "carrier-pigeon" "$TMP/ios.err" || fail "the rejection does not name the transport: $(cat "$TMP/ios.err")"
+  ok "the iOS wrapper answers --version and rejects an empty command and an unknown transport"
+}
+
+check_ios_device_transport() {
+  IOS_TRANSPORT=device
+  make_fake_ios_app "$IOS_FIRST_BUILD_ID"
+  check_ios_run_round_trip
+  grep -q "devicectl device install app --device test-phone" "$TMP/xcrun-device.log" || fail "the app was not installed through devicectl"
+  grep -q "devicectl device copy to --device test-phone --domain-type appDataContainer --domain-identifier to.tether.qvac.SpeechBenchHost" \
+    "$TMP/xcrun-device.log" || fail "files were not copied into the app's data container: $(cat "$TMP/xcrun-device.log")"
+  grep -q "devicectl device process launch --device test-phone --terminate-existing --console to.tether.qvac.SpeechBenchHost" \
+    "$TMP/xcrun-device.log" || fail "the app was not launched through devicectl"
+  ok "the cabled-device transport installs, copies and launches through devicectl"
+}
+
+build_ios() {
+  bash "$HERE/build-ios.sh" --ggml-source "$TMP" --engine-source "$TMP" --out "$TMP/ios-out" --targets tool "$@" 2> "$TMP/build.err"
+}
+
+check_ios_build_rejects_bad_requests() {
+  if build_ios --platform watch; then fail "build-ios.sh accepted the watch platform"; fi
+  grep -q "watch" "$TMP/build.err" || fail "the rejection does not name the platform: $(cat "$TMP/build.err")"
+  if build_ios --platform simulator --backend vulkan; then fail "build-ios.sh accepted the vulkan backend"; fi
+  grep -q "vulkan" "$TMP/build.err" || fail "the rejection does not name the backend: $(cat "$TMP/build.err")"
+  if build_ios --platform device --sign-identity "Apple Development"; then fail "build-ios.sh accepted an identity without a profile"; fi
+  grep -q "provisioning-profile" "$TMP/build.err" || fail "the rejection does not name the missing profile: $(cat "$TMP/build.err")"
+  [ ! -e "$TMP/ios-out" ] || fail "a rejected request started a build"
+  ok "the iOS build rejects an unknown platform or backend and incomplete signing material"
+}
+
+check_ios_build_discards_another_platform() {
+  local build="$TMP/ios-out/metal"
+  mkdir -p "$build/speech"
+  echo "simulator" > "$build/PLATFORM"
+  if XCRUN=false build_ios --platform simulator; then fail "build-ios.sh succeeded without Xcode"; fi
+  [ -d "$build/speech" ] || fail "a build tree of the requested platform was discarded"
+  if XCRUN=false build_ios --platform device; then fail "build-ios.sh succeeded without Xcode"; fi
+  [ ! -e "$build/speech" ] || fail "a build tree of the other platform was kept"
+  [ "$(cat "$build/PLATFORM")" = "device" ] || fail "the platform of the build tree was not recorded"
+  ok "the iOS build discards a build tree made for the other platform"
+}
+
 main() {
   check_scripts_parse
   check_device_runner_measures
@@ -248,6 +398,17 @@ main() {
   check_bundle_honours_shard_and_budget
   check_collect_merges_shards
   check_trigger_saves_reports
+  check_ios_wrapper_mirrors_paths
+  check_ios_wrapper_accepts_darwin_time_flag
+  check_ios_wrapper_resolves_linked_output_directory
+  check_ios_wrapper_installs_changed_app
+  check_ios_wrapper_reports_missing_result
+  check_ios_wrapper_reports_interrupted_program
+  check_ios_wrapper_maintenance
+  check_ios_wrapper_version
+  check_ios_device_transport
+  check_ios_build_rejects_bad_requests
+  check_ios_build_discards_another_platform
   echo "all $PASS checks passed"
 }
 
