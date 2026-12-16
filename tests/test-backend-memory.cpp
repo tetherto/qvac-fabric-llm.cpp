@@ -164,13 +164,14 @@ void check_gpu(ggml_backend_t cpu) {
     ggml_backend_free(gpu);
 }
 
-void check_empty_tensor_allocation(ggml_backend_t cpu) {
+void check_empty_tensor_allocation(ggml_backend_t cpu, bool reshape) {
     constexpr int capacity = 4;
-    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 2 + ggml_graph_overhead_custom(capacity, false),
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 3 + ggml_graph_overhead_custom(capacity, false),
                                   nullptr, true}));
     check(ctx != nullptr, "empty tensor fixture context allocation failed");
     auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 0);
-    auto * output = ggml_sqr(ctx.get(), input);
+    auto * source = reshape ? ggml_reshape_1d(ctx.get(), input, 0) : input;
+    auto * output = ggml_sqr(ctx.get(), source);
     auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
     ggml_build_forward_expand(graph, output);
 
@@ -180,8 +181,42 @@ void check_empty_tensor_allocation(ggml_backend_t cpu) {
     auto * buffer = input->buffer;
     check(buffer != nullptr && ggml_backend_buffer_get_size(buffer) == 0 && input->data == nullptr,
           "empty graph did not use a dummy buffer");
-    check(ggml_gallocr_alloc_graph(alloc.get(), graph) && input->buffer == buffer,
+    check(source->buffer == buffer && source->data == nullptr, "empty source did not share the input buffer");
+    check(ggml_gallocr_alloc_graph(alloc.get(), graph) && input->buffer == buffer &&
+          source->buffer == buffer && source->data == nullptr,
           "allocating the same empty graph did not reuse its dummy buffer");
+}
+
+void check_empty_tensor_buffer_growth() {
+    constexpr int capacity = 8;
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(capacity, false),
+                                  nullptr, true}));
+    check(cpu && ctx, "buffer growth fixture initialization failed");
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 0);
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    ggml_build_forward_expand(graph, ggml_sqr(ctx.get(), input));
+
+    ggml_gallocr_ptr alloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu.get())));
+    check(ggml_gallocr_alloc_graph(alloc.get(), graph), "empty graph allocation failed");
+    check(input->buffer != nullptr && input->data == nullptr && ggml_gallocr_get_buffer_size(alloc.get(), 0) == 0,
+          "empty graph did not use a dummy buffer");
+
+    // Grow the reservation while the graph still refers to the original empty tensors.
+    auto * nonempty = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1024);
+    ggml_build_forward_expand(graph, ggml_sqr(ctx.get(), nonempty));
+    check(ggml_gallocr_reserve(alloc.get(), graph) && ggml_gallocr_get_buffer_size(alloc.get(), 0) > 0,
+          "graph reservation did not replace the dummy buffer");
+
+    // This runs in a separate test process. Only the expected diagnostic is a pass.
+    const auto old_callback = ggml_set_abort_callback([](const char * message) {
+        std::fprintf(stderr, "%s\n", message);
+        const bool rejected = std::strstr(message, "empty tensor buffer does not match its planned zero-sized chunk");
+        std::_Exit(rejected ? EXIT_SUCCESS : EXIT_FAILURE);
+    });
+    ggml_gallocr_alloc_graph(alloc.get(), graph);
+    ggml_set_abort_callback(old_callback);
+    check(false, "graph allocation did not reject the old empty tensor buffer");
 }
 
 void check_copy_prefix_cpu() {
@@ -864,6 +899,10 @@ void check_repack(const char * name) {
 
 int main(int argc, char ** argv) try {
     ggml_backend_load_all();
+    if (argc == 2 && std::strcmp(argv[1], "--empty-tensor-buffer-growth") == 0) {
+        check_empty_tensor_buffer_growth();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-cpu") == 0) {
         check_copy_prefix_cpu();
         return 0;
@@ -881,7 +920,8 @@ int main(int argc, char ** argv) try {
     }
     auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     check(cpu != nullptr, "CPU backend unavailable");
-    check_empty_tensor_allocation(cpu);
+    check_empty_tensor_allocation(cpu, false);
+    check_empty_tensor_allocation(cpu, true);
     check_host(cpu);
     Probe probe;
     check_shared_buffers(cpu, probe);
