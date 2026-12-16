@@ -1870,6 +1870,8 @@ int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uin
         qvac_fabric_server::cooperative_job job;
         try {
             job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
+        } catch (const server_reasoning_effort_error & e) {
+            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
         } catch (const server_generation_constraint_error & e) {
             job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
         } catch (const server_image_preflight_error & e) {
@@ -1907,6 +1909,9 @@ int qvac_fabric_server_submit_cooperative_batch(qvac_fabric_server * server, uin
             throw;
         } catch (const generation_parameter_error &) {
             throw;
+        } catch (const server_reasoning_effort_error & e) {
+            job.requests.clear();
+            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
         } catch (const std::invalid_argument & e) {
             // A prepared sibling has no scheduled inference until all prompts reach the admission gate.
             job.requests.clear();

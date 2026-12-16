@@ -2092,3 +2092,9 @@ common_json common_chat_templates_get_caps(const common_chat_templates * chat_te
     result["reasoning_effort_levels"] = caps.reasoning_effort_levels;
     return result;
 }
+
+const std::vector<std::string> & common_chat_templates_reasoning_effort_levels(
+        const common_chat_templates * tmpls, bool has_tools) {
+    const auto & tmpl = has_tools && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+    return tmpl.caps.reasoning_effort_levels;
+}

@@ -133,6 +133,10 @@ struct server_generation_constraint_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+struct server_reasoning_effort_error : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);
 

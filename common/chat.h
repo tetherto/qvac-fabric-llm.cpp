@@ -495,6 +495,8 @@ common_json common_chat_tool_parameters(const common_json & function);
 
 // get template caps, useful for reporting to server /props endpoint
 common_json common_chat_templates_get_caps(const common_chat_templates * chat_templates);
+const std::vector<std::string> & common_chat_templates_reasoning_effort_levels(
+    const common_chat_templates * tmpls, bool has_tools);
 
 common_chat_prompt common_chat_template_direct_apply(
     const common_chat_template & tmpl,
