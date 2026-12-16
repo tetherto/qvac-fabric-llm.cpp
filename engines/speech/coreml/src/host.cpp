@@ -196,16 +196,22 @@ TemplateFacts template_facts(const recipe::Template & t) {
 }
 
 bool default_cache_fs(const std::string & dir, std::string & why) {
-    // The root generation would create, or its nearest existing ancestor.
+    // The root generation would create, or its nearest existing ancestor,
+    // which must be a directory: only a missing component is climbed over.
     std::string p = cache::Layout(dir).root;
     struct stat st {};
     while (::stat(p.c_str(), &st) != 0) {
-        const size_t slash = p.find_last_of('/');
-        if (slash == std::string::npos) {
-            p = ".";
-            break;
+        const int e = errno;
+        if (e != ENOENT || p == "." || p == "/") {
+            why = "stat " + p + " failed (errno " + std::to_string(e) + ")";
+            return false;
         }
-        p = slash == 0 ? "/" : p.substr(0, slash);
+        const size_t slash = p.find_last_of('/');
+        p = slash == std::string::npos ? "." : slash == 0 ? "/" : p.substr(0, slash);
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        why = p + " is not a directory";
+        return false;
     }
     cache::FsFacts f;
     if (!cache::default_fs_probe(p, f)) {

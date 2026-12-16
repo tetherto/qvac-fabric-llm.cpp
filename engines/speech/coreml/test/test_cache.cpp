@@ -2524,6 +2524,16 @@ void case_host_eligibility_toys() {
     j = host_doc(host::eligibility_json(lib, f, elig(td / "not/yet", match)));
     CHECK_MSG(j.value("generate", !here) == here, j.dump());
     CHECK(!fs::exists(td / "not"));
+    // A regular file as the cache directory, or above it: generation cannot
+    // create the cache there, whatever its volume.
+    const std::string file = td / "a-file";
+    write_bytes(file, "x");
+    for (const std::string & dir : {file, file + "/below"}) {
+        j = host_doc(host::eligibility_json(lib, f, elig(dir, match)));
+        CHECK_MSG(!j.value("generate", true) && j.value("state", "") == "unsupported" &&
+                      j.value("reason", "").rfind("cache_fs: ", 0) == 0,
+                  "a regular file as the cache directory (" + dir + "): " + j.dump());
+    }
 
     // Without the GGUF: a stage's only template counts as matched; two
     // templates in one stage need the GGUF.
