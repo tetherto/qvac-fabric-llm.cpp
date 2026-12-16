@@ -67,6 +67,13 @@ struct parakeet_coreml_decoder * parakeet_coreml_decoder_init_with_units(const c
                                                                          const char * units,
                                                                          bool prefer_cpu);
 
+// The same load for one function of a multifunction bundle (macOS 15 and
+// iOS 18 or later); a null `function_name` loads the bundle's default.
+struct parakeet_coreml_decoder * parakeet_coreml_decoder_init_function(const char * path_mlmodelc,
+                                                                       const char * function_name,
+                                                                       const char * units,
+                                                                       bool prefer_cpu);
+
 // Release a decoder created by parakeet_coreml_decoder_init_with_units. Safe
 // with nullptr.
 void parakeet_coreml_decoder_free(struct parakeet_coreml_decoder * ctx);

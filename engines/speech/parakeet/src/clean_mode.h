@@ -22,6 +22,7 @@ inline constexpr const char * kCleanModeDownSuffix          = ".down";
 inline constexpr const char * kCleanModeUpSuffix            = ".up";
 inline constexpr const char * kCleanModeLstmInputBias       = "clean.tdt.predict.lstm.0.b_ih";
 inline constexpr const char * kCleanModeJointPredictionBias = "clean.tdt.joint.pred.bias";
+inline constexpr const char * kCleanModeCoremlFunction      = "clean";
 inline constexpr const char * kEncoderBlockPrefix           = "encoder.blk.";
 inline constexpr const char * kEncoderWeightSuffix          = ".weight";
 inline constexpr int          kProjectionDims               = 2;
@@ -73,6 +74,10 @@ inline bool gguf_has_clean_mode(const gguf_context * gguf) {
 inline bool is_clean_mode_tensor(const ggml_tensor * tensor) {
     return std::strncmp(ggml_get_name(tensor), kCleanModeTensorPrefix,
                         std::strlen(kCleanModeTensorPrefix)) == 0;
+}
+
+inline bool is_clean_mode_encoder_tensor(const ggml_tensor * tensor) {
+    return std::strncmp(ggml_get_name(tensor), kCleanModeBlockPrefix, std::strlen(kCleanModeBlockPrefix)) == 0;
 }
 
 inline void mark_externally_allocated(ggml_tensor * tensor) {
