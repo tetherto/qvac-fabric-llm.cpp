@@ -1652,7 +1652,14 @@ private:
                     metrics_on_prediction(slot);
                 }
                 if (slot.task && slot.task->cache_hooks) {
-                    slot.task->cache_hooks->release_slot(slot.completion_sent, prefill_completed);
+                    const auto & hooks = *slot.task->cache_hooks;
+                    const bool report_prefill = !prefill_completed && slot.stats.n_prompt_processed > 0 &&
+                                                hooks.report_cancelled_prefill();
+                    if (report_prefill) {
+                        // Include decode work still pending when the caller stopped prefill.
+                        metrics_flush_idle();
+                    }
+                    hooks.release_slot(slot.completion_sent, prefill_completed, report_prefill ? &slot.stats : nullptr);
                 }
             };
 
@@ -3415,7 +3422,7 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         if (cache_hooks) {
-                            cache_hooks->release_slot(false, false);
+                            cache_hooks->release_slot(false, false, nullptr);
                             queue_tasks.pop_deferred_task(slot->id);
                         }
                         break; // drop the task

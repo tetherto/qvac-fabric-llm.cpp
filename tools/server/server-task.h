@@ -181,7 +181,8 @@ struct server_task_cache_hooks {
     std::function<int()> select_slot;
     std::function<void(server_task &, int)> prepare_slot;
     std::function<void()> anchor_slot;
-    std::function<void(bool completed, bool prefill_completed)> release_slot;
+    std::function<bool()> report_cancelled_prefill;
+    std::function<void(bool completed, bool prefill_completed, const server_slot_stats *)> release_slot;
 };
 
 struct server_task {

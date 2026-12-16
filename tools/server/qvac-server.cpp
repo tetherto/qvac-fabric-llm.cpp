@@ -1323,6 +1323,12 @@ struct cooperative_cache_request {
     prepared_request options;
     std::unique_ptr<cache_lease> lease;
     std::optional<int64_t> rollback_tokens;
+    struct prefill_work {
+        int64_t tokens;
+        double work_ms;
+        double concurrency;
+    };
+    std::optional<prefill_work> cancelled_prefill;
     bool named = false;
     bool cancelled = false;
     bool prefill = false;
@@ -1505,7 +1511,15 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
             cache->lease->anchor_reconciled_state();
         }
     };
-    hooks->release_slot = [&server, cache](bool completed, bool prefill_completed) {
+    hooks->report_cancelled_prefill = [&server, cache] { return cache->cancelled && server.params.n_parallel > 1; };
+    hooks->release_slot = [&server, cache](bool completed, bool prefill_completed, const server_slot_stats * stats) {
+        if (stats) {
+            cache->cancelled_prefill = cooperative_cache_request::prefill_work {
+                int64_t(stats->n_prompt_processed),
+                stats->qvac_prompt_ms > 0 ? stats->qvac_prompt_ms : stats->t_prompt_ms(),
+                stats->qvac_token_weight ? double(stats->qvac_concurrency_weight) / stats->qvac_token_weight : 1.0,
+            };
+        }
         if (cache->lease) {
             auto & lease = *cache->lease;
             lease.committed = completed || (cache->cancelled && prefill_completed && !cache->prefill);
@@ -1561,8 +1575,22 @@ void cancel_cooperative_job(qvac_fabric_server::cooperative_job & job) {
     job.cancel_requested = true;
 }
 
+qvac_fabric_server_stats cooperative_request_stats(const qvac_fabric_server::cooperative_request & item) {
+    auto stats = item.stats;
+    if (const auto & prefill = item.cache->cancelled_prefill) {
+        stats.prompt_tokens = prefill->tokens;
+        stats.prompt_work_ms = prefill->work_ms;
+        stats.prompt_tokens_per_second = prefill->work_ms > 0 ? 1000.0 * prefill->tokens / prefill->work_ms : 0;
+        stats.avg_concurrent_seq = prefill->concurrency;
+        stats.ttft_ms = 0;
+        stats.tokens_per_second = 0;
+        stats.generated_tokens = 0;
+    }
+    return stats;
+}
+
 json cooperative_stats(const qvac_fabric_server & server, const qvac_fabric_server::cooperative_job & job) {
-    auto stats = job.requests.front().stats;
+    auto stats = cooperative_request_stats(job.requests.front());
     const auto & front_cache = *job.requests.front().cache;
     stats.cached_tokens = front_cache.rollback_tokens.value_or(stats.cached_tokens);
     if (server.params.n_parallel == 1 && front_cache.prefill) {
@@ -1579,7 +1607,7 @@ json cooperative_stats(const qvac_fabric_server & server, const qvac_fabric_serv
         size_t tps_count = 0;
         double weighted_concurrency = 0;
         for (const auto & item : job.requests) {
-            const auto & part = item.stats;
+            const auto part = cooperative_request_stats(item);
             stats.prompt_tokens += part.prompt_tokens;
             stats.generated_tokens += part.generated_tokens;
             stats.cached_tokens += item.cache->rollback_tokens.value_or(part.cached_tokens);
