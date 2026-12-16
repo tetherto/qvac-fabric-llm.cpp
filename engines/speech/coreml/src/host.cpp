@@ -21,6 +21,7 @@
 #include "templates.h"
 
 #include <cerrno>
+#include <filesystem>
 #include <sys/stat.h>
 #endif
 
@@ -384,7 +385,17 @@ std::string prune_cache_json(const Library & lib, const PruneRequest & req) {
     if (req.mode == "routine") {
         policy = cache::PrunePolicy::routine(req.grace_s ? *req.grace_s : DEFAULT_GRACE_S);
     } else if (req.mode == "scoped") {
-        policy = cache::PrunePolicy::scoped(req.dead_paths);
+        // Memos record absolute paths: a relative one names a file in the
+        // working directory.
+        std::vector<std::string> dead = req.dead_paths;
+        for (std::string & p : dead) {
+            std::error_code ec;
+            if (!p.empty() && p[0] != '/') {
+                const std::filesystem::path cwd = std::filesystem::current_path(ec);
+                if (!ec) p = (cwd / p).string();
+            }
+        }
+        policy = cache::PrunePolicy::scoped(std::move(dead));
     } else {
         policy = cache::PrunePolicy::all();
     }

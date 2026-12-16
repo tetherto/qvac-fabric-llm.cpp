@@ -2356,6 +2356,31 @@ void case_host_prune_ownership() {
     CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
 }
 
+// A deleted model named by a relative path (a basename in the working
+// directory): the scoped prune resolves it there, as its memo recorded it.
+void case_host_prune_relative_dead_path() {
+    Env env;
+    const host::Library lib{{env.tpl}, {}};
+    const std::string a = env.source("a.gguf");
+    std::string ka;
+    {
+        PrepareOutcome o = env.prepare(a);
+        CHECK(ready(o));
+        ka = "toy-dac." + o.key32;
+    }
+    fs::remove(a);
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    fs::current_path(env.td.path, ec);
+    CHECK(!ec);
+    host::PruneRequest scoped = prune_req(env, "scoped");
+    scoped.dead_paths = {"a.gguf"};
+    const json j = host_doc(host::prune_cache_json(lib, scoped));
+    fs::current_path(cwd, ec);
+    CHECK_MSG(names_of(j["deleted"]) == std::vector<std::string>{ka}, "a deleted basename: " + j.dump());
+    CHECK(env.artifacts() == 0);
+}
+
 // A copy of toy template `id` named `as_id`, its template.json edited by `edit`.
 std::shared_ptr<const recipe::Template> toy_copy(const TempDir & td, const std::string & id, const std::string & as_id,
                                                  const std::string & tag, const std::function<void(json &)> & edit) {
@@ -2630,6 +2655,7 @@ int main(int argc, char ** argv) {
                          {"generated-rejected-quarantine-contention", case_generated_rejected_quarantine_contention},
                          {"host-prune-modes", case_host_prune_modes},
                          {"host-prune-ownership", case_host_prune_ownership},
+                         {"host-prune-relative-dead-path", case_host_prune_relative_dead_path},
                          {"host-eligibility-toys", case_host_eligibility_toys},
 #endif
                      },
