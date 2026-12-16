@@ -5,6 +5,7 @@
 #include "fit.h"
 #include "gguf.h"
 #include "qvac-cache-files.h"
+#include "qvac-compat/handlers/LlmParsers.hpp"
 #include "qvac-compat/model-interface/LlamaFinetuner.hpp"
 #include "qvac-compat/model-interface/LoadFitNormalization.hpp"
 #include "qvac-compat/model-interface/qvac-training-host.h"
@@ -154,6 +155,14 @@ struct draft_model_mismatch_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct generation_parameter_error : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
+std::string expected_property_type(const std::string & key, const char * type) {
+    return "Expected property " + key + " to be of type " + type;
+}
+
 template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     set_error(error, size, "");
     try {
@@ -162,6 +171,9 @@ template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     } catch (const draft_model_mismatch_error & e) {
         set_error(error, size, e.what());
         return QVAC_FABRIC_SERVER_DRAFT_MODEL_MISMATCH;
+    } catch (const generation_parameter_error & e) {
+        set_error(error, size, e.what());
+        return QVAC_FABRIC_SERVER_GENERATION_PARAMS_INVALID;
     } catch (const std::invalid_argument & e) {
         diagnostic("invalid_argument", {
                                            { "message", e.what() }
@@ -563,20 +575,51 @@ prepared_request chat_body(const json &                     input,
         }
     }
     auto & body = prepared.body;
-    if (text->contains("generationParams")) {
-        for (const auto & item : text->at("generationParams").items()) {
+    if (text->contains("generationParams") && !text->at("generationParams").is_null()) {
+        const auto & generation = text->at("generationParams");
+        if (!generation.is_object()) {
+            throw generation_parameter_error(expected_property_type("generationParams", "object"));
+        }
+        for (const auto & item : generation.items()) {
             const std::string key = item.key();
+            const auto & value = item.value();
+            if (value.is_null()) {
+                continue;
+            }
+            if (key == "grammar" || key == "json_schema" || key == "tool_choice" || key == "reasoning_effort") {
+                if (key == "json_schema" && !staged_media && value.is_object()) {
+                    body[key] = value;
+                    continue;
+                }
+                if (!value.is_string()) {
+                    throw generation_parameter_error(expected_property_type(key, "string"));
+                }
+                if (value.get<std::string>().empty()) {
+                    continue;
+                }
+            }
+            if ((key == "predict" || key == "temp" || key == "top_k" || key == "top_p" || key == "seed" ||
+                 key == "frequency_penalty" || key == "presence_penalty" || key == "repeat_penalty" ||
+                 key == "reasoning_budget") && !value.is_number()) {
+                throw generation_parameter_error(expected_property_type(key, "number"));
+            }
+            if (key == "parallel_tool_calls" && !value.is_boolean()) {
+                throw generation_parameter_error(expected_property_type(key, "boolean"));
+            }
             if (key == "predict") {
-                body["max_tokens"] = item.value();
+                body["max_tokens"] = value;
             } else if (key == "temp") {
-                body["temperature"] = item.value();
+                body["temperature"] = value;
             } else if (key == "reasoning_budget") {
-                body["reasoning_budget_tokens"]                 = item.value();
-                body["chat_template_kwargs"]["enable_thinking"] = item.value().get<int64_t>() != 0;
-            } else if (key == "json_schema") {
-                body[key] = item.value().is_string() ? json::parse(item.value().get<std::string>()) : item.value();
-            } else if (key == "tool_choice" && item.value().is_string()) {
-                const auto choice = item.value().get<std::string>();
+                try {
+                    const auto budget = qvac_service_compat::parsers::validateReasoningBudgetOverride(value.get<double>());
+                    body["reasoning_budget_tokens"]                 = budget;
+                    body["chat_template_kwargs"]["enable_thinking"] = budget != 0;
+                } catch (const std::invalid_argument & e) {
+                    throw generation_parameter_error(e.what());
+                }
+            } else if (key == "tool_choice") {
+                const auto choice = value.get<std::string>();
                 if (choice == "auto" || choice == "none" || choice == "required") {
                     body[key] = choice;
                 } else {
@@ -594,8 +637,15 @@ prepared_request chat_body(const json &                     input,
                     body[key]     = "required";
                 }
             } else {
-                body[key] = item.value();
+                body[key] = value;
             }
+        }
+        if (body.contains("grammar") && body.contains("json_schema")) {
+            throw generation_parameter_error(
+                "generationParams.grammar and generationParams.json_schema are mutually exclusive");
+        }
+        if (body.contains("json_schema") && body.at("json_schema").is_string()) {
+            body["json_schema"] = json::parse(body.at("json_schema").get<std::string>());
         }
     }
     if (json_value(*text, "prefill", false)) {
@@ -1811,6 +1861,11 @@ int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uin
         qvac_fabric_server::cooperative_job job;
         try {
             job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
+        } catch (const generation_parameter_error & e) {
+            if (server->params.n_parallel > 1) {
+                throw;
+            }
+            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
         } catch (const server_image_preflight_error & e) {
             job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
         }
@@ -1843,6 +1898,8 @@ int qvac_fabric_server_submit_cooperative_batch(qvac_fabric_server * server, uin
                                                                  std::move(item.id), &admission));
             }
         } catch (const server_image_preflight_error &) {
+            throw;
+        } catch (const generation_parameter_error &) {
             throw;
         } catch (const std::invalid_argument & e) {
             // A prepared sibling has no scheduled inference until all prompts reach the admission gate.
@@ -2291,27 +2348,70 @@ int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
             throw std::invalid_argument("invalid token count arguments");
         }
         std::shared_lock<std::shared_mutex> engine_lock(server->engine_mutex);
-        const json                          input = parse(payload, size);
-        const std::function<bool()>         stop  = [] {
-            return false;
+        if (!server->routes) {
+            throw std::invalid_argument("the model is not loaded");
+        }
+        const json input = parse(payload, size);
+        if (!input.is_object()) {
+            throw std::invalid_argument(expected_property_type("params", "object"));
+        }
+        const auto supplied = [&](const char * key) {
+            return input.contains(key) && !input.at(key).is_null();
         };
-        server_http_res_ptr response;
-        if (input.contains("history") || input.contains("tools")) {
-            json messages =
-                input.contains("history") ? json::parse(input.at("history").get<std::string>()) : json::array();
-            if (input.contains("tools")) {
+        const bool has_text = supplied("text");
+        const bool has_history = supplied("history");
+        const bool has_tools = supplied("tools");
+        if (!has_text && !has_history && !has_tools) {
+            throw std::invalid_argument("pass text, history or tools");
+        }
+        const auto stop = [] { return false; };
+        if (has_history || has_tools) {
+            json messages = has_history ? json::parse(input.at("history").get<std::string>()) : json::array();
+            if (!messages.is_array()) {
+                throw std::invalid_argument("history must be an array of messages");
+            }
+            bool has_message = has_text;
+            const auto reject_media = [&] {
+                throw std::invalid_argument(server->params.mmproj.path.empty()
+                    ? "history: Media not supported by text-only models"
+                    : "media messages cannot be counted");
+            };
+            for (const auto & message : messages) {
+                if (!message.is_object()) {
+                    throw std::invalid_argument("history must hold only message or function definition objects");
+                }
+                const auto type = json_value(message, "type", std::string());
+                if (type == "function") {
+                    continue;
+                }
+                if (type == "media") {
+                    reject_media();
+                }
+                if (message.contains("content") && message.at("content").is_array()) {
+                    for (const auto & part : message.at("content")) {
+                        if (json_value(part, "type", std::string()) == "media") {
+                            reject_media();
+                        }
+                    }
+                }
+                has_message = true;
+            }
+            if (has_tools) {
                 const auto tools = json::parse(input.at("tools").get<std::string>());
                 if (!tools.is_array()) {
-                    throw std::invalid_argument("tools must be an array of function definitions");
+                    throw std::invalid_argument("tools must hold only function definitions");
                 }
                 for (const auto & tool : tools) {
                     if (json_value(tool, "type", std::string()) != "function") {
-                        throw std::invalid_argument("tools must contain function definitions");
+                        throw std::invalid_argument("tools must hold only function definitions");
                     }
                     messages.push_back(tool);
                 }
             }
-            if (input.contains("text")) {
+            if (!has_message) {
+                throw std::invalid_argument("history and text hold no message to count");
+            }
+            if (has_text) {
                 messages.push_back({
                     { "role",    "user"           },
                     { "content", input.at("text") }
@@ -2324,19 +2424,12 @@ int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
             auto       req  = request(body, stop);
             *count          = server->routes->qvac_tokenize(req, {}).size();
             return;
-        } else {
-            auto req = request(
-                {
-                    { "content",     input.at("text") },
-                    { "add_special", false            }
-            },
-                stop);
-            response = server->routes->post_tokenize(req);
         }
+
+        const auto req = request({ {"content", input.at("text")}, {"add_special", false} }, stop);
+        const auto response = server->routes->post_tokenize(req);
         check_response(*response);
-        const json result = json::parse(response->data);
-        *count = input.contains("history") || input.contains("tools") ? result.at("input_tokens").get<int64_t>() :
-                                                                        int64_t(result.at("tokens").size());
+        *count = int64_t(json::parse(response->data).at("tokens").size());
     });
 }
 
@@ -2703,7 +2796,7 @@ class training_host final : public qvac_training_host {
 };
 
 [[noreturn]] void invalid_finetune_type(const char * key, const char * type) {
-    throw std::invalid_argument(std::string("Expected property ") + key + " to be of type " + type);
+    throw std::invalid_argument(expected_property_type(key, type));
 }
 
 template <typename T>
