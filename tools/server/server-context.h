@@ -80,6 +80,7 @@ struct server_context {
     void start_loop();
     void start_cooperative();
     void step_cooperative(const std::function<bool()> & after_admission);
+    bool cooperative_slot_idle(int id) const;
 
     // terminate main loop (will unblock start_loop)
     void terminate();
@@ -180,7 +181,8 @@ struct server_routes {
                                                             std::string & reasoning_prefix,
                                                             bool & tool_definitions_dropped,
                                                             server_task_admission * admission,
-                                                            const std::shared_ptr<bool> & slot_admitted);
+                                                            const std::shared_ptr<bool> & slot_admitted,
+                                                            const std::shared_ptr<server_task_cache_hooks> & cache_hooks);
 
   private:
     json qvac_prepare(const server_http_req &   req,

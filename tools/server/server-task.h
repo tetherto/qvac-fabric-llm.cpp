@@ -171,6 +171,17 @@ struct task_result_state {
         bool filter_tool_calls = false);
 };
 
+struct server_task;
+
+// Embedded cache leases follow the lifetime of a scheduler slot. The callbacks
+// run on the cooperative context owner.
+struct server_task_cache_hooks {
+    bool named = false;
+    std::function<int()> select_slot;
+    std::function<void(server_task &, int)> prepare_slot;
+    std::function<void(bool completed, bool sampled)> release_slot;
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -194,6 +205,7 @@ struct server_task {
     server_tokens tokens;
     // Set on slot launch for a cooperative group, including before its first output.
     std::shared_ptr<bool> slot_admitted;
+    std::shared_ptr<server_task_cache_hooks> cache_hooks;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context

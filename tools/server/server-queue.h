@@ -102,6 +102,7 @@ public:
     void start_loop(int64_t idle_sleep_ms = -1);
     void start_cooperative();
     void step_cooperative(const std::function<bool()> & after_admission);
+    void run_cooperative_task(server_task && task);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
@@ -230,6 +231,7 @@ struct server_response_reader {
     bool cancelled = false;
     int polling_interval_seconds;
     std::shared_ptr<bool> slot_admitted;
+    std::shared_ptr<server_task_cache_hooks> cache_hooks;
 
     // tracking generation state and partial tool calls
     // only used by streaming completions
@@ -248,6 +250,7 @@ struct server_response_reader {
 
     // if front = true, the task will be posted to the front of the queue (high priority)
     void post_task(server_task && task, bool front = false);
+    void run_cooperative_task(server_task && task);
     void post_tasks(std::vector<server_task> && tasks,
                     const common_chat_session & session   = {},
                     bool                        front     = false,

@@ -334,6 +334,7 @@ struct server_slot {
     bool has_next_token = true;
     bool has_new_line   = false;
     bool truncated      = false;
+    bool completion_sent = false;
 
     stop_type stop;
 
@@ -441,6 +442,7 @@ struct server_slot {
         generated      = {};
         has_new_line   = false;
         truncated      = false;
+        completion_sent = false;
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
@@ -1647,6 +1649,9 @@ private:
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
+                if (slot.task && slot.task->cache_hooks) {
+                    slot.task->cache_hooks->release_slot(slot.completion_sent, slot.stats.n_gen > 0);
+                }
             };
 
             slot.reset();
@@ -2443,6 +2448,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        slot.completion_sent = true;
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -3298,6 +3304,10 @@ private:
 
                     const int id_task = task.id;
 
+                    const auto cache_hooks = task.cache_hooks;
+                    if (cache_hooks && cache_hooks->named) {
+                        task.id_slot = cache_hooks->select_slot();
+                    }
                     const auto plan = slot_sched.select(get_slot_infos(), task);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -3320,7 +3330,7 @@ private:
                         break;
                     }
 
-                    if (task.slot_admitted) {
+                    if (task.slot_admitted || (cache_hooks && cache_hooks->named && params_base.n_parallel > 1)) {
                         // Browser batches reserve per-slot position and KV capacity before prefill.
                         const auto positions = task.tokens.pos_next();
                         const auto cells = task.tokens.size();
@@ -3329,7 +3339,7 @@ private:
                         std::string error;
                         if (cells > cap) {
                             error = string_format("ContinuousBatchScheduler::submit: prompt of %zu KV cells exceeds per-sequence cap %zu (ctxTotalTokens / n_parallel)", cells, cap);
-                        } else if (positions >= slot->n_ctx) {
+                        } else if (positions >= slot->n_ctx && predict != 0) {
                             error = string_format("ContinuousBatchScheduler::submit: prompt of %d tokens leaves no room under per-sequence cap %zu (ctxTotalTokens / n_parallel)", positions, cap);
                         } else if (predict > 0 && size_t(predict) > cap - std::max(cells, size_t(positions))) {
                             error = string_format("ContinuousBatchScheduler::submit: n_predict %d + prompt %zu KV cells exceeds per-sequence cap %zu (ctxTotalTokens / n_parallel)", predict, cells, cap);
@@ -3354,7 +3364,20 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (cache_hooks) {
+                        try {
+                            cache_hooks->prepare_slot(task, slot->id);
+                        } catch (const std::invalid_argument & error) {
+                            send_error(task, error.what(), ERROR_TYPE_INVALID_REQUEST);
+                            queue_tasks.pop_deferred_task(slot->id);
+                            break;
+                        } catch (const std::exception & error) {
+                            send_error(task, error.what(), ERROR_TYPE_SERVER);
+                            queue_tasks.pop_deferred_task(slot->id);
+                            break;
+                        }
+                    }
+                    if (plan.update_cache && prompt_cache && !(cache_hooks && cache_hooks->named)) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -3365,6 +3388,10 @@ private:
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        if (cache_hooks) {
+                            cache_hooks->release_slot(false, false);
+                            queue_tasks.pop_deferred_task(slot->id);
+                        }
                         break; // drop the task
                     }
 
@@ -5855,6 +5882,11 @@ void server_context::step_cooperative(const std::function<bool()> & after_admiss
     impl->queue_tasks.step_cooperative(after_admission);
 }
 
+bool server_context::cooperative_slot_idle(int id) const {
+    const auto * slot = impl->get_slot_by_id(id);
+    return slot && !slot->is_processing();
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
 }
@@ -6163,7 +6195,8 @@ std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const se
                                                                        std::string & reasoning_prefix,
                                                                        bool & tool_definitions_dropped,
                                                                        server_task_admission * admission,
-                                                                       const std::shared_ptr<bool> & slot_admitted) {
+                                                                       const std::shared_ptr<bool> & slot_admitted,
+                                                                       const std::shared_ptr<server_task_cache_hooks> & cache_hooks) {
     if (!ctx_server.has_cap_chat()) {
         throw std::invalid_argument("this server does not support chat/completions");
     }
@@ -6186,6 +6219,7 @@ std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const se
     }
     auto reader = std::make_unique<server_response_reader>(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
     reader->slot_admitted = slot_admitted;
+    reader->cache_hooks = cache_hooks;
     submit_completions(*reader, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
                        nullptr, admission);
     return reader;

@@ -50,6 +50,14 @@ QVAC_SERVER_API int qvac_fabric_server_step_cooperative(
     qvac_fabric_server * server, qvac_fabric_server_event_cb callback, void * user, char * error, size_t error_size);
 // Number of unfinished requests, including queued batch members.
 QVAC_SERVER_API size_t qvac_fabric_server_pending_cooperative(const qvac_fabric_server * server);
+QVAC_SERVER_API int qvac_fabric_server_request_cache_cooperative(
+    qvac_fabric_server * server, uint64_t operation, const char * key, size_t key_size, int discard,
+    char * error, size_t error_size);
+// Returns 1 while pending, 0 once saved or discarded, or a negative error status.
+QVAC_SERVER_API int qvac_fabric_server_poll_cache_cooperative(
+    qvac_fabric_server * server, uint64_t operation, char * error, size_t error_size);
+QVAC_SERVER_API int qvac_fabric_server_flush_caches_cooperative(
+    qvac_fabric_server * server, char * error, size_t error_size);
 
 typedef struct qvac_fabric_server_stats {
     uint32_t struct_size;

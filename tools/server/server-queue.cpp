@@ -399,6 +399,13 @@ void server_queue::step_cooperative(const std::function<bool()> & after_admissio
     }
 }
 
+void server_queue::run_cooperative_task(server_task && task) {
+    GGML_ASSERT(cooperative && running);
+    if (!callback_new_task(std::move(task), false)) {
+        GGML_ABORT("cooperative control task was declined");
+    }
+}
+
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
     auto rm_func = [id_target](const server_task & task) {
@@ -581,6 +588,7 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks,
     for (auto & task : tasks) {
         task.index = index++;
         task.slot_admitted = slot_admitted;
+        task.cache_hooks = cache_hooks;
         states.push_back(task_result_state(session));
         // for child tasks
         for (auto & child_task : task.child_tasks) {
@@ -595,6 +603,14 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks,
     } else {
         queue_tasks.post(std::move(tasks), front);
     }
+}
+
+void server_response_reader::run_cooperative_task(server_task && task) {
+    GGML_ASSERT(id_tasks.empty() && task.id != -1);
+    id_tasks.insert(task.id);
+    states.emplace_back();
+    queue_results.add_waiting_task_id(task.id);
+    queue_tasks.run_cooperative_task(std::move(task));
 }
 
 bool server_response_reader::has_next() const {
