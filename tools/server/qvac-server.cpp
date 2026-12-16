@@ -1384,6 +1384,19 @@ void qvac_fabric_server_set_logger(qvac_fabric_server_log_cb callback, void * us
 } catch (...) {
 }
 
+static void start_service_inference(qvac_fabric_server & server) {
+    server.context->qvac_set_checkpoint_policy(server.checkpoint_bytes, server.checkpoint_directory);
+    server.slots.resize(server.params.n_parallel);
+    server.context->qvac_set_media_limits(server.max_image_pixels, 0);
+    server.routes->update_meta(*server.context);
+    if (server.cooperative) {
+        server.context->start_cooperative();
+    } else {
+        auto * engine = &server;
+        server.worker = std::thread([engine] { engine->context->start_loop(); });
+    }
+}
+
 static qvac_fabric_server * create_service(const char * config, size_t size, bool cooperative,
                                           int * status_code, char * error, size_t error_size) {
     std::unique_ptr<qvac_fabric_server> result;
@@ -1416,16 +1429,7 @@ static qvac_fabric_server * create_service(const char * config, size_t size, boo
                                        { "parallel", result->params.n_parallel }
             });
         }
-        result->context->qvac_set_checkpoint_policy(result->checkpoint_bytes, result->checkpoint_directory);
-        result->slots.resize(result->params.n_parallel);
-        result->context->qvac_set_media_limits(result->max_image_pixels, 0);
-        result->routes->update_meta(*result->context);
-        if (cooperative) {
-            result->context->start_cooperative();
-        } else {
-            auto * engine  = result.get();
-            result->worker = std::thread([engine] { engine->context->start_loop(); });
-        }
+        start_service_inference(*result);
     });
     if (status != 0) {
         result.reset();
@@ -2616,8 +2620,10 @@ class training_host final : public qvac_training_host {
     void prepareTraining() override { flush_caches(server); }
 
     void reload(const FinetuneConfigOverrides & overrides) override {
-        if (server.worker.joinable()) {
+        if (server.context) {
             server.context->terminate();
+        }
+        if (server.worker.joinable()) {
             server.worker.join();
         }
         server.routes.reset();
@@ -2635,17 +2641,16 @@ class training_host final : public qvac_training_host {
                 throw std::runtime_error("training model load failed");
             }
         } else {
-            server.context = std::make_unique<server_context>();
-            server.routes  = std::make_unique<server_routes>(server.params, *server.context);
-            if (!server.context->qvac_load_model(server.params)) {
-                throw std::runtime_error("server reload after training failed");
+            auto context = std::make_unique<server_context>();
+            auto routes  = std::make_unique<server_routes>(server.params, *context);
+            if (!context->qvac_load_model(server.params, server.cooperative)) {
+                const auto detail = context->qvac_last_load_error();
+                throw std::runtime_error(detail.empty() ? "server reload after training failed" : detail);
             }
-            server.context->qvac_limit_slots();
-            server.context->qvac_set_checkpoint_policy(server.checkpoint_bytes, server.checkpoint_directory);
-            server.context->qvac_set_media_limits(server.max_image_pixels, 0);
-            server.routes->update_meta(*server.context);
-            auto * engine = &server;
-            server.worker = std::thread([engine] { engine->context->start_loop(); });
+            context->qvac_limit_slots();
+            server.context = std::move(context);
+            server.routes  = std::move(routes);
+            start_service_inference(server);
         }
     }
 
@@ -2675,6 +2680,10 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
     const auto status = guarded(error, error_size, [&] {
         if (!server || !callback || !terminal_callback) {
             throw std::invalid_argument("invalid finetune arguments");
+        }
+        if (server->cooperative && (id == 0 || !server->context || server->active_training ||
+                                    !server->cooperative_jobs.empty() || !server->cooperative_cache_operations.empty())) {
+            throw std::invalid_argument("Finetuning requires an idle model and a positive job id");
         }
         std::unique_lock<std::shared_mutex>        exclusive(server->engine_mutex);
         const auto                                 input = parse(payload, size);
