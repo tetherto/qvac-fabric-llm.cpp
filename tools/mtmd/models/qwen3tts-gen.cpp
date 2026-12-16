@@ -127,6 +127,15 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::project_in(ggml_tensor * cur) c
     return cur;
 }
 
+ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::scale_residual(ggml_tensor * cur) const {
+    return residual_scale == 1.0f ? cur : ggml_scale(ctx0, cur, residual_scale);
+}
+
+ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::norm_residual(ggml_tensor * cur, ggml_tensor * weight) const {
+    cur = ggml_rms_norm(ctx0, cur, hparams.eps * residual_scale * residual_scale);
+    return ggml_mul(ctx0, cur, weight);
+}
+
 // One transformer layer, with K/V written at the rows selected by inp_pos.
 ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
         ggml_tensor * cur,
@@ -145,8 +154,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
 
     ggml_tensor * residual = cur;
 
-    ggml_tensor * h = ggml_rms_norm(ctx0, cur, hparams.eps);
-    h = ggml_mul(ctx0, h, layer.ln_1_w);
+    ggml_tensor * h = norm_residual(cur, layer.ln_1_w);
 
     ggml_tensor * q;
     ggml_tensor * k;
@@ -195,21 +203,15 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::layer_forward(
     ggml_tensor * attn_out = build_attn(layer.o_w, layer.o_b, q_cur, k_cur, v_cur, kq_mask, kq_scale, il,
                                       nullptr, k_cache_layer->type == GGML_TYPE_F16);
 
-    cur = ggml_add(ctx0, residual, attn_out);
+    cur = ggml_add(ctx0, residual, scale_residual(attn_out));
 
-    ggml_tensor * h2 = ggml_rms_norm(ctx0, cur, hparams.eps);
-    h2 = ggml_mul(ctx0, h2, layer.ln_2_w);
+    ggml_tensor * h2 = norm_residual(cur, layer.ln_2_w);
 
     ggml_tensor * gate = ggml_mul_mat(ctx0, layer.ff_gate_w, h2);
     ggml_tensor * up   = ggml_mul_mat(ctx0, layer.ff_up_w, h2);
-    ggml_tensor * gu   = ggml_swiglu_split(ctx0, gate, up);
-    if (ffn_down_in_scale != 1.0f) {
-        gu = ggml_scale(ctx0, gu, ffn_down_in_scale);
-    }
+    // scaled before the product, which peaks far above the F16 range
+    ggml_tensor * gu   = ggml_swiglu_split(ctx0, gate, scale_residual(up));
     ggml_tensor * down = ggml_mul_mat(ctx0, layer.ff_down_w, gu);
-    if (ffn_down_in_scale != 1.0f) {
-        down = ggml_scale(ctx0, down, 1.0f / ffn_down_in_scale);
-    }
 
     return ggml_add(ctx0, cur, down);
 }
@@ -225,7 +227,7 @@ void mtmd_graph_qwen3tts_gen::code_gen::prefill(
     const int64_t n_kv_pad = k_cache[0]->ne[1];
 
     constexpr int prefill_positions = 2;
-    ggml_tensor * cur = project_in(ggml_concat(ctx0, h_state, code0_embd, 1));
+    ggml_tensor * cur = scale_residual(project_in(ggml_concat(ctx0, h_state, code0_embd, 1)));
     ggml_tensor * kq_mask = causal_mask_rows(0, prefill_positions);
     ggml_tensor * inp_pos = position(0, prefill_positions);
     for (size_t il = 0; il < model.layers.size(); il++) {
@@ -234,8 +236,7 @@ void mtmd_graph_qwen3tts_gen::code_gen::prefill(
 
     // Sample from the talker code's position. The bridge only conditions attention.
     cur = ggml_view_1d(ctx0, cur, cur->ne[0], cur->nb[1]);
-    cur = ggml_rms_norm(ctx0, cur, hparams.eps);
-    cur = ggml_mul(ctx0, cur, model.gen_code_norm_w);
+    cur = norm_residual(cur, model.gen_code_norm_w);
 
     ggml_tensor * head_w = model.gen_code_head_w;
     ggml_tensor * head_g = ggml_view_2d(ctx0, head_w, head_w->ne[0], head_w->ne[1], head_w->nb[1], 0);
@@ -273,7 +274,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::step(
     cur = ggml_reshape_1d(ctx0, cur, cur->ne[0]);
     cb(cur, "step_embd_in", step_idx);
 
-    cur = project_in(cur);
+    cur = scale_residual(project_in(cur));
     cb(cur, "step_proj_in", step_idx);
 
     ggml_tensor * kq_mask = causal_mask_rows(pos);
@@ -285,8 +286,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::step(
     }
 
     // final norm, this step's lm_head, sample, write the result
-    cur = ggml_rms_norm(ctx0, cur, hparams.eps);
-    cur = ggml_mul(ctx0, cur, model.gen_code_norm_w);
+    cur = norm_residual(cur, model.gen_code_norm_w);
 
     ggml_tensor * head_w = model.gen_code_head_w; // [n_embd_pred, vocab, n_acoustic]
     ggml_tensor * head_g = ggml_view_2d(ctx0, head_w, head_w->ne[0], head_w->ne[1], head_w->nb[1],
@@ -801,8 +801,8 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build_codes() {
 
     code_gen cg(*this, top_k, top_p, temp);
     if (backend_name == "HTP") {
-        // HTP runs F32 weights as F16 tiles with F16 activations, and the FFN intermediate peaks around 1.5e5
-        cg.ffn_down_in_scale = htp_ffn_down_in_scale;
+        // HTP stores F32 intermediates as F16. The FFN product peaks around 1.9e5 and the residual around 6.5e4.
+        cg.residual_scale = htp_residual_scale;
     }
     cg.positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv_pad);
     ggml_set_name(cg.positions, "inp_code_pos");

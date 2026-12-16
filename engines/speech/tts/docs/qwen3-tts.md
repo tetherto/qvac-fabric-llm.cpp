@@ -124,8 +124,8 @@ On a Galaxy S25 (Snapdragon 8 Elite), 0.6B Base, F16 projector, 64 frames
 With `llama-tts`, `-dev` selects the talker device and `--mmproj-device` the
 projector device. On Hexagon use the F16 projector: the NPU does not run parts
 of Q8_0 weights, so the Q8_0 code predictor head falls back to the CPU and is
-slower. The Hexagon code predictor scales its feed-forward input so that the
-intermediate values fit the NPU's F16 activations.
+slower. The Hexagon code predictor scales its residual stream so that the
+intermediate values fit the NPU's F16 storage.
 
 The native engine limits reference audio to 30 seconds by default for both
 cloning modes. Set a positive value in
