@@ -12809,6 +12809,20 @@ static bool ggml_cl_pq2_0_matches_weight_rows(const ggml_tensor * t) {
     return ggml_is_contiguous(t) && t->view_offs == 0 && t->ne[0] == weight->ne[0];
 }
 
+static void ggml_cl_ensure_kernels_loaded(ggml_backend_opencl_context * backend_ctx) {
+    if (!backend_ctx->program_cache_initialized) {
+        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
+        backend_ctx->program_cache_initialized = true;
+    }
+    load_cl_kernels(backend_ctx);
+}
+
+// A kernel whose source was missing stays null, and the op must fall back to the CPU
+static bool ggml_cl_kernel_loaded(ggml_backend_opencl_context * backend_ctx, const cl_kernel & kernel) {
+    ggml_cl_ensure_kernels_loaded(backend_ctx);
+    return kernel != nullptr;
+}
+
 static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
@@ -13007,9 +13021,11 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (ggml_get_op_params_i32(op, 8) != 0) {
                 return false;
             }
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_cl_kernel_loaded(backend_ctx, backend_ctx->kernel_pad);
         case GGML_OP_PAD_REFLECT_1D:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_cl_kernel_loaded(backend_ctx, backend_ctx->kernel_pad_reflect_1d);
         case GGML_OP_UPSCALE: {
             ggml_scale_mode mode = (ggml_scale_mode)(ggml_get_op_params_i32(op, 0) & 0xFF);
             const bool antialias = (ggml_get_op_params_i32(op, 0) & GGML_SCALE_FLAG_ANTIALIAS) != 0;
@@ -18792,11 +18808,7 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
 
-    if (!backend_ctx->program_cache_initialized) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialized = true;
-    }
-    load_cl_kernels(backend_ctx);
+    ggml_cl_ensure_kernels_loaded(backend_ctx);
 
     // clCreateBuffer returns -61 for size 0
     size = std::max(size, (size_t)1);
@@ -22392,12 +22404,7 @@ static void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * s
     size_t global_work_size[] = { gws0, (size_t)ne1, (size_t)ne2*ne3 };
     size_t local_work_size[]  = { lws0, 1, 1 };
 
-    size_t * local_work_size_ptr = local_work_size;
-    if (ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
-        local_work_size_ptr = nullptr;
-    }
-
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
 static void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -22489,12 +22496,7 @@ static void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_t
     size_t global_work_size[] = { gws0, (size_t)d_ne1, (size_t)d_ne2*d_ne3 };
     size_t local_work_size[]  = { lws0, 1, 1 };
 
-    size_t * local_work_size_ptr = local_work_size;
-    if (d_ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
-        local_work_size_ptr = nullptr;
-    }
-
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
 static void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {

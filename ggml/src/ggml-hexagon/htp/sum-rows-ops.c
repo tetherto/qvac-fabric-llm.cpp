@@ -54,6 +54,10 @@ struct sum_rows_context {
     uint32_t        rows_per_hvx;
     uint32_t        total_rows;
     float           row_scale;
+    dma_addr_t      src_addr;
+    uint8_t       * spad;
+    uint32_t        rows_per_block;
+    size_t          row_size_aligned;
 };
 
 static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void *data) {
@@ -97,6 +101,66 @@ static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsig
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
 }
 
+static inline void sum_rows_reduce_block(const uint8_t * restrict src, uint8_t * restrict dst, uint32_t n_rows,
+                                         const struct sum_rows_context * smctx) {
+    for (uint32_t ir = 0; ir < n_rows; ir++) {
+        const uint8_t * src_row = src + ir * smctx->row_size_aligned;
+        float         * dst_row = (float *) (dst + ir * smctx->dst_stride);
+        *dst_row = hvx_reduce_sum_f32(src_row, smctx->ne00) * smctx->row_scale;
+    }
+}
+
+static inline void sum_rows_push_block(dma_queue * q, uint8_t * spad_block, uint32_t first_row, uint32_t n_rows,
+                                       const struct sum_rows_context * smctx) {
+    const dma_addr_t src_block = smctx->src_addr + (dma_addr_t) first_row * smctx->src_stride;
+    dma_queue_push(q, dma_make_data(spad_block, src_block),
+                   smctx->row_size_aligned, smctx->src_stride, smctx->ne00 * sizeof(float), n_rows);
+}
+
+// Rows are moved to VTCM by DMA, which also reads extended (DMA64) buffers, and reduced there
+static void sum_rows_thread_f32_dma(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct sum_rows_context * smctx = (const struct sum_rows_context *) data;
+
+    const uint32_t start_row = smctx->rows_per_hvx * ith;
+    const uint32_t end_row   = MIN(start_row + smctx->rows_per_hvx, smctx->total_rows);
+
+    if (start_row >= end_row) {
+        return;
+    }
+
+    const uint32_t rows_per_block = smctx->rows_per_block;
+    const size_t   block_bytes    = rows_per_block * smctx->row_size_aligned;
+    const uint32_t n_blocks       = (end_row - start_row + rows_per_block - 1) / rows_per_block;
+
+    uint8_t   * spad = smctx->spad + ith * htp_sum_rows_vtcm_bytes_per_hvx(smctx->row_size_aligned, rows_per_block);
+    dma_queue * q    = th->dma_q;
+
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
+
+    for (uint32_t b = 0; b < n_blocks && b < 2; b++) {
+        const uint32_t first = start_row + b * rows_per_block;
+        sum_rows_push_block(q, spad + b * block_bytes, first, MIN(rows_per_block, end_row - first), smctx);
+    }
+
+    for (uint32_t b = 0; b < n_blocks; b++) {
+        uint8_t * block = (uint8_t *) dma_queue_pop(q).dst;
+
+        const uint32_t first = start_row + b * rows_per_block;
+        sum_rows_reduce_block(block, smctx->dst_data + first * smctx->dst_stride,
+                              MIN(rows_per_block, end_row - first), smctx);
+
+        if (b + 2 < n_blocks) {
+            const uint32_t next = first + 2 * rows_per_block;
+            sum_rows_push_block(q, block, next, MIN(rows_per_block, end_row - next), smctx);
+        }
+    }
+
+    dma_queue_flush(q);
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
+}
+
 int op_sum_rows(struct htp_ops_context * octx) {
     sum_rows_preamble;
 
@@ -104,12 +168,12 @@ int op_sum_rows(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    if (htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst)) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const struct htp_sum_rows_kernel_params * kparams =
         (const struct htp_sum_rows_kernel_params *) octx->kernel_params;
+
+    if (htp_tensor_is_extended(dst) || (!kparams->use_dma && htp_tensor_is_extended(src0))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -146,9 +210,13 @@ int op_sum_rows(struct htp_ops_context * octx) {
         .rows_per_hvx    = rows_per_hvx,
         .total_rows      = nrows,
         .row_scale       = kparams->row_scale,
+        .src_addr        = src0->data + row_start * nb01,
+        .spad            = octx->ctx->vtcm_base,
+        .rows_per_block  = kparams->rows_per_block,
+        .row_size_aligned = kparams->row_size_aligned,
     };
 
-    work_queue_run(octx->ctx->hvx_queue, sum_rows_thread_f32, &smctx, n_hvx);
+    work_queue_run(octx->ctx->hvx_queue, kparams->use_dma ? sum_rows_thread_f32_dma : sum_rows_thread_f32, &smctx, n_hvx);
 
     return HTP_STATUS_OK;
 }

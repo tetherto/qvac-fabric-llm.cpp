@@ -2129,6 +2129,20 @@ static bool htp_kparams_solve_rope(
     return true;
 }
 
+static void htp_kparams_solve_sum_rows_dma(
+    const struct ggml_hexagon_session * sess,
+    uint32_t ne00,
+    struct htp_sum_rows_kernel_params * kparams
+) {
+    const uint32_t row_size_aligned = (uint32_t) hex_round_up(ne00 * sizeof(float), 128);
+    const uint32_t rows_per_block   = (std::max)(1u, (uint32_t) (HTP_SUM_ROWS_DMA_BLOCK_BYTES / row_size_aligned));
+    const size_t   vtcm_bytes       = kparams->n_hvx * htp_sum_rows_vtcm_bytes_per_hvx(row_size_aligned, rows_per_block);
+
+    kparams->use_dma          = vtcm_bytes <= htp_session_vtcm_size(sess) ? 1 : 0;
+    kparams->rows_per_block   = rows_per_block;
+    kparams->row_size_aligned = row_size_aligned;
+}
+
 static bool htp_kparams_solve_sum_rows(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -2177,6 +2191,10 @@ static bool htp_kparams_solve_sum_rows(
         const uint32_t max_hvx     = (std::max)(1u, src0_nrows / min_rpt);
 
         kparams->n_hvx = (std::min)(max_hvx_sess, max_hvx);
+
+        if (op->op != GGML_OP_ARGMAX) {
+            htp_kparams_solve_sum_rows_dma(sess, ne00, kparams);
+        }
     }
 
     return true;
@@ -3662,12 +3680,22 @@ static bool htp_kparams_solve_pad_reflect_1d(
         return false;
     }
 
+    const uint32_t type_size      = (uint32_t) ggml_type_size(src0->type);
     const uint32_t total_dst_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+    const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, total_dst_rows));
 
-    kparams->n_hvx       = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, total_dst_rows));
+    struct htp_pad_vtcm_layout layout;
+    htp_pad_vtcm_layout_build(&layout, (uint32_t) src0->ne[0] * type_size, (uint32_t) dst->ne[0] * type_size, n_hvx);
+    if (htp_session_vtcm_size(sess) < layout.total_bytes) {
+        return false;
+    }
+
+    kparams->n_hvx       = n_hvx;
     kparams->total_rows  = total_dst_rows;
-    kparams->elem_size   = (uint32_t) ggml_type_size(src0->type);
-    kparams->kernel_type = HTP_PAD_KERNEL_HVX_REFLECT_1D;
+    kparams->use_dma     = 1;
+    kparams->elem_size   = type_size;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    kparams->kernel_type = HTP_PAD_KERNEL_REFLECT_1D_DMA;
     kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
     kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
 
