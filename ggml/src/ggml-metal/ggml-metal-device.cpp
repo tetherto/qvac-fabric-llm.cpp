@@ -669,7 +669,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K_ROWS);
 
-    const char * name = "kernel_top_k_rows";
+    // ggml_top_k_rows_sel: an F32 score in src[0]
+    const char * name = op->src[0]->type == GGML_TYPE_F32 ? "kernel_top_k_rows_sel" : "kernel_top_k_rows";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

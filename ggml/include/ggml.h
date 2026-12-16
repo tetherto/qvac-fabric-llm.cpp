@@ -3330,6 +3330,20 @@ extern "C" {
             int64_t               n_group,
             enum ggml_type        type);
 
+    // ggml_top_k_rows with n_group == 1 whose picks it selects itself: the n_top largest scores of each row (ties to the
+    // lower pick), so no top_k tensor and no sort of its picks. src[0] is the score (F32) too, op param 2 holds n_top
+    //   score: f32 [n_pick, ne1, ne2, ne3], -inf for a dead pick (selected only where fewer than n_top are live)
+    //   res:   as ggml_top_k_rows with n_group == 1
+    GGML_API struct ggml_tensor * ggml_top_k_rows_sel(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_top,
+            int64_t               n_kv,
+            int64_t               n_res,
+            enum ggml_type        type);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

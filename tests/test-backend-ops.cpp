@@ -19863,6 +19863,59 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_OP_TOP_K_ROWS without top_k (ggml_top_k_rows_sel): the op selects the n_top largest scores of each row itself,
+// ties to the lower pick. ties: scores in steps of 1/8, so many rows have ties at the n_top-th score
+struct test_top_k_rows_sel : public test_top_k_rows {
+    const bool ties;
+
+    std::string vars() override {
+        return VARS_TO_STR11(type_res, n_kv, n_blk, n_pick, n_top, n_extra, nb, ns, n_pad, ties, real);
+    }
+
+    test_top_k_rows_sel(ggml_type type_res = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, int64_t nb = 8, int64_t ns = 1, int64_t n_pad = 5, bool ties = false,
+            bool real = false)
+        : test_top_k_rows(type_res, n_kv, n_blk, n_pick, n_top, n_extra, true, nb, ns, n_pad, real), ties(ties) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
+        ggml_set_name(s, "score");
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
+            ggml_set_name(extra, "extra");
+        }
+
+        const int64_t n_res = n_top*std::max<int64_t>(n_blk, 1) + n_extra + n_pad;
+
+        ggml_tensor * out = ggml_top_k_rows_sel(ctx, s, blocks, extra, n_top, n_kv, n_res, type_res);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_top_k_rows::initialize_tensors(ctx);
+        if (!ties) {
+            return;
+        }
+        ggml_tensor * t = ggml_get_tensor(ctx, "score");
+        std::vector<float> data(ggml_nelements(t));
+        ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+        for (auto & v : data) {
+            v = std::isfinite(v) ? roundf(v*8.0f)/8.0f : v;
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -21091,6 +21144,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    // ggml_top_k_rows_sel: dead picks (-inf) are taken only where fewer than n_top are live (n_top 60 of 64), ties
+    for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (bool ties : {false, true}) {
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 4, 64, 16, 3, 8, 1, 5, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 4, 64, 60, 3, 8, 1, 5, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 256, 0, 64, 7, 0, 3, 2, 0, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4096, 4, 1000, 512, 3, 9, 1, 253, ties));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 20000, 4, 5000, 512, 3, 1, 2, 253, ties, true));
+        }
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -26437,6 +26501,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     // the QSA indexer of a 2048-token prompt ubatch at 32k: 8704 pooled keys read in place
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 8704, 34819, 2048, 1, GGML_TYPE_F16));
+    // the QSA selection of an 8-row verify step (Qwen4-35B-A3B: 4 heads, top 2048 cells = 512 pools of 4) at 16k and 64k
+    for (int64_t n_pool : {4096, 16384}) {
+        test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, n_pool, 4*n_pool + 3, 8, 1, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 8, 1, 1}, 512));
+        for (ggml_type type_res : {GGML_TYPE_I32, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_top_k_rows(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, true, 8, 1, 253));
+            test_cases.emplace_back(new test_top_k_rows_sel(type_res, 4*n_pool + 256, 4, n_pool, 512, 3, 8, 1, 253, false, true));
+        }
+    }
 
     // Inkling 2's depth mixes in decode and prefill, with the states' RMS_NORM and CONCAT in front. Perf mode repeats only
     // the out node, so read the fused pass from GGML_VK_PERF_LOGGER (DEPTH_MIX), and the separate passes with

@@ -9359,7 +9359,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_are_same_shape(op, op->src[0]) &&
                    ggml_are_same_shape(op, op->src[1]);
         case GGML_OP_TOP_K_ROWS:
-            return op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+            // ggml_top_k_rows_sel (no top_k) is not implemented
+            return op->src[0]->type == GGML_TYPE_I32 && (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
         default:
             return false;
     }
