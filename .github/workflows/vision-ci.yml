@@ -1,0 +1,51 @@
+name: Vision engine
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/vision-ci.yml'
+      - 'CMakeLists.txt'
+      - 'engines/vision/**'
+      - 'ggml/**'
+  push:
+    branches: [temp-12429]
+    paths:
+      - '.github/workflows/vision-ci.yml'
+      - 'CMakeLists.txt'
+      - 'engines/vision/**'
+      - 'ggml/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            options: -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_BLAS=OFF
+          - os: macos-15
+            options: -DGGML_METAL=ON
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install GoogleTest on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtest-dev
+      - name: Install GoogleTest on macOS
+        if: runner.os == 'macOS'
+        run: brew install googletest
+      - name: Configure vision against Fabric ggml
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF \
+            -DFABRIC_BUILD_VISION=ON -DVISION_BUILD_TESTS=ON ${{ matrix.options }}
+      - run: cmake --build build --config Release --target test-vision --parallel 3
+      - run: ctest --test-dir build -C Release -R '^test-vision$' --no-tests=error --output-on-failure
