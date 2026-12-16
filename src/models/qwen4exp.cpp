@@ -752,8 +752,10 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, n_kv, dense_top_k);
+        // with the tree on the device the host fills the inputs the graph derives the used tables from
+        mctx->set_input_kpool(pool_cells, h(pool_idxs_h, pool_idxs), h(pool_mask_h, pool_mask), h(tail_idxs_h, tail_idxs),
+                              nullptr, h(new_pool_idxs_h, new_pool_idxs), new_pool_rep,
+                              ubatch, h(new_pool_pos_h, new_pool_pos), n_kv, dense_top_k, tree_aux);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -847,6 +849,17 @@ public:
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
     ggml_tensor * dense_top_k   = nullptr; // I32 [n_top_pool, n_tokens] a dense step's picks: the visible blocks
 
+    // the tree on the device (llama_ubatch::tree_dev): the host's inputs, of which the tables above are copies with the
+    // tree's rows from the device, and the host-known values those take (llama_memory_hybrid_idx_context::set_input_kpool)
+    ggml_tensor * pool_idxs_h     = nullptr;
+    ggml_tensor * pool_mask_h     = nullptr;
+    ggml_tensor * tail_idxs_h     = nullptr;
+    ggml_tensor * new_pool_idxs_h = nullptr;
+    ggml_tensor * new_pool_pos_h  = nullptr;
+    ggml_tensor * tree_aux        = nullptr;
+
+    static ggml_tensor * h(ggml_tensor * host, ggml_tensor * t) { return host ? host : t; }
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -907,6 +920,62 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    if (ubatch.tree_dev && !(llama_tree_dev_off() & 64)) {
+        // the tree on the device: its rows' pool members, visibility, tails and positions from the device's parents
+        GGML_ASSERT(!inp->dense && ubatch.n_seqs == 1 && kpool >= 2);
+        const int64_t n  = n_tokens;
+        const int64_t k1 = kpool - 1;
+        auto * a = inp->tree_aux = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, llama_memory_hybrid_idx_context::kpool_tree_aux_size(n, kpool));
+        ggml_set_input(a);
+        ggml_set_name(a, "kpool_tree_aux");
+        auto av = [&](int64_t off, int64_t len) { return ggml_view_1d(ctx0, a, len, off*ggml_element_size(a)); };
+        ggml_tensor * cells   = av(0*n, n);
+        ggml_tensor * gcells  = av(1*n, n);
+        ggml_tensor * posb    = av(2*n, n);
+        ggml_tensor * slots   = av(3*n, n);
+        ggml_tensor * hcells  = av(4*n, k1);
+        ggml_tensor * hgcells = av(4*n + k1, k1);
+        ggml_tensor * ph_pool = av(4*n + 2*k1 + 0, 2);
+        ggml_tensor * ph_new  = av(4*n + 2*k1 + 2, 2);
+        ggml_tensor * ph_pos  = av(4*n + 2*k1 + 4, 2);
+        ggml_tensor * ph_rank = av(4*n + 2*k1 + 0, 1); // the rank phase alone: a second entry would move the output
+        ggml_tensor * par     = build_tree_plane(1);
+        const int32_t sentinel = (int32_t) inp->n_kv;
+
+        inp->pool_idxs_h     = inp->pool_idxs;
+        inp->pool_mask_h     = inp->pool_mask;
+        inp->tail_idxs_h     = inp->tail_idxs;
+        inp->new_pool_idxs_h = inp->new_pool_idxs;
+        inp->new_pool_pos_h  = inp->new_pool_pos;
+
+        // members: member j of a row's pool is kpool - 1 - j steps back along its path, then the cells before the root
+        inp->pool_idxs = ggml_tree_walk(ctx0, par, cells, hcells, inp->pool_idxs_h, ph_pool,
+                (int32_t) k1, -1, (int32_t) kpool, 0, 0, sentinel, 0, 0, 0, 0, 0, kpool, 1);
+        inp->new_pool_idxs = ggml_tree_walk(ctx0, par, gcells, hgcells, inp->new_pool_idxs_h, ph_new,
+                (int32_t) k1, -1, (int32_t) kpool, 0, 0, sentinel, 0, 0, 0, 0, 0, kpool, 1);
+        inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
+        // the first member's position in all four sections (text: [p, p, p] and the pool's own)
+        inp->new_pool_pos = ggml_tree_walk(ctx0, par, posb, nullptr, inp->new_pool_pos_h, ph_pos,
+                0, 0, 4, 0, 0, sentinel, 1, 0, 0, 0, 0, 1, inp->n_new);
+        // a row's pool is visible to its descendants when the row ends a pool: (rank + 1) % kpool == 0
+        inp->pool_mask = ggml_tree_mask(ctx0, inp->pool_mask_h, par, slots, ph_rank, 0, (int32_t) kpool);
+        // the tail: the (rank + 1) % kpool cells down the path, then before the root
+        inp->tail_idxs = ggml_tree_walk(ctx0, par, cells, hcells, nullptr, ph_rank,
+                0, 1, (int32_t) k1, 0, (int32_t) kpool, sentinel, 0, 0, 0, 0, 0, 0, 0);
+        if (getenv("LLAMA_TREE_PROBE")) {
+            cb(inp->pool_idxs_h, "kpool_idxs_h", -1);
+            cb(inp->new_pool_idxs_h, "kpool_new_idxs_h", -1);
+            cb(inp->new_pool_pos_h, "kpool_new_pos_h", -1);
+            cb(inp->pool_mask_h, "kpool_mask_h", -1);
+            cb(inp->tail_idxs_h, "kpool_tail_h", -1);
+        }
+        cb(inp->pool_idxs, "kpool_idxs_tree", -1);
+        cb(inp->new_pool_idxs, "kpool_new_idxs_tree", -1);
+        cb(inp->new_pool_pos, "kpool_new_pos_tree", -1);
+        cb(inp->pool_mask, "kpool_mask_tree", -1);
+        cb(inp->tail_idxs, "kpool_tail_tree", -1);
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -1737,6 +1806,10 @@ public:
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
+    // the tree on the device (llama_ubatch::tree_dev): the graph hashes the n-grams along the device's tree
+    ggml_tensor * hist = nullptr;   // I32 [ple_ngram_size - 1] the root's predecessors, oldest first (< 0: missing)
+    ggml_tensor * hp   = nullptr;   // I32 the hash parameters, see ggml_ngram_hash
+
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
@@ -1778,6 +1851,29 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
+
+    if (hist != nullptr) {
+        // the tree on the device: the root's predecessors and the hash parameters, the graph does the rest
+        GGML_ASSERT(ubatch->tree_dev && ggml_nelements(hist) == n_prev);
+        std::vector<int32_t> h(n_prev);
+        for (int64_t k = 0; k < n_prev; ++k) {
+            h[k] = prev[k];
+        }
+        ggml_backend_tensor_set(hist, h.data(), 0, n_prev*sizeof(int32_t));
+
+        std::vector<int32_t> p(2*n_gram + 2*n_heads);
+        for (int64_t j = 0; j < n_gram; ++j) {
+            const uint64_t m = (uint64_t) hparams.ple_layer_multipliers[j];
+            p[2*j + 0] = (int32_t) (uint32_t) (m & 0xffffffffu);
+            p[2*j + 1] = (int32_t) (uint32_t) (m >> 32);
+        }
+        for (int64_t h_i = 0; h_i < n_heads; ++h_i) {
+            p[2*n_gram + h_i]           = (int32_t) hparams.ple_head_vocab_sizes[h_i];
+            p[2*n_gram + n_heads + h_i] = (int32_t) hparams.ple_head_offsets[h_i];
+        }
+        ggml_backend_tensor_set(hp, p.data(), 0, p.size()*sizeof(int32_t));
+        return;
+    }
 
     // a tree (speculative verify) shares positions between siblings: walk each token's path instead, and past the root
     // of the tree take the root's predecessors (the cells before the ubatch, which the position lookup gets right)
@@ -1886,11 +1982,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * rows  = ple_inp->rows;
+    ggml_tensor * table = model.per_layer_tok_embd;
+
+    if (ubatch.tree_dev && !(llama_tree_dev_off() & 32)) {
+        // the tree on the device: each token's window along its path in the device's tree, past the root the root's
+        // predecessors, hashed there; the rows are gathered from the device's view of the table
+        const int64_t n_gram = hparams.ple_ngram_size;
+        GGML_ASSERT(ple_embd_tree != nullptr && n_gram >= 2);
+        ple_inp->hist = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_gram - 1);
+        ple_inp->hp   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2*n_gram + 2*n_heads);
+        ggml_set_input(ple_inp->hist);
+        ggml_set_input(ple_inp->hp);
+        ggml_tensor * win = ggml_tree_walk(ctx0, build_tree_plane(1), build_tree_plane(0), ple_inp->hist, nullptr, nullptr,
+                0, 1, (int32_t) n_gram, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0);
+        cb(win, "ple_win_tree", -1);
+        rows = ggml_ngram_hash(ctx0, win, ple_inp->hp, (int32_t) hparams.ple_heads_per_ngram, (int32_t) hparams.ple_eos_token_id);
+        rows = ggml_reshape_1d(ctx0, rows, n_heads * n_tokens);
+        cb(rows, "ple_rows_tree", -1);
+        table = ple_embd_tree;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 

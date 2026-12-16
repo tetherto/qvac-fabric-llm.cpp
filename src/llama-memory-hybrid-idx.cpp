@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-idx.h"
+#include "llama-graph.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -232,6 +233,13 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_hybrid_idx::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
+    if (mem_idx && !mem_idx->tree_fix(seq_id, tok, pos)) {
+        return false;
+    }
+    return get_mem_attn()->tree_fix(seq_id, tok, pos);
 }
 
 bool llama_memory_hybrid_idx::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
@@ -955,7 +963,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         }
 
         for (uint32_t i = 0; i < nt; ++i) {
-            if ((st.tree_rank[i] + 1) % kpool != 0) {
+            // the tree on the device: any row may end a pool, the graph masks the ones that do not
+            if (!(ubatch.tree_dev && !(llama_tree_dev_off() & 64)) && (st.tree_rank[i] + 1) % kpool != 0) {
                 continue;
             }
             const llama_seq_id s  = ubatch.seq_id[i][0];
@@ -1053,7 +1062,8 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph, ggml_tensor * dense_top_k) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph, ggml_tensor * dense_top_k,
+        ggml_tensor * tree_aux) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -1219,6 +1229,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
     // the tree's own pools, after all the others: new, and visible to the descendants of their last member only
     std::vector<uint32_t> tree_ip(st.tree_pools.size());
+    const uint32_t i_new_tree0 = i_new;
     for (size_t k = 0; k < st.tree_pools.size(); ++k) {
         const auto & tp = st.tree_pools[k];
         const auto & sq = lay.seqs[tp.seq];
@@ -1349,7 +1360,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         const llama_pos    p = ubatch->pos[i];
         const auto & sq = lay.seqs[s];
 
-        const uint32_t n_tail = by_order ?
+        const uint32_t n_tail = st.tree && ubatch->tree_dev && !(llama_tree_dev_off() & 64) ? kpool - 1 : by_order ?
             (uint32_t) ((rank[i] + 1) % kpool) :
             (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
 
@@ -1388,5 +1399,35 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
             }
         }
+    }
+
+    if (tree_aux != nullptr) {
+        // the tree on the device: one sequence, every row a pool slot (see kpool_build_state)
+        GGML_ASSERT(st.tree && ubatch->tree_dev && ggml_backend_buffer_is_host(tree_aux->buffer));
+        GGML_ASSERT(st.tree_pools.size() == n_tokens && dense_top_k == nullptr && gm == nullptr);
+        GGML_ASSERT(ggml_nelements(tree_aux) == llama_memory_hybrid_idx_context::kpool_tree_aux_size(n_tokens, kpool));
+        const llama_seq_id s  = ubatch->seq_id[0][0];
+        const auto &       sq = lay.seqs[s];
+        const int64_t      r0 = (int64_t) sq.cells.size();
+        const uint32_t     n  = n_tokens;
+        const uint32_t     k1 = kpool - 1;
+
+        int32_t * a = (int32_t *) tree_aux->data;
+        for (uint32_t i = 0; i < n; ++i) {
+            GGML_ASSERT(ubatch->seq_id[i][0] == s && st.tree_pools[i].tok == (int32_t) i);
+            a[0*n + i] = (int32_t) st.tree_cell[i];
+            a[1*n + i] = (int32_t) gcell(sq, st.tree_cell[i]);
+            a[2*n + i] = ubatch->pos[0] - (llama_pos) kpool + 1;
+            a[3*n + i] = (int32_t) tree_ip[i];
+        }
+        for (uint32_t k = 0; k < k1; ++k) {
+            const int64_t j = r0 - (int64_t) k1 + k;
+            a[4*n + k]      = j >= 0 ? (int32_t) sq.cells[j].second : -1;
+            a[4*n + k1 + k] = j >= 0 ? (int32_t) gcell(sq, sq.cells[j].second) : -1;
+        }
+        int32_t * ph = a + 4*n + 2*k1;
+        ph[0] = (int32_t) (r0 + 1); ph[1] = (int32_t) (tree_ip[0]*kpool);
+        ph[2] = (int32_t) (r0 + 1); ph[3] = (int32_t) (i_new_tree0*kpool);
+        ph[4] = (int32_t) (r0 + 1); ph[5] = (int32_t) i_new_tree0;
     }
 }

@@ -160,6 +160,10 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_hybrid::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
+    return mem_attn->tree_fix(seq_id, tok, pos);
+}
+
 bool llama_memory_hybrid::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
     if (!tree_accept_check(seq_id, keep, pos_last)) {
         return false;

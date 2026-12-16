@@ -117,6 +117,15 @@ struct llama_context {
 
     bool set_argmax_dev(bool value);
 
+    // a tree verify whose tree is on the device (llama_set_tree_dev): tree_dev, written by a draft context's graph (or
+    // llama_tree_dev_upload), and tree_last, the verify's copy of it that the host and the next drafter steps read
+    bool set_tree_dev(int32_t n_nodes);
+    ggml_tensor * get_tree_dev()  const { return tree_dev; }
+    ggml_tensor * get_tree_last() const { return tree_last; }
+    ggml_tensor * get_tree_probe() const { return tree_probe; }
+    int32_t       get_tree_dev_n_out() const { return tree_dev_n_out; }
+    void          set_tree_dev_next(bool value) { tree_dev_next = value; }
+
     // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()
     bool spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
             int32_t k1, int32_t nb, llama_token mask_token);
@@ -698,6 +707,20 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // tree verify from the device: I32 [n_out, 6] each, n_out = 1 + n_nodes, the layout of ggml_spec_tree
+    ggml_context_ptr        ctx_tree_dev;
+    ggml_backend_buffer_ptr buf_tree_dev;
+    ggml_tensor *           tree_dev       = nullptr;
+    ggml_tensor *           tree_last      = nullptr;
+    ggml_tensor *           tree_probe     = nullptr;
+    int32_t                 tree_dev_n_out = 0;
+    bool                    tree_dev_next  = false; // the next decode's tree comes from tree_dev
+    // tables the tree verify gathers on the device: the token and the per-layer token embeddings as the device reads them
+    std::vector<ggml_context_ptr>        ctx_tree_views;
+    std::vector<ggml_backend_buffer_ptr> buf_tree_views;
+    ggml_tensor *           tok_embd_tree  = nullptr;
+    ggml_tensor *           ple_embd_tree  = nullptr;
 
     // device buffer with the arg-max of a batch whose rows are all outputs (llama_set_argmax_dev), [n_batch]
     ggml_context_ptr        ctx_argmax_dev;

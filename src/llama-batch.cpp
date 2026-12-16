@@ -1261,6 +1261,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.seq_off      =*/ seq_lens ? udata->seq_off.data() : nullptr,
         /*.data         =*/ udata,
         /*.tree_parent  =*/ udata->tree_parent.empty() ? nullptr : udata->tree_parent.data(),
+        /*.tree_dev     =*/ tree_dev && !udata->tree_parent.empty(),
     };
 
     if (debug > 0) {

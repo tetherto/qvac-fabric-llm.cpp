@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <thread>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -2180,6 +2182,130 @@ bool llama_context::set_argmax_dev(bool value) {
     return true;
 }
 
+// t as the device reads it: t itself in a buffer of the device, else a device buffer over its host memory (a unified-memory
+// device such as Metal maps it without a copy); null if neither
+static ggml_tensor * llama_tensor_dev_view(ggml_backend_dev_t dev, ggml_tensor * t,
+        std::vector<ggml_context_ptr> & ctxs, std::vector<ggml_backend_buffer_ptr> & bufs) {
+    if (t == nullptr || t->buffer == nullptr || dev == nullptr) {
+        return nullptr;
+    }
+    if (ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(t->buffer))) {
+        return t;
+    }
+    if (!ggml_backend_buffer_is_host(t->buffer)) {
+        return nullptr;
+    }
+    const size_t nbytes = ggml_nbytes(t);
+    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, t->data, nbytes, nbytes);
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctxs.emplace_back(ggml_init(params));
+    bufs.emplace_back(buf);
+    ggml_tensor * v = ggml_dup_tensor(ctxs.back().get(), t);
+    ggml_format_name(v, "%s_dev", t->name);
+    if (ggml_backend_tensor_alloc(buf, v, t->data) != GGML_STATUS_SUCCESS) {
+        bufs.pop_back();
+        ctxs.pop_back();
+        return nullptr;
+    }
+    return v;
+}
+
+bool llama_context::set_tree_dev(int32_t n_nodes) {
+    synchronize();
+
+    tree_dev       = nullptr;
+    tree_last      = nullptr;
+    tree_dev_n_out = 0;
+    tree_dev_next  = false;
+    tok_embd_tree  = nullptr;
+    ple_embd_tree  = nullptr;
+    buf_tree_dev.reset();
+    ctx_tree_dev.reset();
+    buf_tree_views.clear();
+    ctx_tree_views.clear();
+
+    if (n_nodes <= 0) {
+        return true;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 3*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_tree_dev.reset(ggml_init(params));
+
+    tree_dev_n_out = 1 + n_nodes;
+    tree_dev  = ggml_new_tensor_2d(ctx_tree_dev.get(), GGML_TYPE_I32, tree_dev_n_out, 6);
+    tree_last = ggml_new_tensor_2d(ctx_tree_dev.get(), GGML_TYPE_I32, tree_dev_n_out, 6);
+    ggml_set_name(tree_dev,  "tree_dev");
+    ggml_set_name(tree_last, "tree_last");
+    // debug (LLAMA_TREE_PROBE): room for a tensor of the verify graph
+    tree_probe = ggml_new_tensor_1d(ctx_tree_dev.get(), GGML_TYPE_I32, 65536);
+    ggml_set_name(tree_probe, "tree_probe");
+
+    buf_tree_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tree_dev.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_tree_dev) {
+        tree_dev = tree_last = nullptr;
+        tree_dev_n_out = 0;
+        ctx_tree_dev.reset();
+        return false;
+    }
+    ggml_backend_buffer_clear(buf_tree_dev.get(), 0);
+
+    tok_embd_tree = llama_tensor_dev_view(dev, model.tok_embd, ctx_tree_views, buf_tree_views);
+    ple_embd_tree = llama_tensor_dev_view(dev, model.per_layer_tok_embd, ctx_tree_views, buf_tree_views);
+
+    // the device reads the tables at rows the host never touched: a page of a table kept on disk (TENSOR_READ_LAZY) that
+    // was never read is not filled for the device (Metal over the mapping), so read them all in once
+    for (ggml_tensor * t : { model.tok_embd, model.per_layer_tok_embd }) {
+        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) || !model.can_prefetch.count(t)) {
+            continue;
+        }
+        const int64_t t0 = ggml_time_us();
+        const size_t  nbytes = ggml_nbytes(t);
+        const size_t  page   = 16384;
+        const int     n_th   = 8;
+        std::atomic<uint64_t> sum{0};
+        std::vector<std::thread> threads;
+        for (int k = 0; k < n_th; ++k) {
+            threads.emplace_back([&, k]() {
+                const volatile uint8_t * p = (const volatile uint8_t *) t->data;
+                uint64_t s = 0;
+                const size_t chunk = (nbytes + n_th - 1)/n_th;
+                for (size_t o = k*chunk; o < std::min(nbytes, (k + 1)*chunk); o += page) {
+                    s += p[o];
+                }
+                sum += s;
+            });
+        }
+        for (auto & th : threads) {
+            th.join();
+        }
+        LLAMA_LOG_INFO("%s: read in %s (%.2f GiB) for the device in %.1f s\n", __func__, t->name, nbytes/1073741824.0,
+                (ggml_time_us() - t0)/1e6);
+    }
+    if (tok_embd_tree == nullptr || (model.per_layer_tok_embd != nullptr && ple_embd_tree == nullptr)) {
+        LLAMA_LOG_ERROR("%s: the embedding tables are not readable on the device\n", __func__);
+        set_tree_dev(0);
+        return false;
+    }
+
+    return true;
+}
+
 bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
         int32_t k1, int32_t nb, llama_token mask_token) {
     spec_accept_clear();
@@ -3241,8 +3367,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // the tree of this batch is on the device (llama_tree_dev_next), for this batch only
+    balloc->tree_dev = tree_dev_next;
+    tree_dev_next    = false;
+
     if (!balloc->init(batch_inp, vocab, output_all, llama_tree_verify_supported(this))) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+        return -1;
+    }
+    if (balloc->tree_dev && (tree_dev == nullptr || (int32_t) balloc->get_n_tokens() != tree_dev_n_out)) {
+        LLAMA_LOG_ERROR("%s: a device tree batch needs llama_set_tree_dev and %d tokens\n", __func__, tree_dev_n_out);
         return -1;
     }
 
@@ -4616,6 +4750,11 @@ llm_graph_params llama_context::graph_params(
         /*.argmax_dev    =*/ argmax_dev,
         /*.argmax_src    =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_argmax_dev() : nullptr,
         /*.tok_embd_src  =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_tok_embd_dev() : nullptr,
+        /*.tok_embd_tree =*/ ubatch.tree_dev ? tok_embd_tree : nullptr,
+        /*.ple_embd_tree =*/ ubatch.tree_dev ? ple_embd_tree : nullptr,
+        /*.tree_dev      =*/ ubatch.tree_dev ? tree_dev  : nullptr,
+        /*.tree_last     =*/ ubatch.tree_dev ? tree_last : nullptr,
+        /*.tree_probe    =*/ ubatch.tree_dev ? tree_probe : nullptr,
         /*.spec_accept   =*/ spec_accept.shape.n_seq > 0 ? &spec_accept : nullptr,
         /*.spec_accept_shape =*/ spec_accept.shape,
         /*.samplers    =*/ sampling.samplers,
@@ -6569,6 +6708,47 @@ int32_t llama_argmax_dev_rows(llama_context * ctx) {
     return ctx->get_argmax_dev_rows();
 }
 
+bool llama_set_tree_dev(llama_context * ctx, int32_t n_nodes) {
+    return ctx->set_tree_dev(n_nodes);
+}
+
+int32_t llama_tree_dev_n_out(const llama_context * ctx) {
+    return ctx->get_tree_dev_n_out();
+}
+
+void llama_tree_dev_next(llama_context * ctx, bool value) {
+    ctx->set_tree_dev_next(value);
+}
+
+bool llama_tree_dev_upload(llama_context * ctx, const int32_t * planes) {
+    ggml_tensor * t = ctx->get_tree_dev();
+    if (t == nullptr) {
+        return false;
+    }
+    ggml_backend_tensor_set(t, planes, 0, ggml_nbytes(t));
+    return true;
+}
+
+bool llama_tree_probe_get(llama_context * ctx, int32_t * data, int32_t n) {
+    ggml_tensor * t = ctx->get_tree_probe();
+    if (t == nullptr) {
+        return false;
+    }
+    ctx->synchronize();
+    ggml_backend_tensor_get(t, data, 0, std::min<size_t>(n, 65536)*sizeof(int32_t));
+    return true;
+}
+
+bool llama_tree_last_get(llama_context * ctx, int32_t * planes) {
+    ggml_tensor * t = ctx->get_tree_last();
+    if (t == nullptr) {
+        return false;
+    }
+    ctx->synchronize();
+    ggml_backend_tensor_get(t, planes, 0, ggml_nbytes(t));
+    return true;
+}
+
 bool llama_spec_accept_set(llama_context * ctx, const llama_spec_accept_seq * seqs, int32_t n_seq,
         const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token) {
     return ctx->spec_accept_set(seqs, n_seq, tree, n_rows, k1, nb, mask_token);
@@ -6709,6 +6889,13 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+}
+
+bool llama_memory_tree_fix(llama_memory_t mem, llama_seq_id seq_id, const llama_token * tok, const llama_pos * pos, int32_t n_tokens) {
+    if (!mem) {
+        return false;
+    }
+    return mem->tree_fix(seq_id, std::vector<llama_token>(tok, tok + n_tokens), std::vector<llama_pos>(pos, pos + n_tokens));
 }
 
 bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last) {

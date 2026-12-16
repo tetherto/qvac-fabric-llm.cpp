@@ -547,6 +547,44 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
+bool llama_kv_cache::tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return true;
+    }
+    std::vector<size_t> own;
+    for (size_t i = 0; i < tree_seqs.size(); ++i) {
+        if (tree_seqs[i] == seq_id) {
+            own.push_back(i);
+        }
+    }
+    if (own.size() != tok.size() || own.size() != pos.size()) {
+        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, tok.size(), seq_id);
+        return false;
+    }
+
+    auto & cells = v_cells[tree_strm];
+    for (size_t j = 0; j < own.size(); ++j) {
+        const uint32_t idx = tree_cells[own[j]];
+        if (!cells.seq_has(idx, seq_id)) {
+            continue;
+        }
+        const llama_pos p0 = cells.pos_get(idx);
+        llama_kv_cell_ext e = cells.ext_get(idx);
+        // a text token's 2-D position is its position (see apply_ubatch)
+        if (e.x == p0 && e.y == p0) {
+            e.x = e.y = pos[j];
+        }
+        e.tok = tok[j];
+        cells.ext_set(idx, e);
+        if (p0 != pos[j]) {
+            cells.pos_move(idx, pos[j]);
+        }
+    }
+
+    return true;
+}
+
 bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
     GGML_UNUSED(seq_id);
     GGML_UNUSED(pos_last);

@@ -1853,6 +1853,13 @@ private:
                     llama_set_argmax_dev(ctx_tgt, true)) {
                 SRV_INF("%s", "the drafter accepts its trees on the device\n");
             }
+            if (tree_dev_test_nodes() > 0) {
+                if (!llama_set_tree_dev(ctx_tgt, tree_dev_test_nodes())) {
+                    SRV_ERR("%s", "LLAMA_TREE_DEV_TEST: no tree on the device\n");
+                } else {
+                    SRV_INF("LLAMA_TREE_DEV_TEST: trees of %d draft entries verify from the device\n", tree_dev_test_nodes());
+                }
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -5404,6 +5411,68 @@ private:
     // (spec_draft_deferred): the paths are not injected after the accept
     bool spec_deferred_batch = false;
 
+    // LLAMA_TREE_DEV_TEST=N (a check of the tree verify from the device): a tree batch of one slot with N draft entries
+    // goes to the target as placeholders, its tree uploaded to the device (llama_tree_dev_upload), and the accept fixes the
+    // cells up (llama_memory_tree_fix). The outputs must match the host's tree verify
+    int32_t                  tree_dev_test_slot = -1;
+    std::vector<llama_token> tree_dev_test_tok;
+    std::vector<llama_pos>   tree_dev_test_pos;
+
+    static int32_t tree_dev_test_nodes() {
+        static const int32_t n = getenv("LLAMA_TREE_DEV_TEST") ? atoi(getenv("LLAMA_TREE_DEV_TEST")) : 0;
+        return n;
+    }
+
+    // swaps the batch's tree for placeholders and uploads it; the caller restores the batch from the returned copy
+    bool tree_dev_test_prepare(int32_t off, std::vector<common_batch::token> & saved) {
+        tree_dev_test_slot = -1;
+        const int32_t n = batch.view.size();
+        if (tree_dev_test_nodes() <= 0 || off != 0 || n != batch.size() || n != llama_tree_dev_n_out(ctx_tgt)) {
+            return false;
+        }
+        auto & toks = batch.view.tokens;
+        if (toks[0].tree_parent != -1) {
+            return false;
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            if (toks[i].tree_parent == -2 || toks[i].seq_id != toks[0].seq_id || toks[i].id == LLAMA_TOKEN_NULL) {
+                return false;
+            }
+        }
+        std::vector<int32_t> planes(6*n, 0);
+        tree_dev_test_tok.assign(n, 0);
+        tree_dev_test_pos.assign(n, 0);
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t par = toks[i].tree_parent;
+            planes[0*n + i] = toks[i].id;
+            planes[1*n + i] = par;
+            planes[2*n + i] = par < 0 ? 0 : planes[2*n + par] + 1;
+            planes[4*n + i] = toks[i].id;
+            planes[5*n + i] = par;
+            tree_dev_test_tok[i] = toks[i].id;
+            tree_dev_test_pos[i] = toks[i].pos[0];
+        }
+        llama_tree_dev_upload(ctx_tgt, planes.data());
+
+        saved = toks;
+        static const bool keep = getenv("LLAMA_TREE_DEV_TEST_KEEP") && atoi(getenv("LLAMA_TREE_DEV_TEST_KEEP")) != 0;
+        const llama_pos root = keep ? INT32_MIN : toks[0].pos[0];
+        for (int32_t i = 1; i < n && !keep; ++i) {
+            auto & t = toks[i];
+            for (auto & p : t.pos) {
+                if (p == t.pos[0]) {
+                    p = root + 1;
+                }
+            }
+            t.pos[0]       = root + 1;
+            t.id           = toks[0].id;
+            t.tree_parent  = 0;
+        }
+        llama_tree_dev_next(ctx_tgt, true);
+        tree_dev_test_slot = toks[0].seq_id;
+        return true;
+    }
+
     // when the batch just submitted is the trees of greedy slots and nothing else, in one ubatch, the drafter takes each
     // tree's accepted path from the target's arg-max on the device, injects it and drafts the next block behind the
     // verify (common_speculative_draft_deferred). The step then has no host step between the verify and the drafter: the
@@ -5512,7 +5581,30 @@ private:
         int ret = 0;
         spec_deferred_batch = false;
         queue_tasks.yield_to_queue([&]() {
+            std::vector<common_batch::token> tree_saved;
+            const bool tree_dev_test = tree_dev_test_prepare(off, tree_saved);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (tree_dev_test) {
+                batch.view.tokens = std::move(tree_saved);
+                static int n_probe = 0;
+                if (getenv("LLAMA_TREE_PROBE") && ret == 0 && n_probe++ < 2) {
+                    const int32_t n_probe_vals = getenv("LLAMA_TREE_PROBE_N") ? atoi(getenv("LLAMA_TREE_PROBE_N")) : 32;
+                    std::vector<int32_t> vals(n_probe_vals);
+                    llama_tree_probe_get(ctx_tgt, vals.data(), n_probe_vals);
+                    std::string s;
+                    const bool as_f32 = getenv("LLAMA_TREE_PROBE_F32") != nullptr;
+                    for (int32_t v : vals) {
+                        if (as_f32) {
+                            float f;
+                            memcpy(&f, &v, 4);
+                            s += std::to_string(f) + " ";
+                        } else {
+                            s += std::to_string(v) + " ";
+                        }
+                    }
+                    SRV_INF("tree probe %s: %s\n", getenv("LLAMA_TREE_PROBE"), s.c_str());
+                }
+            }
             // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next
             // blocks behind the verify, before the host has the target's results
             if (ret == 0) {
@@ -5520,6 +5612,38 @@ private:
             }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            // LLAMA_TREE_DUMP=path (debug): the logits of the first tree batches, appended as {n_rows, n_vocab, rows}
+            static const char * dump = getenv("LLAMA_TREE_DUMP");
+            static int n_dumped = 0;
+            if (ret == 0 && dump && n_dumped < 4 && off == 0 && batch.view.size() > 1 && batch.view.tokens[0].tree_parent == -1) {
+                FILE * f = fopen(dump, "ab");
+                const int32_t n  = batch.view.size();
+                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
+                fwrite(&n, 4, 1, f);
+                fwrite(&nv, 4, 1, f);
+                for (int32_t i = 0; i < n; ++i) {
+                    const int32_t tp[2] = { batch.view.tokens[i].id, batch.view.tokens[i].tree_parent };
+                    fwrite(tp, 4, 2, f);
+                    fwrite(llama_get_logits_ith(ctx_tgt, i), sizeof(float), nv, f);
+                }
+                fclose(f);
+                ++n_dumped;
+            }
+            // LLAMA_PLAIN_DUMP=path (debug): the logits of the first one-token batches, the reference of the tree dumps
+            static const char * pdump = getenv("LLAMA_PLAIN_DUMP");
+            static int n_pdumped = 0;
+            if (ret == 0 && pdump && n_pdumped < 48 && off == 0 && batch.view.size() == 1) {
+                FILE * f = fopen(pdump, "ab");
+                const int32_t n  = 1;
+                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
+                fwrite(&n, 4, 1, f);
+                fwrite(&nv, 4, 1, f);
+                const int32_t tp[2] = { batch.view.tokens[0].id, -1 };
+                fwrite(tp, 4, 2, f);
+                fwrite(llama_get_logits_ith(ctx_tgt, 0), sizeof(float), nv, f);
+                fclose(f);
+                ++n_pdumped;
             }
         });
 
@@ -5921,6 +6045,14 @@ private:
                         keep[e] = true;
                     }
                     const llama_pos pos_last = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1 + (llama_pos) path.size() - 1;
+                    if (tree_dev_test_slot == slot.id) {
+                        GGML_ASSERT(tree_dev_test_tok.size() == (size_t) n_draft + 1);
+                        if (!llama_memory_tree_fix(llama_get_memory(slot.ctx_tgt), slot.id, tree_dev_test_tok.data(),
+                                    tree_dev_test_pos.data(), (int32_t) n_draft + 1)) {
+                            GGML_ABORT("tree fix failed");
+                        }
+                        tree_dev_test_slot = -1;
+                    }
                     if (!llama_memory_tree_accept(llama_get_memory(slot.ctx_tgt), slot.id, keep.get(), (int32_t) n_draft + 1, pos_last)) {
                         GGML_ABORT("tree accept failed");
                     }
