@@ -676,6 +676,7 @@ endif()
 
 llama_build_and_test(test-backend-memory.cpp LINK ggml)
 target_include_directories(test-backend-memory PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_test(test-backend-memory NAME test-empty-tensor-buffer-growth ARGS --empty-tensor-buffer-growth)
 llama_test(test-backend-memory NAME test-sched-copy-prefix-cpu ARGS --copy-prefix-cpu)
 llama_test(test-backend-memory NAME test-sched-copy-prefix-device ARGS --copy-prefix-device)
 set_tests_properties(test-sched-copy-prefix-device PROPERTIES SKIP_RETURN_CODE 77)
