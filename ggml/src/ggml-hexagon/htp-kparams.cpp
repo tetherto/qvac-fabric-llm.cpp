@@ -61,7 +61,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
         case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
         case GGML_OP_TRI:             return HTP_OP_TRI;
-        case GGML_OP_PAD:             return HTP_OP_PAD;
+        case GGML_OP_PAD:
+        case GGML_OP_PAD_REFLECT_1D:  return HTP_OP_PAD;
         case GGML_OP_IM2COL:          return HTP_OP_IM2COL;
         case GGML_OP_IM2COL_3D:       return HTP_OP_IM2COL_3D;
         case GGML_OP_CONV_2D:         return HTP_OP_CONV_2D;
@@ -3649,12 +3650,40 @@ static bool htp_kparams_solve_im2col_3d(
     return false;
 }
 
+static bool htp_kparams_solve_pad_reflect_1d(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_pad_kernel_params * kparams
+) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * dst  = op;
+
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+
+    const uint32_t total_dst_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+
+    kparams->n_hvx       = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, total_dst_rows));
+    kparams->total_rows  = total_dst_rows;
+    kparams->elem_size   = (uint32_t) ggml_type_size(src0->type);
+    kparams->kernel_type = HTP_PAD_KERNEL_HVX_REFLECT_1D;
+    kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
+    kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
+
+    return true;
+}
+
 static bool htp_kparams_solve_pad(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
     struct htp_pad_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (op->op == GGML_OP_PAD_REFLECT_1D) {
+        return htp_kparams_solve_pad_reflect_1d(sess, op, kparams);
+    }
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * dst  = op;

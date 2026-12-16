@@ -11,6 +11,7 @@ enum htp_pad_kernel_type {
     HTP_PAD_KERNEL_HVX_DMA          = 1,
     HTP_PAD_KERNEL_HVX_CIRCULAR     = 2,
     HTP_PAD_KERNEL_HVX_CIRCULAR_DMA = 3,
+    HTP_PAD_KERNEL_HVX_REFLECT_1D   = 4,
 };
 
 struct htp_pad_vtcm_layout {

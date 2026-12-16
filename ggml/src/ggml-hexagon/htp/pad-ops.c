@@ -210,6 +210,55 @@ static void pad_job_per_hvx_hvx(const htp_thread_t * th, unsigned int nth, unsig
 }
 
 // ---------------------------------------------------------------------------
+// HVX PAD_REFLECT_1D kernel: the row is mirrored at its first and last element
+// ---------------------------------------------------------------------------
+
+#define PAD_REFLECT_CHUNK 32
+
+static inline void pad_reverse_chunk(float * restrict dst, const float * restrict src, uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) {
+        dst[k] = src[n - 1 - k];
+    }
+}
+
+// dst[k] = src[n - 1 - k]. Rows are only read and written with HVX, which sees what HVX and DMA wrote before,
+// and the reversal runs on the stack.
+static inline void pad_copy_reversed(float * dst, const float * src, uint32_t n) {
+    float __attribute__((aligned(128))) fwd[PAD_REFLECT_CHUNK];
+    float __attribute__((aligned(128))) rev[PAD_REFLECT_CHUNK];
+
+    for (uint32_t c = 0; c < n; c += PAD_REFLECT_CHUNK) {
+        const uint32_t m = MIN(PAD_REFLECT_CHUNK, n - c);
+        hvx_copy_f32_uu((uint8_t *) fwd, (const uint8_t *) (src + n - c - m), m);
+        pad_reverse_chunk(rev, fwd, m);
+        hvx_copy_f32_uu((uint8_t *) (dst + c), (const uint8_t *) rev, m);
+    }
+}
+
+static void pad_job_per_hvx_hvx_reflect_1d(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_pad_context * pctx = (const struct htp_pad_context *) data;
+    struct htp_ops_context * octx = pctx->octx;
+    htp_pad_preamble;
+
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, row_start);
+
+    for (uint32_t dst_row = row_start; dst_row < row_end; dst_row++) {
+        uint32_t i1, i2, i3;
+        pad_decompose_row(dst_row, ne1, ne2, pctx->kparams, &i1, &i2, &i3);
+
+        float       * dst_ptr = (float *) ((uint8_t *) dst->data + i1 * nb1 + i2 * nb2 + i3 * nb3);
+        const float * src_ptr = (const float *) pad_src_row_ptr(src, i1, i2, i3, 0, 0, 0);
+
+        hvx_copy_f32_uu((uint8_t *) (dst_ptr + lp0), (const uint8_t *) src_ptr, ne00);
+        pad_copy_reversed(dst_ptr, src_ptr + 1, (uint32_t) lp0);
+        pad_copy_reversed(dst_ptr + lp0 + ne00, src_ptr + ne00 - 1 - rp0, (uint32_t) rp0);
+    }
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, row_start);
+}
+
+// ---------------------------------------------------------------------------
 // HVX + DMA PAD kernel - aligned, double-buffered
 // ---------------------------------------------------------------------------
 
@@ -578,6 +627,9 @@ int op_pad(struct htp_ops_context * octx) {
             break;
         case HTP_PAD_KERNEL_HVX_DMA:
             work_queue_run(octx->ctx->hvx_queue, pad_job_per_hvx_hvx_dma,          &pctx, n_hvx);
+            break;
+        case HTP_PAD_KERNEL_HVX_REFLECT_1D:
+            work_queue_run(octx->ctx->hvx_queue, pad_job_per_hvx_hvx_reflect_1d,   &pctx, n_hvx);
             break;
         default:
             work_queue_run(octx->ctx->hvx_queue, pad_job_per_hvx_hvx,              &pctx, n_hvx);
