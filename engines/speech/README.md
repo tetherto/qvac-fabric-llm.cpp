@@ -1,6 +1,6 @@
 # Fabric speech engines
 
-On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qvac-fabric-llm.cpp/tree/master/ggml): speech-to-text, speaker diarization, end-of-utterance detection, text-to-speech, voice cloning, sound effects, speech-to-speech, enhancement, and music generation.
+On-device speech and audio AI in C++17 on [ggml](../../ggml/): speech-to-text, speaker diarization, end-of-utterance detection, text-to-speech, voice cloning, sound effects, speech-to-speech, enhancement, and music generation.
 
 | Property | Value |
 |---|---|
@@ -10,7 +10,7 @@ On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qva
 | Desktop | Linux, macOS, Windows |
 | Mobile | Android arm64-v8a, iOS arm64; model and backend coverage varies by engine |
 | Backends | CPU, Metal, Vulkan, OpenCL, CUDA, WebGPU (Dawn, opt-in; see [WebGPU](#webgpu-dawn)); selected models also support explicit Hexagon placement or optional Apple Core ML sidecars |
-| Shared ggml | One `qvac-fabric` dependency: the `ggml/` tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp), the same ggml the LLM stack ships |
+| Shared ggml | The same [ggml tree](../../ggml/) as the language engine |
 
 ## Supported models
 
@@ -48,8 +48,15 @@ These standard TDT sidecars retain native weights even with
 `PARAKEET_COREML_ONLY=1`; incompatible encoder-less GGUFs fail at load time.
 Standard TDT push streams default to 30-second chunks and reject smaller explicit
 chunks to prevent phrase loss. Small PCM writes and final tail flushing remain
-supported; full TranscribePsy EU retains its separate streaming policy. See the
+supported; full TranscribePsy EU retains its separate streaming policy, and
+TranscribePsy2 streams from 2-second chunks. See the
 [Parakeet streaming contract](parakeet/docs/api.md).
+
+TranscribePsy2-0.6B's optional Clean Mode, which drops fillers and repeated
+words, ships inside the GGUF as a low-rank adapter and is switched on at load
+with `--clean-mode` or `EngineOptions::clean_mode`; Core ML sidecars exported
+with `--clean-mode` serve both modes from one bundle. See
+[TranscribePsy2](parakeet/docs/models.md#transcribepsy2).
 
 The standard TDT ggml encoder masks right-padding in attention and convolution,
 so padding cannot alter valid encoder frames. Offline TDT still re-encodes
@@ -70,7 +77,7 @@ windows in push streams; accuracy can vary with the available context.
 | AudioGen | MiniMax-Music3 | Desktop music generation on CPU or GPU, optional [Core ML conditioner projection](audiogen/docs/backends.md#minimax-core-ml-conditioner), and metadata-only [memory-fit preflight](audiogen/docs/memory-fit.md); unavailable on Android/iOS |
 
 Parakeet also accepts explicit [AMD XDNA](parakeet/docs/backends.md#amd-xdna-npu)
-selection through Fabric LLM's native GGML backend. It uses the existing GGUF,
+selection through Fabric's native GGML backend. It uses the existing GGUF,
 requires matching XDNA runtime artifacts, and schedules unsupported operations
 on CPU. Q8_0 matrices stay on the host; use F16 for NPU validation.
 
@@ -218,7 +225,9 @@ feedback on macOS 15 and 26; see the [Core ML guide](tts/docs/cosyvoice3.md#core
 `scripts/coreml/bench-load-time.py` measures Core ML load time for the
 Chatterbox sidecars: first-load compile on a fresh host identity, warm load,
 time until every function is ready with and without the admission gate, and
-whether loaded functions share weight memory. The
+whether loaded functions share weight memory. It samples the power source and
+Low Power Mode after every measurement, records the sample with each result
+row and flags the rows next to a sample that differs from the start's. The
 [Core ML load time measurements](docs/COREML-LOAD-TIME.md#setup-and-usage)
 list its requirements, the commands to run it and the recorded results.
 
@@ -264,7 +273,7 @@ Parler, CosyVoice3 and Audio8 sample their tokens, so their WebGPU and CPU
 renders diverge after the first differing token the way any two backends do;
 the transcripts are the check. They rely on ggml-webgpu computing the matmul
 and flash-attention ops they mark `GGML_PREC_F32` with f32 activations and
-f32 accumulation, which the fabric ggml provides since qvac-fabric-llm.cpp
+f32 accumulation, which the fabric ggml provides since qvac-fabric
 `be6e387b` (ported from ggml-speech 2026-10-27) and on the temp-11739 line
 since its base `ee1ccf4e3`; with an older ggml their
 decoders overflow f16 and produce NaN logits, silence or

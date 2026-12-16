@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -88,6 +89,13 @@ bool write_wav(const std::string & path, const std::vector<float> & pcm, int sam
     return true;
 }
 
+bool write_text(const std::string & path, const std::string & text) {
+    std::FILE * file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    const bool ok = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    return std::fclose(file) == 0 && ok;
+}
+
 tts_cpp::audio8::VoicePrompt load_voice(const options & opts) {
     if (opts.ref_audio.empty()) return {};
     return tts_cpp::audio8::load_voice_prompt(opts.ref_audio, opts.ref_text);
@@ -110,6 +118,26 @@ tts_cpp::audio8::EngineOptions to_engine_options(const options & opts) {
     engine.verbose = opts.verbose;
     engine.backends_dir = opts.backends_dir;
     if (!opts.backend.empty()) engine.backend = opts.backend;
+    using CoremlOptions = tts_cpp::CoremlOptions;
+    if (!opts.coreml_cache_dir.empty()) engine.coreml.cache_dir = opts.coreml_cache_dir;
+    if (!opts.coreml_units.empty()) engine.coreml.compute_units = opts.coreml_units;
+    if (opts.coreml_require) engine.coreml.use = CoremlOptions::Use::require;
+    if (opts.coreml_wait == "none") engine.coreml.wait = CoremlOptions::Wait::none;
+    if (opts.coreml_wait == "construct") engine.coreml.wait = CoremlOptions::Wait::construct;
+    if (opts.coreml_wait == "call") engine.coreml.wait = CoremlOptions::Wait::call;
+    if (opts.coreml_prewarm == "none") engine.coreml.prewarm = CoremlOptions::Prewarm::none;
+    if (opts.coreml_prewarm == "minimal") engine.coreml.prewarm = CoremlOptions::Prewarm::minimal;
+    if (opts.coreml_prewarm == "predicted") engine.coreml.prewarm = CoremlOptions::Prewarm::predicted;
+    if (opts.coreml_prewarm == "all") engine.coreml.prewarm = CoremlOptions::Prewarm::all;
+    engine.coreml_ignore_prebuilt = opts.coreml_ignore_prebuilt;
+#if defined(__APPLE__)
+    const char * shared_cache = std::getenv("QVAC_COREML_CACHE_DIR");
+    const char * home = std::getenv("HOME");
+    if (!engine.coreml.cache_dir && (!shared_cache || !*shared_cache) && home && *home) {
+        engine.coreml.cache_dir =
+            std::string(home) + "/Library/Application Support/qvac-speech/coreml";
+    }
+#endif
     return engine;
 }
 
@@ -154,8 +182,20 @@ int main(int argc, char ** argv) {
 
     try {
         const tts_cpp::audio8::VoicePrompt voice = load_voice(opts);
+        const auto constructing = std::chrono::steady_clock::now();
         tts_cpp::audio8::Engine engine(to_engine_options(opts));
+        const double construct_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - constructing).count();
         const tts_cpp::audio8::SynthesisResult result = speak(engine, opts, voice);
+        std::fprintf(stderr,
+            "[audio8-coreml] construct_ms=%.3f codec=%s coreml_pending=%s\n",
+            construct_ms, result.codec_synthesis_backend.c_str(),
+            result.coreml_pending ? "true" : "false");
+        if (!opts.coreml_status_json.empty() &&
+            !write_text(opts.coreml_status_json, engine.coreml_status() + "\n")) {
+            std::fprintf(stderr, "cannot write %s\n", opts.coreml_status_json.c_str());
+            return 1;
+        }
         if (!write_wav(opts.out, result.pcm, result.sample_rate)) {
             std::fprintf(stderr, "cannot write %s\n", opts.out.c_str());
             return 1;

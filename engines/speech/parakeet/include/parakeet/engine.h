@@ -84,6 +84,9 @@ namespace parakeet {
 struct CoremlFitTotals {
     uint64_t ggml_required_bytes = 0;
     uint64_t coreml_bytes = 0;
+    // FitResult::coreml.required: an encoder-less GGUF has no ggml route, so
+    // a memory budget never turns Core ML off for it.
+    bool     coreml_required = false;
 };
 
 struct EngineOptions {
@@ -251,6 +254,17 @@ struct EngineOptions {
     // for what EngineOptions does not carry (audio_seconds, margin_bytes,
     // nemotron_chunk_ms), which can differ from the host's assessment.
     std::optional<CoremlFitTotals> coreml_fit;
+
+    // TranscribePsy2 Clean Mode: transcribe with the model's clean-up adapter,
+    // which drops fillers and false starts instead of writing speech verbatim.
+    // Needs a TDT GGUF converted with `--clean-mode embed`; construction
+    // throws for any other model. Fixed for the life of the engine: build a
+    // second Engine to switch. On Core ML it runs from dual-mode sidecars
+    // (exported with `--clean-mode`, they add a `clean` function over the
+    // verbatim weights); a verbatim-only sidecar counts as absent, so that
+    // stage runs on ggml, and construction throws when coreml.use is require
+    // and the encoder sidecar is not dual-mode.
+    bool clean_mode = false;
 };
 
 // Resolved compute device the Engine is actually running on, after

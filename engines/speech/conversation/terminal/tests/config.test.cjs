@@ -6,11 +6,28 @@ const path = require('node:path');
 const { WORKSPACE_ROOT, createDefaults, migrateConfiguration, normalizeConfiguration, buildArguments, quoteArgument, terminalCommand, readConfiguration, writeConfiguration } = require('../config.cjs');
 const sharedDefaults = require('../../config/defaults.json');
 
+test('desktop tools are forwarded only when explicitly requested', () => {
+  assert(!buildArguments({}).includes('--desktop-tools'));
+  assert(buildArguments({ additionalArguments: ['--desktop-tools'] }).includes('--desktop-tools'));
+});
+
+test('workspace replacement authorization is an explicit native argument', () => {
+  const additionalArguments = ['--tool-workspace', 'workspace', '--tool-replace-document', 'report.txt'];
+  assert.deepEqual(buildArguments({ additionalArguments }, { events: false }).slice(-4), additionalArguments);
+});
+
+test('custom models can forward a Jinja template file', () => {
+  const args = buildArguments({ llmModel: 'custom.gguf', chatTemplateFile: 'custom template.jinja' });
+  assert.equal(args[args.indexOf('--llm-model') + 1], 'custom.gguf');
+  assert.equal(args[args.indexOf('--chat-template-file') + 1], 'custom template.jinja');
+  assert(!buildArguments({}).includes('--chat-template-file'));
+});
+
 test('monorepo defaults resolve the sibling workspace and in-tree speech classifier', () => {
   assert.equal(WORKSPACE_ROOT, path.resolve(__dirname, '../../../../../..'));
   const defaults = createDefaults(WORKSPACE_ROOT);
-  assert.equal(defaults.speechVadModel, path.join(WORKSPACE_ROOT,
-    'qvac-fabric-llm.cpp/engines/speech/third_party/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin'));
+  assert.equal(defaults.speechVadModel, path.resolve(__dirname,
+    '../../../third_party/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin'));
   assert.equal(defaults.asrModel, path.join(WORKSPACE_ROOT,
     'speech-to-speech-exploration/models/transcribepsy-eu/transcribepsy-250m-eu.gguf'));
 });
@@ -21,11 +38,12 @@ test('retired factory speech classifier paths migrate without altering custom as
   const choices = { ...defaults, tts: 'chatterbox', temperature: 0.456,
     referenceAudio: path.join(workspace, 'my-reference.wav'), llmProfile: 'custom',
     llmModel: path.join(workspace, 'my-model.gguf'), customLlmModel: path.join(workspace, 'my-model.gguf') };
-  for (const repository of ['qvac-fabric-speech.cpp', 'qvac-ext-lib-whisper.cpp']) {
-    const previous = { ...choices, speechVadModel: path.join(workspace, repository,
-      'third_party/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin') };
+  const fabric = 'qvac-fabric';
+  const classifier = 'third_party/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin';
+  for (const repository of ['qvac-ext-lib-whisper.cpp', fabric + '-speech.cpp', fabric + '-llm.cpp/engines/speech']) {
+    const previous = { ...choices, speechVadModel: path.join(workspace, repository, classifier) };
     assert.deepEqual(migrateConfiguration(previous, defaults), choices);
-    const filename = path.join(workspace, `${repository}.json`);
+    const filename = path.join(workspace, 'settings.json');
     await fs.writeFile(filename, JSON.stringify(previous));
     const loaded = await readConfiguration(filename, defaults);
     assert.equal(loaded.speechVadModel, defaults.speechVadModel);
@@ -33,9 +51,16 @@ test('retired factory speech classifier paths migrate without altering custom as
     assert.equal(loaded.referenceAudio, choices.referenceAudio);
     assert.equal(loaded.temperature, choices.temperature);
   }
-  const custom = { ...choices, speechVadModel: path.join(workspace,
-    'qvac-fabric-speech.cpp/third_party/whisper.cpp/models/my-silero.bin') };
-  assert.deepEqual(migrateConfiguration(custom, defaults), custom);
+  for (const asset of [
+    'qvac-fabric-custom.cpp/engines/speech/' + classifier,
+    'qvac-fabric-custom.cpp/' + classifier,
+    fabric + '-speech.cpp/engines/speech/' + classifier,
+    fabric + '-llm.cpp/' + classifier,
+    fabric + '-speech.cpp/third_party/whisper.cpp/models/my-silero.bin'
+  ]) {
+    const custom = { ...choices, speechVadModel: path.join(workspace, asset) };
+    assert.deepEqual(migrateConfiguration(custom, defaults), custom);
+  }
   assert.equal(migrateConfiguration({ ...choices, speechVadModel: '' }, defaults).speechVadModel, '');
 });
 
@@ -609,7 +634,7 @@ test('language model selection preserves custom weights and tuned sampling', asy
   assert.equal(custom.llmProfile, 'custom');
   assert.equal(custom.customLlmModel, custom.llmModel);
   assert.equal(custom.llmName, 'Custom GGUF');
-  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b']) {
+  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b', 'qwen4-35b-a3b']) {
     const qwen = createModelProfiles().find(model => model.id === id);
     assert(qwen, `Missing language model profile: ${id}`);
     const selected = await writeConfiguration(filename, { ...custom, llmProfile: qwen.id, llmModel: qwen.path });

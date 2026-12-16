@@ -207,7 +207,7 @@ cmake -S parakeet -B build-opencl -DGGML_OPENCL=ON
 
 ## AMD XDNA NPU
 
-Parakeet uses Fabric LLM's native GGML XDNA backend and the existing GGUF model.
+Parakeet uses Fabric's native GGML XDNA backend and the existing GGUF model.
 It needs no ONNX export or ONNX Runtime session. Select it with
 `EngineOptions::backend = "xdna"` or `--backend xdna`; `XDNA0` is accepted too.
 `Engine::backend_device()` reports `BackendDevice::NPU` for this selection.
@@ -382,7 +382,11 @@ The compiled sidecar must sit next to the GGUF and use this name:
 
 For example, both `parakeet-tdt-0.6b-v3.f16.gguf` and
 `parakeet-tdt-0.6b-v3.q8_0.gguf` resolve to
-`parakeet-tdt-0.6b-v3-encoder.mlmodelc`.
+`parakeet-tdt-0.6b-v3-encoder.mlmodelc`. An `-imat` qualifier goes with the
+quant tag: `transcribepsy2-0.6b-q4_0-imat.gguf` resolves to
+`transcribepsy2-0.6b-encoder.mlmodelc`. A model loaded in
+[Clean Mode](models.md#clean-mode-on-core-ml) resolves the same names and uses
+a sidecar only when it was exported with `--clean-mode`.
 Sortformer v2.1 may also load
 `diar_streaming_sortformer_4spk-v2.1-encoder.mlmodelc` for exact-shape batch
 inference and
@@ -630,7 +634,10 @@ TranscribePsy publishes ready-made
 ([qvac/TranscribePsy-250M-EU-sub-coreml](https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-coreml);
 `scripts/download-all-models.sh transcribepsy` fetches them) and that
 `export-encoder-coreml-ane.py` / `export-decoder-coreml-ane.py` export from any
-offline TDT GGUF. Both sit next to the GGUF under the usual derived names:
+offline TDT GGUF, with or without block biases (TDT 0.6B-v3 and
+TranscribePsy2-0.6B are trained without them;
+[TranscribePsy2 recipe](models.md#transcribepsy2-on-core-ml)). Both sit next to
+the GGUF under the usual derived names:
 
 ```text
 <model>.gguf
@@ -688,6 +695,12 @@ python parakeet/scripts/export-decoder-coreml-ane.py \
   --out  parakeet/models/transcribepsy-250m-eu-sub-decoder.mlpackage \
   --compile-dir parakeet/models --nbits-out 6 --check
 ```
+
+Both exporters take `--clean-mode` for a GGUF that embeds the TranscribePsy2
+Clean Mode adapter and then write a
+[dual-mode bundle](models.md#clean-mode-on-core-ml): the verbatim graph as the
+default function `main` and the adapted one as `clean`, sharing the base
+weights.
 
 To create the encoder-less EU-sub GGUF accompanying these sidecars, use
 [`strip-encoder-gguf.py`](models.md#transcribepsy) after exporting from the full
@@ -925,8 +938,8 @@ reports `ANECompilerService`'s growth during the loads: its peak less its size
 when the first load started. `scripts/check-coreml-memory-schedule.py` checks
 the reports against the templates: the peak increment against what fit
 charges; each prepare, load, resident step and the compiler's growth, times
-1.25 and rounded up to 1 MiB, against the template's constant (the rule the
-constants were set by, so a constant that lost its margin fails); and the
+1.25 and rounded up to 1 MiB, against the template's constant (each
+constant holds at least that, so a constant that lost its margin fails); and the
 steady growth against the three capacities' resident parts. The compiler's
 growth is held to the reserve over the whole run and per load (from the
 service's size when that load started). A run fails when a capacity shows no
@@ -946,11 +959,12 @@ passes on the same host:
 | Host | Runs | Peak increment | Largest prepare | Largest load and warm | Largest resident step | Steady growth | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 18 | 64.7-138.0 MiB | 64.8-86.1 MiB | 12.7-96.7 MiB | 6.6-108.8 MiB | 30.6-138.0 MiB | 280.0-557.1 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 250 | 55.4-151.6 MiB | 61.1-88.3 MiB | 12.9-112.5 MiB | 15.4-123.6 MiB | 23.7-151.6 MiB | 143.1-737.9 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 559 | 55.4-153.8 MiB | 60.2-93.2 MiB | 12.9-121.0 MiB | 15.4-125.1 MiB | 23.7-153.8 MiB | 80.7-737.9 MiB |
 
 The ranges are over runs, each run's largest value. The M4 Max row is every
-CI run of the current tool (250 runs). Steady growth comes from the runs that
-recorded the settled footprint (14 on the M2, all 250 on the M4 Max). One M4
+CI run of the current tool in which every capacity became ready (559 runs).
+Steady growth comes from the runs that recorded the settled footprint (14 on
+the M2, all 559 on the M4 Max). One M4
 Max run started on a warm compiler and measured no compile, so the compiler's
 growth range leaves it out.
 The earlier runs recorded the footprint when each load started, which gives
@@ -959,14 +973,14 @@ taken from its smallest size during their prepares, which all come before the
 first load. With the adjacent bundles loading in the background instead (2
 runs on the M2), the peak increment was 88.0-91.6 MiB against today's
 921.7 MiB charge. Each constant is 1.25 times the largest value over every run
-on both hosts, rounded up to 1 MiB (`memory.measured` in `template.json`):
+on both hosts, rounded up to 8 MiB (`memory.measured` in `template.json`):
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 88.3 MiB (M4 Max) | 111 MiB |
-| `load_peak_bytes.cpu_and_ane` | 112.5 MiB (M4 Max) | 141 MiB |
-| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 123.6 MiB (M4 Max) | 155 MiB |
-| `ane_compile_reserve_bytes` | 737.9 MiB (M4 Max) | 923 MiB |
+| prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 93.2 MiB (M4 Max) | 120 MiB |
+| `load_peak_bytes.cpu_and_ane` | 121.0 MiB (M4 Max) | 152 MiB |
+| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 125.1 MiB (M4 Max) | 160 MiB |
+| `ane_compile_reserve_bytes` | 737.9 MiB (M4 Max) | 928 MiB |
 
 The first prepare and load of a process pay Core ML's start-up whichever
 capacity they are for, so every template records the same values. On
@@ -974,13 +988,13 @@ capacity they are for, so every template records the same values. On
 Engine keeps them outside the process, so a loaded capacity costs the process
 tens of MiB, not its 191 MiB `weight.bin`. A load's increment is usually
 released when the capacity is ready, but in 7 of 18 runs on the M2 and 14 of
-250 on the M4 Max one load grew the footprint by 59-113 MiB a few seconds in,
+the first 250 on the M4 Max one load grew the footprint by 59-113 MiB a few seconds in,
 and most of that stayed.
 Because the next load starts as soon as a capacity is ready, a step also takes
-in the start of the next load, so the largest step (123.6 MiB) is an upper
+in the start of the next load, so the largest step (125.1 MiB) is an upper
 bound for one capacity; the steady growth of all three stayed within
-151.6 MiB. For `prewarm = all`, fit charges 3 x 155 + 141 = 606 MiB, against
-a largest measured peak increment of 151.6 MiB. The compiler is checked on its
+153.8 MiB. For `prewarm = all`, fit charges 3 x 160 + 152 = 632 MiB, against
+a largest measured peak increment of 153.8 MiB. The compiler is checked on its
 growth because a shared runner's `ANECompilerService` holds whatever earlier jobs
 left it; its largest growth (737.9 MiB) came on the M4 Max on top of about
 646 MiB that earlier jobs had left it. The reserve only gates cold loads at run time (they wait for that much
@@ -1005,28 +1019,28 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 248 | 49.7-106.8 MiB | 63.1-101.4 MiB | 31.0-93.2 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 332 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.9 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (248 runs). Each constant
-is 1.25 times the largest value over the 270 runs, rounded up to 1 MiB:
+The M4 Max row is every CI run of the current tool (332 runs). Each constant
+is 1.25 times the largest value over the 354 runs, rounded up to 8 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 101.4 MiB (M4 Max) | 127 MiB |
-| `load_peak_bytes.cpu_and_ane` | 93.2 MiB (M4 Max) | 117 MiB |
-| resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
-| `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
+| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 103.0 MiB (M4 Max) | 136 MiB |
+| `load_peak_bytes.cpu_and_ane` | 96.9 MiB (M4 Max) | 128 MiB |
+| resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 144 MiB |
+| `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1240 MiB |
 
-The largest preparation increment, 106,365,336 bytes, came from a
-[2026-11-23 CI run](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/45190140829).
-Its 1.25 margin requires 127 MiB after rounding; the checker and its safety
-margin are unchanged.
+The largest preparation increment, 108,020,168 bytes, came from a
+2026-12-03 CI run.
+Its 1.25 margin requires 129 MiB, which the 8 MiB rounding raises to
+136 MiB; the checker and its safety margin are unchanged.
 
-Fit charges the capacity 137 + 127 = 264 MiB, against a largest measured
+Fit charges the capacity 144 + 136 = 280 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 10 of 248 on the M4 Max the load
-grew the footprint by 83-93 MiB and the step to the settled footprint was
-96-109 MiB. The
+resident: in 3 of 22 runs on the M2 and 20 of 332 on the M4 Max the load
+grew the footprint by 83-96 MiB and the step to the settled footprint was
+89-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
 sampler errors, a compile segment, an `ANECompilerService` sample during the
 load and the passes that overlapped the background work. Runs recorded before

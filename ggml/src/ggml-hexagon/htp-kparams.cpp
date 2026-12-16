@@ -25,7 +25,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DIV:             return HTP_OP_DIV;
         case GGML_OP_DUP:
         case GGML_OP_CPY:
-        case GGML_OP_CONT:            return HTP_OP_CPY;
+        case GGML_OP_CONT:
+        case GGML_OP_SET:             return HTP_OP_CPY;
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
@@ -128,6 +129,55 @@ bool htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_
            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] * src1->ne[3] > 1 &&
            src1->nb[0] == ggml_type_size(src1->type) && htp_rows_stride(src1->ne, src1->nb, &s1) &&
            dst->nb[0] == ggml_type_size(dst->type) && htp_rows_stride(dst->ne, dst->nb, &sd);
+}
+
+// In-place SET as a copy from src1 into the strided region of dst it overwrites
+static ggml_tensor htp_set_region(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src1 = op->src[1];
+    const size_t offset = (size_t) ggml_get_op_params_i32(op, 3);
+
+    ggml_tensor region = *op;
+    region.op = GGML_OP_CPY;
+    std::fill(std::begin(region.src), std::end(region.src), nullptr);
+    region.src[0] = op->src[1];
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        region.ne[i] = src1->ne[i];
+    }
+    region.nb[0] = ggml_type_size(op->type);
+    region.nb[1] = (size_t) ggml_get_op_params_i32(op, 0);
+    region.nb[2] = (size_t) ggml_get_op_params_i32(op, 1);
+    region.nb[3] = (size_t) ggml_get_op_params_i32(op, 2);
+    region.view_offs += offset;
+    if (region.data) {
+        region.data = (char *) region.data + offset;
+    }
+    return region;
+}
+
+static bool htp_set_is_inplace(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
+}
+
+static bool htp_span_extend(uint64_t * end, int64_t ne, uint64_t nb) {
+    uint64_t span = 0;
+    return ne > 0 && !__builtin_mul_overflow((uint64_t) (ne - 1), nb, &span) && !__builtin_add_overflow(*end, span, end);
+}
+
+static bool htp_region_span_extend(const ggml_tensor & region, uint64_t * end) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (!htp_span_extend(end, region.ne[i], region.nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// every byte SET writes, from its offset to the end of its last element, lies inside dst
+static bool htp_set_fits(const struct ggml_tensor * op) {
+    const ggml_tensor region = htp_set_region(op);
+    uint64_t end = (uint64_t) (uint32_t) ggml_get_op_params_i32(op, 3);
+    return ggml_get_op_params_i32(op, 3) >= 0 && !__builtin_add_overflow(end, (uint64_t) region.nb[0], &end) &&
+           htp_region_span_extend(region, &end) && end <= ggml_nbytes(op);
 }
 
 ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
@@ -5721,6 +5771,14 @@ static void htp_opnode_merge_binary_plane_rows(const struct ggml_hexagon_session
 void htp_opnode_collapse(const struct ggml_hexagon_session * sess, htp_opnode & node) {
     const uint32_t n_hvx = htp_session_n_hvx(sess);
 
+    if (node.node && node.node->op == GGML_OP_SET) {
+        const ggml_tensor * region = node.add_dummy(htp_set_region(node.node));
+        node.inputs.clear();
+        node.inputs.push_back(region->src[0]);
+        node.outputs[0] = region;
+        return;
+    }
+
     if (htp_opnode_is_plain_binary(node)) {
         htp_opnode_merge_binary_plane_rows(sess, node);
         return;
@@ -6005,6 +6063,13 @@ bool htp_kparams_solve(
 
         case HTP_OP_CPY:
         case HTP_OP_CPY_FENCE:
+            if (op->op == GGML_OP_SET) {
+                if (!htp_set_is_inplace(op) || !htp_set_fits(op)) {
+                    return false;
+                }
+                const ggml_tensor region = htp_set_region(op);
+                return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, &region, kparams);
+            }
             return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, op, kparams);
 
         case HTP_OP_IM2COL:

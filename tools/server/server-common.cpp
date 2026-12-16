@@ -1164,7 +1164,7 @@ static std::string qvac_image_limit_error(const mtmd_helper_init_opt & opt) {
     return msg;
 }
 
-static std::string qvac_audio_limit_error(mtmd_context * mctx, const mtmd_helper_init_opt & opt) {
+std::string qvac_audio_limit_error(mtmd_context * mctx, const mtmd_helper_init_opt & opt) {
     std::string msg = "audio is longer than the media length limit";
     if (opt.max_audio_frames > 0) {
         const int rate = mctx ? mtmd_get_audio_sample_rate(mctx) : 0;

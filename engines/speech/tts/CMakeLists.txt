@@ -14,11 +14,12 @@ else()
 endif()
 
 option(TTS_CPP_BUILD_LIBRARY     "tts-cpp: build the tts-cpp library"                        ON)
+option(TTS_CPP_QWEN3_TTS          "tts-cpp: build Qwen3-TTS with the Fabric llama and mtmd libraries" OFF)
 option(TTS_CPP_BUILD_SHARED      "tts-cpp: build tts-cpp as a SHARED library (otherwise STATIC). Defaults to OFF; the test harnesses (test-mtl-tokenizer, test-supertonic-*) link against tts-cpp directly and use detail-namespaced symbols outside the TTS_CPP_API public surface, so SHARED hides them and disables those targets. Decoupled from BUILD_SHARED_LIBS because ggml's own CMake declares its own option(BUILD_SHARED_LIBS) which pollutes the cache with a platform-dependent default once any configure has run; using a project-namespaced option keeps the two independent and prevents a second configure from silently flipping linkage." OFF)
 option(TTS_CPP_BUILD_EXECUTABLES "tts-cpp: build tts-cli, mel2wav, CosyVoice, Supertonic, Parler, LavaSR, and Audio8 command-line tools" ${TTS_CPP_STANDALONE_DEFAULT})
 option(TTS_CPP_BUILD_TESTS       "tts-cpp: build per-stage numerical validation harnesses"   ${TTS_CPP_STANDALONE_DEFAULT})
 option(TTS_CPP_INSTALL           "tts-cpp: generate install rules"                           ON)
-option(TTS_CPP_USE_SYSTEM_GGML   "tts-cpp: use find_package(ggml) instead of add_subdirectory(ggml). Defaults to ON for qvac-fabric-speech.cpp and vcpkg builds. OFF requires tts/ggml to be the ggml/ tree of qvac-fabric-llm.cpp, staged via scripts/setup-ggml.sh (or by hand); no patches overlay — that tree is patched at the commit level." ON)
+option(TTS_CPP_USE_SYSTEM_GGML   "tts-cpp: use find_package(ggml) instead of add_subdirectory(ggml). Defaults to ON for qvac-fabric and vcpkg builds. OFF requires tts/ggml to be the ggml/ tree of qvac-fabric, staged via scripts/setup-ggml.sh (or by hand); no patches overlay — that tree is patched at the commit level." ON)
 # Note: the standalone chatterbox.cpp repo carries a TTS_CPP_GGML_LIB_PREFIX
 # option here that controls renaming of bundled libggml-*.so to
 # libspeech-ggml-*.so when add_subdirectory(ggml) builds it locally. This
@@ -165,14 +166,14 @@ if (NOT TARGET ggml)
         if (NOT ggml_FOUND)
             message(FATAL_ERROR
                 "tts-cpp: system-installed GGML library not found.  Install the "
-                "`qvac-fabric` vcpkg port (the ggml of qvac-fabric-llm.cpp) "
+                "`qvac-fabric` vcpkg port "
                 "and re-run cmake.")
         endif()
         add_library(ggml ALIAS ggml::ggml)
     else()
         # Bundled-ggml dev build path (TTS_CPP_USE_SYSTEM_GGML=OFF).
         # Expects `tts-cpp/ggml/` to be the ggml/ tree of
-        # tetherto/qvac-fabric-llm.cpp — the shared QVAC ggml carrying every
+        # tetherto/qvac-fabric — the shared QVAC ggml carrying every
         # infrastructure patch + the fused speech op family as commits (not
         # as a patches/ overlay).
         #
@@ -183,7 +184,7 @@ if (NOT TARGET ggml)
         if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ggml/CMakeLists.txt")
             message(FATAL_ERROR
                 "tts-cpp: bundled-ggml build requires tts/ggml/ to be "
-                "the ggml/ tree of tetherto/qvac-fabric-llm.cpp. Run "
+                "the ggml/ tree of tetherto/qvac-fabric. Run "
                 "scripts/setup-ggml.sh to stage it, or pass "
                 "-DTTS_CPP_USE_SYSTEM_GGML=ON to consume the "
                 "`qvac-fabric` vcpkg port.")
@@ -372,6 +373,7 @@ set(TTS_CPP_LIB_SOURCES
     src/audio8/lm.cpp
     src/audio8/codec_ops.cpp
     src/audio8/codec_decode.cpp
+    src/audio8/codec_coreml.cpp
     src/audio8/codec_encode.cpp
     src/audio8/window_stream.cpp
     src/audio8/coreml_path.cpp
@@ -507,15 +509,34 @@ if (TTS_CPP_BUILD_LIBRARY)
         message(STATUS "tts-cpp: Core ML sidecars enabled (TTS_CPP_USE_COREML): Audio8 codec, Supertonic encoder/vector/vocoder, Chatterbox S3Gen stages, Pocket FlowLM step and Mimi decoder, CosyVoice3 stages, Parler DAC/optional decoder, MOSS stages, LavaSR denoiser/enhancer")
     endif()
     # Shared Core ML runtime (coreml): compiled into libtts-cpp under its
-    # own namespace when TTS_CPP_COREML is on. Parler's DAC and Supertonic's
-    # vocoder load through it and, with TTS_CPP_COREML_GENERATE (macOS default),
-    # are generated from the GGUF with the embedded templates below.
+    # own namespace when TTS_CPP_COREML is on. With TTS_CPP_COREML_GENERATE
+    # (macOS default), the models below can generate from their GGUF weights.
     include(${CMAKE_CURRENT_SOURCE_DIR}/../coreml/qvac_coreml.cmake)
     qvac_coreml_add_to(tts-cpp NAMESPACE tts_cpp_coreml PREFIX TTS_CPP ENABLE ${TTS_CPP_COREML}
         TEMPLATES "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parler-dac-w128"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/audio8-codec-w64"
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-w64"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64")
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-step-c1024"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-mimi"
+        PROVIDED "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/pocket.cpp")
     target_link_libraries(tts-cpp PUBLIC ggml)
+    if (TTS_CPP_QWEN3_TTS)
+        target_sources(tts-cpp PRIVATE src/qwen3tts/engine.cpp)
+        target_compile_definitions(tts-cpp PUBLIC TTS_CPP_HAS_QWEN3_TTS=1)
+        if (TARGET llama)
+            target_link_libraries(tts-cpp PRIVATE llama mtmd)
+        else()
+            find_package(llama CONFIG REQUIRED)
+            if (TARGET llama::mtmd)
+                get_target_property(mtmd_qwen3tts_abi llama::mtmd LLAMA_MTMD_QWEN3TTS_ABI)
+            endif()
+            if (NOT TARGET llama::mtmd OR NOT mtmd_qwen3tts_abi STREQUAL "2")
+                message(FATAL_ERROR "TTS_CPP_QWEN3_TTS requires Fabric libmtmd with Qwen3-TTS ABI 2")
+            endif()
+            target_link_libraries(tts-cpp PRIVATE llama::mtmd)
+        endif()
+    endif()
     find_package(Threads REQUIRED)
     target_link_libraries(tts-cpp PRIVATE Threads::Threads)
 
@@ -762,6 +783,29 @@ if (TTS_CPP_BUILD_TESTS)
     enable_testing()
     include(CTest)
     include(cmake/tts-cpp-test-environment.cmake)
+
+    if (TTS_CPP_QWEN3_TTS AND TARGET tts-cpp)
+        add_executable(test-qwen3tts-engine test/qwen3tts/test_engine.cpp)
+        target_link_libraries(test-qwen3tts-engine PRIVATE tts-cpp)
+        if (TARGET llama)
+            target_link_libraries(test-qwen3tts-engine PRIVATE mtmd)
+        else()
+            target_link_libraries(test-qwen3tts-engine PRIVATE llama::mtmd)
+        endif()
+        if (GGML_BACKEND_DL AND TARGET ggml-cpu)
+            set(qwen3tts_test_backends_dir "${CMAKE_CURRENT_BINARY_DIR}/test-qwen3tts-backends/$<CONFIG>")
+            add_dependencies(test-qwen3tts-engine ggml-cpu)
+            add_custom_command(TARGET test-qwen3tts-engine POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${qwen3tts_test_backends_dir}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:ggml-cpu>" "${qwen3tts_test_backends_dir}"
+                VERBATIM)
+            add_test(NAME test-qwen3tts-backend-directory
+                COMMAND ${CMAKE_COMMAND} -E env "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cpu>"
+                    "$<TARGET_FILE:test-qwen3tts-engine>" "${qwen3tts_test_backends_dir}")
+        endif()
+        add_test(NAME test-qwen3tts-engine COMMAND test-qwen3tts-engine)
+        set_tests_properties(test-qwen3tts-engine PROPERTIES SKIP_RETURN_CODE 77 LABELS "model;behavior")
+    endif()
 
     # Roots that the test registrations below resolve fixture paths against.
     # All three are CACHE PATHs so CI / package builds can point them at
@@ -2065,7 +2109,7 @@ if (TTS_CPP_BUILD_TESTS)
         # parity against ggml and Engine routing on a real bundle with
         # POCKET_COREML_TEST_BUNDLE (both sidecars exported next to their GGUFs).
         add_executable(test-pocket-coreml test/pocket/test_coreml.cpp src/pocket/frontend.cpp)
-        target_include_directories(test-pocket-coreml PRIVATE src include)
+        target_include_directories(test-pocket-coreml PRIVATE src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test)
         target_link_libraries(test-pocket-coreml PRIVATE tts-cpp ggml)
         if (TTS_CPP_COREML)
             target_compile_definitions(test-pocket-coreml PRIVATE TTS_CPP_USE_COREML)
@@ -2077,6 +2121,41 @@ if (TTS_CPP_BUILD_TESTS)
         tts_cpp_register_test(test-pocket-coreml-engine
             EXE test-pocket-coreml LABEL "fixture" ARGS "--engine-fixture")
         set_tests_properties(test-pocket-coreml-shapes test-pocket-coreml-engine PROPERTIES SKIP_RETURN_CODE 77)
+        # Pocket's Core ML routes never read the cache, so fit is the same
+        # before and after a generation, with and without warm hints. Checked
+        # on twins of the pocket-step-c1024 and pocket-mimi templates'
+        # reference manifests, written by qvac-coreml-tool; --bundle DIR also
+        # compares the whole fit result on a complete bundle.
+        add_executable(test-pocket-fit-stable test/pocket/test_fit_stable.cpp)
+        target_include_directories(test-pocket-fit-stable PRIVATE src)
+        target_link_libraries(test-pocket-fit-stable PRIVATE tts-cpp ggml)
+        if (TTS_CPP_COREML)
+            # The hint cases write records where the runtime looks for them,
+            # so the test uses the runtime's hint-path helper (same namespace).
+            get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+            target_compile_definitions(test-pocket-fit-stable PRIVATE TTS_CPP_USE_COREML
+                                       QVAC_COREML_NS=${_tcb_coreml_ns})
+            target_include_directories(test-pocket-fit-stable PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src)
+        endif()
+        tts_cpp_apply_ccache(test-pocket-fit-stable)
+        if (TARGET qvac-coreml-tool)
+            set(_pocket_step_twin "${CMAKE_CURRENT_BINARY_DIR}/pocket-step-c1024-twin.gguf")
+            set(_pocket_mimi_twin "${CMAKE_CURRENT_BINARY_DIR}/pocket-mimi-twin.gguf")
+            add_test(NAME test-pocket-fit-stable-twin-step
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-step-c1024/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_pocket_step_twin}")
+            add_test(NAME test-pocket-fit-stable-twin-mimi
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-mimi/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_pocket_mimi_twin}")
+            set_tests_properties(test-pocket-fit-stable-twin-step test-pocket-fit-stable-twin-mimi
+                                 PROPERTIES LABELS "unit" FIXTURES_SETUP pocket-twins)
+            add_test(NAME test-pocket-fit-stable COMMAND test-pocket-fit-stable
+                     --step-gguf "${_pocket_step_twin}" --mimi-gguf "${_pocket_mimi_twin}")
+            set_tests_properties(test-pocket-fit-stable PROPERTIES LABELS "unit" FIXTURES_REQUIRED pocket-twins)
+        endif()
         foreach(_pocket_backend opencl hexagon)
             string(TOUPPER "${_pocket_backend}" _pocket_backend_uc)
             if (TTS_CPP_POCKET_${_pocket_backend_uc}_TESTS)
@@ -2196,6 +2275,7 @@ if (TTS_CPP_BUILD_TESTS)
     # ---- Audio8 tests (fixtures from scripts/dump-audio8-*-reference.py) ----
     set(_tcb_audio8_core_srcs
         src/audio8/gguf.cpp
+        src/audio8/codec_coreml.cpp
         src/audio8/graph.cpp
         src/backend_selection.cpp
         src/sched_dispatch.cpp
@@ -2504,6 +2584,13 @@ if (TTS_CPP_BUILD_TESTS)
         add_executable(audio8-codec-bench-fixture test/audio8/codec_bench_fixture.cpp)
         target_link_libraries(audio8-codec-bench-fixture PRIVATE tts-cpp ggml)
         target_include_directories(audio8-codec-bench-fixture PRIVATE src)
+        if (TTS_CPP_COREML)
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=1)
+        else()
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=0)
+        endif()
         tts_cpp_apply_ccache(audio8-codec-bench-fixture)
         add_test(NAME test-audio8-codec-bench-runner
                  COMMAND "${Python3_EXECUTABLE}"
@@ -2637,8 +2724,21 @@ if (TTS_CPP_BUILD_TESTS)
     target_link_libraries(test-audio8-codec-coreml-parity PRIVATE tts-cpp ggml)
     target_include_directories(test-audio8-codec-coreml-parity PRIVATE include src test)
     if (TTS_CPP_COREML)
-        target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML)
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML
+            QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-audio8-codec-coreml-parity PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src")
+        # Hermetic: a fake model and cache entry, no fixtures or device.
+        add_test(NAME test-audio8-codec-coreml-hermetic
+                 COMMAND test-audio8-codec-coreml-parity --hermetic)
+        set_tests_properties(test-audio8-codec-coreml-hermetic PROPERTIES
+                             LABELS "unit")
     endif()
+    target_include_directories(test-audio8-codec-coreml-parity PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party")
     tts_cpp_apply_ccache(test-audio8-codec-coreml-parity)
     tts_cpp_register_test(test-audio8-codec-coreml-parity LABEL "fixture")
     set_property(TEST test-audio8-codec-coreml-parity PROPERTY SKIP_RETURN_CODE 77)
@@ -4112,6 +4212,16 @@ if (TTS_CPP_BUILD_TESTS)
         LABEL    "fixture"
         ARGS     "${_tcb_super3_gguf}" "99"
         REQUIRES "${_tcb_super3_gguf}")
+    # The hybrid duration route on the CPU, which a build without
+    # Accelerate/CBLAS takes only with the one-graph disabled. The flag is
+    # read once per process, hence its own test.
+    tts_cpp_register_test(test-supertonic-fit-params-duration-hybrid
+        EXE      test-supertonic-fit-params
+        LABEL    "fixture"
+        ARGS     "${_tcb_super_gguf}" "0"
+        REQUIRES "${_tcb_super_gguf}")
+    set_property(TEST test-supertonic-fit-params-duration-hybrid APPEND PROPERTY ENVIRONMENT
+                 "SUPERTONIC_DISABLE_DURATION_ONE_GRAPH=1")
 
     # Chatterbox fit parity: metadata-only projection vs a real T3 load +
     # eval and a real S3Gen synthesis, byte for byte per buffer/arena.
@@ -4777,6 +4887,13 @@ if (TTS_CPP_INSTALL AND TTS_CPP_BUILD_LIBRARY)
         ${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfig.cmake
         INSTALL_DESTINATION ${CMAKE_INSTALL_DATADIR}/tts-cpp
     )
+    if (TTS_CPP_BUILD_TESTS AND TTS_CPP_QWEN3_TTS)
+        add_test(NAME test-qwen3tts-package
+            COMMAND ${CMAKE_COMMAND}
+                "-Dtts_config=${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfig.cmake"
+                "-Dtest_dir=${CMAKE_CURRENT_BINARY_DIR}/test-qwen3tts-package"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/test/qwen3tts/test_package.cmake")
+    endif()
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfigVersion.cmake
         VERSION ${PROJECT_VERSION}

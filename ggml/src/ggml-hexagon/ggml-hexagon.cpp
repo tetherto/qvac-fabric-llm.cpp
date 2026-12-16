@@ -38,6 +38,9 @@
 #    include <semaphore.h>
 #    include <unistd.h>
 #endif
+#if defined(__ANDROID__)
+#    include <sys/mman.h>
+#endif
 
 #pragma clang diagnostic ignored "-Wnested-anon-types"
 #pragma clang diagnostic ignored "-Wlanguage-extension-token"
@@ -155,6 +158,7 @@ int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // polling for batch completions
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
+size_t opt_stream_experts_min_tokens = 0;
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
 
@@ -776,6 +780,12 @@ static void ggml_hexagon_repack_canonical(ggml_tensor * tensor, const void * can
     }
 }
 
+static bool ggml_hexagon_is_expert_slice(const ggml_tensor * tensor, size_t offset, size_t size) {
+    return (tensor->type == GGML_TYPE_Q2_K || tensor->type == GGML_TYPE_IQ2_XXS) &&
+           ggml_is_contiguous(tensor) && tensor->ne[2] > 1 && tensor->ne[3] == 1 &&
+           tensor->nb[2] != 0 && offset % tensor->nb[2] == 0 && size % tensor->nb[2] == 0;
+}
+
 static void ggml_hexagon_set_tiled(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t tensor_size = ggml_nbytes(tensor);
     GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
@@ -786,10 +796,58 @@ static void ggml_hexagon_set_tiled(ggml_tensor * tensor, const void * data, size
         ggml_hexagon_repack_canonical(tensor, data, size);
         return;
     }
+    if (ggml_hexagon_is_expert_slice(tensor, offset, size)) {
+        // A routed expert occupies one independent matrix in the tiled layout.
+        const size_t tiled_stride = htp_tiled_row_size(tensor->type, tensor->ne[0]) * hex_round_up(tensor->ne[1], 32);
+        ggml_tensor experts = *tensor;
+        experts.data = static_cast<uint8_t *>(tensor->data) + (offset / tensor->nb[2]) * tiled_stride;
+        experts.ne[2] = size / tensor->nb[2];
+        experts.nb[3] = size;
+        htp_repack_tensor_tiled(&experts, data, size);
+        return;
+    }
     std::vector<uint8_t> canonical(tensor_size);
     ggml_hexagon_get_canonical(tensor, canonical.data(), 0, tensor_size);
     memcpy(canonical.data() + offset, data, size);
     ggml_hexagon_repack_canonical(tensor, canonical.data(), tensor_size);
+}
+
+static bool ggml_hexagon_is_streamable_expert(const ggml_tensor * tensor) {
+    return tensor->ne[2] > 1 && tensor->ne[3] == 1 && ggml_is_contiguous(tensor) &&
+           (tensor->type == GGML_TYPE_IQ2_XXS || tensor->type == GGML_TYPE_Q2_K);
+}
+
+static bool ggml_hexagon_should_stream_experts(const ggml_tensor * op) {
+    return opt_stream_experts_min_tokens > 0 && opt_rt_repack != 0 && op->op == GGML_OP_MUL_MAT_ID &&
+           (uint64_t) op->ne[2] >= opt_stream_experts_min_tokens && op->src[0] != nullptr &&
+           ggml_hexagon_is_streamable_expert(op->src[0]) && htp_can_store_tiled(op->src[0]);
+}
+
+static void ggml_hexagon_pack_streamed_expert(ggml_tensor * tensor, const void * data) {
+    ggml_hexagon_repack_canonical(tensor, data, ggml_nbytes(tensor));
+    ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+}
+
+static bool ggml_backend_hexagon_stream_pack_v1(
+        ggml_backend_t backend, const ggml_tensor * op, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) || ggml_is_view(src) ||
+            !ggml_hexagon_is_streamable_expert(src) || !htp_can_store_tiled(src)) {
+        return false;
+    }
+    // Fit probes use weight descriptors without allocating their data.
+    if (!dst) {
+        return true;
+    }
+    if (!src->data || !dst->data || !dst->buffer || ggml_is_view(dst) || !ggml_backend_buffer_is_hexagon(dst->buffer) ||
+            ggml_backend_buffer_get_usage(dst->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            ggml_backend_buft_is_host(dst->buffer->buft) || !ggml_are_same_layout(src, dst)) {
+        return false;
+    }
+
+    // The scheduler keeps this input in a different allocation from the running split.
+    // Packing only touches the destination tensor and does not use the DSP queue.
+    ggml_hexagon_pack_streamed_expert(dst, src->data);
+    return true;
 }
 
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
@@ -812,6 +870,15 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if (ggml_hexagon_tensor_get_flags(tensor) & HTP_TENSOR_TILED) {
         ggml_hexagon_set_tiled(tensor, data, offset, size);
+        return;
+    }
+
+    // Pack a full expert upload straight into its destination instead of copying and repacking it at graph start.
+    if (opt_stream_experts_min_tokens > 0 && opt_rt_repack != 0 && offset == 0 && size == ggml_nbytes(tensor) &&
+        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        !ggml_backend_buft_is_host(buffer->buft) && ggml_op_is_empty(tensor->op) &&
+        ggml_hexagon_is_streamable_expert(tensor) && htp_can_store_tiled(tensor)) {
+        ggml_hexagon_pack_streamed_expert(tensor, data);
         return;
     }
 
@@ -927,17 +994,15 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
         return;
     }
 
-    size_t temp_size      = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
-    size_t slice_size     = tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-    size_t slice_offset   = offset % slice_size;
-    size_t row_size_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
-
-    GGML_ASSERT((slice_offset % row_size_bytes) == 0 && "offset must be aligned to row boundary");
-    GGML_ASSERT((temp_size % row_size_bytes)    == 0 && "temp_size must be a multiple of row size");
-    GGML_ASSERT((offset + temp_size) <= ggml_nbytes(tensor));
-
+    if (n_copies == 0 || size == 0) {
+        return;
+    }
+    const size_t tensor_size = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
+    GGML_ASSERT(stride_tensor == 0 || n_copies - 1 <= (tensor_size - offset - size) / stride_tensor);
+    const size_t temp_size = (n_copies - 1) * stride_tensor + size;
     std::vector<uint8_t> temp_buf(temp_size);
-    htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size);
+    ggml_hexagon_unpack_canonical_range(temp_buf.data(), tensor, offset, temp_size);
 
     for (size_t i = 0; i < n_copies; i++) {
         memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
@@ -3207,6 +3272,111 @@ static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct
     ggml_backend_tensor_set(tensor, data, offset, size);
 }
 
+#if defined(_OPENMP)
+static bool ggml_backend_hexagon_upload_experts(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count, bool synchronize) {
+    if (!uploads || !ggml_backend_is_hexagon(backend)) {
+        return false;
+    }
+    htp_runtime_activity activity;
+    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
+    static const int upload_threads = [] {
+        const char * value = getenv("GGML_HEXAGON_EXPERT_UPLOAD_THREADS");
+        return value && value[0] >= '1' && value[0] <= '8' && value[1] == '\0'
+            ? value[0] - '0' : 4;
+    }();
+    const int n_threads = (std::min)(static_cast<size_t>(upload_threads), count);
+    if (n_threads <= 1) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto & upload = uploads[i];
+        const ggml_tensor * tensor = upload.tensor;
+        if (!tensor || !upload.data || upload.size == 0 || ggml_is_view(tensor) ||
+                !tensor->buffer || !ggml_backend_buffer_is_hexagon(tensor->buffer) ||
+                !ggml_hexagon_tensor_is_tiled(tensor) ||
+                !ggml_hexagon_is_expert_slice(tensor, upload.offset, upload.size)) {
+            return false;
+        }
+        auto * buffer = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context);
+        const size_t bytes = ggml_nbytes(tensor);
+        if (buffer->sess != sess || upload.offset > bytes || upload.size > bytes - upload.offset) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const auto & previous = uploads[j];
+            if (previous.tensor == tensor && upload.offset < previous.offset + previous.size &&
+                    previous.offset < upload.offset + upload.size) {
+                return false;
+            }
+        }
+    }
+
+#if defined(__ANDROID__)
+    static const bool prefetch = [] {
+        const char * value = getenv("GGML_HEXAGON_EXPERT_PREFETCH");
+        return value && strcmp(value, "1") == 0;
+    }();
+    static const bool parallel_prefetch = [] {
+        const char * value = getenv("GGML_HEXAGON_EXPERT_PREFETCH_PARALLEL");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (prefetch) {
+        static const size_t page_bytes = getpagesize();
+        const auto advise = [](const ggml_backend_hexagon_expert_upload_v1 & upload) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(upload.data);
+            const size_t offset = addr % page_bytes;
+            madvise(reinterpret_cast<void *>(addr - offset), upload.size + offset, MADV_WILLNEED);
+        };
+        if (parallel_prefetch) {
+            if (synchronize) {
+                sess->flush_sync();
+            }
+            #pragma omp parallel num_threads(n_threads)
+            {
+                // Keep the same slices on each worker so it can pack as soon as its hints are sent.
+                #pragma omp for schedule(static) nowait
+                for (size_t i = 0; i < count; ++i) {
+                    advise(uploads[i]);
+                }
+                #pragma omp for schedule(static)
+                for (size_t i = 0; i < count; ++i) {
+                    const auto & upload = uploads[i];
+                    ggml_hexagon_set_tiled(upload.tensor, upload.data, upload.offset, upload.size);
+                }
+            }
+            return true;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            advise(uploads[i]);
+        }
+    }
+#endif
+
+    // Wait once for the previous batch before workers write their disjoint slices.
+    if (synchronize) {
+        sess->flush_sync();
+    }
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+    for (size_t i = 0; i < count; ++i) {
+        const auto & upload = uploads[i];
+        ggml_hexagon_set_tiled(upload.tensor, upload.data, upload.offset, upload.size);
+    }
+    return true;
+}
+
+static bool ggml_backend_hexagon_upload_experts_v1(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count) {
+    return ggml_backend_hexagon_upload_experts(backend, uploads, count, true);
+}
+
+// The caller has drained earlier work and submitted a prefix that does not access the expert banks.
+static bool ggml_backend_hexagon_pack_experts_v1(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count) {
+    return ggml_backend_hexagon_upload_experts(backend, uploads, count, false);
+}
+#endif
+
 static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     HEX_VERBOSE("ggml-hex: %s get-tensor-async %s : data %p offset %zu size %zu usage %d\n",
@@ -3407,6 +3577,16 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
                 supp = htp_kparams_solve(sess, op, &kparams) && ggml_hexagon_cpy_beats_cpu_fallback(kparams);
             } else {
                 supp = htp_kparams_check(sess, op);
+                const ggml_tensor * weights = op->src[0];
+                if (!supp && ggml_hexagon_should_stream_experts(op) &&
+                    (!weights->buffer || !ggml_backend_buffer_is_hexagon(weights->buffer))) {
+                    // Probe the tiled destination that the scheduler will allocate for the weights.
+                    ggml_tensor staged_weight = *op->src[0];
+                    staged_weight.buffer = nullptr;
+                    ggml_tensor staged_op = *op;
+                    staged_op.src[0] = &staged_weight;
+                    supp = htp_kparams_check(sess, &staged_op);
+                }
             }
         }
     }
@@ -3424,6 +3604,11 @@ static bool ggml_backend_hexagon_device_supports_buft(ggml_backend_dev_t dev, gg
     return supp;
 }
 
+static bool ggml_backend_hexagon_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    return ggml_hexagon_should_stream_experts(op);
+}
+
 static const struct ggml_backend_device_i ggml_backend_hexagon_device_i = {
     /* .get_name             = */ ggml_backend_hexagon_device_get_name,
     /* .get_description      = */ ggml_backend_hexagon_device_get_description,
@@ -3436,7 +3621,7 @@ static const struct ggml_backend_device_i ggml_backend_hexagon_device_i = {
     /* .buffer_from_host_ptr = */ NULL,  // ggml_backend_hexagon_device_buffer_from_ptr,
     /* .supports_op          = */ ggml_backend_hexagon_device_supports_op,
     /* .supports_buft        = */ ggml_backend_hexagon_device_supports_buft,
-    /* .offload_op           = */ NULL,  // ggml_backend_hexagon_device_offload_op,
+    /* .offload_op           = */ ggml_backend_hexagon_device_offload_op,
     /* .event_new            = */ ggml_backend_hexagon_device_event_new,
     /* .event_free           = */ ggml_backend_hexagon_device_event_free,
     /* .event_synchronize    = */ ggml_backend_hexagon_device_event_synchronize,
@@ -3769,6 +3954,28 @@ bool ggml_backend_hexagon_get_runtime_info_v1(ggml_backend_t backend, uint64_t m
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if defined(_OPENMP)
+    if (strcmp(name, "ggml_backend_hexagon_upload_experts_v1") == 0) {
+        const char * enabled = getenv("GGML_HEXAGON_BATCH_EXPERT_UPLOAD");
+        return enabled && strcmp(enabled, "1") == 0 ? (void *) ggml_backend_hexagon_upload_experts_v1 : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_pack_experts_v1") == 0) {
+        const char * enabled = getenv("GGML_HEXAGON_EXPERT_OVERLAP");
+        return enabled && strcmp(enabled, "1") == 0 ? (void *) ggml_backend_hexagon_pack_experts_v1 : nullptr;
+    }
+#endif
+    if (strcmp(name, "ggml_backend_hexagon_stream_pack_v1") == 0) {
+        const char * enabled = getenv("GGML_HEXAGON_STREAM_OVERLAP");
+        return opt_stream_experts_min_tokens > 0 && opt_rt_repack != 0 && enabled && strcmp(enabled, "1") == 0
+            ? (void *) ggml_backend_hexagon_stream_pack_v1 : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_stream_submit_v1") == 0) {
+        static const auto submit = +[](ggml_backend_t backend) {
+            htp_runtime_activity activity;
+            static_cast<ggml_hexagon_session *>(backend->context)->flush_async();
+        };
+        return (void *) submit;
+    }
     if (strcmp(name, "ggml_backend_hexagon_get_runtime_info_v1") == 0) {
         return (void *) ggml_backend_hexagon_get_runtime_info_v1;
     }
@@ -3942,6 +4149,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
+    const char * str_stream_experts = getenv("GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
@@ -4003,6 +4211,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
+    opt_stream_experts_min_tokens = str_stream_experts ? strtoul(str_stream_experts, NULL, 10) : 0;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     if (str_power_mode) {

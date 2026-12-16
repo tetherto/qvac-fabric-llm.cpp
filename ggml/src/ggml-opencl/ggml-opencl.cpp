@@ -13331,6 +13331,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
 
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
+        case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
@@ -33506,8 +33507,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                       !use_adreno_moe_kernels(backend_ctx, src0) &&
                       use_q4_0_bin_kernels(backend_ctx, src0);
 #endif
+    // a part of a transposed q8_0 weight has no layout the q8_0 kernels read
+    bool q8_0_trans_part = false;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (src0t == GGML_TYPE_Q8_0 && src0->view_src != nullptr) {
+        q8_0_trans_part = enable_adreno_trans_weight(backend_ctx, src0->view_src) &&
+                          (src0->view_offs != 0 || !ggml_are_same_shape(src0, src0->view_src));
+    }
+#endif
     if ((src0t == GGML_TYPE_Q4_0 || src0t == GGML_TYPE_Q8_0) && !q4_0_bin_layout &&
-        (!ggml_is_contiguous(src0) || src1->ne[2] > src0->ne[2])) {
+        (!ggml_is_contiguous(src0) || src1->ne[2] > src0->ne[2] || q8_0_trans_part)) {
         cl_mem f16_buf = ggml_cl_mul_mat_dequant_quant_to_f16(backend_ctx, src0, nullptr);
 
         ggml_tensor         fake_src0 = *src0;
@@ -33963,9 +33972,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             return;
         }
 
-        // q8_0 x fp32
+        // q8_0 x fp32, only the whole weight has the transposed layout
         if (src0t == GGML_TYPE_Q8_0 && src1t == GGML_TYPE_F32 &&
-            enable_adreno_trans_weight(backend_ctx, src0)) {
+            enable_adreno_trans_weight(backend_ctx, soa0_src) && src0->view_offs == 0 && ggml_are_same_shape(src0, soa0_src)) {
                 ggml_cl_mul_mat_q8_0_f32_adreno(backend, src0, src1, dst);
                 return;
         }
@@ -34487,7 +34496,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 if (ne11 < 32) {
                     break;
                 }
-                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
+                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || src0->view_offs != 0) {
                     break;
                 }
 
@@ -35896,6 +35905,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne1));
             CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+            {
+                // view offset in the block layout, the kernel maps it to the q and d buffers
+                GGML_ASSERT(src0->view_offs % ggml_type_size(GGML_TYPE_Q8_0) == 0);
+                const cl_ulong view_offs0 = src0->view_offs;
+                CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &view_offs0));
+            }
 #else
             kernel = backend_ctx->kernel_mul_mv_q8_0_f32;
 
@@ -41223,15 +41238,10 @@ static void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, co
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
-static void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    GGML_ASSERT(src0);
-    GGML_ASSERT(src0->extra);
-    GGML_ASSERT(dst);
-    GGML_ASSERT(dst->extra);
-    GGML_UNUSED(src1);
-
-    GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
-
+static void ggml_cl_sum_rows_impl(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst,
+                                  int ne00, int ne01, int ne02, int ne03,
+                                  cl_ulong nb01, cl_ulong nb02, cl_ulong nb03,
+                                  cl_ulong nb1, cl_ulong nb2, cl_ulong nb3) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
@@ -41240,22 +41250,11 @@ static void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, c
     cl_ulong offset0 = extra0->offset + src0->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
-    const int ne00 = src0->ne[0];
-    const int ne01 = src0->ne[1];
-    const int ne02 = src0->ne[2];
-    const int ne03 = src0->ne[3];
-
-    const cl_ulong nb01 = src0->nb[1];
-    const cl_ulong nb02 = src0->nb[2];
-    const cl_ulong nb03 = src0->nb[3];
-
-    const cl_ulong nb1  = dst->nb[1];
-    const cl_ulong nb2  = dst->nb[2];
-    const cl_ulong nb3  = dst->nb[3];
-
     cl_kernel kernel;
 
-    const bool is_c4 = ne00 % 4 == 0;
+    const cl_ulong c4_align = 4 * sizeof(float);
+    const bool is_c4 = ne00 % 4 == 0 && offset0 % c4_align == 0 &&
+                       nb01 % c4_align == 0 && nb02 % c4_align == 0 && nb03 % c4_align == 0;
     if (is_c4) {
         kernel = backend_ctx->kernel_sum_rows_f32_4;
     } else {
@@ -41281,6 +41280,35 @@ static void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, c
     size_t local_work_size[] = {(size_t)64, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+}
+
+static void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(src0);
+    GGML_ASSERT(src0->extra);
+    GGML_ASSERT(dst);
+    GGML_ASSERT(dst->extra);
+    GGML_UNUSED(src1);
+
+    GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
+
+    ggml_cl_sum_rows_impl(backend, src0, dst, src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                          src0->nb[1], src0->nb[2], src0->nb[3], dst->nb[1], dst->nb[2], dst->nb[3]);
+}
+
+// sum of all elements: one row that spans the whole contiguous tensor
+static void ggml_cl_sum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(src0);
+    GGML_ASSERT(src0->extra);
+    GGML_ASSERT(dst);
+    GGML_ASSERT(dst->extra);
+    GGML_UNUSED(src1);
+
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_nelements(src0) <= INT_MAX);
+
+    const cl_ulong nbytes = ggml_nbytes(src0);
+    ggml_cl_sum_rows_impl(backend, src0, dst, (int) ggml_nelements(src0), 1, 1, 1,
+                          nbytes, nbytes, nbytes, dst->nb[0], dst->nb[0], dst->nb[0]);
 }
 
 static void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -42184,6 +42212,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_argsort;
+            break;
+        case GGML_OP_SUM:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_sum;
             break;
         case GGML_OP_SUM_ROWS:
             if (!any_on_device) {

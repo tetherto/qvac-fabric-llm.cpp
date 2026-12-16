@@ -3114,7 +3114,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--coreml-ffn-vision"},
         {"--no-coreml-ffn-vision"},
-        string_format("whether to run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-2B/4B mmproj, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn_vision ? "enabled" : "disabled"),
+        string_format("whether to run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-0.8B/2B/4B/9B mmproj, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn_vision ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.coreml_ffn_vision = value;
         }
@@ -4799,10 +4799,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--tts-instruct"}, "TEXT",
+        "voice description or delivery instructions for a TTS model that supports them",
+        [](common_params & params, const std::string & value) {
+            params.tts_instruct = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--tts-interleave-text"},
+        "add text tokens one per audio frame instead of prefilling all text (Qwen3-TTS)",
+        [](common_params & params) {
+            params.tts_interleave_text = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--tts-speaker-file"}, "FNAME",
         "speaker file path for audio generation",
         [](common_params & params, const std::string & value) {
             params.tts_speaker_file = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
+        {"--tts-speaker-text"}, "TEXT",
+        "transcript of the speaker reference audio for Qwen3-TTS Base in-context voice cloning",
+        [](common_params & params, const std::string & value) {
+            params.tts_speaker_text = value;
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
 

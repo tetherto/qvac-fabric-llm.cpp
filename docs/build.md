@@ -162,7 +162,11 @@ When built with Metal support, you can explicitly disable GPU inference with the
 
 On macOS 15 / iOS 18, enable EmbeddingGemma 2 Core ML support with `-DLLAMA_COREML=ON`. The runtime is part of the `llama` library and can use CPU + Neural Engine; it requires a matching exported sidecar with raw pooled output. The embedding CLI and server select it with `--coreml-model DIR` and retain ggml fallback. See the [Core ML guide](../examples/embedding-coreml/README.md) for export, public API configuration, and validation.
 
-The same option builds the Qwen Core ML FFN sidecar, which runs part of each prefill FFN, and of the Qwen3.5-2B/4B vision encoder FFN, on the Neural Engines; tools that use `common` enable it with `--coreml-ffn`, and the vision part with `--coreml-ffn-vision`. See [coreml-ffn.md](coreml-ffn.md).
+The same option builds the Qwen Core ML FFN sidecar, which runs part of each prefill FFN, and of the Qwen3.5-0.8B/2B/4B/9B vision encoder FFN, on the Neural Engines; tools that use `common` enable it with `--coreml-ffn`, and the vision part with `--coreml-ffn-vision`. See [coreml-ffn.md](coreml-ffn.md).
+
+## Qwen3-TTS
+
+For the [Qwen3-TTS engine](../engines/speech/tts/docs/qwen3-tts.md), configure with `-DFABRIC_BUILD_SPEECH=ON -DTTS_CPP_QWEN3_TTS=ON`. The optional [Qwen3-TTS Core ML code predictor](coreml-qwen3-tts.md) is controlled by `MTMD_QWEN3TTS_COREML`. Its empty default follows `LLAMA_COREML`, and `ON` or `OFF` overrides it.
 
 ## SYCL
 

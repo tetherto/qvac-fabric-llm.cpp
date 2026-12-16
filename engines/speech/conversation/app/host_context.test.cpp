@@ -36,6 +36,12 @@ void test_runtime_context() {
             "Runtime component facts omitted or misplaced the answer-generation step");
     contains(context, "Speech interruption is enabled");
     require(context.find("private") == std::string::npos, "Private model directories leaked into the prompt");
+    require(context.find("Active file workspace") == std::string::npos, "No file workspace was configured");
+    options.tool_workspace = "/private/data/Workspace Logs/";
+    const auto workspace_context = runtime_host_context(options);
+    contains(workspace_context, "Active file workspace: \"Workspace Logs\".");
+    contains(workspace_context, "already accessible through the registered file tools");
+    require(workspace_context.find("/private/data") == std::string::npos, "Private workspace path leaked into the prompt");
     require(context.find("I am BotPsy") == std::string::npos && context.find("explain your role like this") == std::string::npos,
             "Runtime facts included a first-person script that could replace an ordinary reply");
     require(context.find("maximum reply") == std::string::npos,

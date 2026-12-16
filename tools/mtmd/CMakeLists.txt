@@ -116,6 +116,9 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+set_property(TARGET mtmd PROPERTY LLAMA_MTMD_QWEN3TTS_ABI 2)
+set_property(TARGET mtmd APPEND PROPERTY EXPORT_PROPERTIES LLAMA_MTMD_QWEN3TTS_ABI)
+
 target_include_directories(
   mtmd
   PUBLIC
@@ -141,6 +144,14 @@ if (LLAMA_COREML_FFN)
     target_include_directories(mtmd PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
     target_link_libraries(mtmd PRIVATE ggml-metal "-framework CoreML" "-framework Foundation" "-framework Metal")
     set_source_files_properties(mtmd-coreml-ffn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_UNITY_BUILD_INCLUSION ON)
+    set_target_properties(mtmd PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+if (MTMD_QWEN3TTS_COREML)
+    target_sources(mtmd PRIVATE mtmd-qwen3tts-coreml.mm)
+    target_compile_definitions(mtmd PRIVATE MTMD_USE_QWEN3TTS_COREML)
+    target_link_libraries(mtmd PRIVATE "-framework CoreML" "-framework Foundation")
+    set_source_files_properties(mtmd-qwen3tts-coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_UNITY_BUILD_INCLUSION ON)
     set_target_properties(mtmd PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
 endif()
 

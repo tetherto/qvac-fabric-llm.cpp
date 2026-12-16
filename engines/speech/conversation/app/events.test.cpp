@@ -297,6 +297,35 @@ void test_actionable_notice_is_marked_for_display() {
 }
 }
 
+void test_turn_timing() {
+    std::ostringstream output;
+    EventWriter events(true, output);
+    using namespace std::chrono_literals;
+    const AudioClock::time_point start(1s);
+    TurnTiming timing;
+    timing.speech_end = start;
+    timing.endpoint = start + 200ms;
+    timing.asr_ready = start + 260ms;
+    timing.reply_started = start + 270ms;
+    timing.first_text = start + 320ms;
+    timing.first_pcm = start + 380ms;
+    timing.playback = {start + 400ms, start + 600ms, 50ms};
+    timing.interruption_onset = start + 500ms;
+    timing.playback_stopped = start + 650ms;
+    events.turn_timing(1, timing);
+    events.turn_timing(2, {});
+    const auto text = output.str();
+    require(text.find("\"speech_end_to_endpoint_ms\":200") != std::string::npos &&
+            text.find("\"endpoint_to_asr_ready_ms\":60") != std::string::npos &&
+            text.find("\"reply_start_to_first_text_ms\":50") != std::string::npos &&
+            text.find("\"reply_start_to_first_pcm_ms\":110") != std::string::npos &&
+            text.find("\"speech_end_to_estimated_playback_ms\":450") != std::string::npos &&
+            text.find("\"interruption_to_last_submission_ms\":100") != std::string::npos &&
+            text.find("\"interruption_to_stop_ms\":150") != std::string::npos &&
+            text.find("{\"type\":\"turn_timing\",\"turn\":2}") != std::string::npos,
+            "Timing must report available stages and omit unobserved stages");
+}
+
 int main() {
     try {
         test_json_escaping();
@@ -306,6 +335,7 @@ int main() {
         test_failed_sink_is_reported_without_terminating_worker();
         test_failed_speech_and_confirmed_words();
         test_events();
+        test_turn_timing();
         test_levels_and_devices();
         test_disabled_and_concurrent_output();
         test_actionable_notice_is_marked_for_display();

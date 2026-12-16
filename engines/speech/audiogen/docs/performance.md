@@ -95,7 +95,7 @@ The quantized pairs speed up as well (same box and method, 20 s track):
 | Acestep: Qwen3-Embedding-0.6B-Q8_0 | macos | (CPU) | 6698 | 1.67 | 2222 |
 
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ## MiniMax native backend validation and optimization
 

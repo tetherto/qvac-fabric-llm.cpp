@@ -7,6 +7,17 @@ Measured with `scripts/coreml/bench-load-time.py` on the workloads pinned in `sc
 - Commit `42ebde209e7f`, manifest sha256 `051eaea968c57763…`, compute units `cpu_and_ane`.
 - Sidecars exported locally with `tts/scripts/export-chatterbox-coreml.py` from the pinned f32 GGUFs; tree digests are in `results.jsonl` (`env.sidecars`).
 
+<!-- report:power -->
+## Power source per row
+
+`run` samples the power source (`pmset -g batt`) and Low Power Mode (`pmset -g`) at the start and once after each measurement. A row's `power` in `results.jsonl` is the sample taken after it was measured; the rows one process produces, such as every function of a cold load, share it. `power_changed` is a conservative flag from adjacent samples: it is set when the row's sample or the one before it differs from the start's, or when the two differ from each other in a field both read. It can flag a row measured wholly on the start's power (the power came back before the measurement began), and it misses a change that reverts between two samples. A field `pmset` could not give (source `unknown`, `low_power` null) is never counted as a change: the rows next to it get `power_uncertain` instead, unless a field that was read confirms a change.
+
+The run recorded only whether it started on AC power: it started on AC power; the power during the run was not recorded.
+
+None of the 443 rows carries a power reading: they were recorded before `run` read the power source per row.
+
+<!-- /report:power -->
+
 ## Reading the numbers
 
 Written by hand from the tables below (`report` regenerates only the sections between `<!-- report:NAME -->` markers and keeps this text). Spreads are MAD; N is in each table. Synthesis rows are N=3 warm runs, so treat differences under about 5 % as noise.
@@ -42,7 +53,7 @@ Limits of this run: the generate route is a stand-in (copy and compile), not tem
 
 Requirements:
 
-- Apple silicon, macOS 15 or later, Xcode command-line tools (`xcrun clang++`) and Python 3.9 or later. The published numbers come from an otherwise idle M2 on macOS 15.7.3; `run` refuses battery power unless `--allow-battery` is given.
+- Apple silicon, macOS 15 or later, Xcode command-line tools (`xcrun clang++`) and Python 3.9 or later. The published numbers come from an otherwise idle M2 on macOS 15.7.3; `run` refuses to start on battery power unless `--allow-battery` is given. When the power source or Low Power Mode changes mid-run, `run` keeps going, flags each row whose own sample or the one before it differs from the start's (`power_changed`) and warns at the end; the report counts them under "Power source per row", which also says what the samples miss.
 - The Chatterbox GGUFs pinned in `bench-manifest.json` (`variants`, with SHA-256 and Hugging Face revisions) under the models root: `--models-root DIR`, or `QVAC_BENCH_MODELS`.
 - The Core ML sidecars for each width set in `sidecar_sets`, exported from the pinned f32 GGUFs with `tts/scripts/export-chatterbox-coreml.py` as `exporter` in the manifest describes (`--frames` selects the widths, `--compile` writes the `.mlmodelc` next to the `.mlpackage`).
 - A `tts-cli` built with `-DTTS_CPP_COREML=ON` (see `tts/docs/chatterbox.md`).

@@ -4,16 +4,13 @@ Native C++17/ggml speech synthesis, voice cloning, sound-effect generation,
 and post-synthesis enhancement for the QVAC speech stack. There is no Python, PyTorch, or ONNX
 Runtime dependency after models have been converted to GGUF.
 
-This package exposes seven public synthesis engine APIs covering eight synthesis
-families and ten model lines: Chatterbox Turbo, Chatterbox Multilingual,
+This package exposes public synthesis engine APIs for Chatterbox Turbo, Chatterbox Multilingual,
 Supertonic 1, 2, and 3, Parler-TTS, CosyVoice3, Audio8, Pocket TTS, and MOSS
-Delay. MOSS-SoundEffect adds a separate text-to-sound-effects API
+Delay. The [Qwen3-TTS engine](docs/qwen3-tts.md) is available in builds with
+`TTS_CPP_QWEN3_TTS=ON`. MOSS-SoundEffect adds a separate text-to-sound-effects API
 (`moss/sound_effect.h`), MOSS-Speech a speech-to-speech API
 (`moss/speech.h`), and LavaSR is a speech-enhancement pipeline; none of the
-three is a TTS synthesizer. The API
-count follows the installed public headers under `include/tts-cpp/`; the two
-Chatterbox families share one engine API, while the Supertonic generations
-share another.
+three is a TTS synthesizer.
 
 Pocket TTS runs on CPU or opt-in Metal, CUDA, Vulkan or OpenCL; cloning requires encoder-enabled weights. MOSS Delay
 and MOSS-TTSD are validated end to end on CPU/Metal and on the
@@ -129,7 +126,7 @@ their sampled tokens diverge between backends, so waveforms are not compared.
 These are the TTS models whose automatic GPU selection admits WebGPU
 (CosyVoice3 on Windows and desktop Linux, like Vulkan and CUDA). The
 LM-based ones need a fabric ggml whose WebGPU kernels honour
-`GGML_PREC_F32` (qvac-fabric-llm.cpp `be6e387b` or later).
+`GGML_PREC_F32` (qvac-fabric `be6e387b` or later).
 
 Process exit with Core ML: a process that exits while a sidecar is still compiling or loading in the
 background waits for that load (by default at most 15 s on macOS, 2 s on iOS) when its main thread is armed.
@@ -194,16 +191,37 @@ the engine does not generate it there unless `coreml.use = require`. Prebuilt
 Supertonic vocoder sidecars now load in the background too. See
 [Supertonic generated vocoder sidecar](docs/supertonic.md#generated-vocoder-sidecar).
 
+Pocket TTS's FlowLM step and Mimi decoder sidecars are generated the same way
+from `flow-lm.gguf` and `mimi.gguf` (templates `pocket-step-c1024` and
+`pocket-mimi`): with a cache directory and no prebuilt sidecar, each stage
+runs on ggml until its sidecar is ready, and each chunk takes its backends at
+its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
+refused when options are resolved) and the decoder on `cpu_and_ane`. See
+[Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+
+Audio8 uses the same background loader and holds the selected codec backend
+for the entire synthesis or stream. Its embedded 64-frame generation template
+is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
+runners); fit adds its envelope for a generated codec. `audio8-cli
+--coreml-ignore-prebuilt` measures the generated route on a decoder that ships
+a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
+[Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
+
 CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
-Pocket TTS, CosyVoice3 or prebuilt Parler-TTS sidecars present, `fit_params` returns `Error` with
+CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
-969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
-runner, where `all` runs on the GPU, with no further margin). Phones are not affected today, since sidecars are generated
+992 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
+runners, where `all` runs on the GPU, rounded up to 8 MiB, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
-A generated Supertonic vocoder is projected the same way: 131 MiB under `all` (132 MiB for the requantised
-`pw2d` template), measured on an M2 and on the M4 Max
-CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+A generated Supertonic vocoder is projected the same way: 144 MiB under `all` (the requantised
+`pw2d` template too), measured on an M2 and on the M4 Max
+CI runners ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+
+Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
+1148 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runners, rounded up to 8 MiB); see
+[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
+--coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).
 
@@ -271,6 +289,7 @@ one stage at a time; see [stage profiling](docs/cosyvoice3.md#stage-profiling).
 | CosyVoice3 | [docs/cosyvoice3.md](docs/cosyvoice3.md) |
 | Audio8 | [docs/audio8.md](docs/audio8.md) |
 | Pocket TTS | [docs/pocket-tts.md](docs/pocket-tts.md) |
+| Qwen3-TTS | [docs/qwen3-tts.md](docs/qwen3-tts.md) |
 | MOSS Delay, MOSS-SoundEffect, and MOSS-Speech | [docs/moss.md](docs/moss.md) |
 | LavaSR enhancement | [docs/lavasr.md](docs/lavasr.md) |
 | Build paths and repository layout | [docs/build.md](docs/build.md) |

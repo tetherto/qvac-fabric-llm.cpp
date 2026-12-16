@@ -24,8 +24,11 @@
 #include "parakeet/streaming.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -408,6 +411,60 @@ int main() {
             rejected = std::string(error.what()).find("chunk_ms >= 30000") != std::string::npos;
         }
         if (!rejected) fail("unsafe TDT push chunk must fail with an actionable error");
+    }
+    using parakeet::tdt_minimum_push_chunk_ms;
+    if (tdt_minimum_push_chunk_ms(0, "TranscribePsy2-0.6B") != 2000 ||
+        tdt_minimum_push_chunk_ms(0, "TranscribePsy2-250M-EU-sub") != 2000 ||
+        tdt_minimum_push_chunk_ms(0, "TranscribePsy-250M-EU-sub") != 30000 ||
+        tdt_minimum_push_chunk_ms(0, "") != 30000 ||
+        tdt_minimum_push_chunk_ms(4000, "TranscribePsy2-0.6B") != 4000 ||
+        tdt_minimum_push_chunk_ms(1000, "") != 1000) {
+        fail("the TDT push chunk minimum follows the GGUF key, then TranscribePsy2, then the guard");
+    }
+    constexpr uint32_t longest_chunk_ms = static_cast<uint32_t>(std::numeric_limits<int>::max());
+    bool unrepresentable_minimum_rejected = false;
+    try {
+        tdt_minimum_push_chunk_ms(longest_chunk_ms + 1, "TranscribePsy2-0.6B");
+    } catch (const std::runtime_error & error) {
+        unrepresentable_minimum_rejected =
+            std::string(error.what()).find(parakeet::kMinimumPushChunkKey) != std::string::npos;
+    }
+    if (!unrepresentable_minimum_rejected ||
+        tdt_minimum_push_chunk_ms(longest_chunk_ms, "") != std::numeric_limits<int>::max()) {
+        fail("a GGUF push chunk minimum too large for a chunk length must fail naming its key");
+    }
+    using parakeet::stream_samples;
+    using parakeet::stream_window_samples;
+    constexpr int sample_rate = 16000;
+    constexpr int longest_chunk_at_sample_rate_ms = 134217727;
+    if (stream_samples(sample_rate, 2000) != 32000 ||
+        stream_samples(sample_rate, 0) != 0 ||
+        stream_samples(sample_rate, longest_chunk_at_sample_rate_ms) != 2147483632 ||
+        stream_window_samples(32000, 32000, 16000) != 80000) {
+        fail("stream sample counts follow the sample rate and add up to the window");
+    }
+    bool overflowing_chunk_rejected = false;
+    try { stream_samples(sample_rate, longest_chunk_at_sample_rate_ms + 1); }
+    catch (const std::runtime_error &) { overflowing_chunk_rejected = true; }
+    bool overflowing_window_rejected = false;
+    try { stream_window_samples(std::numeric_limits<int>::max(), 1, 0); }
+    catch (const std::runtime_error &) { overflowing_window_rejected = true; }
+    if (!overflowing_chunk_rejected || !overflowing_window_rejected) {
+        fail("a chunk or window with more samples than an int holds must be rejected, not wrapped");
+    }
+    if (resolve_tdt_push_chunk_ms(0, 2000) != 2000 ||
+        resolve_tdt_push_chunk_ms(2000, 2000) != 2000 ||
+        resolve_tdt_push_chunk_ms(30000, 2000) != 30000) {
+        fail("a TDT model with a short minimum streams from that minimum");
+    }
+    for (const int chunk_ms : {-1, 1000, 1999}) {
+        bool rejected = false;
+        try {
+            resolve_tdt_push_chunk_ms(chunk_ms, 2000);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find("chunk_ms >= 2000") != std::string::npos;
+        }
+        if (!rejected) fail("a push chunk below the model minimum must fail naming that minimum");
     }
     using parakeet::resolve_transcription_chunk_ms;
     if (resolve_transcription_chunk_ms(0, true) != 2000 ||
