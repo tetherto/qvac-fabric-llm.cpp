@@ -50,7 +50,7 @@ syncs too while the original subtree ancestry is absent.
    changed shape; delete rows upstream made redundant.
 3. `ggml/` inside the subtree must remain byte-identical to the new upstream
    tag — **never** resolve a conflict by editing vendored ggml. ggml changes
-   go to the `ggml/` tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp).
+   go to the `ggml/` tree of [qvac-fabric](https://github.com/tetherto/qvac-fabric).
 4. Local sanity: umbrella configure/build + `ctest -LE 'gpu|perf'` + the
    whisper-cli smoke (see `.github/workflows/speech-whisper-ci.yml` for the exact
    commands).

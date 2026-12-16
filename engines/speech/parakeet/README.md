@@ -366,7 +366,7 @@ automatic placement and validation coverage,
 [docs/moss-transcribe.md](docs/moss-transcribe.md#hexagon-npu) for
 MOSS-Transcribe-Diarize on the NPU.
 
-AMD `--backend xdna` uses Fabric LLM's native GGML XDNA backend with the existing
+AMD `--backend xdna` uses Fabric's native GGML XDNA backend with the existing
 GGUF model and CPU fallback. F16/BF16 matrix kernels can run on the NPU;
 Q8_0 matrices use the host. This requires the compatible GGML dependency and
 matching XRT/IRON artifacts; see [AMD XDNA](docs/backends.md#amd-xdna-npu).

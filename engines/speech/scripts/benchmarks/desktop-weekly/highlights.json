@@ -9,7 +9,7 @@
     }
   },
   "title": "Speech Bench highlights",
-  "lede": "A few GPU results from the Speech Bench: QVAC (qvac-fabric-speech.cpp) against other engines on the same machine, backend, input and timing scope. The full hub covers every model, the CPU backends and the cases where another engine is faster.",
+  "lede": "A few GPU results from the Speech Bench: QVAC (qvac-fabric) against other engines on the same machine, backend, input and timing scope. The full hub covers every model, the CPU backends and the cases where another engine is faster.",
   "machines": [
     {
       "host": "spark-d9ca",

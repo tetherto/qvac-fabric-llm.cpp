@@ -397,7 +397,7 @@ check_default_source_layout() {
     . "$HERE/lib.sh"
     load_config
     local origin="$TMP/engine-origin"
-    [ "$ENGINE_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default engine repository: $ENGINE_REPO" >&2; exit 1; }
+    [ "$ENGINE_REPO" = "https://github.com/tetherto/qvac-fabric.git" ] || { echo "default engine repository: $ENGINE_REPO" >&2; exit 1; }
     [ "$ENGINE_SRC" = "$BENCH_HOME/src/speech/$SPEECH_SUBDIR" ] || { echo "default engine sources: $ENGINE_SRC" >&2; exit 1; }
     [ "$REPO" = "$(git -C "$REPO" rev-parse --show-toplevel)/$ENGINE_SUBDIR" ] || { echo "ENGINE_SUBDIR $ENGINE_SUBDIR is not where this tree lives: $REPO" >&2; exit 1; }
     [ -f "$(git -C "$REPO" rev-parse --show-toplevel)/$IN_TREE_GGML_SUBDIR/CMakeLists.txt" ] || { echo "this repository has no $IN_TREE_GGML_SUBDIR/ tree" >&2; exit 1; }
@@ -434,7 +434,7 @@ check_ggml_source() {
     . "$HERE/lib.sh"
     load_config
     local origin="$TMP/ggml-origin" first second
-    [ "$GGML_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default ggml repository: $GGML_REPO" >&2; exit 1; }
+    [ "$GGML_REPO" = "https://github.com/tetherto/qvac-fabric.git" ] || { echo "default ggml repository: $GGML_REPO" >&2; exit 1; }
     make_repo "$origin"
     add_in_tree_ggml "$origin"
     first="$(git -C "$origin" rev-parse HEAD)"
