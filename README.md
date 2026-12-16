@@ -1,6 +1,12 @@
 <div align="center">
 
-<h1>qvac-fabric</h1>
+<h1 align="center" id="qvac-fabric"><img src="docs/assets/qvac-fabric.svg" alt="QVAC Fabric"></h1>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qvac-fabric-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/qvac-fabric-light.gif">
+  <img src="docs/assets/qvac-fabric-dark.gif" alt="QVAC Fabric running speech-to-text, image generation and translation on device">
+</picture>
 
 <p><strong>On-device AI engines for language, speech and audio, and image and video generation.</strong></p>
 

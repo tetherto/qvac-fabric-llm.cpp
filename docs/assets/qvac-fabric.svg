@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="301" height="42" viewBox="0 0 903 126" role="img" aria-labelledby="name">
+  <title id="name">QVAC Fabric</title>
+  <style>
+    .qvac { fill: #008474 }
+    .ink { stop-color: #111f1c }
+    .mint { stop-color: #009982 }
+    @media (prefers-color-scheme: dark) {
+      .qvac { fill: #15e3c2 }
+      .ink { stop-color: #eaf2ef }
+      .mint { stop-color: #5debd1 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="fabric" x2="0" y2="72" gradientUnits="userSpaceOnUse">
+      <stop class="ink" offset=".44"/>
+      <stop class="mint" offset="1"/>
+    </linearGradient>
+  </defs>
+
+  <g class="qvac" transform="translate(0 41) scale(1.86)">
+    <path fill-rule="evenodd" d="M6 0H40L46 6V12H49L58 22H6L0 16V6ZM10 9V13H36V9Z"/>
+    <path d="M55 0H70V13H74V0H89L95 6L79 22H65L49 6Z"/>
+    <path d="M93 16L109 0H123L139 16L133 22H118V9H114V22H99Z"/>
+    <path d="M148 0H182L188 6L185 9H152V13H185L188 16L182 22H148L142 16V6Z"/>
+    <path d="M194 13H200L203 16L197 22L191 16Z"/>
+  </g>
+  <g fill="url(#fabric)" transform="translate(403 2) scale(1.69)">
+    <path d="M0 1H47V12H13V31H45V42H13V71H0Z"/>
+    <path fill-rule="evenodd" d="M56 35C58 23 67 17 80 17C95 17 102 24 102 38V59Q102 63 107 63V71C98 73 93 71 91 65C87 70 81 72 73 72C62 72 55 66 55 57C55 46 63 42 76 40L90 38C90 30 86 27 79 27C73 27 69 30 68 35ZM90 47L78 49C71 50 68 52 68 57C68 61 71 63 77 63C85 63 90 58 90 51Z"/>
+    <path fill-rule="evenodd" d="M117 1H130V25C133 20 138 17 145 17C159 17 168 28 168 45C168 61 159 72 145 72C138 72 133 69 129 64V71H117ZM142 27C134 27 130 34 130 45C130 55 134 62 142 62C150 62 155 55 155 45C155 34 150 27 142 27Z"/>
+    <path d="M180 71V18H192V27C195 20 201 17 210 18V30C199 29 193 33 193 44V71Z"/>
+    <path d="M220 0H233V11H220ZM220 18H233V71H220Z"/>
+    <path d="M295 37H282C281 31 277 27 270 27C262 27 257 34 257 45C257 56 262 62 270 62C277 62 281 58 282 51H295C293 65 284 72 270 72C254 72 244 61 244 45C244 28 254 17 270 17C284 17 293 24 295 37Z"/>
+  </g>
+</svg>
