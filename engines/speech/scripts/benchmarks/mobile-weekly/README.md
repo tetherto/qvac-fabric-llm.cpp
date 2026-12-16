@@ -46,7 +46,10 @@ not fill up.
 Every family in `families.json` without a `platform` restriction is a candidate, the same list as on the desktop
 machines. A family is skipped on a phone when its model files are larger than `DEVICE_MODEL_MEMORY_PERCENT`
 (default 50) of the phone's memory; the log names each skipped family and both sizes. `devices.json` can also list
-`skip_families` for a phone, which keeps files that can never fit from being downloaded at all.
+`skip_families` for a phone, which keeps files that can never fit from being downloaded at all. An entry of the
+form `family:backend` leaves out one cell. On the Galaxy S25 the 160 s clips of the Parakeet and Nemotron families
+and multilingual Chatterbox run on the CPU only: on OpenCL each asks for a single GPU buffer above the 1 GiB the
+Adreno driver allows.
 
 ## A phone attached with adb
 
@@ -93,7 +96,9 @@ saves <phone>/runs/<date>, writes summary.json and report.md, mails when configu
 ```
 
 - `plan-shards.sh` turns the requested phones and families into shards. A shard holds consecutive families whose
-  `timeout_minutes` add up to at most `shard_minutes`, so one Device Farm run stays inside its time limit.
+  minutes add up to at most `shard_minutes` (default 60), so one Device Farm run stays inside its time limit. A
+  family counts the minutes measured on that phone (`family_minutes` in `devices.json`: both backends, cooling and
+  file copies included), or its `timeout_minutes` when the phone has no measurement.
 - `make-bundle.sh` cross-builds the selected families and packs a self-contained bench home: the benchmark
   binaries per backend, the speech tree with the tools, a static `whisper-cli` and `jq` for the test host.
 - The workflow gives the shard's registry model files time-limited download URLs from the model bucket
@@ -160,7 +165,7 @@ Built and verified on the simulator: the host app, the wrapper and `TARGET=ios` 
 | `android-exec.sh`, `device-run.sh` | run one command on the phone and report its wall clock and peak memory |
 | `build-ios.sh`, `ios/` | builds the bench programs for iOS and the app that hosts them |
 | `ios-exec.sh` | runs one command in that app on a simulator or an iPhone and reports the same measurements |
-| `devices.json` | the Device Farm phones: platform, model filter, families to leave out |
+| `devices.json` | the Device Farm phones: platform, model filter, families and cells to leave out, measured minutes per family |
 | `plan-shards.sh` | phones and families to a shard matrix |
 | `make-bundle.sh`, `run-bundle.sh` | pack a prebuilt bench home, and run it on a host that has the phone on adb |
 | `build-stub-app.sh` | the placeholder app Device Farm installs |

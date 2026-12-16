@@ -88,7 +88,7 @@ download_results() {
   gh run download "$1" --repo "$GITHUB_REPO" --name "$RESULTS_ARTIFACT" --dir "$2"
 }
 
-run_record_field() { jq -r --arg key "$2" '.[$key]' "$1/run.json"; }
+run_record_field() { jq -r --arg key "$2" '.[$key] // empty' "$1/run.json"; }
 
 install_results() {
   local source="$1"
@@ -98,6 +98,7 @@ install_results() {
   STARTED="$(run_record_field "$RUN_DIR" started)"
   BACKENDS="$(run_record_field "$RUN_DIR" backends)"
   FAMILIES="$(run_record_field "$RUN_DIR" families)"
+  SKIP_FAMILIES="$(run_record_field "$RUN_DIR" skipped_cells)"
 }
 
 adopt_machine() {

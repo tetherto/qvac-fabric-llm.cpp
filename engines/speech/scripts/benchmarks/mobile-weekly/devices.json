@@ -4,6 +4,37 @@
     "target": "android",
     "model": "Samsung Galaxy S25",
     "model_operator": "EQUALS",
-    "skip_families": "moss-tts-f16,moss-tts-q8_0,moss-tts-clone-f16"
+    "skip_families": "moss-tts-f16,moss-tts-q8_0,moss-tts-clone-f16,parakeet-tdt-abcba:opencl,parakeet-unified-abcba:opencl,nemotron-abcba:opencl,parakeet-eou-abcba:opencl,chatterbox-mtl-clone:opencl",
+    "family_minutes": {
+      "parakeet-tdt": 5,
+      "parakeet-unified": 3,
+      "transcribepsy": 2,
+      "nemotron": 2,
+      "parakeet-eou": 1,
+      "whisper-small": 3,
+      "parakeet-tdt-abcba": 4,
+      "parakeet-unified-abcba": 5,
+      "transcribepsy-abcba": 5,
+      "nemotron-abcba": 9,
+      "parakeet-eou-abcba": 4,
+      "whisper-small-abcba": 9,
+      "supertonic3": 5,
+      "chatterbox-turbo": 7,
+      "parler-mini": 13,
+      "parler-indic": 15,
+      "audio8-lm-f16-dec-f16": 15,
+      "audio8-lm-f16-dec-q8_0": 15,
+      "audio8-lm-q8_0-dec-f16": 13,
+      "audio8-lm-q8_0-dec-q8_0": 14,
+      "audio8-lm-q4_0-dec-f16": 15,
+      "audio8-lm-q4_0-dec-q8_0": 13,
+      "audio8-clone-enc-f16": 18,
+      "audio8-clone-enc-q8_0": 19,
+      "chatterbox-mtl-clone": 19,
+      "acestep-turbo-q8_0": 12,
+      "acestep-turbo-q4_k_m": 16,
+      "acestep-sft-q8_0": 45,
+      "acestep-base-q4_k_m": 49
+    }
   }
 }

@@ -12,6 +12,7 @@ FAMILIES_ARG=""
 BUDGET_MINUTES="$DEFAULT_BUDGET_MINUTES"
 MACHINE=""
 SHARD_FILE=""
+SHARD_SKIP_CELLS=""
 
 usage() {
   cat <<USAGE >&2
@@ -19,7 +20,8 @@ usage: run-bundle.sh --bundle DIR --out DIR [--shard FILE | --machine NAME] [--f
   --bundle         a directory written by make-bundle.sh
   --out            directory for the results and their archive ($RESULTS_ARCHIVE)
   --machine        name the phone is reported under
-  --shard          JSON object {machine, families, budget_minutes} supplying the three options above
+  --shard          JSON object {machine, families, budget_minutes, skip_cells} supplying the three options above
+                   and the family:backend cells this phone does not run
   --families       comma-separated subset of the bundle's families (default: all of them)
   --budget-minutes cells that would start after this many minutes are reported as over budget (default: $DEFAULT_BUDGET_MINUTES)
   --registry-urls  JSON object mapping registry keys to download URLs
@@ -56,6 +58,7 @@ apply_shard() {
   FAMILIES_ARG="${FAMILIES_ARG:-$(shard_field families)}"
   BUDGET_MINUTES="$(shard_field budget_minutes)"
   BUDGET_MINUTES="${BUDGET_MINUTES:-$DEFAULT_BUDGET_MINUTES}"
+  SHARD_SKIP_CELLS="$(shard_field skip_cells)"
 }
 
 adopt_bundle() {
@@ -64,6 +67,7 @@ adopt_bundle() {
   export ADB="${ADB:-$(command -v adb)}"
   . "$MOBILE_DIR/../desktop-weekly/lib.sh"
   load_config
+  SKIP_FAMILIES="${SHARD_SKIP_CELLS:-$SKIP_FAMILIES}"
 }
 
 bundle_field() { jq -r --arg key "$1" '.[$key]' "$BUNDLE/bundle.json"; }
@@ -91,8 +95,9 @@ write_pins() {
 
 write_run_record() {
   jq -n --arg machine "$MACHINE" --arg started "$STARTED" --arg finished "$(utc_now)" --arg backends "$(resolve_backends)" \
-    --arg requested "$1" --arg families "$2" \
-    '{machine:$machine, started:$started, finished:$finished, backends:$backends, requested_families:$requested, families:$families}' \
+    --arg requested "$1" --arg families "$2" --arg cells "$(skipped_cells)" \
+    '{machine:$machine, started:$started, finished:$finished, backends:$backends, requested_families:$requested, families:$families,
+      skipped_cells:$cells}' \
     > "$OUT/run.json"
   cp "$FAMILIES_JSON" "$OUT/families.json"
 }

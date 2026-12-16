@@ -124,7 +124,8 @@ write_plan_fixtures() {
   cat > "$TMP/plan-devices.json" <<'DEVICES'
 {
   "phone-one": {"platform": "Android", "target": "android", "model": "Phone One", "model_operator": "EQUALS"},
-  "phone-two": {"platform": "Android", "target": "android", "model": "Phone Two", "model_operator": "EQUALS", "skip_families": "b"}
+  "phone-two": {"platform": "Android", "target": "android", "model": "Phone Two", "model_operator": "EQUALS",
+    "skip_families": "b,a:opencl", "family_minutes": {"c": 30}}
 }
 DEVICES
 }
@@ -139,15 +140,16 @@ check_plan_packs_shards() {
   plan --shard-minutes 60 > "$TMP/plan.json" || fail "plan-shards.sh failed"
   [ "$(jq -c '[.[] | select(.machine == "phone-one") | .families]' "$TMP/plan.json")" = '["a,b","c"]' ] ||
     fail "shards of phone-one: $(cat "$TMP/plan.json")"
-  [ "$(jq -c '[.[] | select(.machine == "phone-two") | .families]' "$TMP/plan.json")" = '["a","c"]' ] ||
-    fail "a device's skip_families was not honoured: $(cat "$TMP/plan.json")"
-  jq -e 'all(.[]; .model != null and .platform == "Android" and (has("skip_families") | not))' "$TMP/plan.json" > /dev/null ||
+  [ "$(jq -c '[.[] | select(.machine == "phone-two") | .families]' "$TMP/plan.json")" = '["a,c"]' ] ||
+    fail "a device's skip_families or measured family_minutes were not honoured: $(cat "$TMP/plan.json")"
+  [ "$(jq -c '[.[] | .skip_cells] | unique' "$TMP/plan.json")" = '["","a:opencl"]' ] || fail "skipped cells of the devices: $(cat "$TMP/plan.json")"
+  jq -e 'all(.[]; .model != null and .platform == "Android" and (has("skip_families") or has("family_minutes") | not))' "$TMP/plan.json" > /dev/null ||
     fail "plan rows lack the device fields"
   [ "$(plan --devices phone-one --families c | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
   if plan --families "a;id" 2> /dev/null; then fail "an unknown family was accepted"; fi
   if plan --devices other 2> /dev/null; then fail "an unknown device was accepted"; fi
   if plan --shard-minutes 0 2> /dev/null; then fail "a zero shard size was accepted"; fi
-  ok "the planner packs families into shards by timeout, per device, and accepts only known names"
+  ok "the planner packs families into shards by measured minutes or timeout, per device, and accepts only known names"
 }
 
 check_models_download_from_urls() {
@@ -214,6 +216,14 @@ check_bundle_honours_shard_and_budget() {
   ok "a shard file names the machine and families, and cells past the time budget are reported instead of started"
 }
 
+check_bundle_skips_shard_cells() {
+  echo '{"machine": "skip-phone", "families": "tool-family", "budget_minutes": 10, "skip_cells": "tool-family:cpu"}' > "$TMP/skip-shard.json"
+  run_bundle --shard "$TMP/skip-shard.json" --out "$TMP/skip-out" > "$TMP/skip.log" 2>&1 || fail "run-bundle.sh with skipped cells failed"
+  [ ! -e "$TMP/skip-out/results/cpu/tool-family.json" ] || fail "a cell the shard file skips was run"
+  [ "$(jq -r .skipped_cells "$TMP/skip-out/run.json")" = "tool-family:cpu" ] || fail "run.json does not record the skipped cells"
+  ok "a shard file's skipped cells are not run and are recorded with the results"
+}
+
 archive_shard() {
   local name="$1" family="$2" shard="$TMP/shard-$1"
   mkdir -p "$shard/results/cpu" "$shard/logs" "$TMP/downloads/$name"
@@ -244,12 +254,13 @@ check_trigger_saves_reports() {
   local home="$TMP/mobile-home" run
   mkdir -p "$TMP/gh-results/test-phone" "$home"
   tar -xzf "$TMP/bundle-out/speech-bench-results.tar.gz" -C "$TMP/gh-results/test-phone"
+  jq '. + {backends: "cpu,opencl", skipped_cells: "tool-family:opencl"}' "$TMP/bundle-out/run.json" > "$TMP/gh-results/test-phone/run.json"
   MOBILE_HOME="$home" CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_RESULTS="$TMP/gh-results" \
     RUN_LOOKUP_SECONDS=0 bash "$HERE/trigger.sh" --families tool-family --label ci --no-mail > "$TMP/trigger.log" 2>&1 ||
     fail "trigger.sh failed: $(cat "$TMP/trigger.log")"
   run="$home/test-phone/runs/$(date +%F)-ci"
   [ -f "$run/DONE" ] && [ -f "$run/report.md" ] || fail "no saved report under $run: $(cat "$TMP/trigger.log")"
-  jq -e '.counts.ok == 1 and .counts.expected == 1' "$run/summary.json" > /dev/null || fail "summary counts: $(jq -c .counts "$run/summary.json")"
+  jq -e '.counts.ok == 1 and .counts.expected == 1' "$run/summary.json" > /dev/null || fail "summary counts with a skipped cell: $(jq -c .counts "$run/summary.json")"
   grep -q "test-phone" "$run/report.md" || fail "the report does not name the phone"
   grep -q "workflow run speech-benchmark-mobile.yml --repo tetherto/qvac --ref main -f fabric_ref=temp-12429 -f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
     fail "dispatch arguments: $(cat "$TMP/gh.log")"
@@ -438,6 +449,7 @@ main() {
   check_models_download_from_urls
   check_bundle_runs_on_a_device
   check_bundle_honours_shard_and_budget
+  check_bundle_skips_shard_cells
   check_collect_merges_shards
   check_trigger_saves_reports
   check_ios_wrapper_mirrors_paths
