@@ -728,6 +728,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_spec_accept(ctx, idx);
             } break;
+        case GGML_OP_SPEC_TREE:
+            {
+                n_fuse = ggml_metal_op_spec_tree(ctx, idx);
+            } break;
         case GGML_OP_OPT_STEP_ADAMW:
             {
                 n_fuse = ggml_metal_op_opt_step_adamw(ctx, idx);
@@ -12212,6 +12216,47 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_spec_tree(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * lat = op->src[0];
+
+    ggml_metal_kargs_spec_tree args = {
+        /*.top_k   =*/ op->op_params[0],
+        /*.n_nodes =*/ op->op_params[1],
+        /*.n_cal   =*/ op->op_params[2],
+        /*.n_rows  =*/ (int32_t) lat->ne[1],
+        /*.n_out   =*/ (int32_t) op->ne[0],
+        /*.nb1     =*/ lat->nb[1],
+        /*.nb2     =*/ lat->nb[2],
+        /*.nbd2    =*/ op->nb[2],
+        /*.cal     =*/ {},
+    };
+    for (int i = 0; i < args.n_cal; ++i) {
+        args.cal[i] = ggml_get_op_params_f32(op, 3 + i);
+    }
+
+    const int64_t K = args.top_k;
+    const int64_t N = args.n_nodes;
+    const int64_t F = K + N*K; // frontier entries
+    const size_t smem = (args.n_rows*K*K + F)*sizeof(float) + F*sizeof(int32_t) + 5*N*sizeof(int32_t);
+
+    auto pipeline = ggml_metal_library_get_pipeline_spec_tree(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(smem, 16), 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, lat->ne[2], 1, 1, 256, 1, 1);
 
     return 1;
 }

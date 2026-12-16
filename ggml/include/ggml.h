@@ -525,6 +525,9 @@ extern "C" {
         // ggml_mul_mat_id whose expert x_id reads a separate 2-D weight of any type, see ggml_mul_mat_id_x
         GGML_OP_MUL_MAT_ID_X,
 
+        // the best-first speculative token tree of a DFlash2 selector lattice, on the device. See ggml_spec_tree
+        GGML_OP_SPEC_TREE,
+
         GGML_OP_COUNT,
     };
 
@@ -2721,6 +2724,27 @@ extern "C" {
     //     MASK:  a = the mask (F16 [n_kv, nb, 1, n_seq] over cell lists, or [n_kv, nb*n_seq] over the cells),
     //            b = the inject cells, c = the ubatch cells, d = the cell lists (I32 [n_kv, n_seq]) or NULL
     // the draft ubatch holds nb rows a sequence, in the order of seqs
+    // the best-first tree of n_nodes draft tokens over a DFlash2 selector lattice (GGML_OP_SPEC_TREE), the host's
+    // common_speculative_lattice_tree on the device
+    //   lattice: F32 [ne0, n_rows, n_seq] a row: top_k candidate tokens (as floats), then top_k x top_k transition scores
+    //            [pred][k] (row 0: the anchor's, read at pred 0)
+    //   anchor:  I32 [n_seq] the token before the tree (the tree's root)
+    //   cal:     slope, b_1, .., b_n (n_cal values, at most GGML_SPEC_TREE_CAL_MAX): a candidate of draft probability q
+    //            at depth d is accepted with sigmoid(slope*logit(q) + b_d), capped by what its higher siblings leave;
+    //            n_cal < 2 ranks by q
+    // result: I32 [n_out, 6, n_seq], n_out = 1 + n_nodes, rows in depth order (the root first, parents before children):
+    //   plane 0 token, 1 parent row (-1 at the root), 2 depth (0 at the root), 3 path estimate (F32 bits, 1 at the root),
+    //   planes 4-5 (token, parent) pairs, the tree layout of ggml_spec_accept
+    #define GGML_SPEC_TREE_CAL_MAX 12
+    GGML_API struct ggml_tensor * ggml_spec_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * lattice,
+            struct ggml_tensor  * anchor,
+            int32_t               top_k,
+            int32_t               n_nodes,
+            const float         * cal,
+            int32_t               n_cal);
+
     GGML_API struct ggml_tensor * ggml_spec_accept(
             struct ggml_context * ctx,
             struct ggml_tensor  * argmax,

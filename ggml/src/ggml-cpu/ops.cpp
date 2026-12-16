@@ -9,6 +9,8 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <queue>
+#include <tuple>
 #include <cfloat>
 #include <cmath>
 
@@ -10073,6 +10075,117 @@ void ggml_compute_forward_tdt_step(
                       ggml_nelements(dur_table),
                       op_params[0], op_params[1], op_params[2],
                       (int32_t *) dst->data);
+}
+
+// ggml_compute_forward_spec_tree
+
+// common_speculative_lattice_tree (common/speculative.cpp) for one sequence; the Metal kernel follows the same steps
+void ggml_compute_forward_spec_tree(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * lattice = dst->src[0];
+    const ggml_tensor * anchor  = dst->src[1];
+
+    const int32_t top_k   = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_nodes = ggml_get_op_params_i32(dst, 1);
+    const int32_t n_cal   = ggml_get_op_params_i32(dst, 2);
+    std::vector<float> cal(n_cal);
+    for (int32_t i = 0; i < n_cal; ++i) {
+        cal[i] = ggml_get_op_params_f32(dst, 3 + i);
+    }
+
+    const int32_t n_rows = (int32_t) lattice->ne[1];
+    const int64_t n_out  = dst->ne[0];
+
+    static constexpr float q_eps = 1e-7f;
+
+    std::vector<float>   lp(top_k);
+    std::vector<int32_t> by_q(top_k);
+
+    for (int64_t s = 0; s < lattice->ne[2]; ++s) {
+        const char * base = (const char *) lattice->data + s*lattice->nb[2];
+        auto row_ptr = [&](int32_t i) { return (const float *) (base + i*lattice->nb[1]); };
+
+        auto log_probs = [&](int32_t i, int32_t pred) {
+            const float * sc = row_ptr(i) + top_k + (size_t) pred*top_k;
+            const float m = *std::max_element(sc, sc + top_k);
+            float sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                sum += std::exp(sc[k] - m);
+            }
+            const float lse = m + std::log(sum);
+            for (int32_t k = 0; k < top_k; ++k) {
+                lp[k] = sc[k] - lse;
+            }
+            if (n_cal < 2) {
+                return;
+            }
+            const float b = cal[std::min<int32_t>(i, n_cal - 1)];
+            for (int32_t k = 0; k < top_k; ++k) {
+                by_q[k] = k;
+            }
+            // ties by index, so that the Metal kernel can rank in parallel
+            std::stable_sort(by_q.begin(), by_q.end(), [&](int32_t a, int32_t c) { return lp[a] > lp[c]; });
+            float left = 1.0f;
+            for (const int32_t k : by_q) {
+                const float q  = std::min(std::max(std::exp(lp[k]), q_eps), 1.0f - q_eps);
+                const float pk = std::min(left, 1.0f / (1.0f + std::exp(-(cal[0] * std::log(q / (1.0f - q)) + b))));
+                left  -= pk;
+                lp[k]  = pk > 0.0f ? std::log(pk) : -INFINITY;
+            }
+        };
+
+        struct node { int32_t row, k, parent; float lp; };
+        std::vector<node> sel;
+
+        using item = std::tuple<float, int32_t, int32_t, int32_t>;
+        std::priority_queue<item> heap;
+        log_probs(1, 0);
+        for (int32_t k = 0; k < top_k; ++k) {
+            heap.emplace(lp[k], 1, k, -1);
+        }
+        while (!heap.empty() && (int32_t) sel.size() < n_nodes) {
+            const auto [p, row, k, parent] = heap.top();
+            heap.pop();
+            sel.push_back({ row, k, parent, p });
+            if (row + 1 < n_rows) {
+                log_probs(row + 1, k);
+                for (int32_t k2 = 0; k2 < top_k; ++k2) {
+                    heap.emplace(p + lp[k2], row + 1, k2, (int32_t) sel.size() - 1);
+                }
+            }
+        }
+        GGML_ASSERT((int32_t) sel.size() == n_nodes);
+
+        std::vector<int32_t> order(sel.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            order[i] = (int32_t) i;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return sel[a].row < sel[b].row; });
+        std::vector<int32_t> new_idx(sel.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            new_idx[order[i]] = (int32_t) i;
+        }
+
+        int32_t * out = (int32_t *) ((char *) dst->data + s*dst->nb[2]);
+        auto put = [&](int64_t r, int32_t tok, int32_t par, int32_t depth, float est) {
+            out[0*n_out + r] = tok;
+            out[1*n_out + r] = par;
+            out[2*n_out + r] = depth;
+            memcpy(&out[3*n_out + r], &est, sizeof(float));
+            out[4*n_out + 2*r + 0] = tok;
+            out[4*n_out + 2*r + 1] = par;
+        };
+        put(0, ((const int32_t *) anchor->data)[s], -1, 0, 1.0f);
+        for (size_t i = 0; i < order.size(); ++i) {
+            const node & n = sel[order[i]];
+            put(1 + (int64_t) i, (int32_t) row_ptr(n.row)[n.k], n.parent < 0 ? 0 : 1 + new_idx[n.parent], n.row, std::exp(n.lp));
+        }
+    }
 }
 
 // ggml_compute_forward_spec_accept

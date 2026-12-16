@@ -1235,9 +1235,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FARTHEST_POINT_SAMPLE",
     "SPEC_ACCEPT",
     "MUL_MAT_ID_X",
+    "SPEC_TREE",
 };
 
-static_assert(GGML_OP_COUNT == 134, "GGML_OP_COUNT != 134");
+static_assert(GGML_OP_COUNT == 135, "GGML_OP_COUNT != 135");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1388,9 +1389,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "farthest_point_sample(x)",
     "spec_accept(argmax,tree,seqs)",
     "X*ids(as,ax)",
+    "spec_tree(lattice,anchor)",
 };
 
-static_assert(GGML_OP_COUNT == 134, "GGML_OP_COUNT != 134");
+static_assert(GGML_OP_COUNT == 135, "GGML_OP_COUNT != 135");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6331,6 +6333,40 @@ struct ggml_tensor * ggml_spec_accept(
     result->src[4] = b;
     result->src[5] = c;
     result->src[6] = d;
+
+    return result;
+}
+
+// ggml_spec_tree
+
+struct ggml_tensor * ggml_spec_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * lattice,
+        struct ggml_tensor  * anchor,
+        int32_t               top_k,
+        int32_t               n_nodes,
+        const float         * cal,
+        int32_t               n_cal) {
+    GGML_ASSERT(lattice->type == GGML_TYPE_F32 && lattice->nb[0] == sizeof(float));
+    GGML_ASSERT(anchor->type  == GGML_TYPE_I32 && ggml_is_contiguous(anchor));
+    GGML_ASSERT(top_k >= 1 && lattice->ne[0] >= top_k + (int64_t) top_k*top_k);
+    GGML_ASSERT(lattice->ne[1] >= 2 && lattice->ne[3] == 1);
+    GGML_ASSERT(ggml_nelements(anchor) == lattice->ne[2]);
+    // the K first-row candidates keep the best-first frontier from running dry
+    GGML_ASSERT(n_nodes >= 1 && n_nodes <= top_k);
+    GGML_ASSERT(n_cal >= 0 && n_cal <= GGML_SPEC_TREE_CAL_MAX && (n_cal == 0 || cal != NULL));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1 + n_nodes, 6, lattice->ne[2]);
+
+    int32_t params[3 + GGML_SPEC_TREE_CAL_MAX] = { top_k, n_nodes, n_cal };
+    for (int32_t i = 0; i < n_cal; ++i) {
+        memcpy(&params[3 + i], &cal[i], sizeof(float));
+    }
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_SPEC_TREE;
+    result->src[0] = lattice;
+    result->src[1] = anchor;
 
     return result;
 }

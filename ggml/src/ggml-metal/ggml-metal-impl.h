@@ -2442,6 +2442,22 @@ typedef struct {
     int64_t ne01;
 } ggml_metal_kargs_argmax;
 
+// GGML_OP_SPEC_TREE
+#define GGML_METAL_SPEC_TREE_K_MAX     32
+#define GGML_METAL_SPEC_TREE_NODES_MAX 31
+
+typedef struct {
+    int32_t  top_k;
+    int32_t  n_nodes;
+    int32_t  n_cal;
+    int32_t  n_rows;
+    int32_t  n_out;
+    uint64_t nb1;     // lattice row stride
+    uint64_t nb2;     // lattice sequence stride
+    uint64_t nbd2;    // result sequence stride
+    float    cal[12]; // GGML_SPEC_TREE_CAL_MAX
+} ggml_metal_kargs_spec_tree;
+
 // GGML_OP_SPEC_ACCEPT
 #define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
 
