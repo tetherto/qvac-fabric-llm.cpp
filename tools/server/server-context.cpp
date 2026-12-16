@@ -1401,6 +1401,9 @@ private:
         }
 
         if (ctx_tgt == nullptr) {
+            if (qvac_browser_load) {
+                qvac_load_error = "Failed to initialize context";
+            }
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
