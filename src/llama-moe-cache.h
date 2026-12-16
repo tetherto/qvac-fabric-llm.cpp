@@ -43,6 +43,9 @@ public:
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
     bool can_overlap(int32_t il) const;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    struct llama_coreml_lin * shared_expert() const;
+#endif
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 

@@ -6,10 +6,20 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline bool ggml_metal_qwen_option(const char * name) {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    return getenv(name) != NULL;
+#else
+    (void) name;
+    return false;
+#endif
+}
 
 struct ggml_tensor;
 struct ggml_cgraph;

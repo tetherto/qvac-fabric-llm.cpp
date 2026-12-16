@@ -3,6 +3,9 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+#include "llama-coreml-lin.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -548,6 +551,25 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (moe_cache && getenv("QWEN_EARLY_GATE") && (cur->ne[1] == 1 || getenv("QWEN_PP_AHEAD")) && il + 1 < n_layer &&
+            model.layers[il + 1].ffn_gate_inp) {
+            const auto & next = model.layers[il + 1];
+            ggml_tensor * predictor = cur;
+            if (getenv("QWEN_PREDICT_NEXT_MIX")) {
+                // Approximate the next FFN input using the residual available before this FFN.
+                predictor = build_hc_mix(res_hc, next.hc_ffn_norm, next.hc_ffn_down, next.hc_ffn_up, next.hc_ffn_inject,
+                                         next.hc_ffn_down_inject, il + 1)
+                                .cur;
+            }
+            auto scores = build_lora_mm(next.ffn_gate_inp, predictor);
+            if (getenv("QWEN_ADAPT")) {
+                ggml_format_name(scores, "adaptive_scores_%d", il);
+            }
+            auto hints = ggml_top_k(ctx0, scores, n_expert_used);
+            ggml_format_name(hints, "predict_early_%d", il);
+        }
+#endif
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
@@ -1341,7 +1363,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     };
 
     const bool has_shared = model.layers[il].ffn_up_shexp != nullptr;
-    ggml_tensor * shared = has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->can_overlap(il) ? build_shared() : nullptr;
+    ggml_tensor * shared = nullptr;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    llama_coreml_lin_pending pending;
+    if (has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->shared_expert()) {
+        pending = llama_coreml_lin_start(moe_cache->shared_expert(), ctx0, gf, cur, "shexp", il);
+    }
+#endif
+    if (has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->can_overlap(il)) {
+        shared = build_shared();
+    }
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -1361,6 +1392,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             nullptr, nullptr, 1e-5f, shared);
     cb(moe_out, "ffn_moe_out", il);
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    if (pending.start) {
+        ggml_build_forward_expand(gf, moe_out);
+        shared = llama_coreml_lin_finish(ctx0, pending);
+    }
+#endif
     if (has_shared) {
         cur = ggml_add(ctx0, moe_out, shared ? shared : build_shared());
         cb(cur, "ffn_out", il);

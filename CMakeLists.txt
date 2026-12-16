@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
+option(LLAMA_QWEN_APPLE_STREAMING "llama: stream Qwen4 expert weights on Apple Metal" OFF)
 option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma, Qwen FFN and Qwen3.5 vision FFN sidecars)" OFF)
 # Empty values follow LLAMA_COREML on each configure.
 set(MTMD_QWEN3TTS_COREML "" CACHE STRING "mtmd: build the Qwen3-TTS Core ML code predictor (ON, OFF, or empty to follow LLAMA_COREML)")
@@ -12,7 +13,7 @@ set(LLAMA_COREML_FFN "" CACHE STRING "llama: build optional in-graph Core ML FFN
 if (LLAMA_COREML_FFN STREQUAL "")
     set(LLAMA_COREML_FFN ${LLAMA_COREML})
 endif()
-if (LLAMA_COREML OR LLAMA_COREML_FFN OR MTMD_QWEN3TTS_COREML)
+if (LLAMA_QWEN_APPLE_STREAMING OR LLAMA_COREML OR LLAMA_COREML_FFN OR MTMD_QWEN3TTS_COREML)
     if (NOT APPLE)
         message(FATAL_ERROR "Core ML requires macOS 15 or iOS 18")
     endif()
@@ -529,10 +530,13 @@ else()
 endif()
 
 set(LLAMA_PC_LIBS_PRIVATE "")
-if (LLAMA_COREML OR LLAMA_COREML_FFN)
+if (LLAMA_QWEN_APPLE_STREAMING OR LLAMA_COREML OR LLAMA_COREML_FFN)
     set(LLAMA_PC_LIBS_PRIVATE "-framework CoreML -framework Foundation")
 endif()
-if (LLAMA_COREML_FFN)
+if (LLAMA_QWEN_APPLE_STREAMING)
+    string(APPEND LLAMA_PC_LIBS_PRIVATE " -framework CoreVideo -framework CoreGraphics")
+endif()
+if (LLAMA_QWEN_APPLE_STREAMING OR LLAMA_COREML_FFN)
     string(APPEND LLAMA_PC_LIBS_PRIVATE " -framework Metal")
 endif()
 
