@@ -1,0 +1,87 @@
+@qvac/classification-ggml
+Copyright 2026 Tether Operations Limited
+
+This product includes software developed by Tether Operations Limited
+(https://tether.io/).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may
+not use this file except in compliance with the License. You may obtain
+a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+================================================================================
+
+This product bundles the following third-party components:
+
+--------------------------------------------------------------------------------
+MegaLoc — visual place recognition model implementation
+Copyright (c) 2024 Gabriele Berton, Carlo Masone
+Licensed under the MIT License; see LICENSE-MegaLoc.
+Source: https://github.com/gmberton/MegaLoc
+Model weights are not included in this package.
+
+--------------------------------------------------------------------------------
+BridgeDepth: stereo depth model implementation
+Copyright (c) 2025 aeolusguan
+Licensed under the MIT License; see LICENSE-BridgeDepth.
+Source: https://github.com/aeolusguan/BridgeDepth
+The ViT-S variant follows https://github.com/gbionics/BridgeDepth (bench-vits).
+Model weights are not included in this package.
+
+--------------------------------------------------------------------------------
+Depth Anything V2 Small: monocular depth model used by BridgeDepth
+Copyright (c) 2024 Depth Anything authors
+Licensed under the Apache License, Version 2.0.
+Source: https://github.com/DepthAnything/Depth-Anything-V2
+Model weights are not included in this package.
+
+--------------------------------------------------------------------------------
+CleanPose — category-level object pose estimator
+Copyright (c) 2025 Xiao Lin
+Licensed under the MIT License. See LICENSE-CleanPose.
+Source: https://github.com/chrislin0621/CleanPose
+The inference graph follows CleanPose and uses the DINOv2 architecture.
+The checkpoint and category feature bank are not included in this package.
+
+--------------------------------------------------------------------------------
+RTMDet-Ins-m: COCO instance segmentation checkpoint
+Copyright (c) 2018-2023 OpenMMLab.
+Licensed under the Apache License, Version 2.0.
+Source: https://github.com/open-mmlab/mmdetection/tree/cfd5d3a985b0249de009b67d04f37263e11cdf3d/configs/rtmdet
+Checkpoint: https://huggingface.co/LibreYOLO/LibreRTMDetm-seg
+The LibreYOLO checkpoint preserves the upstream EMA parameters. QVAC folds
+batch normalization into convolutions when converting the checkpoint to GGUF.
+Model weights are not included in this package.
+
+The test photo rtmdet-ins-two-dogs.png is a resized copy of "Two dogs" by
+Karen Arnold, released under CC0 1.0.
+Source: https://commons.wikimedia.org/wiki/File:Two_dogs.jpg
+License: https://creativecommons.org/publicdomain/zero/1.0/
+
+--------------------------------------------------------------------------------
+ggml — a tensor library for machine learning
+Copyright (c) 2022-2025 Georgi Gerganov
+Licensed under the MIT License.
+Source: https://github.com/ggerganov/ggml
+
+--------------------------------------------------------------------------------
+stb_image.h / stb_image_resize2.h — Sean Barrett's public-domain image library
+Licensed under the MIT License / Public Domain (dual).
+Source: https://github.com/nothings/stb
+
+--------------------------------------------------------------------------------
+MobileNetV3-Small (Howard et al., 2019) — reference architecture
+Weights shipped in this package are a 3-class fine-tune of the PyTorch /
+torchvision reference model. Original torchvision model and code are
+Copyright (c) Meta Platforms / PyTorch Contributors, BSD-3-Clause licensed.
+Paper: "Searching for MobileNetV3" (arXiv:1905.02244).
+
+The fine-tuned weight file (weights/mobilenetv3_3class_v3_fp16.gguf) is
+released under the Apache-2.0 license, same as this package.
