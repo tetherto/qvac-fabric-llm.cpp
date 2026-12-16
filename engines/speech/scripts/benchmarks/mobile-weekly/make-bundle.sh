@@ -8,6 +8,7 @@ readonly BUNDLE_HOME_NAME="home"
 readonly BUNDLE_HOST_BIN="host-bin"
 readonly BUNDLE_PACKAGE_JSON='{"name":"speech-bench-bundle","version":"1.0.0"}'
 readonly BUNDLE_FORMAT=1
+readonly NDK_STRIP_GLOB="toolchains/llvm/prebuilt/*/bin/llvm-strip"
 
 OUT=""
 HOST_JQ=""
@@ -69,9 +70,22 @@ copy_build_file() {
 
 family_binary() { family_field "$1" binary; }
 
+ndk_strip() { ls "${ANDROID_NDK_ROOT:-}"/$NDK_STRIP_GLOB 2> /dev/null | head -n 1; }
+
+strip_device_binary() {
+  local tool
+  tool="$(ndk_strip)"
+  if [ -n "$tool" ]; then "$tool" "$1"; fi
+}
+
+copy_device_binary() {
+  copy_build_file "$1"
+  strip_device_binary "$(bundle_home)/builds/$1"
+}
+
 copy_family_binaries() {
   local backend="$1" family
-  for family in $(split_list "$FAMILIES"); do copy_build_file "$backend/speech/$(family_binary "$family")"; done
+  for family in $(split_list "$FAMILIES"); do copy_device_binary "$backend/speech/$(family_binary "$family")"; done
 }
 
 copy_backend_build() {

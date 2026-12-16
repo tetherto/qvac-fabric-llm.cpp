@@ -633,8 +633,12 @@ run_family_driver() {
       --models-root "$MODELS_DIR/families" --runner "$(machine_name)-$backend" --out "$out" )
 }
 
+target_scratch_dir() { echo "$BENCH_HOME/scratch"; }
+
 export_target_environment() {
   target_is_android || return 0
+  mkdir -p "$(target_scratch_dir)"
+  export TMPDIR="$(target_scratch_dir)"
   export BENCH_TIME_COMMAND="$(mobile_tools_dir)/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
   export BENCH_REFERENCE_ASR_BINARY="$(reference_asr_binary)"
   export LD_LIBRARY_PATH="$BUILDS_DIR/$REFERENCE_ASR_BUILD/ggml-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

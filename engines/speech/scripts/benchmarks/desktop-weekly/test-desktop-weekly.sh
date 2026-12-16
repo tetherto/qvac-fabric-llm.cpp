@@ -732,6 +732,9 @@ assert_phone_storage_and_heat() {
   DEVICE_COOL_WAIT_MINUTES=0
   FAKE_THERMAL_STATUS=2 wait_for_cool_device | grep -q "still warm" || fail "a warm device past the wait limit was not logged"
   [ "$(load_average_one)" = "1.50" ] || fail "load average is not read from the device: $(load_average_one)"
+  ( export_target_environment cpu
+    [ "$TMPDIR" = "$BENCH_HOME/scratch" ] && [ -d "$TMPDIR" ] || fail "phone outputs do not get their own scratch directory: $TMPDIR"
+    [ "$BENCH_TIME_COMMAND" = "$ENGINE_SRC/scripts/benchmarks/mobile-weekly/android-exec.sh" ] || fail "time command: $BENCH_TIME_COMMAND" ) || exit 1
 }
 
 assert_phone_machine_info() {
