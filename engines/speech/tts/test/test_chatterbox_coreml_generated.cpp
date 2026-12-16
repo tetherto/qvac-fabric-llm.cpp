@@ -1772,6 +1772,31 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
     }
     needed["hift/main"] = true;
 
+    // The baseline once the footprint settles under the ggml S3Gen, a call
+    // on each shape the schedule runs per read (settle_baseline). It comes
+    // before the set: the ggml calls load the S3Gen weights through the
+    // path, so the set is the shared one the schedule's calls acquire (a set
+    // made before any load is the caller's own and never does work). A pass
+    // takes about 4 s on the M2, so the wait may take 90 s here. The ggml
+    // S3Gen's footprint moves by up to 12.2 MiB from one pass to the next with
+    // no trend on the M2, so the reads need only stay within 24 MiB; the base
+    // counts only for the whole run and the steady state, hundreds of MiB
+    // inside their charges.
+    qm::settle_rule rule;
+    rule.timeout = std::chrono::milliseconds(90000);
+    rule.tolerance = 24ull << 20;
+    const qm::settled_baseline settled = qm::settle_baseline(
+        [&] {
+            for (const auto & t : calls) synthesize(source, t, root.path / "source", true, -1);
+            return true;
+        },
+        rule);
+    std::printf("  baseline: %s\n", qm::settle_report(settled).c_str());
+    require(settled.status != qm::settle_status::never_settled,
+            "memory schedule: the footprint never settled (" + qm::settle_report(settled) + ")");
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == qm::settle_status::settled;
+
     auto set = cb::s3gen_sidecars::get(source, o);
     require(set != nullptr, "the shared sidecar set");
     std::atomic<bool> stop{false};
@@ -1802,23 +1827,6 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
     samples.reserve(1 << 18);
     size_t footprint_failures = 0;
     std::vector<qm::AneSample> ane_samples[cb::S3GEN_STAGES];
-    // The baseline once the footprint settles under the ggml S3Gen, a call
-    // on each shape the schedule runs per read (settle_baseline); the set
-    // does no work until the schedule starts it. A pass takes about 4 s on
-    // the M2, so the wait may take 90 s here.
-    qm::settle_rule rule;
-    rule.timeout = std::chrono::milliseconds(90000);
-    const qm::settled_baseline settled = qm::settle_baseline(
-        [&] {
-            for (const auto & t : calls) synthesize(source, t, root.path / "source", true, -1);
-            return true;
-        },
-        rule);
-    std::printf("  baseline: %s\n", qm::settle_report(settled).c_str());
-    require(settled.status != qm::settle_status::never_settled,
-            "memory schedule: the footprint never settled (" + qm::settle_report(settled) + ")");
-    const uint64_t base = settled.base;
-    const bool base_ok = settled.status == qm::settle_status::settled;
     std::thread sampler([&] {
         while (!stop.load()) {
             schedule_sample s;
