@@ -12,6 +12,7 @@
 #endif
 
 #import "coreml/parakeet-encoder.h"
+#include "coreml/parakeet_coreml_functions.h"
 #include "coreml/parakeet_coreml_load_error.h"
 #include "coreml/parakeet_coreml_shape.h"
 #include "coreml/parakeet_coreml_units.h"
@@ -20,6 +21,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -315,20 +317,37 @@ bool copy_channel_first_output(MLMultiArray * arr, float * dst, int64_t n_rows, 
     return true;
 }
 
-// The input names metadata.json declares, decoded from its input schema, or
-// nil when the schema is missing, unreadable or incomplete.
-NSArray<NSString *> * mlmodelc_input_names(NSString * path) {
+// The model description metadata.json holds, or nil when it is missing or
+// unreadable.
+NSDictionary * mlmodelc_description(NSString * path) {
     NSString * metadata = [path stringByAppendingPathComponent:@"metadata.json"];
     NSData * data = [NSData dataWithContentsOfFile:metadata];
     if (data == nil) return nil;
     id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    NSDictionary * description = nil;
     if ([root isKindOfClass:[NSArray class]] && [(NSArray *) root count] > 0 &&
         [((NSArray *) root)[0] isKindOfClass:[NSDictionary class]]) {
-        description = ((NSArray *) root)[0];
-    } else if ([root isKindOfClass:[NSDictionary class]]) {
-        description = root;
+        return ((NSArray *) root)[0];
     }
+    return [root isKindOfClass:[NSDictionary class]] ? root : nil;
+}
+
+// The functions a multifunction bundle's metadata.json names; empty for any
+// other bundle, whose single function is unnamed.
+NSArray<NSString *> * mlmodelc_function_names(NSString * path) {
+    id functions = mlmodelc_description(path)[@"functions"];
+    NSMutableArray<NSString *> * names = [NSMutableArray array];
+    if (![functions isKindOfClass:[NSArray class]]) return names;
+    for (id function in (NSArray *) functions) {
+        id name = [function isKindOfClass:[NSDictionary class]] ? ((NSDictionary *) function)[@"name"] : nil;
+        if ([name isKindOfClass:[NSString class]]) [names addObject:name];
+    }
+    return names;
+}
+
+// The input names metadata.json declares, decoded from its input schema, or
+// nil when the schema is missing, unreadable or incomplete.
+NSArray<NSString *> * mlmodelc_input_names(NSString * path) {
+    NSDictionary * description = mlmodelc_description(path);
     id schema = description[@"inputSchema"];
     if (![schema isKindOfClass:[NSArray class]] || [(NSArray *) schema count] == 0) return nil;
     NSMutableArray<NSString *> * names = [NSMutableArray array];
@@ -815,6 +834,38 @@ struct parakeet_coreml_context * parakeet_coreml_init_with_units_error(
     return init_coreml_model(path_mlmodelc, units, CoremlPlacement::Automatic, nullptr, error);
 }
 
+struct parakeet_coreml_context * parakeet_coreml_init_function_with_units_error(
+        const char * path_mlmodelc, const char * function_name, const char * units,
+        parakeet_coreml_load_error * error) {
+    return init_coreml_model(path_mlmodelc, units, CoremlPlacement::Automatic, function_name, error);
+}
+
+bool parakeet_coreml_bundle_has_function(const char * path_mlmodelc, const char * function_name) {
+    if (path_mlmodelc == nullptr || function_name == nullptr) return false;
+    @autoreleasepool {
+        NSString * path = [[NSString alloc] initWithUTF8String:path_mlmodelc];
+        NSString * function = [[NSString alloc] initWithUTF8String:function_name];
+        return path != nil && function != nil && [mlmodelc_function_names(path) containsObject:function];
+    }
+}
+
+static std::atomic<bool> g_named_functions_hidden{false};
+
+void parakeet_coreml_hide_named_functions_for_testing(bool hidden) {
+    g_named_functions_hidden.store(hidden);
+}
+
+bool parakeet_coreml_named_functions_available(void) {
+    if (g_named_functions_hidden.load()) return false;
+    if (@available(PARAKEET_COREML_NAMED_FUNCTIONS_OS)) return true;
+    return false;
+}
+
+bool parakeet_coreml_bundle_serves_function(const char * path_mlmodelc, const char * function_name) {
+    return parakeet_coreml_named_functions_available() &&
+           parakeet_coreml_bundle_has_function(path_mlmodelc, function_name);
+}
+
 int parakeet_coreml_encoder_export_kind(const char * path_mlmodelc) {
     if (path_mlmodelc == nullptr) return -1;
     @autoreleasepool {
@@ -915,12 +966,8 @@ static parakeet_coreml_context * init_coreml_model(const char * path_mlmodelc,
         // available, since their few GPU-preferred operations would otherwise
         // fall back to the CPU and erase the encoder speedup.
         MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
-        if (function_name != nullptr) {
-            if (@available(macOS 15.0, iOS 18.0, *)) {
-                config.functionName = [NSString stringWithUTF8String:function_name];
-            } else {
-                return nullptr;
-            }
+        if (function_name != nullptr && !parakeet_coreml_select_function(config, function_name)) {
+            return incompatible("a named Core ML function needs macOS 15 or iOS 18");
         }
         std::string label;
         config.computeUnits = parakeet_coreml_units_for(

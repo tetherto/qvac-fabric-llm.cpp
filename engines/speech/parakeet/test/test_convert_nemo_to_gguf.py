@@ -368,6 +368,15 @@ class ConverterRnntTests(unittest.TestCase):
         self.assertEqual(writer.values["parakeet.long_form.window_frames"], 750)
         self.assertEqual(writer.values["parakeet.long_form.context_frames"], 94)
 
+    def test_min_push_chunk_key_written_only_when_requested(self):
+        writer = RecordingWriter()
+        CONVERTER.write_min_push_chunk(writer, None)
+        self.assertNotIn(CONVERTER.MIN_PUSH_CHUNK_KEY, writer.values)
+        CONVERTER.write_min_push_chunk(writer, 2000)
+        self.assertEqual(writer.values[CONVERTER.MIN_PUSH_CHUNK_KEY], 2000)
+        with self.assertRaises(ValueError):
+            CONVERTER.write_min_push_chunk(writer, 0)
+
     def test_full_eu_long_form_defaults_and_explicit_overrides(self):
         for window, overlap, expected in ((None, None, (750, 94)),
                                           (120, None, (1500, 188)),

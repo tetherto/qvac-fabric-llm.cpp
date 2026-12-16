@@ -4,7 +4,7 @@
 //   "-" runs the diffusion model with ggml (Metal); a .mlmodelc or a folder of chunks runs it with the CoreML
 //   sidecar. The optional tae_decoder.mlmodelc runs the tiny decoder with its CoreML sidecar too.
 //   For a model in separate files (FLUX.2-klein), pass "-" as the model and --diffusion-model, --vae and --llm.
-// options: --steps N  --cfg F  --sampler NAME  --taesd FILE (ggml TAESD, for models without a built-in
+// options: --steps N  --cfg F  --sampler NAME  --scheduler NAME  --taesd FILE (ggml TAESD, for models without a built-in
 //   tiny decoder such as SD 2.1)  --images N (timed images, 1-3)  --mmap (map the model file instead of
 //   reading it into memory; on iOS the mapped pages do not count against the app's memory limit)
 //   --size WxH (image size; a CoreML UNet only runs the size it was exported for, such as 768x768 for SDXL)
@@ -73,6 +73,7 @@ int sd_bench_main(int argc, const char* argv[]) {
     int steps           = 1;
     float cfg           = 1.0f;
     const char* sampler = "";
+    const char* scheduler = "";
     const char* taesd   = "";
     int images          = 3;
     bool mmap           = false;
@@ -98,6 +99,12 @@ int sd_bench_main(int argc, const char* argv[]) {
             cfg = (float)atof(argv[i + 1]);
         } else if (strcmp(argv[i], "--sampler") == 0) {
             sampler = argv[i + 1];
+        } else if (strcmp(argv[i], "--scheduler") == 0) {
+            scheduler = argv[i + 1];
+            if (str_to_scheduler(scheduler) == SCHEDULER_COUNT) {
+                fprintf(stderr, "unknown scheduler %s\n", scheduler);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--taesd") == 0) {
             taesd = argv[i + 1];
         } else if (strcmp(argv[i], "--prediction") == 0) {
@@ -179,7 +186,8 @@ int sd_bench_main(int argc, const char* argv[]) {
         params.sample_params.sample_steps     = steps;
         params.sample_params.guidance.txt_cfg = cfg;
         params.sample_params.sample_method    = *sampler ? str_to_sample_method(sampler) : sd_get_default_sample_method(sd);
-        params.sample_params.scheduler        = sd_get_default_scheduler(sd, params.sample_params.sample_method);
+        params.sample_params.scheduler        = *scheduler ? str_to_scheduler(scheduler)
+                                                           : sd_get_default_scheduler(sd, params.sample_params.sample_method);
 
         g_stage         = {};
         t0              = std::chrono::steady_clock::now();

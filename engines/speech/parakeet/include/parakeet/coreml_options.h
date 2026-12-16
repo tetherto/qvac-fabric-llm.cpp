@@ -70,6 +70,9 @@ struct CoremlOptions {
 struct CoremlFitTotals {
     uint64_t ggml_required_bytes = 0;
     uint64_t coreml_bytes = 0;
+    // FitResult::coreml.required: an encoder-less GGUF has no ggml route, so
+    // a memory budget never turns Core ML off for it.
+    bool     coreml_required = false;
 };
 
 }  // namespace parakeet

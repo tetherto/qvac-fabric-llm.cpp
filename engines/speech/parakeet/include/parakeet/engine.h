@@ -244,6 +244,17 @@ struct EngineOptions {
     // for what EngineOptions does not carry (audio_seconds, margin_bytes,
     // nemotron_chunk_ms), which can differ from the host's assessment.
     std::optional<CoremlFitTotals> coreml_fit;
+
+    // TranscribePsy2 Clean Mode: transcribe with the model's clean-up adapter,
+    // which drops fillers and false starts instead of writing speech verbatim.
+    // Needs a TDT GGUF converted with `--clean-mode embed`; construction
+    // throws for any other model. Fixed for the life of the engine: build a
+    // second Engine to switch. On Core ML it runs from dual-mode sidecars
+    // (exported with `--clean-mode`, they add a `clean` function over the
+    // verbatim weights); a verbatim-only sidecar counts as absent, so that
+    // stage runs on ggml, and construction throws when coreml.use is require
+    // and the encoder sidecar is not dual-mode.
+    bool clean_mode = false;
 };
 
 // Resolved compute device the Engine is actually running on, after
@@ -367,6 +378,12 @@ public:
 
     std::unique_ptr<StreamSession> stream_start(const StreamingOptions & opts,
                                                 StreamingCallback on_segment);
+
+    // Zero keeps the 20-second automatic-language probe; positive values up to
+    // 20000 ms trade language evidence for latency. Explicit languages bypass it.
+    std::unique_ptr<StreamSession> stream_start(const StreamingOptions & opts,
+                                                StreamingCallback on_segment,
+                                                int auto_language_gate_ms);
 
     // Diarization (Sortformer models only). Throws if loaded GGUF
     // is a transcription model.

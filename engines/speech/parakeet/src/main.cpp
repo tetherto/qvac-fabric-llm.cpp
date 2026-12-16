@@ -72,6 +72,10 @@ void print_usage(const char * argv0) {
         "  --language ID        Nemotron locale alias (e.g. en-US, hi-IN, auto), or\n"
         "                       CTC language id, or TranscribePsy EU en/other/auto\n"
         "                       (e.g. hi, ta, gu). Empty selects auto for Nemotron and EU.\n"
+        "  --clean-mode         TranscribePsy2 Clean Mode: drop fillers and false starts\n"
+        "                       instead of transcribing verbatim. Needs a GGUF converted\n"
+        "                       with --clean-mode embed. Core ML sidecars serve it only\n"
+        "                       when exported with --clean-mode; others are left on ggml.\n"
         "  --n-gpu-layers N     when > 0, run the encoder on one GPU selected from the\n"
         "                       ggml backend registry. Multiple Metal/CUDA/Vulkan/OpenCL\n"
         "                       backends may be built or loaded; runtime tiering prefers\n"
@@ -577,6 +581,7 @@ struct CliOpts {
     int  n_threads    = 0;
     int  n_gpu_layers = 0;
     bool verbose      = false;
+    bool clean_mode   = false;
 };
 
 }
@@ -604,6 +609,8 @@ static int parakeet_cli_run(int argc, char ** argv) {
             opts.n_threads = std::atoi(argv[++i]);
         } else if (a == "--language" && i + 1 < argc) {
             opts.language = argv[++i];
+        } else if (a == "--clean-mode") {
+            opts.clean_mode = true;
         } else if (a == "--n-gpu-layers" && i + 1 < argc) {
             opts.n_gpu_layers = std::atoi(argv[++i]);
         } else if (a == "--backend" && i + 1 < argc) {
@@ -740,7 +747,8 @@ static int parakeet_cli_run(int argc, char ** argv) {
     ParakeetCtcModel model;
     try {
         if (int rc = load_from_gguf(opts.model_gguf_path, model, opts.n_threads, opts.n_gpu_layers,
-                                    opts.verbose, opts.backend, extra.coreml); rc != 0) {
+                                    opts.verbose, opts.backend, extra.coreml,
+                                    /*memory_degraded=*/false, opts.clean_mode); rc != 0) {
             PARAKEET_LOG_ERROR("error: failed to load %s (rc=%d)\n", opts.model_gguf_path.c_str(), rc);
             return 3;
         }
@@ -856,6 +864,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
         asr_opts.n_threads       = opts.n_threads;
         asr_opts.verbose         = opts.verbose;
         asr_opts.language        = opts.language;
+        asr_opts.clean_mode      = opts.clean_mode;
         asr_opts.coreml          = extra.coreml;
         Engine asr_engine(asr_opts);
         CaptureEngineStatus attributed_status{coreml_status, &asr_engine, &sf_engine};
@@ -912,6 +921,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
         eopts.n_threads       = opts.n_threads;
         eopts.verbose         = opts.verbose;
         eopts.language        = opts.language;
+        eopts.clean_mode      = opts.clean_mode;
         eopts.coreml          = extra.coreml;
         Engine engine(eopts);
         CaptureEngineStatus engine_status{coreml_status, &engine, nullptr};
@@ -1529,6 +1539,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
         eopts.n_threads       = opts.n_threads;
         eopts.verbose         = opts.verbose;
         eopts.language        = opts.language;
+        eopts.clean_mode      = opts.clean_mode;
         eopts.coreml          = extra.coreml;
 
         // The full-EU Engine loads three encoder sidecars of its own. Release
