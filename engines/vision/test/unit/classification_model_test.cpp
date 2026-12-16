@@ -32,6 +32,18 @@ TEST_F(ClassificationModelTest, ClassifiesEncodedMeal) {
   EXPECT_EQ(output.results.front().label, "food");
 }
 
+TEST_F(ClassificationModelTest, ExplicitZeroRawShapeNeverDecodesJpeg) {
+  qcc::ClassificationModel model(weightsPath_);
+  model.load();
+  qcc::ClassifyInput input;
+  input.data = vision_test::mealImage();
+  ASSERT_FALSE(input.data.empty());
+  input.rawRgb = qcc::RawRgbDims{0, 0, 0};
+  EXPECT_THROW(model.process(input), qcc::StatusError);
+  input.rawRgb.reset();
+  EXPECT_NO_THROW(model.process(input));
+}
+
 TEST(MobileNetGraphTest, ArchitectureMatches34ConvAnd2Linear) {
   // Static architecture sanity check: 1 (stem) + Σ convs-per-block + 1 (tail) = 34
   int totalConvs = 1 /*stem*/ + 1 /*tail*/;

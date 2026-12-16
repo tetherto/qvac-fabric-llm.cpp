@@ -72,7 +72,8 @@ struct ModelFootprint {
   // and MegaLoc do not count the caller's input image.
   //   MobileNet: the GGUF data section (the loader reads it whole), or the
   //     [224, 224, 3] float input.
-  //   MegaLoc: the 8 MiB read chunk, or the patch input plus the descriptor.
+  //   MegaLoc: peak of the 8 MiB load chunk, image decoding, resize
+  //     (RGB, filter tables, intermediate rows and patches) and inference.
   //   CleanPose: weight and graph metadata plus the largest of the tensor read
   //     buffer, position interpolation, and one pose job's host buffers.
   //   RTMDet: weight and graph metadata plus the largest of the tensor read
@@ -104,7 +105,8 @@ struct ModelFootprint {
 //
 // `backend` and `backendsDir` follow GgmlBackends. MobileNet always loads on
 // the CPU, so `backend` is ignored for it. `width` and `height` are the
-// BridgeDepth or RTMDet input size, checked against inference limits.
+// MegaLoc, BridgeDepth or RTMDet input size, checked against inference limits.
+// For legacy MegaLoc calls with both dimensions zero, assume 322x322.
 // BridgeDepth inputs above 1280x720 (720x1280 in portrait) are sized at
 // their downsampled graph size. Only RTMDet uses maxInstances.
 // `threads` is the CPU thread count the model will be configured with;

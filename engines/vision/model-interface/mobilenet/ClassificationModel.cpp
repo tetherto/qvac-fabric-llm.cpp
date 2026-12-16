@@ -37,17 +37,6 @@ constexpr const char* MODEL_NAME = "mobilenetv3-small-ggml-classification";
 ClassificationModel::ClassificationModel(std::string modelPath)
     : modelPath_(std::move(modelPath)) {}
 
-ClassificationModel::~ClassificationModel() {
-  // ggml requires buffers to be freed strictly before the backend they were
-  // allocated on; reset both before ggml_backend_free.
-  compute_.reset();
-  weights_.reset();
-  if (backend_ != nullptr) {
-    ggml_backend_free(backend_);
-    backend_ = nullptr;
-  }
-}
-
 std::string ClassificationModel::getName() const { return MODEL_NAME; }
 
 RuntimeStats ClassificationModel::runtimeStats() const {
@@ -132,6 +121,16 @@ ggml_backend_t initCpuBackend(const std::string& /*backendsDir*/) {
   }
   return backend;
 }
+
+void runGraph(ggml_backend_t backend, ggml_cgraph* graph) {
+  const auto status = ggml_backend_graph_compute(backend, graph);
+  if (status != GGML_STATUS_SUCCESS) {
+    throw StatusError(
+        InternalError,
+        "ggml_backend_graph_compute failed with status " +
+            std::to_string(static_cast<int>(status)));
+  }
+}
 } // namespace
 
 MeasuredBuffers ClassificationModel::measure(
@@ -141,7 +140,7 @@ MeasuredBuffers ClassificationModel::measure(
         InvalidArgument,
         "ClassificationModel requires a path to mobilenetv3 FP16 GGUF weights");
   }
-  const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(
+  const decltype(backend_) backend(
       initCpuBackend(backendsDir), ggml_backend_free);
   MeasuredBuffers result = graph::measureBuffers(modelPath, backend.get());
   result.deviceName = deviceName(backend.get());
@@ -150,15 +149,15 @@ MeasuredBuffers ClassificationModel::measure(
 
 BufferFootprint ClassificationModel::allocatedBuffers() const {
   std::scoped_lock lock(mutex_);
-  if (!loaded_) {
+  if (!backend_) {
     throw StatusError(InternalError, "ClassificationModel is not loaded");
   }
-  return graph::allocatedBuffers(weights_, compute_, backend_);
+  return graph::allocatedBuffers(weights_, compute_, backend_.get());
 }
 
 void ClassificationModel::load() {
   std::scoped_lock lock(mutex_);
-  if (loaded_) {
+  if (backend_) {
     return;
   }
   if (modelPath_.empty()) {
@@ -167,14 +166,13 @@ void ClassificationModel::load() {
         "ClassificationModel requires a path to mobilenetv3 FP16 GGUF weights");
   }
 
-  backend_ = initCpuBackend(backendsDir_);
-
-  labels_.clear();
-  weights_ = graph::loadWeights(modelPath_, backend_, labels_);
-  if (labels_.empty()) {
-    labels_ = {"food", "report", "other"};
+  decltype(backend_) backend(initCpuBackend(backendsDir_), ggml_backend_free);
+  std::vector<std::string> labels;
+  auto weights = graph::loadWeights(modelPath_, backend.get(), labels);
+  if (labels.empty()) {
+    labels = {"food", "report", "other"};
   }
-  compute_ = graph::buildGraph(weights_, backend_);
+  auto compute = graph::buildGraph(weights, backend.get());
 
   // One full forward pass at load() time. Without it, the first
   // user-visible classify() can return NaN logits on win32-x64 CI
@@ -194,18 +192,21 @@ void ClassificationModel::load() {
         kWarmupSide,
         preprocess::CHANNELS);
     ggml_backend_tensor_set(
-        compute_.input,
+        compute.input,
         warmupTensor.data(),
         0,
         warmupTensor.size() * sizeof(float));
-    (void)ggml_backend_graph_compute(backend_, compute_.graph);
+    runGraph(backend.get(), compute.graph);
     float warmupLogits[graph::NUM_CLASSES] = {0.0F};
     ggml_backend_tensor_get(
-        compute_.output, warmupLogits, 0, sizeof(warmupLogits));
+        compute.output, warmupLogits, 0, sizeof(warmupLogits));
     (void)warmupLogits;
   }
 
-  loaded_ = true;
+  weights_ = std::move(weights);
+  compute_ = std::move(compute);
+  labels_ = std::move(labels);
+  backend_ = std::move(backend);
 }
 
 std::any ClassificationModel::process(const std::any& input) {
@@ -216,7 +217,7 @@ std::any ClassificationModel::process(const std::any& input) {
     throw StatusError(
         InvalidArgument, "ClassificationModel: invalid input type");
   }
-  if (!loaded_) {
+  if (!backend_) {
     throw StatusError(
         InternalError,
         "ClassificationModel: classify() called before load() or after "
@@ -225,16 +226,7 @@ std::any ClassificationModel::process(const std::any& input) {
 
   const auto t0 = std::chrono::steady_clock::now();
 
-  // The preprocessor's legacy encoded-path sentinel is `uint32_t == 0`;
-  // collapse the optional<RawRgbDims> to that triplet at this boundary.
-  const uint32_t rawW = inPtr->rawRgb.has_value() ? inPtr->rawRgb->width : 0;
-  const uint32_t rawH = inPtr->rawRgb.has_value() ? inPtr->rawRgb->height : 0;
-  const uint32_t rawC = inPtr->rawRgb.has_value() ? inPtr->rawRgb->channels : 0;
-  std::vector<float> inputTensor = preprocess::preprocessToTensor(
-      std::span<const uint8_t>(inPtr->data.data(), inPtr->data.size()),
-      rawW,
-      rawH,
-      rawC);
+  const auto inputTensor = preprocess::preprocessToTensor(*inPtr);
 
   const size_t expected = static_cast<size_t>(preprocess::INPUT_SIZE) *
                           preprocess::INPUT_SIZE * preprocess::CHANNELS;
@@ -250,13 +242,7 @@ std::any ClassificationModel::process(const std::any& input) {
       0,
       inputTensor.size() * sizeof(float));
 
-  ggml_status status = ggml_backend_graph_compute(backend_, compute_.graph);
-  if (status != GGML_STATUS_SUCCESS) {
-    throw StatusError(
-        InternalError,
-        "ggml_backend_graph_compute failed with status " +
-            std::to_string(static_cast<int>(status)));
-  }
+  runGraph(backend_.get(), compute_.graph);
 
   float logits[graph::NUM_CLASSES] = {0.0F};
   ggml_backend_tensor_get(compute_.output, logits, 0, sizeof(logits));

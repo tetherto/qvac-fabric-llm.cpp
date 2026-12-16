@@ -125,11 +125,6 @@ void resizeBilinear(
 }
 
 constexpr size_t RGB_CHANNELS = 3;
-// Peak bytes per pixel while stb_image decodes one view to 8-bit RGB: a 16-bit
-// RGBA PNG holds its inflated rows (8 B/px) and its 16-bit output (8 B/px) at
-// once in stbi__parse_png_file. JPEG and 8-bit PNG peak at 6 B/px, stb's
-// result plus the copy decodeToRgb makes.
-constexpr uint64_t DECODE_PEAK_BYTES_PER_PIXEL = 16;
 
 // The resize helpers are exported, so a caller passing a buffer that does not
 // match its stated size gets an error instead of an out-of-bounds read.
@@ -265,9 +260,6 @@ BridgeDepthModel::~BridgeDepthModel() = default;
 std::unique_ptr<BridgeDepthModel::Impl>
 BridgeDepthModel::open(const Config& config, bool measureOnly) {
   check(!config.modelPath.empty(), "modelPath is required");
-  check(
-      config.threads > 0 && config.threads <= 1024,
-      "threads must be between 1 and 1024");
   auto state = std::make_unique<Impl>();
   state->backends = std::make_unique<GgmlBackends>(
       config.backend, config.backendsDir, config.threads, "BridgeDepth");
@@ -310,7 +302,7 @@ CallerHostBytes callerHostBytes(uint32_t width, uint32_t height) {
   // The right view decodes while the left planar view is held, one view at a
   // time.
   caller.prepareBytes =
-      DECODE_PEAK_BYTES_PER_PIXEL * inputPixels + planarViewBytes;
+      preprocess::DECODE_PEAK_BYTES_PER_PIXEL * inputPixels + planarViewBytes;
   // The resize back holds the input-size disparity next to the model-size one.
   caller.afterRunBytes =
       model == ImageSize{width, height} ? 0 : inputDisparityBytes;

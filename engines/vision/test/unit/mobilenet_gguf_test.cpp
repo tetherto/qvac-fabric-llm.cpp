@@ -165,6 +165,17 @@ protected:
 
 } // namespace
 
+TEST_F(MobileNetGgufTest, CanRetryFailedLoadOnTheSameInstance) {
+  qcc::ClassificationModel model(path_.string());
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    expectInvalid([&] { model.load(); });
+    EXPECT_THROW((void)model.allocatedBuffers(), qcc::StatusError);
+  }
+  writeModel();
+  ASSERT_NO_THROW(model.load());
+  EXPECT_GT(model.allocatedBuffers().weightBytes, 0U);
+}
+
 TEST_F(MobileNetGgufTest, WellFormedFileIsMeasured) {
   writeModel();
   const auto measured = qcc::measureFootprint(path_.string(), "", "", 0, 0);

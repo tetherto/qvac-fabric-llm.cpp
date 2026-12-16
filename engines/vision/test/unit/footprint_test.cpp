@@ -31,6 +31,7 @@
 
 #include "fixtures.hpp"
 #include "model-interface/GgmlBackend.hpp"
+#include "model-interface/Runtime.hpp"
 #include "model-interface/ModelFit.hpp"
 #include "model-interface/ModelFootprint.hpp"
 #include "model-interface/bridgedepth/BridgeDepthGraph.hpp"
@@ -137,7 +138,7 @@ void expectEqual(
 class RtmDetFootprintTest : public ::testing::Test {
 protected:
   void SetUp() override {
-    path = envOr("QVAC_RTMDET_MODEL_PATH", "");
+    path = vision_test::checkpointPath("QVAC_RTMDET_MODEL_PATH");
     if (!path.empty())
       return;
     directory = std::filesystem::temp_directory_path() /
@@ -180,7 +181,7 @@ TEST_F(RtmDetFootprintTest, RtmDetEqualsLoadedBuffers) {
 }
 
 void checkMegaLoc(const char* env) {
-  const std::string path = envOr(env, "");
+  const std::string path = vision_test::checkpointPath(env);
   if (path.empty())
     GTEST_SKIP() << env << " is not set";
   const auto measured =
@@ -205,7 +206,8 @@ measuredSlotBytes(const std::string& path, uint32_t width, uint32_t height) {
 }
 
 void checkBridgeDepth(uint32_t width, uint32_t height) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   const uint64_t slotBytes = measuredSlotBytes(path, width, height);
@@ -290,10 +292,10 @@ protected:
 };
 
 TEST_F(CleanPoseFootprintTest, BothGgufLayoutsEqualLoadedBuffers) {
-  const auto legacy = envOr("QVAC_CLEANPOSE_REAL275_MODEL_PATH", "");
+  const auto legacy =
+      vision_test::checkpointPath("QVAC_CLEANPOSE_REAL275_MODEL_PATH");
   if (legacy.empty())
     GTEST_SKIP() << "CleanPose REAL275 fixture is unavailable";
-  ASSERT_TRUE(std::filesystem::is_regular_file(legacy)) << legacy;
 
   const auto lean = directory_ / "lean.gguf";
   {
@@ -334,10 +336,10 @@ TEST_F(CleanPoseFootprintTest, BothGgufLayoutsEqualLoadedBuffers) {
 }
 
 TEST(ModelFootprint, CleanPoseHouseCat6DEqualsLoadedBuffers) {
-  const auto houseCat = envOr("QVAC_CLEANPOSE_HOUSECAT6D_MODEL_PATH", "");
+  const auto houseCat =
+      vision_test::checkpointPath("QVAC_CLEANPOSE_HOUSECAT6D_MODEL_PATH");
   if (houseCat.empty())
     GTEST_SKIP() << "CleanPose HouseCat6D fixture is unavailable";
-  ASSERT_TRUE(std::filesystem::is_regular_file(houseCat)) << houseCat;
   checkCleanPoseFootprint(houseCat);
 }
 
@@ -396,7 +398,8 @@ TEST(ModelFootprint, BridgeDepthMaxSquareEqualsLoadedBuffers) {
 // used one (B, then C) and brings an evicted size back (B). Every call must
 // give the output of that size's first call, whatever the slots did between.
 TEST(ModelFootprint, BridgeDepthHoldsOneSlotPerSizeUpToTheLimit) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   static_assert(bd::SIZE_SLOT_LIMIT == 4, "the order below is written for 4");
@@ -448,7 +451,8 @@ TEST(ModelFootprint, BridgeDepthHoldsOneSlotPerSizeUpToTheLimit) {
 // one slot and differ only in padding and cropping, so each must match a fresh
 // model too.
 TEST(ModelFootprint, BridgeDepthSlotReuseTakesEachCallsInput) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   constexpr uint32_t side = 2 * bd::MIN_SIDE;
@@ -498,7 +502,8 @@ TEST(ModelFootprint, BridgeDepthSlotReuseTakesEachCallsInput) {
 // size: a size run with and without seeds holds one slot, and the run without
 // seeds after the one with them gives the same output as before.
 TEST(ModelFootprint, BridgeDepthSeedsShareTheSlotOfTheirSize) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   // DPN proposals per pixel at 1/8, the length of one seeds row.
@@ -541,7 +546,8 @@ TEST(ModelFootprint, BridgeDepthSeedsShareTheSlotOfTheirSize) {
 }
 
 TEST(ModelFootprint, BridgeDepthAboveTheBoxIsSizedAtTheModelSize) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   auto measure = [&](uint32_t width, uint32_t height) {
@@ -568,7 +574,8 @@ TEST(ModelFootprint, BridgeDepthAboveTheBoxIsSizedAtTheModelSize) {
 // persistent + run, and a prepare phase larger than any other gives
 // persistent + that phase alone.
 TEST(ModelFootprint, BridgeDepthHostStagingAddsTheCallerPhases) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   qcc::GgmlBackends backends(backendName(), "", TEST_THREADS, "test");
@@ -632,7 +639,8 @@ TEST(ModelFootprint, BridgeDepthHostStagingAddsTheCallerPhases) {
 }
 
 TEST(ModelFootprint, BridgeDepthRejectsSizesInferenceRejects) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   const int tooSmall = bd::MIN_SIDE - 1;
@@ -733,6 +741,18 @@ TEST(BufferSplits, MeasuredBytesEqualAllocatedBytes) {
   ggml_backend_buffer_free(buffer);
 }
 
+TEST(GgmlBackends, RejectsInvalidThreadCountsBeforeDeviceLookup) {
+  for (int threads : {-1, 0, GGML_MAX_N_THREADS + 1}) {
+    try {
+      qcc::GgmlBackends invalid("missing-device", "", threads, "test");
+      FAIL() << "Accepted " << threads << " threads";
+    } catch (const qcc::StatusError& error) {
+      EXPECT_EQ(error.code(), qcc::ErrorCode::InvalidArgument);
+      EXPECT_NE(std::string(error.what()).find("threads"), std::string::npos);
+    }
+  }
+}
+
 TEST(ModelFootprint, RejectsUnknownFiles) {
   EXPECT_THROW(
       qcc::measureFootprint("missing.gguf", "CPU", "", 0, 0), std::exception);
@@ -744,7 +764,8 @@ TEST(ModelFootprint, RejectsUnknownFiles) {
 // POSIX only, so Windows does not build it.
 #if !defined(_WIN32)
 TEST(ModelFootprint, DISABLED_ReportBridgeDepthResidentGrowth) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
   auto peakResident = [] {

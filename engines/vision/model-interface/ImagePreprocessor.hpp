@@ -5,12 +5,20 @@
 #include <span>
 #include <vector>
 
+#include "ImageInput.hpp"
+
 namespace classification_ggml::preprocess {
 
 constexpr uint32_t INPUT_SIZE = 224;
 constexpr uint32_t CHANNELS = 3;
 /// OOM defence — reject inputs larger than this on either axis.
 constexpr uint32_t MAX_IMAGE_DIMENSION = 16384;
+
+// Peak bytes per pixel while stb_image decodes one view to 8-bit RGB: a 16-bit
+// RGBA PNG holds its inflated rows (8 B/px) and its 16-bit output (8 B/px) at
+// once in stbi__parse_png_file. JPEG and 8-bit PNG peak at 6 B/px, stb's
+// result plus the copy decodeToRgb makes.
+constexpr uint64_t DECODE_PEAK_BYTES_PER_PIXEL = 16;
 
 /// ImageNet per-channel normalization, matching torchvision's MobileNetV3.
 constexpr std::array<float, 3> IMAGENET_MEAN = {0.485F, 0.456F, 0.406F};
@@ -40,7 +48,10 @@ std::vector<uint8_t> resizeToInput(
 /// `INPUT_SIZE` × `INPUT_SIZE` RGB → FP32 WHCN tensor, ImageNet-normalized.
 std::vector<float> normalizeToWhcn(std::span<const uint8_t> rgb224);
 
-/// Full pipeline: encoded-or-raw buffer → FP32 WHCN tensor.
+/// An explicit raw shape is always validated, including an all-zero shape.
+std::vector<float> preprocessToTensor(const ImageInput& image);
+
+/// Legacy entry point. Three zero dimensions select encoded input.
 std::vector<float> preprocessToTensor(
     std::span<const uint8_t> input, uint32_t declaredWidth,
     uint32_t declaredHeight, uint32_t declaredChannels);

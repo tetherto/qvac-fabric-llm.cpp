@@ -19,6 +19,8 @@
 #include <gguf.h>
 #include <gtest/gtest.h>
 
+#include "fixtures.hpp"
+
 #include "model-interface/GgmlBackend.hpp"
 #include "model-interface/ImagePreprocessor.hpp"
 #include "model-interface/bridgedepth/BridgeDepthGraph.hpp"
@@ -366,10 +368,9 @@ TEST_F(BridgeDepthGgufTest, RejectsMissingFile) {
 class BridgeDepthReference : public ::testing::Test {
 protected:
   void SetUp() override {
-    const char* path = std::getenv("QVAC_BRIDGEDEPTH_MODEL_PATH");
-    if (path == nullptr || *path == '\0')
+    modelPath_ = vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
+    if (modelPath_.empty())
       GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH is not set";
-    modelPath_ = path;
     const char* backend = std::getenv("QVAC_BRIDGEDEPTH_BACKEND");
     backend_ = backend != nullptr && *backend != '\0' ? backend : "CPU";
     for (const char* name : {"left", "right"}) {
