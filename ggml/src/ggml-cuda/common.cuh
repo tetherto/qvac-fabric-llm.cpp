@@ -1545,8 +1545,6 @@ struct ggml_backend_cuda_context {
 
     // concats whose SSM_CONV runs direct (see ggml_cuda_ssm_conv_direct_match): set at the concat, taken at its conv
     std::unordered_set<const ggml_tensor *> ssm_conv_direct_concats;
-    // concats whose state and x graph_optimize kept alive until the conv: only these may run direct
-    std::unordered_set<const ggml_tensor *> ssm_conv_direct_approved;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

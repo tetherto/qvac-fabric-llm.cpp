@@ -984,6 +984,9 @@ endif()
 
 if (TARGET ggml-cuda)
     get_target_property(ggml_cuda_definitions ggml-cuda COMPILE_DEFINITIONS)
+    # the CUDA direct GDN conv only runs through the scheduler, which test-backend-ops does not use
+    llama_build_and_test(test-sched-ssm-conv-direct.cpp LABEL "behavior backend" LINK ggml)
+    set_tests_properties(test-sched-ssm-conv-direct PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if (TARGET ggml-cuda AND "GGML_CUDA_H3_FLASH_ATTN" IN_LIST ggml_cuda_definitions)

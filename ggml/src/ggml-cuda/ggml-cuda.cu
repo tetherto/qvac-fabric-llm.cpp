@@ -5966,6 +5966,16 @@ static bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cud
 struct ggml_cuda_cutlass_activation_plan;
 static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
         ggml_cuda_cutlass_activation_plan & plan, ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+// whether the bytes of a and b intersect; for a strided view the span from its first to its last element counts
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
 // DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL, the hc combine and the next hc mix's grouped norm (qwen4exp), with
 // the SIGMOID -> SCALE of the post weights in front when present: one kernel writes the combine, which keeps its other
 // readers, and the normalized row. Returns the number of nodes taken, 0 when the pattern does not match.
@@ -5997,12 +6007,23 @@ static int ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * hc  = cgraph->nodes[h];
     const ggml_tensor * rms = cgraph->nodes[h + 1];
     const ggml_tensor * mul = cgraph->nodes[h + 2];
-    if (hc->src[3] != nullptr || rms->src[0] != hc || (mul->src[0] != rms && mul->src[1] != rms) ||
+    // exactly one MUL operand is the norm, the other is a weight from outside the chain: the kernel never writes rms,
+    // and it writes hc while it reads the weight
+    const bool rms_first  = mul->src[0] == rms;
+    const bool rms_second = mul->src[1] == rms;
+    const ggml_tensor * w = rms_first ? mul->src[1] : mul->src[0];
+    if (hc->src[3] != nullptr || rms->src[0] != hc || rms_first == rms_second || w == hc ||
         !ggml_cuda_hc_post_rms_norm_mul_supported(hc, rms, mul, gated ? node : nullptr)) {
         return 0;
     }
     const int out_nodes[] = { h, h + 2 };
-    return ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, 2) ? n : 0;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, 2)) {
+        return 0;
+    }
+    // the memory check compares outputs with inputs only; the kernel writes both outputs through __restrict__
+    // pointers, so they must not share storage either (the allocator may reuse hc for the MUL when hc has no other
+    // reader)
+    return ggml_cuda_tensors_overlap(hc, mul) ? 0 : n;
 }
 
 // Direct GDN conv: CONCAT(state [d_conv-1, C, S], transpose(x [C, T, S]), dim 0) -> SSM_CONV -> SILU.
@@ -6013,6 +6034,9 @@ static int ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i) {
 static constexpr int ssm_conv_direct_min_tokens = 8;
 // how far after the concat its readers are looked for: the conv-state copies and the conv sit a few nodes after it
 static constexpr int ssm_conv_direct_reader_window = 64;
+// op_params slot of a CONCAT (slot 0 is the dim) where graph_optimize marks a concat whose state and x it kept alive
+// until the conv: only those may run direct. On the node, not in the context, so every split of a graph keeps its own.
+static constexpr int ssm_conv_direct_approved_param = 1;
 
 static bool ggml_cuda_ssm_conv_direct_match(const ggml_cgraph * cgraph, int i, int * tail_from,
                                             int64_t min_tokens = ssm_conv_direct_min_tokens) {
@@ -6087,9 +6111,25 @@ static bool ggml_cuda_try_ssm_conv_direct_concat(ggml_backend_cuda_context * cud
                                                  int i) {
     int tail_from = 0;
     ggml_tensor * cc = cgraph->nodes[i];
-    if (ggml_cuda_fusion_disabled() || cuda_ctx->ssm_conv_direct_approved.count(cc) == 0 ||
+    if (ggml_cuda_fusion_disabled() || ggml_get_op_params_i32(cc, ssm_conv_direct_approved_param) == 0 ||
         !ggml_cuda_ssm_conv_direct_match(cgraph, i, &tail_from)) {
         return false;
+    }
+    // The conv reads state and x when it runs, not at the concat. A node between the two that writes their memory,
+    // e.g. the conv-state copy when the state is a view of the cache rows (in-place recurrent state), would change
+    // what the conv sees: keep the full concat then.
+    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_SSM_CONV && t->src[0] == cc) {
+            break;
+        }
+        if (ggml_is_empty(t) || t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (ggml_cuda_tensors_overlap(t, cc->src[0]) || ggml_cuda_tensors_overlap(t, cc->src[1]->src[0])) {
+            return false;
+        }
     }
     ggml_cuda_op_ssm_conv_concat_tail(*cuda_ctx, cc, tail_from);
     cuda_ctx->ssm_conv_direct_concats.insert(cc);
@@ -8540,7 +8580,7 @@ static void ggml_backend_cuda_graph_optimize_impl(ggml_backend_t backend, ggml_c
 // their last reader in the graph, the concat: keep them alive until the conv, and approve only those concats.
 static void ggml_cuda_graph_optimize_fusion_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
                                                  ggml_backend_graph_optimize_params * params) {
-    cuda_ctx->ssm_conv_direct_approved.clear();
+    GGML_UNUSED(cuda_ctx);
     if (params == nullptr || ggml_cuda_fusion_disabled()) {
         return;
     }
@@ -8588,9 +8628,9 @@ static void ggml_cuda_graph_optimize_fusion_deps(ggml_backend_cuda_context * cud
             GGML_ASSERT(conv != nullptr);
             params->add_alloc_dep(params->user_data, node->src[0], conv);
             params->add_alloc_dep(params->user_data, node->src[1]->src[0], conv);
-            if (node->src[1]->src[0]->ne[1] >= ssm_conv_direct_min_tokens) {
-                cuda_ctx->ssm_conv_direct_approved.insert(node);
-            }
+            // written either way: a reused graph keeps its nodes and their op_params
+            ggml_set_op_params_i32(node, ssm_conv_direct_approved_param,
+                                   node->src[1]->src[0]->ne[1] >= ssm_conv_direct_min_tokens);
         }
     }
 }
