@@ -1080,6 +1080,61 @@ jobs:
             audio8-coreml-fixture-fallback/audio8-codec-decoder-f16.gguf
           ./build/test-audio8-codec-coreml-parity
 
+      # Reuse the pinned decoder already staged above. The binaries are run
+      # directly, so missing fixtures and skipped gates fail the step.
+      - name: Test (generated Audio8 codec, pinned checkpoint)
+        if: runner.os == 'macOS'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          py=.venv-coreml/bin/python
+          if [ ! -x "$py" ]; then py=.venv-cosyvoice-coreml/bin/python; fi
+          if [ ! -x "$py" ]; then py=.venv-parler-coreml/bin/python; fi
+          test -x "$py"
+          template=tts/coreml-templates/audio8-codec-w64
+          prebuilt="$PWD/audio8-coreml-fixture/audio8-codec-decoder-f16.gguf"
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real \
+            --template-dir "$template" --gguf "$prebuilt"
+          tmp=$(mktemp -d "$PWD/audio8-generated.XXXXXX")
+          export QVAC_BENCH_HOSTS="$tmp/hosts"
+          host=
+          cleanup() {
+            if [ -n "$host" ]; then scripts/coreml/fresh-host.sh cleanup "$host"; fi
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          gguf="$tmp/audio8-codec-decoder-f16.gguf"
+          ln -s "$prebuilt" "$gguf"
+          ./build/test-audio8-codec-coreml-parity --unvalidated "$gguf" "$tmp/cache"
+
+          # The shipped template, as embedded: its memory envelope is
+          # validated for `all` on the M2 and these M4 Max runners.
+          fresh() {
+            scripts/coreml/fresh-host.sh new build/test-audio8-codec-coreml-parity |
+              "$py" -c 'import json, sys; print(json.load(sys.stdin)["binary"])'
+          }
+          host=$(fresh)
+          "$host" --generated "$gguf" "$tmp/cache"
+          scripts/coreml/fresh-host.sh cleanup "$host"
+          host=$(fresh)
+          "$host" --prebuilt-overlap "$prebuilt"
+          scripts/coreml/fresh-host.sh cleanup "$host"
+
+          # The memory schedule that qualifies the template's constants, on a
+          # fresh identity and an empty cache each run. Every run reports
+          # (`memory report: {json}`) before the step fails on any of them, so
+          # a new maximum is visible from one job.
+          status=0
+          for run in 1 2 3; do
+            host=$(fresh)
+            "$host" --memory-schedule "$gguf" "$tmp/schedule-$run" || status=1
+            scripts/coreml/fresh-host.sh cleanup "$host"
+            host=
+            rm -rf "$tmp/schedule-$run"
+          done
+          exit "$status"
+
       # Synthesis benchmark, ggml Metal vs the Core ML sidecar on the runner;
       # the markdown table lands in the job summary. The binary fails on
       # parity below the gate, so the numbers are gated, not decorative.
