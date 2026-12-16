@@ -418,10 +418,51 @@ void check_function_lookup(const std::filesystem::path & bundle) {
            "a bundle without metadata names no function");
 }
 
+constexpr int kLoadThrew = -1;
+constexpr const char * kDualModeFunctions = R"(,"functions":[{"name":"main"},{"name":"clean"}])";
+constexpr const char * kGenericExportMetadata =
+    R"([{"inputSchema":[{"name":"mel"}],"functions":[{"name":"main"},{"name":"clean"}]}])";
+
+// The metadata-only load of the memory-fit projection, in Clean Mode. The
+// stub GGUF has nothing past its header, so a load that takes the sidecar as
+// the encoder's owner ends in another error than kGgufLoadNoEncoderWeights.
+int measured_clean_mode_load(const std::string & gguf, CoremlOptions::Use use) {
+    ParakeetCtcModel model;
+    GgufLoadMeasure measure;
+    try {
+        return load_from_gguf_metadata_only(gguf, model, /*n_threads=*/0, /*n_gpu_layers=*/0, /*verbose=*/false,
+                                            measure, "auto", /*clean_mode=*/true, coreml_with_use(use));
+    } catch (const std::exception &) {
+        return kLoadThrew;
+    }
+}
+
 struct HiddenNamedFunctions {
     HiddenNamedFunctions() { parakeet_coreml_hide_named_functions_for_testing(true); }
     ~HiddenNamedFunctions() { parakeet_coreml_hide_named_functions_for_testing(false); }
 };
+
+// The projection reads from the sidecar's metadata whether the load would
+// own the encoder of an encoder-less GGUF.
+void check_projected_ownership(const std::filesystem::path & bundle, const std::string & gguf) {
+    write_text(bundle / "metadata.json", bundle_metadata(kDualModeFunctions));
+    expect(measured_clean_mode_load(gguf, CoremlOptions::Use::automatic) != kGgufLoadNoEncoderWeights,
+           "the projection takes a dual-mode fixed-window sidecar as the encoder's owner");
+    expect(measured_clean_mode_load(gguf, CoremlOptions::Use::off) == kGgufLoadNoEncoderWeights,
+           "with use = off the projection rejects the encoder-less GGUF");
+    {
+        const HiddenNamedFunctions hidden;
+        expect(measured_clean_mode_load(gguf, CoremlOptions::Use::automatic) == kGgufLoadNoEncoderWeights,
+               "without named functions the projection rejects the encoder-less GGUF in Clean Mode");
+    }
+    write_text(bundle / "metadata.json", bundle_metadata(""));
+    expect(measured_clean_mode_load(gguf, CoremlOptions::Use::automatic) == kGgufLoadNoEncoderWeights,
+           "the projection rejects a verbatim-only sidecar in Clean Mode");
+    write_text(bundle / "metadata.json", kGenericExportMetadata);
+    expect(measured_clean_mode_load(gguf, CoremlOptions::Use::automatic) == kGgufLoadNoEncoderWeights,
+           "the projection rejects a TDT sidecar that is not the fixed-window export");
+    write_text(bundle / "metadata.json", bundle_metadata(kDualModeFunctions));
+}
 
 // On an OS without named functions a dual-mode bundle serves no Clean Mode,
 // whatever its metadata names.
@@ -486,6 +527,7 @@ void check_stub_clean_mode_function() {
                                              gguf.string()),
            "no conflict is reported for a dual-mode encoder sidecar");
     check_named_functions_unavailable(bundle, gguf.string());
+    check_projected_ownership(bundle, gguf.string());
     fs::remove_all(dir);
 }
 
