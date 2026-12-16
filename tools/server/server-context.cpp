@@ -1158,6 +1158,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
     std::string              qvac_load_error;
+    bool                     qvac_context_initialization_failed = false;
     bool                     qvac_load_order = false;
     bool                     qvac_browser_load = false;
     std::vector<uint64_t> qvac_decode_counts;
@@ -1270,6 +1271,7 @@ private:
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
         qvac_load_error.clear();
+        qvac_context_initialization_failed = false;
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -1403,6 +1405,7 @@ private:
         if (ctx_tgt == nullptr) {
             if (qvac_browser_load) {
                 qvac_load_error = "Failed to initialize context";
+                qvac_context_initialization_failed = true;
             }
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
@@ -5865,7 +5868,10 @@ bool server_context::qvac_load_model(common_params & params, bool browser) {
     return impl->load_model(params);
 }
 
-std::string server_context::qvac_last_load_error() const {
+std::string server_context::qvac_last_load_error(bool * context_initialization_failed) const {
+    if (context_initialization_failed) {
+        *context_initialization_failed = impl->qvac_context_initialization_failed;
+    }
     return impl->qvac_load_error;
 }
 
@@ -6294,9 +6300,9 @@ json server_routes::qvac_prepare(const server_http_req &   req,
         }
     }
     if (tool_definitions_dropped && json_value(body, "tool_choice", std::string("auto")) == "required") {
-        throw std::invalid_argument(std::string(meta->has_mtmd ? "[MtmdLlm]" : "[TextLlm]") +
-                                    " generationParams.tool_choice demanded a tool call, but the chat template "
-                                    "did not render the tool definitions");
+        throw server_generation_constraint_error(std::string(meta->has_mtmd ? "[MtmdLlm]" : "[TextLlm]") +
+                                                 " generationParams.tool_choice demanded a tool call, but the chat template "
+                                                 "did not render the tool definitions");
     }
     for (const auto & item : constraints.items()) {
         prepared[item.key()] = item.value();

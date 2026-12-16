@@ -74,7 +74,7 @@ struct server_context {
     // returns true on success
     bool load_model(common_params & params);
     bool        qvac_load_model(common_params & params, bool browser = false);
-    std::string qvac_last_load_error() const;
+    std::string qvac_last_load_error(bool * context_initialization_failed = nullptr) const;
     bool        qvac_speculative_active() const;
 
     // this function will block main thread until termination
@@ -126,6 +126,10 @@ struct server_context {
 struct server_res_generator;
 
 struct server_image_preflight_error : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
+struct server_generation_constraint_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 

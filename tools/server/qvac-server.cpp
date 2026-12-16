@@ -151,15 +151,11 @@ void set_error(char * error, size_t size, const char * message) {
     }
 }
 
-struct draft_model_mismatch_error : std::runtime_error {
+struct cooperative_model_load_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
 struct generation_parameter_error : std::invalid_argument {
-    using std::invalid_argument::invalid_argument;
-};
-
-struct generation_constraint_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
@@ -172,9 +168,9 @@ template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     try {
         fn();
         return 0;
-    } catch (const draft_model_mismatch_error & e) {
+    } catch (const cooperative_model_load_error & e) {
         set_error(error, size, e.what());
-        return QVAC_FABRIC_SERVER_DRAFT_MODEL_MISMATCH;
+        return QVAC_FABRIC_SERVER_MODEL_LOAD_FAILED;
     } catch (const generation_parameter_error & e) {
         set_error(error, size, e.what());
         return QVAC_FABRIC_SERVER_GENERATION_PARAMS_INVALID;
@@ -361,7 +357,7 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
         const auto detail = "[Speculative] the draft model '" + p.speculative.draft.mparams.path +
                             "' does not match the model: " + mismatch;
         if (server.cooperative) {
-            throw draft_model_mismatch_error(detail);
+            throw cooperative_model_load_error(detail);
         }
         throw std::invalid_argument(detail);
     }
@@ -643,8 +639,8 @@ prepared_request chat_body(const json &                     input,
                 }
             }
             if (selected.empty()) {
-                throw generation_constraint_error("generationParams.tool_choice names an undeclared function: " +
-                                                  choice);
+                throw server_generation_constraint_error("generationParams.tool_choice names an undeclared function: " +
+                                                         choice);
             }
             body["tools"] = std::move(selected);
             body["tool_choice"] = "required";
@@ -653,7 +649,7 @@ prepared_request chat_body(const json &                     input,
             try {
                 body["json_schema"] = json::parse(body.at("json_schema").get<std::string>());
             } catch (const common_json_error & e) {
-                throw generation_constraint_error(std::string("invalid generationParams.json_schema: ") + e.what());
+                throw server_generation_constraint_error(std::string("invalid generationParams.json_schema: ") + e.what());
             }
         }
     }
@@ -1493,7 +1489,11 @@ static qvac_fabric_server * create_service(const char * config, size_t size, boo
             });
         }
         if (!result->context->qvac_load_model(result->params, cooperative)) {
-            const auto detail = result->context->qvac_last_load_error();
+            bool context_initialization_failed = false;
+            const auto detail = result->context->qvac_last_load_error(&context_initialization_failed);
+            if (context_initialization_failed) {
+                throw cooperative_model_load_error(detail);
+            }
             throw std::runtime_error(detail.empty() ? "server model load failed" : detail);
         }
         result->context->qvac_limit_slots();
@@ -1870,7 +1870,7 @@ int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uin
         qvac_fabric_server::cooperative_job job;
         try {
             job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
-        } catch (const generation_constraint_error & e) {
+        } catch (const server_generation_constraint_error & e) {
             job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
         } catch (const server_image_preflight_error & e) {
             job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
