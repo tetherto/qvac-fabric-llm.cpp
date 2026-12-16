@@ -12,6 +12,7 @@
 // checks use a tiny Qwen3VL mmproj with weights: after the warmup, reserving the graph of an
 // image the encoder runs within the bound, in another shape, must not grow the compute buffers.
 
+#include "llama-cpp.h"
 #include "mtmd-model.h"
 #include "mtmd-impl.h"
 #include "mtmd-image.h"
@@ -72,8 +73,7 @@ static std::string write_fixture(const char * proj_type = "qwen3vl_merger", int 
 }
 
 // The tensors the Qwen3VL graph reads, at the fixture's sizes, filled with small values.
-static std::string write_weighted_fixture() {
-    const std::string path = "test-mtmd-warmup-size-weighted.gguf";
+static std::string write_weighted_fixture(const std::string & path = "test-mtmd-warmup-size-weighted.gguf") {
     const int n_pos = (TILE / PATCH) * (TILE / PATCH);
     const int n_merged = N_EMBD * MERGE * MERGE;
     struct shape { std::string name; std::vector<int64_t> ne; };
@@ -258,8 +258,75 @@ static void expect_tile_capacity(const std::string & path, mtmd_flash_attn_type 
     expect_fits(models, flash_attn, name, { TILE, TILE });
 }
 
-int main() {
+static bool check_mergeable_pair(const std::string & projector_path, const char * vocab_path, bool tiled) {
+    llama_model_params model_params = llama_model_default_params();
+    model_params.vocab_only = true;
+    llama_model_ptr model(llama_model_load_from_file(vocab_path, model_params));
+    if (!model) {
+        std::fprintf(stderr, "FAIL: could not load the test vocabulary\n");
+        return false;
+    }
+
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu = false;
+    params.warmup = false;
+    params.n_threads = 1;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    params.image_tile_mode = tiled ? MTMD_IMAGE_TILE_MODE_BATCHED : MTMD_IMAGE_TILE_MODE_DISABLED;
+    mtmd::context_ptr ctx(mtmd_init_from_file(projector_path.c_str(), model.get(), params));
+    if (!ctx) {
+        std::fprintf(stderr, "FAIL: could not load the test projector\n");
+        return false;
+    }
+
+    // With tiling enabled, these dimensions would give a still image two tiles.
+    const int width = tiled ? 2 * TILE : 4 * ALIGN;
+    const int height = tiled ? TILE : 2 * ALIGN;
+    const std::vector<unsigned char> pixels((size_t) width * height * 3);
+    mtmd::bitmap_ptr first(mtmd_bitmap_init(width, height, pixels.data()));
+    mtmd::bitmap_ptr second(mtmd_bitmap_init(width, height, pixels.data()));
+    mtmd_bitmap_set_mergeable(first.get(), true);
+    mtmd_bitmap_set_mergeable(second.get(), true);
+
+    const mtmd_input_part first_part{ nullptr, first.get() };
+    const mtmd_input_part second_part{ nullptr, second.get() };
+    const mtmd_input_part * parts[] = { &first_part, &second_part };
+    mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
+    const int result = mtmd_tokenize_from_parts(ctx.get(), chunks.get(), parts, 2, false);
+    if (result != 0 || mtmd_input_chunks_size(chunks.get()) != 3) {
+        std::fprintf(stderr, "FAIL: expected the frame pair to tokenize as one image between two text chunks\n");
+        return false;
+    }
+
+    const mtmd_input_chunk * image = mtmd_input_chunks_get(chunks.get(), 1);
+    const size_t expected = (width / ALIGN) * (height / ALIGN);
+    const size_t actual = mtmd_input_chunk_get_n_tokens(image);
+    if (mtmd_input_chunk_get_type(image) != MTMD_INPUT_CHUNK_TYPE_IMAGE || actual != expected) {
+        std::fprintf(stderr, "FAIL: expected one image grid with %zu tokens, got %zu tokens\n", expected, actual);
+        return false;
+    }
+
+    if (!tiled && mtmd_encode_chunk(ctx.get(), image) != 0) {
+        std::fprintf(stderr, "FAIL: could not encode the frame pair\n");
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char ** argv) {
     ggml_backend_load_all();
+
+    if (argc == 3) {
+        const std::string mode = argv[1];
+        if (mode != "untiled" && mode != "tiled") {
+            std::fprintf(stderr, "FAIL: unknown test mode %s\n", argv[1]);
+            return 1;
+        }
+        const std::string projector = write_weighted_fixture("test-mtmd-mergeable-pair-" + mode + ".gguf");
+        const bool passed = check_mergeable_pair(projector, argv[2], mode == "tiled");
+        std::remove(projector.c_str());
+        return passed ? 0 : 1;
+    }
 
     const int DISABLED   = MTMD_IMAGE_TILE_MODE_DISABLED;
     const int SEQUENTIAL = MTMD_IMAGE_TILE_MODE_SEQUENTIAL;
