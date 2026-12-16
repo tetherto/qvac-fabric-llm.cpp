@@ -9338,7 +9338,7 @@ struct test_tree_walk : public test_case {
         }
         ggml_tensor * phase = nullptr;
         if (cnt_m > 0) {
-            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, use_base ? 2 : 1);
             ggml_set_name(phase, "phase");
         }
         ggml_tensor * out = use_base
@@ -9355,7 +9355,8 @@ struct test_tree_walk : public test_case {
             if (strcmp(t->name, "parents") == 0) {
                 v = test_tree_parents(rng, n_rows);
             } else if (strcmp(t->name, "phase") == 0) {
-                v = { 3 };
+                v = { 3, 1 };
+                v.resize(ggml_nelements(t));
             } else if (strcmp(t->name, "tv") == 0 || strcmp(t->name, "hv") == 0 || strcmp(t->name, "base") == 0) {
                 v.resize(ggml_nelements(t));
                 for (auto & x : v) {

@@ -10206,7 +10206,8 @@ void ggml_compute_forward_tree_walk(
     const int32_t cnt_a    = ggml_get_op_params_i32(dst, 1) + (dst->src[4] ? *(const int32_t *) dst->src[4]->data : 0);
     const int32_t cnt_m    = ggml_get_op_params_i32(dst, 2);
     const int32_t sentinel = ggml_get_op_params_i32(dst, 3);
-    const int64_t off      = ggml_get_op_params_i32(dst, 4);
+    const int64_t off      = ggml_get_op_params_i32(dst, 4) +
+        (dst->src[4] && ggml_nelements(dst->src[4]) > 1 ? ((const int32_t *) dst->src[4]->data)[1] : 0);
     const int64_t s_row    = ggml_get_op_params_i32(dst, 5);
     const int64_t s_step   = ggml_get_op_params_i32(dst, 6);
     const int32_t d_mul    = ggml_get_op_params_i32(dst, 9);
@@ -10255,7 +10256,9 @@ void ggml_compute_forward_tree_walk(
                 }
                 v += d_mul*depth;
             }
-            out[off + r*s_row + j*s_step] = v;
+            const int64_t o = off + r*s_row + j*s_step;
+            GGML_ASSERT(o >= 0 && o < ggml_nelements(dst));
+            out[o] = v;
         }
     }
 }

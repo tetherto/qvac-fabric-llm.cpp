@@ -2762,7 +2762,8 @@ extern "C" {
     //   hv:      I32 [H] or NULL
     //   base:    NULL: the result is I32 [n_steps, n_rows]; else a copy of base (I32, contiguous) with value (r, j) at
     //            element off + r*s_row + j*s_step
-    //   phase:   I32 [>= 1] or NULL: phase[0] is added to cnt_a (a value that changes between otherwise equal graphs)
+    //   phase:   I32 [>= 1] or NULL: phase[0] is added to cnt_a, phase[1] (if there) to off: values that change between
+    //            otherwise equal graphs
     GGML_API struct ggml_tensor * ggml_tree_walk(
             struct ggml_context * ctx,
             struct ggml_tensor  * parents,

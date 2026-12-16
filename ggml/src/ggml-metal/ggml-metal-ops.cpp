@@ -12291,7 +12291,7 @@ int ggml_metal_op_tree_walk(ggml_metal_op_t ctx, int idx) {
         /*.e_mul    =*/ op->op_params[10],
         /*.tv_add   =*/ op->op_params[11],
         /*.h_add    =*/ op->op_params[12],
-        /*.has_phase =*/ op->src[4] != nullptr,
+        /*.has_phase =*/ op->src[4] ? (int32_t) std::min<int64_t>(ggml_nelements(op->src[4]), 2) : 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_tree_walk(lib);

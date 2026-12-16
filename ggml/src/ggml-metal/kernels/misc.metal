@@ -1802,7 +1802,8 @@ kernel void kernel_tree_walk(
         threadgroup_barrier(mem_flags::mem_device);
     }
 
-    const int32_t cnt_a = args.cnt_a + (args.has_phase ? phase[0] : 0);
+    const int32_t cnt_a = args.cnt_a + (args.has_phase     ? phase[0] : 0);
+    const int64_t off   = args.off   + (args.has_phase > 1 ? phase[1] : 0);
 
     for (int32_t x = tiitg; x < args.n_rows*args.n_steps; x += ntg.x) {
         const int32_t r  = x / args.n_steps;
@@ -1838,7 +1839,10 @@ kernel void kernel_tree_walk(
             }
             v += args.d_mul*depth;
         }
-        dst[args.off + r*args.s_row + j*args.s_step] = v;
+        const int64_t o = off + r*args.s_row + j*args.s_step;
+        if (!args.has_base || (o >= 0 && o < args.n_base)) {
+            dst[o] = v;
+        }
     }
 }
 
