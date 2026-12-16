@@ -965,7 +965,12 @@ class DFlashModel(Qwen3Model):
         reduction = dflash_config.get("target_hidden_reduction")
         if reduction is None and target_arch in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
                                                  "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM"):
+            # the published Qwen4 drafts (RadixArk's, incoai's) leave the field out and were trained on SGLang's capture,
+            # the next layer's mix. A draft trained on another reduction must state it in dflash_config
             reduction = "next_layer_mix"
+            logger.warning("DFlash draft config has no target_hidden_reduction: assuming 'next_layer_mix' for the Qwen4 "
+                           "target (SGLang's capture). Set dflash_config.target_hidden_reduction if the draft was trained "
+                           "on another reduction")
         if reduction is not None:
             if reduction not in self.TARGET_HIDDEN_REDUCTIONS:
                 raise ValueError(f"unsupported DFlash target_hidden_reduction {reduction!r}")
