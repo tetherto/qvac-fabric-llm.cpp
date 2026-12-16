@@ -598,6 +598,24 @@ class QTwinTypesTest(unittest.TestCase):
                 self.assertIn(msg, p.stderr, bad)
 
 
+class RepoExporterHashTest(unittest.TestCase):
+    """Every repository template declares the sha256 of the exporter file it
+    was extracted from. The exporters stay the unmodified numerical reference,
+    so an exporter edit has to show up as a template change and a fresh
+    extraction, never as a silent drift between the two."""
+
+    def test_declared_exporter_hash_matches_the_file(self):
+        root = ctpl.repo_root()
+        dirs = ctpl.find_templates(root)
+        self.assertTrue(dirs, "no repository templates found")
+        for tdir in dirs:
+            exporter = json.loads((tdir / "template.json").read_text())["exporter"]
+            script = root / exporter["path"]
+            self.assertTrue(script.is_file(), f"{tdir.name}: exporter {exporter['path']} is missing")
+            self.assertEqual(ctpl.file_sha256(script), exporter["sha256"],
+                             f"{tdir.name}: template.json exporter.sha256 is not the hash of {exporter['path']}")
+
+
 def stored_tensor_name(template, gguf_path, name):
     """The GGUF tensor a recipe name reads: through the template's `names`
     table (map, aliases, fallbacks; as the runtime's RenamedSource resolves

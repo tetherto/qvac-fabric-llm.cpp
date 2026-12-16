@@ -183,6 +183,7 @@ std::shared_ptr<pcm::Slot> CoremlSidecars::add(const SidecarRequest & request, c
     spec.none_state = plan.none_state;
     spec.none_reason = plan.reason;
     spec.load_fn = request.load_fn;
+    spec.function = request.function;
     spec.geometry = request.geometry;
     if (plan.route == pcm::Route::generate) {
         // The artifact path comes from the prepare job (the published bundle).

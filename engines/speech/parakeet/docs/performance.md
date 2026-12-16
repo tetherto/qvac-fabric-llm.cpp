@@ -659,6 +659,28 @@ The encoder-less 0.6B GGUF with its sidecars peaks at 434 MB of memory
 footprint on that clip against 1.68 GB for the q8_0 GGUF on ggml (`/usr/bin/time -l`,
 M3 Ultra).
 
+[Clean Mode](models.md#clean-mode-on-core-ml) from the dual-mode sidecars of
+the 0.6B model (encoder 506 MiB, both functions entirely on the Neural Engine),
+same Mac mini M4, same clips and method, q8_0 GGUF with the adapter embedded:
+
+| Mode | Path | Encoder, 160.6 s | Total, 160.6 s | RTF | Total, 11.0 s |
+|---|---|--:|--:|--:|--:|
+| Verbatim | Neural Engine encoder, function `main` | 351 ms | 490 ms | 0.0031 | 34 ms |
+| Clean Mode | ggml CPU | 9053 ms | 9193 ms | 0.057 | 339 ms |
+| Clean Mode | ggml Metal | 2023 ms | 2235 ms | 0.014 | 104 ms |
+| Clean Mode | Neural Engine encoder, function `clean` | 480 ms | 618 ms | 0.0038 | 45 ms |
+
+The `main` function of a dual-mode bundle runs at the speed of the
+verbatim-only export; the low-rank branches of `clean` add 37% to the encoder
+time on the M4 and 19% on a Mac Studio M3 Ultra (427 ms against 359 ms). Clean
+Mode on the sidecars writes the words of Clean Mode on ggml on all four clips,
+offline and as a 2 s push stream, on both machines, also from the encoder-less
+GGUF and with the decoder sidecar's `clean` function driving the batched lane
+decode; on `jfk.wav` with "ask not" spliced in three times in a row, the `main`
+function transcribes all three and `clean` one, as ggml does in either mode.
+The encoder-less GGUF with the dual-mode sidecars peaks at 428 MB in either
+mode against 1.74 GB for ggml Clean Mode (M3 Ultra).
+
 ### TDT decoder memory on the Neural Engine path (Mac Studio M3 Ultra, 2026-10-27)
 
 TranscribePsy's Core ML distribution on a Mac Studio M3 Ultra (macOS 26.7, two

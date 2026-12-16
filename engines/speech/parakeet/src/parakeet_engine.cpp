@@ -837,7 +837,8 @@ static void prewarm_encoder(ParakeetCtcModel & model, float audio_seconds) {
 // (direct engine users, modelFitPolicy 'off') the options apply as given.
 // The verdict comes from the totals the host assessed (EngineOptions::
 // coreml_fit) when it passed them; otherwise from a projection with these
-// options.
+// options. An encoder-less GGUF has no ggml route to degrade to and keeps
+// Core ML whatever the budget.
 static bool coreml_memory_degraded(const EngineOptions & opts) {
 #ifdef PARAKEET_USE_COREML
     if (!opts.coreml.memory_budget_bytes.has_value() || *opts.coreml.memory_budget_bytes < 0) return false;
@@ -859,7 +860,9 @@ static bool coreml_memory_degraded(const EngineOptions & opts) {
         if (r.status == FitStatus::Error) return false;
         totals.ggml_required_bytes = r.ggml_required_bytes;
         totals.coreml_bytes = r.coreml.bytes;
+        totals.coreml_required = r.coreml.required;
     }
+    if (totals.coreml_required) return false;
     const uint64_t budget = static_cast<uint64_t>(*opts.coreml.memory_budget_bytes);
     const bool ggml_fits = totals.ggml_required_bytes <= budget;
     const bool coreml_fits = fitutil::sat_add(totals.ggml_required_bytes, totals.coreml_bytes) <= budget;
@@ -917,8 +920,9 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(std::make_unique<Impl>()) {
                                  "--clean-mode embed");
     }
     if (rc == kGgufLoadCleanModeNeedsGgml) {
-        throw std::runtime_error("parakeet::Engine: Clean Mode runs on ggml and cannot be combined "
-                                 "with coreml.use = require");
+        throw std::runtime_error("parakeet::Engine: Clean Mode with coreml.use = require needs an "
+                                 "encoder sidecar exported with --clean-mode next to '" +
+                                 opts.model_gguf_path + "'");
     }
     if (rc != 0) {
         throw std::runtime_error("parakeet::Engine: failed to load GGUF '" +

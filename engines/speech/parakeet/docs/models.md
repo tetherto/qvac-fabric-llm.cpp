@@ -198,10 +198,8 @@ for every quantization of the base weights, and an f16 `embed` GGUF with Clean
 Mode on transcribes exactly like the f16 `fold` GGUF. A verbatim load allocates
 no memory for the adapter. Clean Mode is chosen when the model loads
 (`--clean-mode`, `EngineOptions::clean_mode`, `FitOptions::clean_mode`), is
-rejected for a GGUF without the adapter, and runs the ggml encoder and decoder
-(checked on CPU and Metal): Core ML sidecars hold verbatim weights and stay off
-while it is on, and requiring Core ML together with it is an error from the
-engine and an `invalid-arguments` verdict from `fit_params`. Leave it off
+rejected for a GGUF without the adapter, and runs on ggml (checked on CPU and
+Metal) or on [dual-mode Core ML sidecars](#clean-mode-on-core-ml). Leave it off
 where an exact transcript matters.
 
 #### TranscribePsy2 on Core ML
@@ -235,10 +233,66 @@ give speed, memory and agreement with the ggml transcripts.
 The single-input fixed export (`export-encoder-coreml.py --n-mel-frames 1501`)
 also loads, but a TDT model tiles long audio only across a sidecar with a
 validated seam context, so that export serves inputs up to 15 s and leaves
-longer ones on ggml. Clean Mode needs the ggml encoder: it does not run from an
-encoder-less GGUF, and a sidecar next to a full GGUF is ignored while it is on.
-To run the cleaned-up transcript on Core ML, export sidecars from a
-`--clean-mode fold` GGUF and ship that pair as a second model.
+longer ones on ggml.
+
+#### Clean Mode on Core ML
+
+Exported with `--clean-mode` from an `embed` GGUF, each sidecar is a **dual-mode
+bundle**: one compiled model with two functions, `main` (the verbatim graph,
+which is what a verbatim load and an engine that predates Clean Mode run) and
+`clean`. The file names do not change, so one GGUF with one encoder and one
+decoder sidecar serves both modes, on Core ML as on ggml:
+
+```bash
+python parakeet/scripts/export-encoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-cleanmode.f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode-encoder.mlpackage \
+  --compile-dir parakeet/models --palettize-workers 8 --check --clean-mode
+python parakeet/scripts/export-decoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-cleanmode.f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode-decoder.mlpackage \
+  --compile-dir parakeet/models --nbits-out 6 --check --clean-mode
+```
+
+The encoder's `clean` function keeps every verbatim convolution and adds the
+low-rank pair beside it, as the ggml graph does, so the two functions share the
+palettized base weights and the bundle stores them once; the pairs stay fp16.
+The decoder's `clean` function differs only in the two adapted biases. For
+TranscribePsy2-0.6B the dual-mode encoder is 506 MiB against 440 MiB verbatim
+only, the decoder stays 9 MiB, and both functions of both bundles are placed
+entirely on the Neural Engine (`--check` compares each function with the
+reference encoder, verbatim and with the adapter folded in).
+`strip-encoder-gguf.py` drops the encoder's low-rank pairs with the encoder and
+keeps the two decoder biases, so the encoder-less GGUF still runs both modes.
+
+With Clean Mode on, the engine loads a sidecar by its `clean` function and
+treats a sidecar without one (a verbatim-only export) as absent: that stage
+runs on ggml with the adapter, so the transcript is the cleaned-up one either
+way. `coreml.use = require` then needs an encoder sidecar that has the function
+next to the GGUF; without one the engine refuses to load and `fit_params`
+answers `invalid-arguments`. `fit_params` applies the loader's test to each
+sidecar: in Clean Mode it charges the encoder and the decoder sidecar only when
+that bundle has the function, so a dual-mode decoder beside a verbatim-only
+encoder is charged on its own (the engine loads it, although the lane decode
+needs the encoder sidecar too). A dual-mode bundle needs macOS 15 or iOS 18,
+the deployment target of the verbatim exports too; on an older OS neither the
+engine nor `fit_params` counts a sidecar as serving Clean Mode.
+
+`fit_params` also projects the encoder-less GGUF, in either mode, when the
+metadata of the encoder sidecar next to it says the load would hand it the
+encoder: Core ML enabled, an offline CTC, RNN-T or TDT model other than full
+TranscribePsy EU, a sidecar that serves the mode and, for TDT, the fixed-window
+Neural Engine export. The projection then holds no ggml encoder graph, charges
+the sidecar's fp16 weights from the encoder geometry (the GGUF has no encoder
+tensors to count), and sets `coreml.required`: there is no ggml route, so
+`ggml_only_fits` is false and a memory budget never turns Core ML off. The
+top-level verdict covers the ggml side, as for every prebuilt sidecar, and
+`coreml.fits` is the one that includes the sidecars; its envelope is the
+unmeasured default, about four times the 428 MB the 0.6B model was measured
+at. Where the load would fail (no such sidecar, `use = off`, Clean Mode with a
+verbatim-only encoder sidecar) the projection answers `model-unreadable`. The
+[measurements](performance.md#transcribepsy2-on-the-apple-neural-engine-2026-12)
+cover speed, memory and agreement with ggml Clean Mode.
 
 A conversion can state the model's shortest validated push-stream chunk with
 `--min-push-chunk-ms` (`parakeet.streaming.min_push_chunk_ms`); the published

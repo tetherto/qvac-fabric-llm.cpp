@@ -25,9 +25,10 @@ to benchmark those.
 
 `--clean-mode` loads a TranscribePsy2 GGUF that carries the Clean Mode adapter
 with the adapter applied, for offline and `--stream` runs alike; without the
-flag the same file transcribes verbatim. It runs on ggml, so it cannot be
-combined with `--coreml-use require`. See
-[TranscribePsy2](models.md#transcribepsy2).
+flag the same file transcribes verbatim. Core ML sidecars serve it when they
+were exported with `--clean-mode`; other sidecars are left on ggml, and
+`--coreml-use require` is refused unless the encoder sidecar has the Clean Mode
+function. See [TranscribePsy2](models.md#clean-mode-on-core-ml).
 
 ### Long-form window flags
 

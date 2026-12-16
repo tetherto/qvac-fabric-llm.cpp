@@ -75,8 +75,9 @@ adapter next to the verbatim weights (`convert-nemo-to-gguf.py --clean-mode embe
 or `add-clean-mode-gguf.py` for an already published GGUF), so one file serves
 both modes: it transcribes verbatim by default and cleans up with `--clean-mode`
 or `EngineOptions::clean_mode`. The mode is fixed when the model loads, costs
-about 10% more encoder time on CPU, and runs on ggml (CPU, Metal): the Core ML
-sidecars hold the verbatim weights and are not used while it is on. Both sizes
+about 10% more encoder time on CPU, and runs on ggml (CPU, Metal) or on the
+Apple Neural Engine: sidecars exported with `--clean-mode` hold both modes in
+one bundle that stores the base weights once. Both sizes
 run verbatim on the Apple Neural Engine with a fixed-window encoder sidecar and
 a TDT decoder sidecar. See [TranscribePsy2](docs/models.md#transcribepsy2).
 
