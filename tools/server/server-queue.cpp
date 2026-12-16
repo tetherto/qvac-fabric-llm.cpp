@@ -101,11 +101,19 @@ void server_queue::pop_deferred_task(int id_slot) {
                 break;
             }
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
         if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
+            auto next = queue_tasks_deferred.begin();
+            if (cooperative) {
+                // A task pinned to another slot must retain its place until that slot opens.
+                next = std::find_if(next, queue_tasks_deferred.end(), [](const server_task & task) {
+                    return task.id_slot == -1;
+                });
+            }
+            if (next != queue_tasks_deferred.end()) {
+                QUE_DBG("pop deferred task, id_task = %d\n", next->id);
+                queue_tasks.emplace_front(std::move(*next));
+                queue_tasks_deferred.erase(next);
+            }
         }
     }
     time_last_task = ggml_time_ms();
