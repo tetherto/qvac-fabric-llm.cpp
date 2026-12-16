@@ -1667,7 +1667,7 @@ private:
                         // Include decode work still pending when the caller stopped prefill.
                         metrics_flush_idle();
                     }
-                    hooks.release_slot(slot.completion_sent, prefill_completed, report_prefill ? &slot.stats : nullptr);
+                    hooks.release_slot(slot.completion_sent, prefill_completed, &slot.stats, report_prefill);
                 }
             };
 
@@ -3430,7 +3430,7 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         if (cache_hooks) {
-                            cache_hooks->release_slot(false, false, nullptr);
+                            cache_hooks->release_slot(false, false, nullptr, false);
                             queue_tasks.pop_deferred_task(slot->id);
                         }
                         break; // drop the task
@@ -5864,6 +5864,10 @@ bool server_context::qvac_load_model(common_params & params, bool browser) {
 
 std::string server_context::qvac_last_load_error() const {
     return impl->qvac_load_error;
+}
+
+bool server_context::qvac_speculative_active() const {
+    return impl->spec != nullptr;
 }
 
 void server_context::qvac_set_checkpoint_policy(uint64_t max_bytes, const std::string & directory) {

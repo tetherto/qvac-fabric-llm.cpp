@@ -150,11 +150,18 @@ void set_error(char * error, size_t size, const char * message) {
     }
 }
 
+struct draft_model_mismatch_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     set_error(error, size, "");
     try {
         fn();
         return 0;
+    } catch (const draft_model_mismatch_error & e) {
+        set_error(error, size, e.what());
+        return QVAC_FABRIC_SERVER_DRAFT_MODEL_MISMATCH;
     } catch (const std::invalid_argument & e) {
         diagnostic("invalid_argument", {
                                            { "message", e.what() }
@@ -331,8 +338,12 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
     qvac_service_compat::speculative::applySpeculativeConfig(speculative, p);
     if (const auto mismatch = assess_fit ? std::string{} : common_speculative_draft_mismatch(p, path);
         !mismatch.empty()) {
-        throw std::invalid_argument("[Speculative] the draft model '" + p.speculative.draft.mparams.path +
-                                    "' does not match the model: " + mismatch);
+        const auto detail = "[Speculative] the draft model '" + p.speculative.draft.mparams.path +
+                            "' does not match the model: " + mismatch;
+        if (server.cooperative) {
+            throw draft_model_mismatch_error(detail);
+        }
+        throw std::invalid_argument(detail);
     }
     if (!p.mmproj.path.empty() && p.image_max_tokens <= 0) {
         gguf_init_params init{};
@@ -1339,6 +1350,8 @@ struct cooperative_cache_request {
         double concurrency;
     };
     std::optional<prefill_work> cancelled_prefill;
+    int64_t draft_tokens = 0;
+    int64_t draft_accepted_tokens = 0;
     bool named = false;
     bool cancelled = false;
     bool prefill = false;
@@ -1448,7 +1461,12 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config, size_t si
 
 qvac_fabric_server * qvac_fabric_server_create_cooperative(const char * config, size_t size,
                                                           char * error, size_t error_size) {
-    return create_service(config, size, true, nullptr, error, error_size);
+    return qvac_fabric_server_create_cooperative_ex(config, size, nullptr, error, error_size);
+}
+
+qvac_fabric_server * qvac_fabric_server_create_cooperative_ex(const char * config, size_t size, int * status,
+                                                             char * error, size_t error_size) {
+    return create_service(config, size, true, status, error, error_size);
 }
 
 int qvac_fabric_server_submit_cooperative(qvac_fabric_server * server, uint64_t id, const char * payload,
@@ -1526,8 +1544,13 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
         }
     };
     hooks->report_cancelled_prefill = [&server, cache] { return cache->cancelled && server.params.n_parallel > 1; };
-    hooks->release_slot = [&server, cache](bool completed, bool prefill_completed, const server_slot_stats * stats) {
+    hooks->release_slot = [&server, cache](bool completed, bool prefill_completed,
+                                           const server_slot_stats * stats, bool report_prefill) {
         if (stats) {
+            cache->draft_tokens = stats->n_draft_tokens;
+            cache->draft_accepted_tokens = stats->n_draft_accepted;
+        }
+        if (report_prefill) {
             cache->cancelled_prefill = cooperative_cache_request::prefill_work {
                 int64_t(stats->n_prompt_processed),
                 stats->qvac_prompt_ms > 0 ? stats->qvac_prompt_ms : stats->t_prompt_ms(),
@@ -1591,6 +1614,8 @@ void cancel_cooperative_job(qvac_fabric_server::cooperative_job & job) {
 
 qvac_fabric_server_stats cooperative_request_stats(const qvac_fabric_server::cooperative_request & item) {
     auto stats = item.stats;
+    stats.draft_tokens = item.cache->draft_tokens;
+    stats.draft_accepted_tokens = item.cache->draft_accepted_tokens;
     if (const auto & prefill = item.cache->cancelled_prefill) {
         stats.prompt_tokens = prefill->tokens;
         stats.prompt_work_ms = prefill->work_ms;
@@ -1626,6 +1651,8 @@ json cooperative_stats(const qvac_fabric_server & server, const qvac_fabric_serv
             stats.generated_tokens += part.generated_tokens;
             stats.cached_tokens += item.cache->rollback_tokens.value_or(part.cached_tokens);
             stats.tool_definitions_dropped += part.tool_definitions_dropped;
+            stats.draft_tokens += part.draft_tokens;
+            stats.draft_accepted_tokens += part.draft_accepted_tokens;
             stats.prompt_work_ms += part.prompt_work_ms;
             weighted_concurrency += (part.prompt_tokens + part.generated_tokens) * part.avg_concurrent_seq;
             if (part.ttft_ms > 0) {
@@ -1657,6 +1684,10 @@ json cooperative_stats(const qvac_fabric_server & server, const qvac_fabric_serv
     }
     if (has_stop_reason) {
         result["stopReason"] = stats.stop_reason;
+    }
+    if (server.context->qvac_speculative_active()) {
+        result["draftTokens"] = stats.draft_tokens;
+        result["draftAcceptedTokens"] = stats.draft_accepted_tokens;
     }
     return result;
 }

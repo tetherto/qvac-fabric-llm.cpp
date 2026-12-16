@@ -75,6 +75,7 @@ struct server_context {
     bool load_model(common_params & params);
     bool        qvac_load_model(common_params & params, bool browser = false);
     std::string qvac_last_load_error() const;
+    bool        qvac_speculative_active() const;
 
     // this function will block main thread until termination
     void start_loop();

@@ -32,6 +32,9 @@ typedef struct qvac_fabric_server_media {
 typedef int (*qvac_fabric_server_event_cb)(uint64_t job, const char * event, const char * data, size_t size, void * user);
 QVAC_SERVER_API qvac_fabric_server * qvac_fabric_server_create_cooperative(
     const char * config, size_t size, char * error, size_t error_size);
+enum { QVAC_FABRIC_SERVER_DRAFT_MODEL_MISMATCH = -3 };
+QVAC_SERVER_API qvac_fabric_server * qvac_fabric_server_create_cooperative_ex(
+    const char * config, size_t size, int * status, char * error, size_t error_size);
 QVAC_SERVER_API int qvac_fabric_server_submit_cooperative(
     qvac_fabric_server * server, uint64_t job, const char * payload, size_t size, char * error, size_t error_size);
 // The host stages binary parts separately from the JSON envelopes. Buffers are
