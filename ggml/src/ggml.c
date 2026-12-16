@@ -1234,9 +1234,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ROPE_FLUX",
     "FARTHEST_POINT_SAMPLE",
     "SPEC_ACCEPT",
+    "MUL_MAT_ID_X",
 };
 
-static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
+static_assert(GGML_OP_COUNT == 134, "GGML_OP_COUNT != 134");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1386,9 +1387,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rope_flux(x,pe)",
     "farthest_point_sample(x)",
     "spec_accept(argmax,tree,seqs)",
+    "X*ids(as,ax)",
 };
 
-static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
+static_assert(GGML_OP_COUNT == 134, "GGML_OP_COUNT != 134");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3814,6 +3816,26 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_x(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * ax,
+        int32_t               x_id) {
+    GGML_ASSERT(ax->ne[0] == as->ne[0] && ax->ne[1] == as->ne[1] && ax->ne[2] == 1 && ax->ne[3] == 1);
+    GGML_ASSERT(!ggml_is_transposed(ax));
+    GGML_ASSERT(x_id >= 0 && x_id < as->ne[2]);
+
+    struct ggml_tensor * result = ggml_mul_mat_id(ctx, as, b, ids);
+
+    result->op     = GGML_OP_MUL_MAT_ID_X;
+    result->src[3] = ax;
+    ggml_set_op_params_i32(result, 1, x_id);
 
     return result;
 }

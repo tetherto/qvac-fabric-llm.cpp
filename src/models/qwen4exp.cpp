@@ -1599,7 +1599,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
         hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f;
 
-    if (shexp_slot && shexp_ids == nullptr) {
+    // otherwise a shared expert of another type than the routed experts' (UD-Q4_K_M: q8_0 vs q4_K/q5_K/iq4_xs) runs in
+    // the routed passes too, read in its own type (ggml_mul_mat_id_x, cparams.fused_moe_x: the Metal expert tiles of
+    // 5-256 tokens). Qwen4-35B-A3B UD-Q4_K_M, M5 Ultra, DFlash2 8-row verify at 16k: see the commit
+    const bool moe_x = !shexp_slot && cparams.fused_moe_x && layer.ffn_up_shexp && layer.ffn_gate_shexp &&
+        layer.ffn_down_shexp && layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps && !layer.ffn_gate_up_exps &&
+        layer.ffn_up_exps->ne[2] == n_expert + 1 && layer.ffn_gate_exps->ne[2] == n_expert + 1 &&
+        layer.ffn_down_exps->ne[2] == n_expert + 1 && moe_cache == nullptr && (!loras || loras->empty()) &&
+        !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
+        !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
+        hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f &&
+        cur->ne[1] >= 5 && cur->ne[1] <= 256;
+
+    if ((shexp_slot || moe_x) && shexp_ids == nullptr) {
         auto inp = std::make_unique<llm_graph_input_qwen4exp_const_i32>((int32_t) n_expert);
         inp->t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
         ggml_set_input(inp->t);
@@ -1610,7 +1622,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // the last layer may run on the output tokens only: the first ids, all equal. in the graph before the routing, so that
     // the concat of build_moe_ffn follows the routing nodes directly
-    ggml_tensor * extra_ids = shexp_slot ?
+    ggml_tensor * extra_ids = shexp_slot || moe_x ?
         ggml_view_2d(ctx0, shexp_ids, 1, cur->ne[1], shexp_ids->nb[1], 0) : nullptr;
     if (extra_ids) {
         ggml_build_forward_expand(gf, extra_ids);
@@ -1662,6 +1674,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const bool has_shared = layer.ffn_up_shexp != nullptr;
     ggml_tensor * shared = has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->can_overlap(il) ? build_shared() : nullptr;
 
+    if (moe_x) {
+        moe_x_id = (int32_t) n_expert;
+        moe_x_il = il;
+        this->moe_x[0] = { layer.ffn_gate_exps, layer.ffn_gate_shexp };
+        this->moe_x[1] = { layer.ffn_up_exps,   layer.ffn_up_shexp   };
+        this->moe_x[2] = { layer.ffn_down_exps, layer.ffn_down_shexp };
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             layer.ffn_gate_inp,
@@ -1679,8 +1699,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             layer.ffn_down_exps_s,
             nullptr, nullptr, 1e-5f, shared,
             extra_ids,
-            shexp_slot ? &shexp_out : nullptr);
+            shexp_slot || moe_x ? &shexp_out : nullptr);
     cb(moe_out, "ffn_moe_out", il);
+
+    moe_x_id = -1;
+    moe_x_il = -1;
+    for (auto & x : this->moe_x) {
+        x = {};
+    }
 
     if (has_shared) {
         cur = ggml_add(ctx0, moe_out, shared ? shared : build_shared());

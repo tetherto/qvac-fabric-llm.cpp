@@ -522,6 +522,9 @@ extern "C" {
         // the target's arg-max at each verified row. See ggml_spec_accept
         GGML_OP_SPEC_ACCEPT,
 
+        // ggml_mul_mat_id whose expert x_id reads a separate 2-D weight of any type, see ggml_mul_mat_id_x
+        GGML_OP_MUL_MAT_ID_X,
+
         GGML_OP_COUNT,
     };
 
@@ -1586,6 +1589,17 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // ggml_mul_mat_id where the ids equal to x_id (0 <= x_id < as->ne[2]) read the 2-D weight ax ([as->ne[0], as->ne[1]],
+    // its own type) instead of expert x_id of as: e.g. a shared expert stored apart from the routed ones (a q8_0 shared
+    // expert of k-quant routed experts), run as one more selected expert of every token. src[3] is ax, op param 1 x_id
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_x(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * ax,
+            int32_t               x_id);
 
     // Backward of ggml_mul_mat_id w.r.t. `as` (expert weight stack).
     GGML_API struct ggml_tensor * ggml_mul_mat_id_back_a(

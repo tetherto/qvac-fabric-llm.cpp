@@ -3186,6 +3186,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_FLASH_ATTN_EXT_BACK:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
         case GGML_OP_MUL_MAT_CONVROT:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_CUMSUM:

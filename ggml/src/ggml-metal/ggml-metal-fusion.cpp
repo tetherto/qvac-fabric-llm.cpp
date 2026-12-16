@@ -2341,6 +2341,36 @@ static bool ggml_metal_fusion_check_moe_srt(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1);
 }
 
+// GGML_OP_MUL_MAT_ID_X gate + up + GLU + down: only on the expert tiles (ggml_metal_op_moe_sp_ok)
+static bool ggml_metal_fusion_check_moe_srt_x(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    const ggml_tensor * glu  = nodes[2];
+    const ggml_tensor * down = nodes[3];
+    if (!ggml_metal_fusion_mul_mv_glu_swiglu_ok(glu) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == nodes[0] && up == nodes[1]) || (gate == nodes[1] && up == nodes[0])) ||
+        up->src[1] != gate->src[1] || up->src[2] != gate->src[2] ||
+        down->src[1] != glu || down->src[2] != gate->src[2] || !ggml_metal_op_moe_sp_ok(glu, down)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL &&
+        (ggml_metal_fusion_mul_mv_glu_overlaps(glu, up) || ggml_metal_fusion_mul_mv_glu_overlaps(glu, gate) ||
+         ggml_metal_fusion_overlap(down, glu) || ggml_metal_fusion_overlap(down, down->src[2]))) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 3] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1);
+}
+
 // stacked ffn_gate_up_exps: MUL_MAT_ID -> VIEW (gate half) -> VIEW (up half) -> GLU
 static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
         const ggml_metal_fusion      * fusion,
@@ -2837,6 +2867,7 @@ static const std::vector<ggml_op> ops_mul_mv_glu         = { GGML_OP_MUL_MAT,   
 static const std::vector<ggml_op> ops_mul_mv_id_glu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_mul_mv_id_glu_stkd = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_moe_srt            = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
+static const std::vector<ggml_op> ops_moe_srt_x          = { GGML_OP_MUL_MAT_ID_X, GGML_OP_MUL_MAT_ID_X, GGML_OP_GLU, GGML_OP_MUL_MAT_ID_X };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
@@ -3894,6 +3925,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
     { GGML_METAL_FUSION_MOE_SRT,       ops_moe_srt,            {}, true, ggml_metal_fusion_check_moe_srt },
+    { GGML_METAL_FUSION_MOE_SRT,       ops_moe_srt_x,          {}, true, ggml_metal_fusion_check_moe_srt_x },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_glu,         {}, true, ggml_metal_fusion_check_mul_mv_glu },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu,      {}, true, ggml_metal_fusion_check_mul_mv_glu },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu_stkd, {}, true, ggml_metal_fusion_check_mul_mv_glu_stacked },

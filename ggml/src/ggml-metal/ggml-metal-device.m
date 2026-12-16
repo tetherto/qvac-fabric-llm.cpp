@@ -2544,6 +2544,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
+        case GGML_OP_MUL_MAT_ID_X:
+            return ggml_metal_op_moe_sp_x_supported(op);
         case GGML_OP_MUL_MAT_ID:
             if (ggml_is_tbq_or_pq(op->src[0]->type)) {
                 return false;

@@ -13293,6 +13293,7 @@ enum class mmid_repack_variant {
     // expert 0, so one expert gets n_used/2 pairs a token (the sorted tiles hold up to 16 pairs of one expert even at 8 or
     // fewer tokens)
     glu_split_down_dup,
+    glu_split_down_x, // glu_split_down whose last expert reads separate q8_0 2-D weights (ggml_mul_mat_id_x: a shared expert)
 };
 
 static const char * mmid_repack_variant_name(mmid_repack_variant v) {
@@ -13305,6 +13306,7 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_split_down_pad: return "glu_split_down_pad";
         case mmid_repack_variant::glu_split_down_cat: return "glu_split_down_cat";
         case mmid_repack_variant::glu_split_down_dup: return "glu_split_down_dup";
+        case mmid_repack_variant::glu_split_down_x: return "glu_split_down_x";
     }
     return "?";
 }
@@ -13361,6 +13363,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_split_down_pad:
             case mmid_repack_variant::glu_split_down_cat:
             case mmid_repack_variant::glu_split_down_dup: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
+            case mmid_repack_variant::glu_split_down_x: return { "MUL_MAT_ID_X+MUL_MAT_ID_X+GLU", "MUL_MAT_ID_X+MUL_MAT_ID_X+GLU+MUL_MAT_ID_X" };
             default:                               return {};
         }
     }
@@ -13381,6 +13384,10 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     // the stacked GLU fuses only when the up half starts a tile of 32 rows (GGML_METAL_R32_ROWS)
     // k-quants of tokens that share experts (8*n_used*n >= 3*n_mats) run on the grouped matrix-unit kernel (Metal), unfused
     bool expect_fusion() override {
+        if (variant == mmid_repack_variant::glu_split_down_x) {
+            // a backend that takes MUL_MAT_ID_X runs it only as the fused expert pass (Metal kernel_moe_sp)
+            return has_label;
+        }
         const bool grp = type_a != GGML_TYPE_Q8_0 && 8*n_used*n >= 3*n_mats;
         return has_label && variant != mmid_repack_variant::plain && n < 12 && !grp &&
             (variant != mmid_repack_variant::glu_stacked || m % 32 == 0);
@@ -13395,7 +13402,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         const bool down_pad    = variant == mmid_repack_variant::glu_split_down_pad;
         const bool down_cat    = variant == mmid_repack_variant::glu_split_down_cat;
         const bool down_dup    = variant == mmid_repack_variant::glu_split_down_dup;
-        const bool routed      = variant == mmid_repack_variant::glu_split_down || down_pad || down_cat;
+        const bool routed      = variant == mmid_repack_variant::glu_split_down || variant == mmid_repack_variant::glu_split_down_x ||
+                                 down_pad || down_cat;
 
         // the experts of the gate/up weights and of the down weight
         const int n_gu = n_mats + (down_pad || down_cat ? 1 : 0);
@@ -13474,6 +13482,25 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_down, m, k, n_dn);
                     ggml_set_name(as_down, "as_down");
                     out = ggml_mul_mat_id(ctx, as_down, out, ids);
+                } break;
+            case mmid_repack_variant::glu_split_down_x:
+                {
+                    // the last expert, which skew makes every token pick, reads its own q8_0 weights in a plain buffer
+                    const int32_t x_id = n_mats - 1;
+                    ggml_tensor * ax_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+                    ggml_tensor * ax_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+                    ggml_tensor * ax_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, m, k);
+                    ggml_set_name(ax_gate, "ax_gate");
+                    ggml_set_name(ax_up,   "ax_up");
+                    ggml_set_name(ax_down, "ax_down");
+                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+                    ggml_set_name(as_up, "as_up");
+                    ggml_tensor * gate = ggml_mul_mat_id_x(ctx, as, b, ids, ax_gate, x_id);
+                    ggml_tensor * up   = ggml_mul_mat_id_x(ctx, as_up, b, ids, ax_up, x_id);
+                    out = ggml_swiglu_split(ctx, gate, up);
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_mats);
+                    ggml_set_name(as_down, "as_down");
+                    out = ggml_mul_mat_id_x(ctx, as_down, out, ids, ax_down, x_id);
                 } break;
         }
         ggml_set_name(out, "out");
@@ -23952,6 +23979,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
+    // a q8_0 shared expert in the routed pass of k-quant experts (ggml_mul_mat_id_x, Qwen4-35B-A3B UD-Q4_K_M; Metal
+    // kernel_moe_sp from 5 to 256 tokens, chained up to 64)
+    for (int64_t n : { 5, 8, 16, 64, 65, 256 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_x,
+                    false, true, GGML_TYPE_Q4_K));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 16, 2048, mmid_repack_variant::glu_split_down_x,
+                false, true, GGML_TYPE_IQ4_XS));
     // q4_K, q5_K, q6_K and iq4_xs experts in tiles (unsloth's UD-Q4_K_M of Qwen4-35B-A3B): the tile mat-vec and its GLU (1-11 tokens),
     // the grouped and sorted matrix-unit kernels (6-8192), with the routing weights and the whole expert FFN
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {

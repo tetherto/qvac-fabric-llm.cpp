@@ -348,11 +348,22 @@ static bool ggml_metal_moe_sp_type(enum ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
 }
 
+// GGML_OP_MUL_MAT_ID_X on the expert tiles: the extra expert's weight a q8_0 matrix in rows (file layout), its rows' blocks
+// read whole by a tile's lanes
+bool ggml_metal_op_moe_sp_x_ok(const struct ggml_tensor * op) {
+    const ggml_tensor * ax = op->src[3];
+    return op->op == GGML_OP_MUL_MAT_ID_X && ax && ax->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(ax) &&
+        !ggml_metal_tensor_is_r32(ax) && ax->ne[0] % 64 == 0 && ax->ne[1] % 32 == 0 && ax->nb[1] % 2 == 0;
+}
+
 bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
     static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
     static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
 
-    if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
+    if (!on || !ggml_metal_has_tensor_mmid() || (gate->op != GGML_OP_MUL_MAT_ID && gate->op != GGML_OP_MUL_MAT_ID_X)) {
+        return false;
+    }
+    if (gate->op == GGML_OP_MUL_MAT_ID_X && !ggml_metal_op_moe_sp_x_ok(gate)) {
         return false;
     }
 
@@ -371,11 +382,38 @@ bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
         ggml_metal_op_mul_mat_id_extra_in_half(gate) > 0 && ids->nb[0] == sizeof(int32_t);
 }
 
+// supports_op of GGML_OP_MUL_MAT_ID_X: a gate/up (src1 one row a token) or down (src1 a row a pair) of the expert tiles
+// with its few tokens; it runs only fused (ggml_metal_op_mul_mat_id_x)
+bool ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op) {
+    static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
+    static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
+
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    // a weight not allocated yet (a caller that asks before it allocates, like test-backend-ops) passes on its type and
+    // shape: the scheduler asks about model weights, which are in their buffers by then
+    const bool w_r32 = ggml_metal_tensor_is_r32(w) || (w->buffer == nullptr && ggml_metal_tensor_can_r32(w));
+
+    return on && ggml_metal_has_tensor_mmid() && ggml_metal_op_moe_sp_x_ok(op) && ggml_metal_moe_sp_type(w->type) &&
+        w_r32 && ids->ne[1] >= mn && ids->ne[1] <= mx && src1->type == GGML_TYPE_F32 &&
+        (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) && op->type == GGML_TYPE_F32;
+}
+
 bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_tensor * down) {
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * up   = glu->src[1];
 
-    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != GGML_OP_MUL_MAT_ID) {
+    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != gate->op || down->op != gate->op) {
+        return false;
+    }
+    // GGML_OP_MUL_MAT_ID_X: the same extra expert in the three
+    if (gate->op == GGML_OP_MUL_MAT_ID_X &&
+        (!ggml_metal_op_moe_sp_x_ok(up) || !ggml_metal_op_moe_sp_x_ok(down) ||
+         ggml_get_op_params_i32(up, 1) != ggml_get_op_params_i32(gate, 1) ||
+         ggml_get_op_params_i32(down, 1) != ggml_get_op_params_i32(gate, 1))) {
         return false;
     }
 

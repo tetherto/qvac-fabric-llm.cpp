@@ -84,6 +84,8 @@ bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);
 // true if the tensor lives in the REPACK buffer type: MUL_MAT_ID weights of the types of ggml_metal_r32_supported (q8_0,
 // q4_K, q5_K, q6_K, iq4_xs) in tiles of 32 rows (GGML_METAL_R32_TILE_*)
 bool ggml_metal_tensor_is_r32(const struct ggml_tensor * t);
+// the r32 layout would apply in the REPACK buffer (type and shape only)
+bool ggml_metal_tensor_can_r32(const struct ggml_tensor * t);
 bool ggml_metal_mul_mat_r32_head(const struct ggml_tensor * t);
 bool ggml_metal_mul_mv_id_q8_0_rows   (const struct ggml_tensor * op);
 int  ggml_metal_mul_mv_id_kq_rg      (const struct ggml_tensor * op);
@@ -93,6 +95,8 @@ bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
 bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
+bool   ggml_metal_op_moe_sp_x_ok(const struct ggml_tensor * op);
+bool   ggml_metal_op_moe_sp_x_supported(const struct ggml_tensor * op);
 // tokens from which kernel_mul_mm_id_map's whole-GPU map runs instead of the one-threadgroup map0
 // (GGML_METAL_MMID_MAP_GPU_MIN, 256)
 int64_t ggml_metal_op_mmid_map_gpu_min(void);
