@@ -62,7 +62,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
         case GGML_OP_DSV4_HC_COMB:    return HTP_OP_DSV4_HC_COMB;
         case GGML_OP_TRI:             return HTP_OP_TRI;
-        case GGML_OP_PAD:             return HTP_OP_PAD;
+        case GGML_OP_PAD:
+        case GGML_OP_PAD_REFLECT_1D:  return HTP_OP_PAD;
         case GGML_OP_IM2COL:          return HTP_OP_IM2COL;
         case GGML_OP_IM2COL_3D:       return HTP_OP_IM2COL_3D;
         case GGML_OP_CONV_2D:         return HTP_OP_CONV_2D;
@@ -4480,9 +4481,14 @@ static bool htp_kparams_solve_pad(
         return false;
     }
 
+    const bool    reflect  = op->op == GGML_OP_PAD_REFLECT_1D;
     const int32_t lp0      = ((const int32_t *) op->op_params)[0];
     const int32_t rp0      = ((const int32_t *) op->op_params)[1];
-    const bool    circular = (((const int32_t *) op->op_params)[8] != 0);
+    const bool    circular = !reflect && (((const int32_t *) op->op_params)[8] != 0);
+
+    if (reflect && src0->type != GGML_TYPE_F32) {
+        return false;
+    }
 
     if (circular) {
         if (src0->ne[0] == 0 || src0->ne[1] == 0 || src0->ne[2] == 0 || src0->ne[3] == 0) {
@@ -4512,7 +4518,8 @@ static bool htp_kparams_solve_pad(
         if (max_chunk_bytes >= 128) {
             chunk_elems = (std::min)(row_elems_aligned, (uint32_t) (max_chunk_bytes / type_size));
             htp_pad_vtcm_layout_build(&layout, (size_t) chunk_elems * type_size, n_hvx);
-            if (layout.total_bytes <= vtcm_size) {
+            // the reflection needs the whole row
+            if (layout.total_bytes <= vtcm_size && (!reflect || chunk_elems == row_elems_aligned)) {
                 break;
             }
         }
@@ -4527,7 +4534,7 @@ static bool htp_kparams_solve_pad(
     kparams->chunk_elems = chunk_elems;
     kparams->elem_size   = type_size;
     kparams->vtcm_size   = (uint32_t) layout.total_bytes;
-    kparams->kernel_type = circular ? HTP_PAD_KERNEL_HVX_CIRCULAR : HTP_PAD_KERNEL_HVX;
+    kparams->kernel_type = reflect ? HTP_PAD_KERNEL_REFLECT_1D : circular ? HTP_PAD_KERNEL_HVX_CIRCULAR : HTP_PAD_KERNEL_HVX;
 
     kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
     kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
