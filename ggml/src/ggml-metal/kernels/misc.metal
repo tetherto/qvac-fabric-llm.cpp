@@ -1792,6 +1792,7 @@ kernel void kernel_tree_walk(
         device const int32_t * hv,
         device const int32_t * base,
         device       int32_t * dst,
+        device const int32_t * phase,
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort3  ntg[[threads_per_threadgroup]]) {
     if (args.has_base) {
@@ -1800,6 +1801,8 @@ kernel void kernel_tree_walk(
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
+
+    const int32_t cnt_a = args.cnt_a + (args.has_phase ? phase[0] : 0);
 
     for (int32_t x = tiitg; x < args.n_rows*args.n_steps; x += ntg.x) {
         const int32_t r  = x / args.n_steps;
@@ -1812,7 +1815,7 @@ kernel void kernel_tree_walk(
                 ++depth;
             }
         }
-        const int32_t cnt = args.cnt_m > 0 ? (args.cnt_a + depth) % args.cnt_m : INT_MAX;
+        const int32_t cnt = args.cnt_m > 0 ? (cnt_a + depth) % args.cnt_m : INT_MAX;
 
         int32_t v = args.sentinel;
         if (st < cnt) {
@@ -1847,6 +1850,7 @@ kernel void kernel_tree_mask(
         device const int32_t * par,
         device const int32_t * cols,
         device       T       * dst,
+        device const int32_t * phase,
         uint tgpig[[threadgroup_position_in_grid]],
         uint tiitg[[thread_index_in_threadgroup]],
         uint   ntg[[threads_per_threadgroup]]) {
@@ -1872,7 +1876,8 @@ kernel void kernel_tree_mask(
     for (int32_t e = u; par[e] >= 0; e = par[e]) {
         ++du;
     }
-    const bool depth_ok = args.d_m == 0 || (args.d_a + du) % args.d_m == 0;
+    const int32_t d_a = args.d_a + (args.has_phase ? phase[0] : 0);
+    const bool depth_ok = args.d_m == 0 || (d_a + du) % args.d_m == 0;
     for (int32_t i = 0; i < args.n_rows; ++i) {
         bool anc = false;
         for (int32_t a = i; a >= 0; a = par[a]) {
@@ -1882,8 +1887,8 @@ kernel void kernel_tree_mask(
     }
 }
 
-template [[host_name("kernel_tree_mask_f32")]] kernel void kernel_tree_mask<float>(constant ggml_metal_kargs_tree_mask &, device const float *, device const int32_t *, device const int32_t *, device float *, uint, uint, uint);
-template [[host_name("kernel_tree_mask_f16")]] kernel void kernel_tree_mask<half> (constant ggml_metal_kargs_tree_mask &, device const half  *, device const int32_t *, device const int32_t *, device half  *, uint, uint, uint);
+template [[host_name("kernel_tree_mask_f32")]] kernel void kernel_tree_mask<float>(constant ggml_metal_kargs_tree_mask &, device const float *, device const int32_t *, device const int32_t *, device float *, device const int32_t *, uint, uint, uint);
+template [[host_name("kernel_tree_mask_f16")]] kernel void kernel_tree_mask<half> (constant ggml_metal_kargs_tree_mask &, device const half  *, device const int32_t *, device const int32_t *, device half  *, device const int32_t *, uint, uint, uint);
 
 // GGML_OP_SPEC_TREE: common_speculative_lattice_tree on the device, one threadgroup a sequence. The estimates of every
 // (row, predecessor) pair first, a thread a pair summing in the host's order; then the best-first selection in one

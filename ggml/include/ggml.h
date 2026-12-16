@@ -2762,12 +2762,14 @@ extern "C" {
     //   hv:      I32 [H] or NULL
     //   base:    NULL: the result is I32 [n_steps, n_rows]; else a copy of base (I32, contiguous) with value (r, j) at
     //            element off + r*s_row + j*s_step
+    //   phase:   I32 [>= 1] or NULL: phase[0] is added to cnt_a (a value that changes between otherwise equal graphs)
     GGML_API struct ggml_tensor * ggml_tree_walk(
             struct ggml_context * ctx,
             struct ggml_tensor  * parents,
             struct ggml_tensor  * tv,
             struct ggml_tensor  * hv,
             struct ggml_tensor  * base,
+            struct ggml_tensor  * phase,
             int32_t               step0,
             int32_t               step_inc,
             int32_t               n_steps,
@@ -2784,12 +2786,13 @@ extern "C" {
 
     // a copy of mask (F16 or F32 [n_cols, >= n_rows], contiguous) where row i < n_rows sees column cols[u] of tree row u
     // (cols[u] >= 0) iff u is an ancestor of i or i itself, and (d_a + depth(u)) % d_m == 0 when d_m > 0: 0 there,
-    // -INF at the other such columns (GGML_OP_TREE_MASK)
+    // -INF at the other such columns (GGML_OP_TREE_MASK). phase (I32 [>= 1] or NULL): phase[0] is added to d_a
     GGML_API struct ggml_tensor * ggml_tree_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * parents,
             struct ggml_tensor  * cols,
+            struct ggml_tensor  * phase,
             int32_t               d_a,
             int32_t               d_m);
 

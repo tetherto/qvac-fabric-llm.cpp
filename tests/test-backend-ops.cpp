@@ -9336,9 +9336,14 @@ struct test_tree_walk : public test_case {
             base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 + n_rows*n_steps, 2);
             ggml_set_name(base, "base");
         }
+        ggml_tensor * phase = nullptr;
+        if (cnt_m > 0) {
+            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(phase, "phase");
+        }
         ggml_tensor * out = use_base
-            ? ggml_tree_walk(ctx, parents, tv, hv, base, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 3, n_steps, 1)
-            : ggml_tree_walk(ctx, parents, tv, hv, nullptr, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 0, 0, 0);
+            ? ggml_tree_walk(ctx, parents, tv, hv, base, phase, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 3, n_steps, 1)
+            : ggml_tree_walk(ctx, parents, tv, hv, nullptr, phase, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 0, 0, 0);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9349,6 +9354,8 @@ struct test_tree_walk : public test_case {
             std::vector<int32_t> v;
             if (strcmp(t->name, "parents") == 0) {
                 v = test_tree_parents(rng, n_rows);
+            } else if (strcmp(t->name, "phase") == 0) {
+                v = { 3 };
             } else if (strcmp(t->name, "tv") == 0 || strcmp(t->name, "hv") == 0 || strcmp(t->name, "base") == 0) {
                 v.resize(ggml_nelements(t));
                 for (auto & x : v) {
@@ -9386,7 +9393,12 @@ struct test_tree_mask : public test_case {
         ggml_set_name(mask, "mask");
         ggml_set_name(parents, "parents");
         ggml_set_name(cols, "cols");
-        ggml_tensor * out = ggml_tree_mask(ctx, mask, parents, cols, d_a, d_m);
+        ggml_tensor * phase = nullptr;
+        if (d_m > 0) {
+            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(phase, "phase");
+        }
+        ggml_tensor * out = ggml_tree_mask(ctx, mask, parents, cols, phase, d_a, d_m);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9397,6 +9409,9 @@ struct test_tree_mask : public test_case {
             if (strcmp(t->name, "parents") == 0) {
                 const auto v = test_tree_parents(rng, n_rows);
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "phase") == 0) {
+                const int32_t v = 2;
+                ggml_backend_tensor_set(t, &v, 0, sizeof(v));
             } else if (strcmp(t->name, "cols") == 0) {
                 // distinct columns, one row without a cell
                 std::vector<int32_t> c(n_cols);

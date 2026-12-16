@@ -10203,7 +10203,7 @@ void ggml_compute_forward_tree_walk(
     const ggml_tensor * base    = dst->src[3];
 
     const int32_t n_steps  = ggml_get_op_params_i32(dst, 0);
-    const int32_t cnt_a    = ggml_get_op_params_i32(dst, 1);
+    const int32_t cnt_a    = ggml_get_op_params_i32(dst, 1) + (dst->src[4] ? *(const int32_t *) dst->src[4]->data : 0);
     const int32_t cnt_m    = ggml_get_op_params_i32(dst, 2);
     const int32_t sentinel = ggml_get_op_params_i32(dst, 3);
     const int64_t off      = ggml_get_op_params_i32(dst, 4);
@@ -10273,7 +10273,7 @@ void ggml_compute_forward_tree_mask(
     const ggml_tensor * parents = dst->src[1];
     const ggml_tensor * cols    = dst->src[2];
 
-    const int32_t d_a = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_a = ggml_get_op_params_i32(dst, 0) + (dst->src[3] ? *(const int32_t *) dst->src[3]->data : 0);
     const int32_t d_m = ggml_get_op_params_i32(dst, 1);
 
     const int32_t * par = (const int32_t *) parents->data;

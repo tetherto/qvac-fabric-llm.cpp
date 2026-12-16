@@ -12291,6 +12291,7 @@ int ggml_metal_op_tree_walk(ggml_metal_op_t ctx, int idx) {
         /*.e_mul    =*/ op->op_params[10],
         /*.tv_add   =*/ op->op_params[11],
         /*.h_add    =*/ op->op_params[12],
+        /*.has_phase =*/ op->src[4] != nullptr,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_tree_walk(lib);
@@ -12306,6 +12307,7 @@ int ggml_metal_op_tree_walk(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, bid_or_dst(hv),   3);
     ggml_metal_encoder_set_buffer  (enc, bid_or_dst(base), 4);
     ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[4]), 6);
     // one threadgroup: the copy of base, a barrier, then the walked values
     ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 1024, 1, 1);
 
@@ -12324,6 +12326,7 @@ int ggml_metal_op_tree_mask(ggml_metal_op_t ctx, int idx) {
         /*.n_rows       =*/ (int32_t) ggml_nelements(op->src[1]),
         /*.d_a          =*/ op->op_params[0],
         /*.d_m          =*/ op->op_params[1],
+        /*.has_phase    =*/ op->src[3] != nullptr,
         /*.n_cols       =*/ mask->ne[0],
         /*.n_mask_rows  =*/ mask->ne[1]*mask->ne[2]*mask->ne[3],
     };
@@ -12336,6 +12339,7 @@ int ggml_metal_op_tree_mask(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3] ? op->src[3] : op), 5);
 
     // a column of the mask a thread
     const int nth = 256;

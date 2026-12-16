@@ -6385,6 +6385,7 @@ struct ggml_tensor * ggml_tree_walk(
         struct ggml_tensor  * tv,
         struct ggml_tensor  * hv,
         struct ggml_tensor  * base,
+        struct ggml_tensor  * phase,
         int32_t               step0,
         int32_t               step_inc,
         int32_t               n_steps,
@@ -6402,6 +6403,7 @@ struct ggml_tensor * ggml_tree_walk(
     const int64_t n_rows = ggml_nelements(parents);
     GGML_ASSERT(tv == NULL || (tv->type == GGML_TYPE_I32 && ggml_is_contiguous(tv) && ggml_nelements(tv) == n_rows));
     GGML_ASSERT(hv == NULL || (hv->type == GGML_TYPE_I32 && ggml_is_contiguous(hv)));
+    GGML_ASSERT(phase == NULL || (phase->type == GGML_TYPE_I32 && ggml_nelements(phase) >= 1));
     GGML_ASSERT(n_steps >= 1 && cnt_m >= 0 && step0 >= 0 && step0 + (int64_t) (n_steps - 1)*step_inc >= 0);
 
     struct ggml_tensor * result;
@@ -6423,6 +6425,7 @@ struct ggml_tensor * ggml_tree_walk(
     result->src[1] = tv;
     result->src[2] = hv;
     result->src[3] = base;
+    result->src[4] = phase;
 
     return result;
 }
@@ -6434,6 +6437,7 @@ struct ggml_tensor * ggml_tree_mask(
         struct ggml_tensor  * mask,
         struct ggml_tensor  * parents,
         struct ggml_tensor  * cols,
+        struct ggml_tensor  * phase,
         int32_t               d_a,
         int32_t               d_m) {
     GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
@@ -6441,6 +6445,7 @@ struct ggml_tensor * ggml_tree_mask(
     GGML_ASSERT(parents->type == GGML_TYPE_I32 && ggml_is_contiguous(parents));
     GGML_ASSERT(cols->type    == GGML_TYPE_I32 && ggml_is_contiguous(cols) && ggml_nelements(cols) == ggml_nelements(parents));
     GGML_ASSERT(mask->ne[1]*mask->ne[2]*mask->ne[3] >= ggml_nelements(parents));
+    GGML_ASSERT(phase == NULL || (phase->type == GGML_TYPE_I32 && ggml_nelements(phase) >= 1));
 
     struct ggml_tensor * result = ggml_new_tensor(ctx, mask->type, GGML_MAX_DIMS, mask->ne);
 
@@ -6452,6 +6457,7 @@ struct ggml_tensor * ggml_tree_mask(
     result->src[0] = mask;
     result->src[1] = parents;
     result->src[2] = cols;
+    result->src[3] = phase;
 
     return result;
 }
