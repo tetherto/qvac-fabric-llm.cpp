@@ -37,7 +37,7 @@ The flags combine: one configure can build any set of engines. Add `-DBUILD_LLAM
 ## Quick Start
 
 ```bash
-git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git qvac-fabric
+git clone https://github.com/tetherto/qvac-fabric.git
 cd qvac-fabric
 
 # LLM only (CPU, plus Metal on Apple silicon)
@@ -193,7 +193,7 @@ The official [microsoft/BitNet](https://github.com/microsoft/BitNet) inference f
 
 ## Speech and Audio Engines
 
-[`engines/speech/`](engines/speech/README.md) holds the speech and audio engines formerly developed in `qvac-fabric-speech.cpp`. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
+[`engines/speech/`](engines/speech/README.md) holds the speech and audio engines. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
 
 ### What they can do
 

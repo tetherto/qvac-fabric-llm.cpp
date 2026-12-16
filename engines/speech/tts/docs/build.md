@@ -6,14 +6,14 @@ Part of the [tts engine documentation](../README.md).
 
 Prerequisites are CMake 3.20 or newer, a C++17 compiler, and either an installed
 `ggml` CMake package from the `qvac-fabric` port (or a local install of the
-qvac-fabric-llm.cpp `ggml/` tree) or that tree staged by
+qvac-fabric `ggml/` tree) or that tree staged by
 `scripts/setup-ggml.sh` for the bundled path.
 
 | Path | Configure entry | ggml source | Main artifacts |
 |---|---|---|---|
 | Umbrella speech build | repository root, `-DSPEECH_BUILD_TTS=ON` | system `ggml` | `build/tts/tts-cli` and sibling tools; library under `build/tts/` |
 | Direct in-tree package | `tts` | system `ggml` by default (`TTS_CPP_USE_SYSTEM_GGML=ON`) | `tts/build/tts-cli` and `tts/build/libtts-cpp.*` |
-| Bundled ggml | `tts` with `TTS_CPP_USE_SYSTEM_GGML=OFF` | `tts/ggml`, the `ggml/` tree of the pinned qvac-fabric-llm.cpp clone, staged by `scripts/setup-ggml.sh` | `tts/build-bundled/tts-cli` and `tts/build-bundled/libtts-cpp.*` |
+| Bundled ggml | `tts` with `TTS_CPP_USE_SYSTEM_GGML=OFF` | `tts/ggml`, the `ggml/` tree of the pinned qvac-fabric clone, staged by `scripts/setup-ggml.sh` | `tts/build-bundled/tts-cli` and `tts/build-bundled/libtts-cpp.*` |
 | vcpkg consumer | `speech-cpp[tts]` feature | `qvac-fabric` dependency | `<vcpkg>/installed/<triplet>/lib/` (or `debug/lib/`), headers under `include/tts-cpp/`, config under `share/tts-cpp/` |
 
 The bundled path applies no patch overlay — the fabric ggml is patched at
@@ -136,7 +136,7 @@ override with `-D<flag>=...` at configure time):
 | `TTS_CPP_QWEN3_TTS` | `OFF` | Build the [Qwen3-TTS engine](qwen3-tts.md) with Fabric libllama and libmtmd |
 | `TTS_CPP_BUILD_TESTS` | `ON` standalone / `OFF` subdir | `test-*` parity / unit harnesses, registered with CTest (label-filterable via `ctest -L unit` / `ctest -L fixture` / `ctest -L gpu`) |
 | `TTS_CPP_INSTALL` | `ON` | Generate `install` rules + the `tts-cpp` CMake package config so consumers can `find_package(tts-cpp CONFIG REQUIRED)` |
-| `TTS_CPP_USE_SYSTEM_GGML` | `ON` | Use `find_package(ggml CONFIG REQUIRED)` against the fabric ggml (`qvac-fabric` port or a local install). `OFF` uses `add_subdirectory(ggml)` and requires `tts/ggml` to be the `ggml/` tree of qvac-fabric-llm.cpp, staged by `scripts/setup-ggml.sh`; no patch overlay — that tree is patched at the commit level |
+| `TTS_CPP_USE_SYSTEM_GGML` | `ON` | Use `find_package(ggml CONFIG REQUIRED)` against the fabric ggml (`qvac-fabric` port or a local install). `OFF` uses `add_subdirectory(ggml)` and requires `tts/ggml` to be the `ggml/` tree of qvac-fabric, staged by `scripts/setup-ggml.sh`; no patch overlay — that tree is patched at the commit level |
 | `TTS_CPP_CCACHE` | `ON` | Use ccache as compiler launcher for `tts-cpp`'s own targets when `find_program(ccache)` succeeds. Scoped per target; ggml's independent `GGML_CCACHE` option handles the ggml subdirectory |
 | `TTS_CPP_COREML` | `OFF` | Apple-only. Compile the Core ML (Neural Engine) sidecars for the Audio8 codec synthesis stack, the Supertonic vocoder and the Parler-TTS DAC decoder (among others): at load each engine looks for its sidecar next to the GGUF (`audio8-codec-decoder-q8_0.gguf` → `audio8-codec-decoder.mlmodelc`; `supertonic2-q8_0.gguf` → `supertonic2-vocoder.mlmodelc`; `parler-mini-v1-q8_0.gguf` → `parler-mini-v1-dac.mlmodelc`; `chatterbox-s3gen-q8_0.gguf` → `chatterbox-s3gen-{encoder,cfm,hift}.mlmodelc`; `flow-lm.gguf` / `mimi.gguf` (Pocket) → `flow-lm-step.mlmodelc` / `mimi-decoder.mlmodelc`) and runs the stage on it when present, on ggml otherwise (Supertonic also keeps ggml for vocoders stored below 8 bits, such as `q4_0`). Export with `scripts/export-audio8-codec-coreml.py` / `scripts/export-supertonic-coreml.py` / `scripts/parler/export-dac-coreml.py` / `scripts/export-chatterbox-coreml.py` / `scripts/export-pocket-coreml.py`; see the [Audio8 guide](audio8.md#core-ml-codec-sidecar), the [Supertonic guide](supertonic.md#core-ml-vocoder-sidecar) the [Parler guide](parler.md#core-ml-dac-sidecar-apple-neural-engine), the [Chatterbox guide](chatterbox.md#core-ml-sidecars) and the [Pocket TTS guide](pocket-tts.md#core-ml-sidecars). A non-Apple configure with this `ON` is a hard error |
 | `TTS_CPP_OPENMP` | `ON` | Link OpenMP when available. On Windows non-MinGW builds it is forced `OFF` to avoid clang-cl/MSVC and msys2 `libgomp` incompatibilities; advanced callers can explicitly set both `TTS_CPP_OPENMP_USER_OVERRIDE=ON` and `TTS_CPP_OPENMP=ON` |
@@ -207,7 +207,7 @@ tts/                     multi-engine TTS and enhancement package
                                    (S3Gen / HiFT / streaming / MTL T3 /
                                     MTL tokenizer / voice features / Metal ops)
   scripts/
-    setup-ggml.sh                fetches the pinned qvac-fabric-llm.cpp commit
+    setup-ggml.sh                fetches the pinned qvac-fabric commit
                                    and links ggml/ to its ggml/ tree for the
                                    bundled-ggml dev build
     synthesize.sh                text → wav wrapper around tts-cli

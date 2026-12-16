@@ -107,7 +107,7 @@ C++ Dependencies
   ggml
     https://github.com/ggml-org/ggml
     Consumed as a system package through the `qvac-fabric` vcpkg port
-    (the ggml tree of tetherto/qvac-fabric-llm.cpp), which ships the
+    (the ggml tree of tetherto/qvac-fabric), which ships the
     custom `ggml_snake` and `ggml_col2im_1d` ops this engine requires. No ggml sources are vendored here.
 
 --- apache-2.0-with-llvm-exception ---

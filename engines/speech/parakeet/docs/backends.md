@@ -207,7 +207,7 @@ cmake -S parakeet -B build-opencl -DGGML_OPENCL=ON
 
 ## AMD XDNA NPU
 
-Parakeet uses Fabric LLM's native GGML XDNA backend and the existing GGUF model.
+Parakeet uses Fabric's native GGML XDNA backend and the existing GGUF model.
 It needs no ONNX export or ONNX Runtime session. Select it with
 `EngineOptions::backend = "xdna"` or `--backend xdna`; `XDNA0` is accepted too.
 `Engine::backend_device()` reports `BackendDevice::NPU` for this selection.

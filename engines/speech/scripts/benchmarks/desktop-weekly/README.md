@@ -1,7 +1,7 @@
 # Weekly desktop benchmark on the shared Tailscale machines
 
 `weekly.sh` benchmarks the speech engines every Sunday evening on the team's shared machines, without any
-developer laptop in the loop: cron on each machine checks out the branch head of qvac-fabric-llm.cpp and builds its speech engines (`engines/speech`) with the `ggml/` of that same commit, for every backend the
+developer laptop in the loop: cron on each machine checks out the branch head of qvac-fabric and builds its speech engines (`engines/speech`) with the `ggml/` of that same commit, for every backend the
 machine has, provisions the pinned models, runs the matrix in `families.json` through
 `scripts/benchmarks/run-family.sh`, and writes a Markdown report with the numbers, the memory peaks, the exact
 machine and toolchain versions and the sha256 of every model file. The results everyone reads are the
@@ -18,7 +18,7 @@ summaries every Monday (see
 | Mac mini M4 | `mac-mini-m4-gpu` | cpu, metal | Sunday 11:00 CET |
 
 The two weekly benches on the shared machines run on different days so that neither disturbs the other: the
-fabric-llm engine bench on Saturday from 18:00 CET, the speech bench on Sunday from 11:00 CET (a full run takes
+language engine benchmark on Saturday from 18:00 CET, the speech bench on Sunday from 11:00 CET (a full run takes
 about 6 to 7 hours). Both also hold the same `/tmp/gpu-bench.lock` on the Mac; this run waits for the lock (up to
 `LOCK_WAIT_HOURS`, 12 by default) and for every other GPU job to end before it starts, then holds the lock while it
 benchmarks. See [`skills/speech-bench/SKILL.md`](../../../skills/speech-bench/SKILL.md) for the coordination rules
@@ -77,7 +77,8 @@ campaign rows of `comparisons.json` (ratios from the October 2026 report) and th
 which `import-report.py` copies from the saved task pages of the comparison report of 2026-11-04 (QVAC and twelve
 other engines on the same machines, with that report's own builds, inputs and timing scopes: resident API, native
 stage sum, fresh process, HTTP). `build-dashboard-data.py` reads `report-rows.json` from the folder above the
-summaries folder (or `--report`); the file and the saved pages live in the history folder, not in the repo. Summaries of a
+summaries folder (or `--report`). It maps the former speech engine label to `qvac-fabric` in both measurements and
+coverage when it reads older exports. The saved pages and JSON stay unchanged, so no re-import is needed. Summaries of a
 retired host (`RETIRED_HOSTS`, today `qvac-dev-strix-0`, replaced by `qvac-dev-strix-1`) are ignored even when they are still
 stored. Cloning rows of a time-wrapped family include model load and reference encoding; those of a native bench
 (CosyVoice3) time synthesis only, and the pages say which.
@@ -133,7 +134,7 @@ Everything lives under `BENCH_HOME` (`~/speech-bench` by default):
 ```
 tools/                 this directory, copied by install.sh
 config.env             per-machine settings (see config.example.env)
-src/speech             shallow checkout of qvac-fabric-llm.cpp: the engine sources are src/speech/engines/speech, ggml is src/speech/ggml
+src/speech             shallow checkout of qvac-fabric: the engine sources are src/speech/engines/speech, ggml is src/speech/ggml
 src/ggml               only with GGML_PIN or GGML_BRANCH: the checkout of that other ggml
 builds/<backend>/      ggml, ggml-install and speech build trees, plus BUILT with the commits they came from
 registry-client/       the npm registry client, private to this account

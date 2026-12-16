@@ -276,6 +276,24 @@ class ReportRowsTest(unittest.TestCase):
         self.assertEqual([r["engine"] for r in self.runs if r["comparison_set"] == "report"], [build.QVAC, "audio.cpp"])
         self.assertEqual(build.report_rows("qvac-dev-strix-1", REPORT), [])
 
+    def test_saved_report_normalizes_only_the_retired_engine(self):
+        old = build.QVAC + "-speech.cpp"
+        labels = [old, "QVAC bundled whisper.cpp", "qvac-fabric-custom.cpp", "audio.cpp"]
+        report = {"rows": [report_row(name, name in labels[:2], 20.4) for name in labels],
+                  "coverage": [dict(REPORT["coverage"][0], engine=name) for name in labels]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "report-rows.json"
+            path.write_text(json.dumps(report))
+            loaded = build.load_report(path)
+            self.assertEqual(json.loads(path.read_text()), report)
+        rows = build.report_rows(HOST, loaded)
+        cells = build.report_coverage(HOST, loaded, 0)
+        expected = [build.QVAC, *labels[1:]]
+        self.assertEqual([row["engine"] for row in rows], expected)
+        self.assertEqual([cell["engine"] for cell in cells], expected)
+        self.assertEqual(rows[0], dict(report["rows"][0], engine=build.QVAC))
+        self.assertEqual(build.engine_rows(ENGINES, {HOST: rows})[0]["measured_on"], "RTX 5090")
+
     def test_report_coverage_cells_follow_the_weekly_ones_with_fresh_ids(self):
         cells = build.coverage_rows([self.summary], self.runs, FAMILIES, REPORT, [])
         self.assertEqual((cells[-1]["id"], cells[-1]["model"], cells[-1]["status"]), (f"k{len(cells) - 1:03d}", "Indic original reference", "not attempted"))

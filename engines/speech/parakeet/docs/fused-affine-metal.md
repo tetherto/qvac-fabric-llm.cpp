@@ -71,9 +71,9 @@ paired-ratio audits passed. The implementation remains opt-in and experimental.
 
 ## Integration and PR handoff
 
-Two repositories carry this implementation:
+The original implementation was split across two branches:
 
-- `tetherto/qvac-fabric-speech.cpp`, branch
+- `engines/speech/parakeet`, branch
   `feat/parakeet-fused-affine-metal`: exact affine GGUF exporter/reader,
   engine graph integration, fixed Core ML padding/valid-length handling,
   primitive probes and regression tests.
