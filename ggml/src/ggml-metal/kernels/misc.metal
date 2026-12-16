@@ -1806,14 +1806,13 @@ kernel void kernel_tree_walk(
         const int32_t j  = x % args.n_steps;
         const int32_t st = args.step0 + j*args.step_inc;
 
-        int32_t cnt = INT_MAX;
-        if (args.cnt_m > 0) {
-            int32_t depth = 0;
+        int32_t depth = 0;
+        if (args.cnt_m > 0 || args.d_mul != 0) {
             for (int32_t e = r; par[e] >= 0; e = par[e]) {
                 ++depth;
             }
-            cnt = (args.cnt_a + depth) % args.cnt_m;
         }
+        const int32_t cnt = args.cnt_m > 0 ? (args.cnt_a + depth) % args.cnt_m : INT_MAX;
 
         int32_t v = args.sentinel;
         if (st < cnt) {
@@ -1828,12 +1827,13 @@ kernel void kernel_tree_walk(
                 }
             }
             if (e >= 0) {
-                v = args.has_tv ? tv[e] : e;
+                v = args.has_tv ? tv[e] : e*args.e_mul + args.tv_add;
             } else if (args.has_hv) {
                 v = k <= args.H ? hv[args.H - k] : args.sentinel;
             } else {
-                v = -1;
+                v = args.h_add - k;
             }
+            v += args.d_mul*depth;
         }
         dst[args.off + r*args.s_row + j*args.s_step] = v;
     }
@@ -1872,7 +1872,7 @@ kernel void kernel_tree_mask(
     for (int32_t e = u; par[e] >= 0; e = par[e]) {
         ++du;
     }
-    const bool depth_ok = args.depth_filter < 0 || du == args.depth_filter;
+    const bool depth_ok = args.d_m == 0 || (args.d_a + du) % args.d_m == 0;
     for (int32_t i = 0; i < args.n_rows; ++i) {
         bool anc = false;
         for (int32_t a = i; a >= 0; a = par[a]) {

@@ -2477,12 +2477,17 @@ typedef struct {
     int64_t n_base;   // elements of base
     int32_t step0;
     int32_t step_inc;
+    int32_t d_mul;
+    int32_t e_mul;
+    int32_t tv_add;
+    int32_t h_add;
 } ggml_metal_kargs_tree_walk;
 
 // GGML_OP_TREE_MASK
 typedef struct {
     int32_t n_rows;
-    int32_t depth_filter;
+    int32_t d_a;
+    int32_t d_m;
     int64_t n_cols;
     int64_t n_mask_rows; // ne1*ne2*ne3
 } ggml_metal_kargs_tree_mask;

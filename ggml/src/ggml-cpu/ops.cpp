@@ -10209,6 +10209,10 @@ void ggml_compute_forward_tree_walk(
     const int64_t off      = ggml_get_op_params_i32(dst, 4);
     const int64_t s_row    = ggml_get_op_params_i32(dst, 5);
     const int64_t s_step   = ggml_get_op_params_i32(dst, 6);
+    const int32_t d_mul    = ggml_get_op_params_i32(dst, 9);
+    const int32_t e_mul    = ggml_get_op_params_i32(dst, 10);
+    const int32_t tv_add   = ggml_get_op_params_i32(dst, 11);
+    const int32_t h_add    = ggml_get_op_params_i32(dst, 12);
 
     const int32_t * par = (const int32_t *) parents->data;
     const int32_t * t   = tv ? (const int32_t *) tv->data : nullptr;
@@ -10242,13 +10246,14 @@ void ggml_compute_forward_tree_walk(
                     }
                 }
                 if (e >= 0) {
-                    v = t ? t[e] : e;
+                    v = t ? t[e] : e*e_mul + tv_add;
                 } else if (h) {
                     GGML_ASSERT(k <= H && "tree walk: a path reaches further back than the history");
                     v = h[H - k];
                 } else {
-                    v = -1;
+                    v = h_add - (int32_t) k;
                 }
+                v += d_mul*depth;
             }
             out[off + r*s_row + j*s_step] = v;
         }
@@ -10268,7 +10273,8 @@ void ggml_compute_forward_tree_mask(
     const ggml_tensor * parents = dst->src[1];
     const ggml_tensor * cols    = dst->src[2];
 
-    const int32_t df = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_a = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_m = ggml_get_op_params_i32(dst, 1);
 
     const int32_t * par = (const int32_t *) parents->data;
     const int32_t * col = (const int32_t *) cols->data;
@@ -10295,7 +10301,7 @@ void ggml_compute_forward_tree_mask(
                 continue;
             }
             GGML_ASSERT(col[u] < n_cols);
-            const bool keep = anc[u] && (df < 0 || depth[u] == df);
+            const bool keep = anc[u] && (d_m == 0 || (d_a + depth[u]) % d_m == 0);
             const float v = keep ? 0.0f : -INFINITY;
             if (dst->type == GGML_TYPE_F16) {
                 ((ggml_fp16_t *) dst->data)[i*n_cols + col[u]] = GGML_CPU_FP32_TO_FP16(v);

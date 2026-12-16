@@ -12287,6 +12287,10 @@ int ggml_metal_op_tree_walk(ggml_metal_op_t ctx, int idx) {
         /*.n_base   =*/ base ? ggml_nelements(base) : 0,
         /*.step0    =*/ op->op_params[7],
         /*.step_inc =*/ op->op_params[8],
+        /*.d_mul    =*/ op->op_params[9],
+        /*.e_mul    =*/ op->op_params[10],
+        /*.tv_add   =*/ op->op_params[11],
+        /*.h_add    =*/ op->op_params[12],
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_tree_walk(lib);
@@ -12318,7 +12322,8 @@ int ggml_metal_op_tree_mask(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_kargs_tree_mask args = {
         /*.n_rows       =*/ (int32_t) ggml_nelements(op->src[1]),
-        /*.depth_filter =*/ op->op_params[0],
+        /*.d_a          =*/ op->op_params[0],
+        /*.d_m          =*/ op->op_params[1],
         /*.n_cols       =*/ mask->ne[0],
         /*.n_mask_rows  =*/ mask->ne[1]*mask->ne[2]*mask->ne[3],
     };

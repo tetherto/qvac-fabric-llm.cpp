@@ -6391,6 +6391,10 @@ struct ggml_tensor * ggml_tree_walk(
         int32_t               cnt_a,
         int32_t               cnt_m,
         int32_t               sentinel,
+        int32_t               d_mul,
+        int32_t               e_mul,
+        int32_t               tv_add,
+        int32_t               h_add,
         int64_t               off,
         int64_t               s_row,
         int64_t               s_step) {
@@ -6411,7 +6415,7 @@ struct ggml_tensor * ggml_tree_walk(
     }
     GGML_ASSERT(off <= INT32_MAX && s_row <= INT32_MAX && s_step <= INT32_MAX);
 
-    const int32_t params[] = { n_steps, cnt_a, cnt_m, sentinel, (int32_t) off, (int32_t) s_row, (int32_t) s_step, step0, step_inc };
+    const int32_t params[] = { n_steps, cnt_a, cnt_m, sentinel, (int32_t) off, (int32_t) s_row, (int32_t) s_step, step0, step_inc, d_mul, e_mul, tv_add, h_add };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_TREE_WALK;
@@ -6430,7 +6434,8 @@ struct ggml_tensor * ggml_tree_mask(
         struct ggml_tensor  * mask,
         struct ggml_tensor  * parents,
         struct ggml_tensor  * cols,
-        int32_t               depth_filter) {
+        int32_t               d_a,
+        int32_t               d_m) {
     GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(mask));
     GGML_ASSERT(parents->type == GGML_TYPE_I32 && ggml_is_contiguous(parents));
@@ -6439,7 +6444,8 @@ struct ggml_tensor * ggml_tree_mask(
 
     struct ggml_tensor * result = ggml_new_tensor(ctx, mask->type, GGML_MAX_DIMS, mask->ne);
 
-    const int32_t params[] = { depth_filter };
+    GGML_ASSERT(d_m >= 0);
+    const int32_t params[] = { d_a, d_m };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_TREE_MASK;

@@ -2754,9 +2754,9 @@ extern "C" {
 
     // the tables of a token tree verify that look back along each token's path (GGML_OP_TREE_WALK): conv windows,
     // n-gram predecessors, cache cells of a tail. Row r walks steps[j] steps back: to its parent while it has one, then
-    // past the root into the history, steps[j] = step0 + j*step_inc. The value is tv[e] at tree row e (e itself when tv
-    // is NULL), k steps past the root hv[H - k] (-1 when hv is NULL). With cnt_m > 0 only steps[j] < (cnt_a + depth(r)) %
-    // cnt_m are walked, the others are sentinel
+    // past the root into the history, steps[j] = step0 + j*step_inc. The value is tv[e] at tree row e (e*e_mul + tv_add
+    // when tv is NULL), k steps past the root hv[H - k] (h_add - k when hv is NULL). With cnt_m > 0 only
+    // steps[j] < (cnt_a + depth(r)) % cnt_m are walked, the others are sentinel. A walked value gets d_mul*depth(r) added
     //   parents: I32 [n_rows] the parent row of each row, -1 at the root
     //   tv:      I32 [n_rows] or NULL
     //   hv:      I32 [H] or NULL
@@ -2774,19 +2774,24 @@ extern "C" {
             int32_t               cnt_a,
             int32_t               cnt_m,
             int32_t               sentinel,
+            int32_t               d_mul,
+            int32_t               e_mul,
+            int32_t               tv_add,
+            int32_t               h_add,
             int64_t               off,
             int64_t               s_row,
             int64_t               s_step);
 
     // a copy of mask (F16 or F32 [n_cols, >= n_rows], contiguous) where row i < n_rows sees column cols[u] of tree row u
-    // (cols[u] >= 0) iff u is an ancestor of i or i itself, and depth(u) == depth_filter when depth_filter >= 0: 0 there,
+    // (cols[u] >= 0) iff u is an ancestor of i or i itself, and (d_a + depth(u)) % d_m == 0 when d_m > 0: 0 there,
     // -INF at the other such columns (GGML_OP_TREE_MASK)
     GGML_API struct ggml_tensor * ggml_tree_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * parents,
             struct ggml_tensor  * cols,
-            int32_t               depth_filter);
+            int32_t               d_a,
+            int32_t               d_m);
 
     // the per-layer embedding rows of hashed token n-grams (GGML_OP_NGRAM_HASH), llm_graph_input_qwen4exp_ple on the device
     //   win: I32 [n_gram, n_tokens] a token, then its predecessors 1 .. n_gram - 1 back (< 0: missing)

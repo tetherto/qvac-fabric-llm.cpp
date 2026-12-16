@@ -9304,17 +9304,18 @@ struct test_tree_walk : public test_case {
     const bool                 use_tv;
     const bool                 use_hv;
     const bool                 use_base;
+    const int32_t              d_mul;
 
     static constexpr int32_t H = 24;
 
     std::string vars() override {
-        return VARS_TO_STR8(n_rows, step0, step_inc, n_steps, cnt_m, use_tv, use_hv, use_base);
+        return VARS_TO_STR9(n_rows, step0, step_inc, n_steps, cnt_m, use_tv, use_hv, use_base, d_mul);
     }
 
     test_tree_walk(int32_t n_rows = 8, int32_t step0 = 3, int32_t step_inc = -1, int32_t n_steps = 3, int32_t cnt_m = 0,
-            bool use_tv = true, bool use_hv = true, bool use_base = false)
+            bool use_tv = true, bool use_hv = true, bool use_base = false, int32_t d_mul = 0)
         : n_rows(n_rows), step0(step0), step_inc(step_inc), n_steps(n_steps), cnt_m(cnt_m), use_tv(use_tv), use_hv(use_hv),
-          use_base(use_base) {}
+          use_base(use_base), d_mul(d_mul) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * parents = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
@@ -9336,8 +9337,8 @@ struct test_tree_walk : public test_case {
             ggml_set_name(base, "base");
         }
         ggml_tensor * out = use_base
-            ? ggml_tree_walk(ctx, parents, tv, hv, base, step0, step_inc, n_steps, 2, cnt_m, -7, 3, n_steps, 1)
-            : ggml_tree_walk(ctx, parents, tv, hv, nullptr, step0, step_inc, n_steps, 2, cnt_m, -7, 0, 0, 0);
+            ? ggml_tree_walk(ctx, parents, tv, hv, base, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 3, n_steps, 1)
+            : ggml_tree_walk(ctx, parents, tv, hv, nullptr, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 0, 0, 0);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9367,14 +9368,15 @@ struct test_tree_mask : public test_case {
     const ggml_type type;
     const int32_t   n_rows;
     const int64_t   n_cols;
-    const int32_t   depth_filter;
+    const int32_t   d_a;
+    const int32_t   d_m;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, n_rows, n_cols, depth_filter);
+        return VARS_TO_STR5(type, n_rows, n_cols, d_a, d_m);
     }
 
-    test_tree_mask(ggml_type type = GGML_TYPE_F16, int32_t n_rows = 8, int64_t n_cols = 300, int32_t depth_filter = -1)
-        : type(type), n_rows(n_rows), n_cols(n_cols), depth_filter(depth_filter) {}
+    test_tree_mask(ggml_type type = GGML_TYPE_F16, int32_t n_rows = 8, int64_t n_cols = 300, int32_t d_a = 0, int32_t d_m = 0)
+        : type(type), n_rows(n_rows), n_cols(n_cols), d_a(d_a), d_m(d_m) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // padded rows, as the attention mask's
@@ -9384,7 +9386,7 @@ struct test_tree_mask : public test_case {
         ggml_set_name(mask, "mask");
         ggml_set_name(parents, "parents");
         ggml_set_name(cols, "cols");
-        ggml_tensor * out = ggml_tree_mask(ctx, mask, parents, cols, depth_filter);
+        ggml_tensor * out = ggml_tree_mask(ctx, mask, parents, cols, d_a, d_m);
         ggml_set_name(out, "out");
         return out;
     }
@@ -26163,9 +26165,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_tree_walk(8,  1,  0, 1,  0, false, false, true));
     test_cases.emplace_back(new test_tree_walk(33, 6, -2, 3,  0, false, true,  false));
     test_cases.emplace_back(new test_tree_walk(8,  7, -1, 8,  8, true,  true,  true));
+    test_cases.emplace_back(new test_tree_walk(9,  0,  0, 3,  0, true,  false, true, 1)); // positions
     for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
-        test_cases.emplace_back(new test_tree_mask(t, 8, 300, -1));
-        test_cases.emplace_back(new test_tree_mask(t, 17, 1000, 2));
+        test_cases.emplace_back(new test_tree_mask(t, 8, 300, 0, 0));
+        test_cases.emplace_back(new test_tree_mask(t, 17, 1000, 3, 4));
     }
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {5, 1, 8}, 8, 4, false));
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {8, 8, 3, 2}, 8, 8, false));
