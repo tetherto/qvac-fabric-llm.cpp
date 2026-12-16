@@ -98,7 +98,11 @@ write_run_record() {
 }
 
 archive_results() {
-  tar -czf "$OUT/$RESULTS_ARCHIVE" -C "$OUT" --exclude "$RESULTS_ARCHIVE" .
+  local staging
+  staging="$(mktemp -d)"
+  tar -czf "$staging/$RESULTS_ARCHIVE" -C "$OUT" --exclude "$RESULTS_ARCHIVE" .
+  mv "$staging/$RESULTS_ARCHIVE" "$OUT/$RESULTS_ARCHIVE"
+  rmdir "$staging"
 }
 
 main() {

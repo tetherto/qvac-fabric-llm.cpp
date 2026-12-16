@@ -317,7 +317,7 @@ keep_awake() {
 }
 
 repo_head_line() {
-  git -C "$1" log -1 --format='%H %cs'
+  git -C "$1" log -1 --format='%H %cs' 2> /dev/null
 }
 
 repo_sha() { repo_head_line "$1" | cut -d' ' -f1; }

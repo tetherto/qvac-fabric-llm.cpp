@@ -181,6 +181,8 @@ check_bundle_runs_on_a_device() {
   [ "$(jq -r .engine.sha "$TMP/bundle-out/pins.json")" = "abc" ] || fail "pins.json does not carry the bundle's source pins"
   [ "$(jq -r .hostname "$TMP/bundle-out/machine.json")" = "test-phone" ] || fail "machine.json"
   tar -tzf "$TMP/bundle-out/speech-bench-results.tar.gz" | grep -q "run.json" || fail "the results archive lacks run.json"
+  if grep -q "file changed as we read it\|not a git repository" "$TMP/bundle.log"; then fail "bundle run is noisy: $(cat "$TMP/bundle.log")"; fi
+  if tar -tzf "$TMP/bundle-out/speech-bench-results.tar.gz" | grep -q "speech-bench-results"; then fail "the results archive contains itself"; fi
   ok "a bundle runs its families on the device and archives results, pins and the machine description"
 }
 
