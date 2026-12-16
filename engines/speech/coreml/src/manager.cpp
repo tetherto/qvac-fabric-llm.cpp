@@ -77,6 +77,20 @@ int64_t steady_ns() {
         .count();
 }
 
+// Tests read how the exit waits ended (TestHooks::exit_wait_outcome).
+void note_exit_wait(bool ran_out) {
+#ifdef QVAC_COREML_TEST_HOOKS
+    int none = 0;
+    if (ran_out) {
+        test_hooks().exit_wait_outcome.store(2);
+    } else {
+        test_hooks().exit_wait_outcome.compare_exchange_strong(none, 1);
+    }
+#else
+    (void) ran_out;
+#endif
+}
+
 struct ExitGuard {
     ~ExitGuard() {
         // set_automatic_exit_guard(false) is honoured here too, whenever it
@@ -176,9 +190,13 @@ bool wait_for_jobs_at_exit(std::chrono::milliseconds bound) {
     // Polls: no mutex or condition variable that a static destructor could
     // already have destroyed.
     while (g_jobs.load() > own) {
-        if (steady_ns() >= deadline) return false;
+        if (steady_ns() >= deadline) {
+            note_exit_wait(true);
+            return false;
+        }
         ::usleep(1000);
     }
+    note_exit_wait(false);
     return done();
 }
 

@@ -353,11 +353,11 @@ point of that load. Every child must get its load in flight, exit 0 within
 and, where the wait applies, show that its in-flight load returned before any
 destructor registered during the load had run. The wait is bounded, so a load
 still in flight after the whole bound (a busy host) is let go: each child
-reports how long its exit wait ran, and a run whose wait ran the whole bound
-is reported as having outlasted the exit wait instead of failing, as long as
-it exited 0 with no signal and no hang. A wait that ended before its bound
-with the load in flight fails, and more than one run in ten (and more than
-one) outlasting the wait fails the sweep. A control child must first
+reports how its exit wait ended, as the runtime saw it, and a run whose wait
+ran out with the load still running is reported as having outlasted the exit
+wait instead of failing, as long as it exited 0 with no signal and no hang.
+A wait that drained with the load in flight fails, and more than one run in
+ten (and more than one) outlasting the wait fails the sweep. A control child must first
 load the model to ready, and at least half of the runs must exit with the load
 in flight. Point it at a compiled model whose cold load takes about a second
 or more and includes dilated convolutions, for example an exported Supertonic

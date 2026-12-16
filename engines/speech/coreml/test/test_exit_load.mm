@@ -25,12 +25,16 @@
 // first. The wait is bounded: a load still in flight when the whole bound has
 // passed (a busy host) is let go, by design. Such a run is reported as having
 // outlasted the exit wait and still fails on a signal, a non-zero exit or a
-// hang. Each child reports how long its exit wait ran, on the clock the bound
-// is measured on: a thread_local of the main thread, made before the runtime
-// arms its exit guard, is destroyed after the guard has waited. A run whose
-// wait ended before the bound with the load still in flight fails. More than
-// one run in ten (and more than one) outlasting the wait fails the sweep:
-// loads that slow are a regression, or the host is too busy to test the wait.
+// hang. Each child reports how its exit wait ended, as the runtime saw it
+// (drained, or its deadline passed with the load still running), and how long
+// it ran, on the clock the bound is measured on: a thread_local of the main
+// thread, made before the runtime arms its exit guard, is destroyed after the
+// guard has waited. Only a wait the runtime saw run out counts as outlasted:
+// a report that arrives late (the main thread descheduled after the wait
+// drained) does not. A run whose wait drained with the load still in flight
+// fails. More than one run in ten (and more than one) outlasting the wait
+// fails the sweep: loads that slow are a regression, or the host is too busy
+// to test the wait.
 // Before the sweep, one control child must load the model to ready; and at
 // least half of the runs must exit with the load in flight, since a run whose
 // load already finished checks nothing.
@@ -193,14 +197,18 @@ std::atomic<int64_t> g_reported_ns{0};
 // A thread_local of the main thread made before the runtime arms its exit
 // guard (also a thread_local of that thread), so it is destroyed after the
 // guard: it reports how long after the state report the exit wait ended,
-// drain included, on the clock the wait's bound is measured on.
+// drain included, on the clock the wait's bound is measured on, and how the
+// runtime's exit waits ended.
 // Formats into a buffer on the stack: nothing in it allocates or throws.
 struct WaitEndReport {
     ~WaitEndReport() {
         const int64_t at = g_reported_ns.load();
         if (at <= 0) return;
-        char line[64];
-        const int n = std::snprintf(line, sizeof line, "waited_us=%lld\n", (long long) ((steady_ns() - at) / 1000));
+        const int64_t waited_us = (steady_ns() - at) / 1000;
+        const int outcome = detail::test_hooks().exit_wait_outcome.load();
+        const char * how = outcome == 2 ? "ran-out" : outcome == 1 ? "drained" : "none";
+        char line[96];
+        const int n = std::snprintf(line, sizeof line, "waited_us=%lld exit_wait=%s\n", (long long) waited_us, how);
         if (n > 0) (void) !::write(1, line, size_t(n));
     }
 };
@@ -263,6 +271,9 @@ struct RunResult {
     std::string native_load;  // "ok", "failed" or "" (the load never returned)
     double exit_ms = -1;  // from the child's report (just before main returns) to its reaping
     int64_t waited_us = -1;  // from the child's report to the end of its exit wait; < 0: not reported
+    // How the runtime's exit wait ended: "ran-out" (its deadline passed with
+    // work still running), "drained", "none" (no wait ran) or "" (not reported).
+    std::string exit_wait;
 };
 
 // The bound of the wait a child gets at exit: a drain's when it drains (the
@@ -284,26 +295,29 @@ struct RunVerdict {
     bool signalled = false;
     bool hung = false;
     bool loading = false;        // the child exited with the load in flight
-    bool outlasted = false;      // ... and the exit wait ran its whole bound first
-    bool not_waited = false;     // ... and the load did not return intact, the wait ending before its bound
+    bool outlasted = false;      // ... and the runtime's exit wait ran out first
+    bool not_waited = false;     // ... and the load did not return intact, the wait having drained
     bool native_failed = false;  // Core ML returned no model where the run needs one
     bool clean = false;          // the run passes
 };
 
-// `expect_wait`: the exit wait applies to the child; `bound_ms`: its bound.
+// `expect_wait`: the exit wait applies to the child.
 // Where the wait applies, a child that exited with the load in flight must
-// show that the load returned a model intact, unless its wait ran the whole
-// bound: the load then outlasted the exit wait, which the bounded wait lets
-// go by design. Such a run still needs a clean exit (no signal, status 0, no
-// hang). A wait that ended before its bound with the load still in flight
-// fails, and so does a run whose wait the child never reported.
-RunVerdict classify_run(const RunResult & r, bool expect_wait, int64_t bound_ms) {
+// show that the load returned a model intact, unless the runtime's wait ran
+// out (its deadline passed with the load still running): the load then
+// outlasted the exit wait, which the bounded wait lets go by design. Such a
+// run still needs a clean exit (no signal, status 0, no hang). How long the
+// wait took to report does not decide it: the main thread can be descheduled
+// between a drained wait and its report. A wait that drained with the load
+// still in flight fails, and so does a run whose wait the child never
+// reported.
+RunVerdict classify_run(const RunResult & r, bool expect_wait) {
     RunVerdict v;
     v.signalled = r.exited && WIFSIGNALED(r.status);
     v.hung = !r.exited || r.exit_ms > kHangMs;
     v.loading = r.state == "loading" || r.state == "warming";
     const bool waits = expect_wait && v.loading;
-    v.outlasted = waits && r.waited_us >= 0 && r.waited_us >= bound_ms * 1000;
+    v.outlasted = waits && r.exit_wait == "ran-out";
     v.not_waited = waits && !v.outlasted && r.load != "intact";
     v.native_failed = ((waits && !v.outlasted) || r.state == "ready") && r.native_load != "ok";
     v.clean = r.exited && WIFEXITED(r.status) && WEXITSTATUS(r.status) == 0 && !v.hung &&
@@ -412,8 +426,9 @@ RunResult run_once(const ExitTestOptions & o, const std::string & self, int dela
             } else if (std::sscanf(line, "load=%63s native_load=%63s", st, native) == 2) {
                 rr.load = st;
                 rr.native_load = native;
-            } else if (std::sscanf(line, "waited_us=%lld", &ns) == 1) {
+            } else if (std::sscanf(line, "waited_us=%lld exit_wait=%63s", &ns, st) >= 1) {
                 rr.waited_us = ns;
+                rr.exit_wait = st;
             }
         }
         std::fclose(f);
@@ -490,14 +505,15 @@ int self_test() {
         std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
         failed += ok ? 0 : 1;
     };
-    const auto run = [](int status, const char * state, double exit_ms, int64_t waited_us, const char * load,
-                        const char * native) {
+    const auto run = [](int status, const char * state, double exit_ms, int64_t waited_us, const char * exit_wait,
+                        const char * load, const char * native) {
         RunResult r;
         r.exited = true;
         r.status = status;
         r.state = state;
         r.exit_ms = exit_ms;
         r.waited_us = waited_us;
+        r.exit_wait = exit_wait;
         r.load = load;
         r.native_load = native;
         return r;
@@ -507,42 +523,50 @@ int self_test() {
     const int64_t whole_wait = 15000300;  // us: the wait ran its whole bound, then the process went on
     // A busy host: the load was still in flight after the whole 15 s wait, the
     // process exited 0 and the load never returned.
-    const RunVerdict slow = classify_run(run(ok_exit, "loading", 15509.0, whole_wait, "", ""), true, bound);
+    const RunVerdict slow = classify_run(run(ok_exit, "loading", 15509.0, whole_wait, "ran-out", "", ""), true);
     check(slow.clean && slow.outlasted && !slow.not_waited && !slow.native_failed,
           "a load in flight after the exit wait's whole bound outlasted the wait, and the clean exit passes");
-    const RunVerdict torn = classify_run(run(ok_exit, "loading", 15600.0, whole_wait, "torn-down", "ok"), true, bound);
+    const RunVerdict torn =
+        classify_run(run(ok_exit, "loading", 15600.0, whole_wait, "ran-out", "torn-down", "ok"), true);
     check(torn.clean && torn.outlasted,
           "a load that returned only after the whole wait, during teardown, outlasted it");
-    const RunVerdict edge = classify_run(run(ok_exit, "warming", 15400.0, bound * 1000, "", ""), true, bound);
-    check(edge.clean && edge.outlasted, "a wait of exactly its bound ran out (the warm-up counts as in flight)");
-    const RunVerdict early = classify_run(run(ok_exit, "loading", 15509.0, bound * 1000 - 1, "", ""), true, bound);
+    const RunVerdict edge = classify_run(run(ok_exit, "warming", 15400.0, bound * 1000, "ran-out", "", ""), true);
+    check(edge.clean && edge.outlasted,
+          "a wait that ran out at exactly its bound outlasted it (the warm-up counts as in flight)");
+    const RunVerdict early = classify_run(run(ok_exit, "loading", 15509.0, bound * 1000 - 1, "drained", "", ""), true);
     check(!early.clean && !early.outlasted && early.not_waited && early.native_failed,
-          "a wait that ended before its bound with the load in flight fails, however long the exit took");
-    const RunVerdict quick = classify_run(run(ok_exit, "loading", 3.0, 2000, "", ""), true, bound);
+          "a wait that drained with the load in flight fails, however long the exit took");
+    const RunVerdict quick = classify_run(run(ok_exit, "loading", 3.0, 2000, "drained", "", ""), true);
     check(!quick.clean && quick.not_waited, "an exit that did not wait for the in-flight load fails");
-    const RunVerdict unreported = classify_run(run(ok_exit, "loading", 15509.0, -1, "", ""), true, bound);
+    const RunVerdict unreported = classify_run(run(ok_exit, "loading", 15509.0, -1, "", "", ""), true);
     check(!unreported.clean && !unreported.outlasted,
           "a slow exit whose wait the child never reported is not taken for an outlasted wait");
-    check(!classify_run(run(W_EXITCODE(0, SIGSEGV), "loading", 15509.0, whole_wait, "", ""), true, bound).clean &&
-              classify_run(run(W_EXITCODE(0, SIGSEGV), "loading", 15509.0, whole_wait, "", ""), true, bound).signalled,
-          "an outlasted wait that ends in a signal fails");
-    check(!classify_run(run(W_EXITCODE(1, 0), "loading", 15509.0, whole_wait, "", ""), true, bound).clean,
+    const RunVerdict segv =
+        classify_run(run(W_EXITCODE(0, SIGSEGV), "loading", 15509.0, whole_wait, "ran-out", "", ""), true);
+    check(!segv.clean && segv.signalled, "an outlasted wait that ends in a signal fails");
+    check(!classify_run(run(W_EXITCODE(1, 0), "loading", 15509.0, whole_wait, "ran-out", "", ""), true).clean,
           "an outlasted wait that exits non-zero fails");
-    const RunVerdict hang = classify_run(run(ok_exit, "loading", 20001.0, whole_wait, "", ""), true, bound);
+    const RunVerdict hang = classify_run(run(ok_exit, "loading", 20001.0, whole_wait, "ran-out", "", ""), true);
     check(!hang.clean && hang.hung, "an outlasted wait that takes over 20 s to exit is a hang and fails");
-    RunResult lost = run(ok_exit, "loading", 15509.0, whole_wait, "", "");
+    RunResult lost = run(ok_exit, "loading", 15509.0, whole_wait, "ran-out", "", "");
     lost.exited = false;
-    check(!classify_run(lost, true, bound).clean, "a child that never exited fails");
-    const RunVerdict waited = classify_run(run(ok_exit, "loading", 900.0, 400000, "intact", "ok"), true, bound);
+    check(!classify_run(lost, true).clean, "a child that never exited fails");
+    const RunVerdict waited = classify_run(run(ok_exit, "loading", 900.0, 400000, "drained", "intact", "ok"), true);
     check(waited.clean && !waited.outlasted, "a load that returned intact within the wait passes");
-    check(!classify_run(run(ok_exit, "loading", 900.0, 400000, "intact", "failed"), true, bound).clean,
+    // The load returned intact and the wait drained well before its deadline,
+    // but the main thread was descheduled before its timing report: the
+    // report arrives after the bound. The wait did not run out.
+    const RunVerdict late = classify_run(run(ok_exit, "loading", 15420.0, whole_wait, "drained", "intact", "ok"), true);
+    check(late.clean && !late.outlasted,
+          "an intact load whose wait drained before its deadline did not outlast it, however late the report");
+    check(!classify_run(run(ok_exit, "loading", 900.0, 400000, "drained", "intact", "failed"), true).clean,
           "a load that returned within the wait without a model fails");
-    check(classify_run(run(ok_exit, "ready", 520.0, 10, "intact", "ok"), true, bound).clean &&
-              !classify_run(run(ok_exit, "ready", 520.0, 10, "intact", "failed"), true, bound).clean,
+    check(classify_run(run(ok_exit, "ready", 520.0, 10, "drained", "intact", "ok"), true).clean &&
+              !classify_run(run(ok_exit, "ready", 520.0, 10, "drained", "intact", "failed"), true).clean,
           "a ready child needs its model");
-    check(!classify_run(run(ok_exit, "failed", 520.0, 10, "intact", "failed"), true, bound).clean,
+    check(!classify_run(run(ok_exit, "failed", 520.0, 10, "drained", "intact", "failed"), true).clean,
           "a child that exited in any other state fails");
-    const RunVerdict control = classify_run(run(ok_exit, "loading", 2.0, 0, "", ""), false, bound);
+    const RunVerdict control = classify_run(run(ok_exit, "loading", 2.0, 0, "none", "", ""), false);
     check(control.clean && !control.outlasted, "without the exit wait an unwaited load is not a failure");
 
     ExitTestOptions o;
@@ -594,7 +618,7 @@ int main(int argc, char ** argv) {
     std::printf("%s control load: state %s, %s\n", control_ok ? "ok  " : "FAIL",
                 ctl.state.empty() ? "?" : ctl.state.c_str(), describe(ctl).c_str());
     // Where the exit wait applies, require native success and intact teardown
-    // order, unless the load outlasted the wait's whole bound.
+    // order, unless the runtime's wait ran out with the load still running.
     const bool expect_wait = (!o.worker || o.arm || o.drain_ms > 0) && o.exit_wait_ms != 0;
     int failures = control_ok ? 0 : 1, signals = 0, hangs = 0, in_flight = 0, torn = 0;
     int native_failures = 0, outlasted = 0;
@@ -602,7 +626,7 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < o.runs; ++i) {
         const int d = o.runs == 1 ? 0 : o.max_delay * i / (o.runs - 1);
         const RunResult r = run_once(o, argv[0], d);
-        const RunVerdict v = classify_run(r, expect_wait, bound_ms);
+        const RunVerdict v = classify_run(r, expect_wait);
         native_failures += v.native_failed ? 1 : 0;
         if (v.loading) ++in_flight;
         torn += v.not_waited ? 1 : 0;
@@ -610,8 +634,11 @@ int main(int argc, char ** argv) {
         if (r.exit_ms > max_exit_ms) max_exit_ms = r.exit_ms;
         signals += v.signalled ? 1 : 0;
         hangs += v.hung ? 1 : 0;
-        char waited[32] = "?";
-        if (r.waited_us >= 0) std::snprintf(waited, sizeof waited, "%.1f ms", double(r.waited_us) / 1e3);
+        char waited[48] = "?";
+        if (r.waited_us >= 0) {
+            std::snprintf(waited, sizeof waited, "%.1f ms (%s)", double(r.waited_us) / 1e3,
+                          r.exit_wait.empty() ? "?" : r.exit_wait.c_str());
+        }
         std::printf("%s run %d delay %d ms: state %s, %s, exit took %.1f ms, waited %s, load %s, native load %s%s%s\n",
                     v.clean ? "ok  " : "FAIL", i, d, r.state.empty() ? "?" : r.state.c_str(), describe(r).c_str(),
                     r.exit_ms, waited, r.load.empty() ? "not returned" : r.load.c_str(),
