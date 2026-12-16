@@ -1,0 +1,85 @@
+name: conversation CPU CI
+
+on:
+  pull_request:
+    paths:
+      - 'engines/speech/conversation/**'
+      - 'engines/speech/parakeet/**'
+      - 'engines/speech/tts/**'
+      - 'engines/speech/third_party/whisper.cpp/**'
+      - 'engines/speech/CMakeLists.txt'
+      - 'engines/speech/ci/scripts/**'
+      - 'ggml/**'
+      - 'src/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/speech-conversation-ci.yml'
+  push:
+    branches: [master, temp-12429]
+    paths:
+      - 'engines/speech/conversation/**'
+      - 'engines/speech/parakeet/**'
+      - 'engines/speech/tts/**'
+      - 'engines/speech/third_party/whisper.cpp/**'
+      - 'engines/speech/CMakeLists.txt'
+      - 'engines/speech/ci/scripts/**'
+      - 'ggml/**'
+      - 'src/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/speech-conversation-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conversation-cpu-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shared: 'OFF'
+          - os: ubuntu-latest
+            shared: 'ON'
+          - os: macos-latest
+            shared: 'ON'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install native build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y cmake ninja-build libopenblas-dev
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja
+      - name: Configure CPU conversation CLI, adapters and tests
+        run: |
+          cmake -S . -B build/conversation-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF \
+            -DFABRIC_BUILD_SPEECH=ON -DSPEECH_BUILD_CONVERSATION=ON \
+            -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_EXECUTABLES=OFF \
+            -DSPEECH_BUILD_TESTS=OFF -DSPEECH_BUILD_WHISPER_TESTS=OFF \
+            -DCONVERSATION_BUILD_EXECUTABLES=ON -DCONVERSATION_BUILD_ADAPTERS=ON \
+            -DCONVERSATION_BUILD_TESTS=ON -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF
+      - name: Build native CLI, adapters and regression tests
+        run: cmake --build build/conversation-ci --parallel 2
+      - name: Run model-free native tests
+        run: ctest --test-dir build/conversation-ci -L conversation-unit --no-tests=error --output-on-failure
+      - name: Run terminal tests
+        run: node --test engines/speech/conversation/terminal/tests/*.test.cjs engines/speech/ci/scripts/test/workflow-triggers.test.mjs

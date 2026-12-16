@@ -1,10 +1,10 @@
 // Unit test for the Core ML sidecar path derivation. Pure string logic -- no
 // model, ggml, or Apple frameworks -- so it runs on every platform and locks the
 // `<model>-encoder.mlmodelc` and `<model>-diarizer-<frames>.mlmodelc` naming. The
-// quant tag is stripped (dot- or dash-separated) so one exported sidecar serves
-// every quantisation of a model, and a dot inside a directory name is not
-// mistaken for an extension. Also covers the diarizer capacity ladder and the
-// fit projection of the bundles a workload loads.
+// quant tag is stripped (dot- or dash-separated, with its `-imat` qualifier) so
+// one exported sidecar serves every quantisation of a model, and a dot inside a
+// directory name is not mistaken for an extension. Also covers the diarizer
+// capacity ladder and the fit projection of the bundles a workload loads.
 
 #include "parakeet_coreml_path.h"
 
@@ -117,6 +117,9 @@ int main() {
     expect("parakeet-ctc-0.6b.q8_0.gguf",           "parakeet-ctc-0.6b-encoder.mlmodelc");
     expect("/opt/models/parakeet-tdt-0.6b-v3.gguf", "/opt/models/parakeet-tdt-0.6b-v3-encoder.mlmodelc");
     expect("model-q8_0.gguf",                       "model-encoder.mlmodelc");
+    expect("models/transcribepsy2-0.6b-q4_0-imat.gguf", "models/transcribepsy2-0.6b-encoder.mlmodelc");
+    expect("transcribepsy2-250m-eu-sub.q5_0-imat.gguf", "transcribepsy2-250m-eu-sub-encoder.mlmodelc");
+    expect("model-imat.gguf",                       "model-imat-encoder.mlmodelc");
     expect("model.f32.gguf",                        "model-encoder.mlmodelc");
     expect("model.q5_0.gguf",                       "model-encoder.mlmodelc");
     expect("model.q4_0.gguf",                       "model-encoder.mlmodelc");

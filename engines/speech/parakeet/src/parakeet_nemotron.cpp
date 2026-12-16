@@ -1026,6 +1026,15 @@ int prepare_step_inputs(
 
 }
 
+static void commit_nemotron_frames(NemotronStreamState & state, int encoder_frames,
+                                   int channel_frames, bool finalize) {
+    state.cache_length = std::min(channel_frames, state.cache_length + encoder_frames);
+    ++state.step_index;
+    state.emitted_encoder_frames += encoder_frames;
+    state.max_graph_encoder_frames = std::max(state.max_graph_encoder_frames, encoder_frames);
+    if (finalize) state.finalized = true;
+}
+
 int run_nemotron_stream_step(
     ParakeetCtcModel & model,
     TdtRuntimeWeights & runtime,
@@ -1034,7 +1043,8 @@ int run_nemotron_stream_step(
     int n_mels,
     bool finalize,
     NemotronStreamState & state,
-    NemotronStreamStepResult & result) {
+    NemotronStreamStepResult & result,
+    bool encoder_only) {
     result = NemotronStreamStepResult{};
     if (state.cancelled) {
         return -1;
@@ -1131,6 +1141,10 @@ int run_nemotron_stream_step(
         result.encoder_raw.size() * sizeof(float));
     download_layer_caches(model, graph, state);
 
+    if (encoder_only) {
+        commit_nemotron_frames(state, encoder_frames, graph.channel_frames, finalize);
+        return 0;
+    }
     if (int rc = run_nemotron_prompt_projection(
             model,
             result.encoder_raw.data(),
@@ -1172,16 +1186,7 @@ int run_nemotron_stream_step(
         model.vocab, result.new_token_ids, state.impl->piece_text);
     result.text = pieces_to_text(model.vocab, state.impl->piece_text);
 
-    state.cache_length = std::min(
-        graph.channel_frames,
-        state.cache_length + encoder_frames);
-    ++state.step_index;
-    state.emitted_encoder_frames += encoder_frames;
-    state.max_graph_encoder_frames = std::max(
-        state.max_graph_encoder_frames, encoder_frames);
-    if (finalize) {
-        state.finalized = true;
-    }
+    commit_nemotron_frames(state, encoder_frames, graph.channel_frames, finalize);
     return 0;
 }
 

@@ -16,6 +16,7 @@ dependencies before running its converter.
 | MOSS-Transcribe-Diarize | Download the [Hugging Face checkpoint](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize), then [convert-moss-transcribe-to-gguf.py](moss-transcribe.md#convert) | Separate MOSS GGUF, API and CLI |
 | TranscribePsy-250M-EU-sub | `parakeet/scripts/download-all-models.sh transcribepsy` | Published q8_0 GGUF; on Apple, the encoder-less GGUF with its Neural Engine encoder and decoder sidecars |
 | TranscribePsy-250M-EU | Download the NeMo checkpoint, CAFE adapters and language gate, then convert all three into one GGUF | Full 25-language TDT model; `en`, `other` and `auto` routing |
+| TranscribePsy2-0.6B, TranscribePsy2-250M-EU-sub | Download a published GGUF; for Clean Mode, add the adapter from the 0.6B NeMo checkpoint | Verbatim TDT GGUFs; [Clean Mode](#transcribepsy2) on the 0.6B model |
 
 ### TranscribePsy
 
@@ -132,6 +133,170 @@ Deploy the result beside sidecars named
 `transcribepsy-250m-eu-sub-coreml-decoder.mlmodelc`. Export those names explicitly
 or rename the compiled directories after export. The stripped file requires its
 Core ML encoder and cannot fall back to a native encoder.
+
+### TranscribePsy2
+
+[TranscribePsy2-0.6B](https://huggingface.co/qvac/TranscribePsy2-0.6B) has the
+architecture of Parakeet-TDT-0.6B-v3 and its 25 languages;
+[TranscribePsy2-250M-EU-sub](https://huggingface.co/qvac/TranscribePsy2-250M-EU-sub)
+has the architecture of TranscribePsy-250M-EU-sub and its eight languages. Both
+are published as ready-made GGUFs
+([0.6B](https://huggingface.co/qvac/TranscribePsy2-0.6B-ggufs),
+[250M](https://huggingface.co/qvac/TranscribePsy2-250M-EU-sub-ggufs)) that load
+as TDT models, use the 60 s / 25 % long-form windows, and stream from 2-second
+push chunks:
+
+```bash
+hf download qvac/TranscribePsy2-0.6B-ggufs transcribepsy2-0.6b-q8_0.gguf \
+  --local-dir parakeet/models
+build-parakeet/parakeet --model parakeet/models/transcribepsy2-0.6b-q8_0.gguf \
+  --wav parakeet/test/samples/jfk.wav
+```
+
+The published GGUFs transcribe verbatim. The 0.6B NeMo checkpoint also carries
+**Clean Mode**: a rank-32 low-rank adapter on eleven matrices of each encoder
+layer plus two decoder vectors (27.5 M parameters), which writes edited text
+without fillers, repeated words and false starts. The converter's
+`--clean-mode` chooses what a GGUF does with it:
+
+| `--clean-mode` | GGUF | Transcribes |
+|---|---|---|
+| `omit` (default) | Verbatim weights only; reproduces the published GGUFs byte for byte | Verbatim |
+| `embed` | Verbatim weights plus the adapter as `clean.*` tensors (53 MiB at any quantization) | Verbatim by default, Clean Mode with `--clean-mode` |
+| `fold` | The adapter added into the weights; same size as `omit` | Clean Mode only |
+
+```bash
+hf download qvac/TranscribePsy2-0.6B TranscribePsy2-0.6B.nemo --local-dir parakeet/models
+python parakeet/scripts/convert-nemo-to-gguf.py \
+  --ckpt parakeet/models/TranscribePsy2-0.6B.nemo \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode.q8_0.gguf --quant q8_0 \
+  --description "TranscribePsy2-0.6B" --clean-mode embed
+build-parakeet/parakeet --model parakeet/models/transcribepsy2-0.6b-cleanmode.q8_0.gguf \
+  --wav parakeet/test/samples/jfk.wav --clean-mode
+```
+
+`add-clean-mode-gguf.py` adds the adapter to a GGUF that already exists, copying
+its metadata and tensors unchanged, so a published quantization (the
+importance-matrix ones included) gains Clean Mode without being quantized again:
+
+```bash
+python parakeet/scripts/add-clean-mode-gguf.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-q4_0-imat.gguf \
+  --ckpt parakeet/models/TranscribePsy2-0.6B.nemo \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode-q4_0-imat.gguf
+```
+
+An embedded adapter is stored as `clean.blk.<layer>.<site>.down` and `.up`
+(F16, `up` already scaled by alpha / rank) with the keys
+`parakeet.clean_mode.rank` and `parakeet.clean_mode.alpha`, and the two decoder
+biases as `clean.tdt.predict.lstm.0.b_ih` and `clean.tdt.joint.pred.bias`. The
+engine binds a pair for all eleven sites of every encoder layer and checks each
+pair against its weight and the declared rank, and each bias against the one it
+replaces, so `embed` and `add-clean-mode-gguf.py` refuse an adapter that leaves
+a site out (`fold` still accepts one). The engine adds the low-rank term in the encoder graph, so the result is the same
+for every quantization of the base weights, and an f16 `embed` GGUF with Clean
+Mode on transcribes exactly like the f16 `fold` GGUF. A verbatim load allocates
+no memory for the adapter. Clean Mode is chosen when the model loads
+(`--clean-mode`, `EngineOptions::clean_mode`, `FitOptions::clean_mode`), is
+rejected for a GGUF without the adapter, and runs on ggml (checked on CPU and
+Metal) or on [dual-mode Core ML sidecars](#clean-mode-on-core-ml). Leave it off
+where an exact transcript matters.
+
+#### TranscribePsy2 on Core ML
+
+Both sizes take the
+[Neural Engine fixed-window encoder and TDT decoder sidecars](backends.md#neural-engine-fixed-window-encoder-and-tdt-decoder-sidecars).
+Export them from an f16 GGUF (the published one for 0.6B; convert the NeMo
+checkpoint with `--quant f16` for 250M-EU-sub) and put them next to any
+quantization of the same model: `transcribepsy2-0.6b-q8_0.gguf` and
+`transcribepsy2-0.6b-q4_0-imat.gguf` both resolve to
+`transcribepsy2-0.6b-encoder.mlmodelc` and `transcribepsy2-0.6b-decoder.mlmodelc`.
+
+```bash
+python parakeet/scripts/export-encoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-encoder.mlpackage \
+  --compile-dir parakeet/models --palettize-workers 8 --check
+python parakeet/scripts/export-decoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-decoder.mlpackage \
+  --compile-dir parakeet/models --nbits-out 6 --check
+```
+
+Both exports place every operation on the Neural Engine (1489 of 1489 encoder
+operations for either size). The 6-bit encoder is 440 MiB for 0.6B and 179 MiB
+for 250M-EU-sub; the decoders are 9 MiB and 7 MiB. `strip-encoder-gguf.py` turns
+the q8_0 GGUF into the 20 MiB encoder-less file that goes with them, and the
+[measurements](performance.md#transcribepsy2-on-the-apple-neural-engine-2026-12)
+give speed, memory and agreement with the ggml transcripts.
+
+The single-input fixed export (`export-encoder-coreml.py --n-mel-frames 1501`)
+also loads, but a TDT model tiles long audio only across a sidecar with a
+validated seam context, so that export serves inputs up to 15 s and leaves
+longer ones on ggml.
+
+#### Clean Mode on Core ML
+
+Exported with `--clean-mode` from an `embed` GGUF, each sidecar is a **dual-mode
+bundle**: one compiled model with two functions, `main` (the verbatim graph,
+which is what a verbatim load and an engine that predates Clean Mode run) and
+`clean`. The file names do not change, so one GGUF with one encoder and one
+decoder sidecar serves both modes, on Core ML as on ggml:
+
+```bash
+python parakeet/scripts/export-encoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-cleanmode.f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode-encoder.mlpackage \
+  --compile-dir parakeet/models --palettize-workers 8 --check --clean-mode
+python parakeet/scripts/export-decoder-coreml-ane.py \
+  --gguf parakeet/models/transcribepsy2-0.6b-cleanmode.f16.gguf \
+  --out  parakeet/models/transcribepsy2-0.6b-cleanmode-decoder.mlpackage \
+  --compile-dir parakeet/models --nbits-out 6 --check --clean-mode
+```
+
+The encoder's `clean` function keeps every verbatim convolution and adds the
+low-rank pair beside it, as the ggml graph does, so the two functions share the
+palettized base weights and the bundle stores them once; the pairs stay fp16.
+The decoder's `clean` function differs only in the two adapted biases. For
+TranscribePsy2-0.6B the dual-mode encoder is 506 MiB against 440 MiB verbatim
+only, the decoder stays 9 MiB, and both functions of both bundles are placed
+entirely on the Neural Engine (`--check` compares each function with the
+reference encoder, verbatim and with the adapter folded in).
+`strip-encoder-gguf.py` drops the encoder's low-rank pairs with the encoder and
+keeps the two decoder biases, so the encoder-less GGUF still runs both modes.
+
+With Clean Mode on, the engine loads a sidecar by its `clean` function and
+treats a sidecar without one (a verbatim-only export) as absent: that stage
+runs on ggml with the adapter, so the transcript is the cleaned-up one either
+way. `coreml.use = require` then needs an encoder sidecar that has the function
+next to the GGUF; without one the engine refuses to load and `fit_params`
+answers `invalid-arguments`. `fit_params` applies the loader's test to each
+sidecar: in Clean Mode it charges the encoder and the decoder sidecar only when
+that bundle has the function, so a dual-mode decoder beside a verbatim-only
+encoder is charged on its own (the engine loads it, although the lane decode
+needs the encoder sidecar too). A dual-mode bundle needs macOS 15 or iOS 18,
+the deployment target of the verbatim exports too; on an older OS neither the
+engine nor `fit_params` counts a sidecar as serving Clean Mode.
+
+`fit_params` also projects the encoder-less GGUF, in either mode, when the
+metadata of the encoder sidecar next to it says the load would hand it the
+encoder: Core ML enabled, an offline CTC, RNN-T or TDT model other than full
+TranscribePsy EU, a sidecar that serves the mode and, for TDT, the fixed-window
+Neural Engine export. The projection then holds no ggml encoder graph, charges
+the sidecar's fp16 weights from the encoder geometry (the GGUF has no encoder
+tensors to count), and sets `coreml.required`: there is no ggml route, so
+`ggml_only_fits` is false and a memory budget never turns Core ML off. The
+top-level verdict covers the ggml side, as for every prebuilt sidecar, and
+`coreml.fits` is the one that includes the sidecars; its envelope is the
+unmeasured default, about four times the 428 MB the 0.6B model was measured
+at. Where the load would fail (no such sidecar, `use = off`, Clean Mode with a
+verbatim-only encoder sidecar) the projection answers `model-unreadable`. The
+[measurements](performance.md#transcribepsy2-on-the-apple-neural-engine-2026-12)
+cover speed, memory and agreement with ggml Clean Mode.
+
+A conversion can state the model's shortest validated push-stream chunk with
+`--min-push-chunk-ms` (`parakeet.streaming.min_push_chunk_ms`); the published
+TranscribePsy2 GGUFs are recognized by their description and need no re-export.
 
 The converter reads the TDT durations from `model_defaults`, as NeMo's released
 checkpoints keep them, or from `loss.tdt_kwargs` / `decoding`, where some
@@ -300,6 +465,8 @@ parity; see the [checkpoint table](../README.md#supported-checkpoints),
 | `nvidia/parakeet-tdt-0.6b-v3` | `f32`, `f16`, `q8_0`, `q5_0`, `q4_0` |
 | `nvidia/parakeet-tdt-1.1b` | `f16`, `q8_0` |
 | `qvac/TranscribePsy-250M-EU-sub` | published `q8_0` GGUF; encoder-less GGUF with 6-bit palettized Core ML encoder and decoder |
+| `qvac/TranscribePsy2-0.6B` | published `f16`, `q8_0`, `q5_0-imat`, `q4_0-imat` GGUFs; each also with the Clean Mode adapter embedded |
+| `qvac/TranscribePsy2-250M-EU-sub` | published `q8_0`, `q5_0-imat`, `q4_0-imat` GGUFs |
 | `nvidia/nemotron-3.5-asr-streaming-0.6b` | `f16` |
 | `OpenMOSS-Team/MOSS-Transcribe-Diarize` | `f16`, `q8_0`, `q5_0`; converter also writes `f32`, `bf16` |
 | `nvidia/parakeet_realtime_eou_120m-v1` | `f16`, `q8_0` |

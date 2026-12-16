@@ -120,7 +120,7 @@ static mtmd_flash_attn_type mtmd_resolve_flash_attn_type(mtmd_subcontext * ctx, 
                                     : MTMD_FLASH_ATTN_TYPE_ENABLED;
 }
 
-mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
+mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img, std::vector<uint8_t> * compute_meta) :
         model(ctx->model),
         hparams(model.hparams),
         proj_type(ctx->model.proj_type),
@@ -137,10 +137,12 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
         n_mmproj_embd(ctx->model.n_mmproj_embd()),
         eps(hparams.eps),
         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
-        flash_attn_type(mtmd_resolve_flash_attn_type(ctx, n_patches)) {
+        flash_attn_type(mtmd_resolve_flash_attn_type(ctx, n_patches)),
+        coreml_ffn(ctx->coreml_ffn.get()) {
+    auto & meta = compute_meta ? *compute_meta : ctx->buf_compute_meta;
     struct ggml_init_params params = {
-        /*.mem_size   =*/ ctx->buf_compute_meta.size(),
-        /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
+        /*.mem_size   =*/ meta.size(),
+        /*.mem_buffer =*/ meta.data(),
         /*.no_alloc   =*/ true,
     };
     ctx0_ptr.reset(ggml_init(params));
@@ -165,7 +167,8 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
         n_mmproj_embd(parent.n_mmproj_embd),
         eps(parent.eps),
         kq_scale(parent.kq_scale),
-        flash_attn_type(parent.flash_attn_type) {
+        flash_attn_type(parent.flash_attn_type),
+        coreml_ffn(parent.coreml_ffn) {
     // reuse from parent
     ctx0 = parent.ctx0;
     gf   = parent.gf;
@@ -669,7 +672,8 @@ ggml_tensor * mtmd_graph::build_attn(
         ggml_tensor * kq_mask,
         float kq_scale,
         int il,
-        ggml_tensor * sinks) const {
+        ggml_tensor * sinks,
+        bool keep_kv_layout) const {
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // the order is fixed without the compute flag, so an unselected branch stays out of the compute set
@@ -688,8 +692,12 @@ ggml_tensor * mtmd_graph::build_attn(
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
         ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
 
-        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        if (keep_kv_layout) {
+            GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
+        } else {
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        }
         // mask must be f16 here, use build_inp_attn_mask()
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
 
@@ -852,7 +860,8 @@ ggml_tensor * mtmd_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
 }
 
 std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const mtmd_image_f32_batch & imgs,
-                                                   const mtmd_subctx_encode_params * params) {
+                                                   const mtmd_subctx_encode_params * params,
+                                                   std::vector<uint8_t> * compute_meta) {
     GGML_ASSERT(!imgs.entries.empty());
     const mtmd_image_f32 & img = imgs.entries[0];
     std::unique_ptr<mtmd_graph> builder;
@@ -1155,7 +1164,11 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const auto  gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
                 const int   top_k = params ? params->top_k : 50;
                 const float top_p = params ? params->top_p : 1.0f;
-                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p);
+                const float temp = params ? params->temp : 0.9f;
+                const int64_t n_codes = ctx->model.gen_code_head_w->ne[2] + 1;
+                const int64_t wav_frames = gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV
+                    ? params->codes->size() / n_codes : 1;
+                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames, compute_meta);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {

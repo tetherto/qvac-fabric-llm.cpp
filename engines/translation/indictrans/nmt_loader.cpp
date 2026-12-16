@@ -143,7 +143,8 @@ static buft_list_t make_buft_list(const nmt_context_params& params) {
       params.gpu_device,
       "make_buft_list",
       params.main_gpu,
-      params.legacy_gpu_selection);
+      params.legacy_gpu_selection,
+      params.allow_default_opencl);
   if (selected_dev != nullptr) {
     ggml_backend_buffer_type_t buft =
         ggml_backend_dev_buffer_type(selected_dev);

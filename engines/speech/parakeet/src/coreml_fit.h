@@ -308,7 +308,9 @@ inline uint64_t coreml_generated_diarizer_envelope(const std::vector<CoremlDiari
 // and `encoder`, counted only on shared memory for the diarizers as today)
 // and the largest single transient. `generated` is the generated diarizer
 // capacities' charge (validated templates only), counted like the other
-// stages. `coreml.validated` holds when generated capacities are charged and
+// stages. `decoder` is the TDT decoder sidecar's charge, counted whether or
+// not an encoder sidecar is charged: the loader keeps it resident either way.
+// `coreml.validated` holds when generated capacities are charged and
 // nothing else is: a prebuilt charge in the bytes is not a validated
 // envelope. The top-level `fits` is left as it is: prebuilt routes keep
 // today's fit results until their model's PR validates them, and a generated
@@ -317,7 +319,7 @@ inline uint64_t coreml_generated_diarizer_envelope(const std::vector<CoremlDiari
 inline void apply_coreml_verdicts(FitResult & r, uint64_t required, bool coreml_enabled,
                                   const std::string & disabled_reason, const CoremlCharge & diarizers,
                                   bool encoder_prebuilt, const CoremlCharge & encoder,
-                                  const CoremlCharge & generated = {}) {
+                                  const CoremlCharge & generated = {}, const CoremlCharge & decoder = {}) {
     using fitutil::sat_add;
     const uint64_t legacy_diarizers = r.device_shares_host_memory ? r.coreml_bytes : 0;
     r.ggml_required_bytes = required >= legacy_diarizers ? required - legacy_diarizers : 0;
@@ -333,10 +335,11 @@ inline void apply_coreml_verdicts(FitResult & r, uint64_t required, bool coreml_
     const CoremlCharge diar = r.device_shares_host_memory ? diarizers : CoremlCharge{};
     const CoremlCharge enc = encoder_prebuilt ? encoder : CoremlCharge{};
     r.coreml.disabled_reason.clear();
-    r.coreml.bytes = sat_add(sat_add(sat_add(diar.resident, enc.resident), generated.resident),
-                             std::max({diar.transient, enc.transient, generated.transient}));
+    r.coreml.bytes = sat_add(sat_add(sat_add(sat_add(diar.resident, enc.resident), generated.resident), decoder.resident),
+                             std::max({diar.transient, enc.transient, generated.transient, decoder.transient}));
     const bool generated_charged = generated.resident > 0 || generated.transient > 0;
-    const bool other_charged = diar.resident > 0 || diar.transient > 0 || encoder_prebuilt;
+    const bool decoder_charged = decoder.resident > 0 || decoder.transient > 0;
+    const bool other_charged = diar.resident > 0 || diar.transient > 0 || encoder_prebuilt || decoder_charged;
     r.coreml.validated = generated_charged && !other_charged;
     r.coreml.fits = sat_add(r.ggml_required_bytes, r.coreml.bytes) <= r.device_free_bytes;
 }

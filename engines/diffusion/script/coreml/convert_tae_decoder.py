@@ -103,6 +103,11 @@ class DecoderWrapper(torch.nn.Module):
         return self.layers(torch.tanh(latent / 3) * 3)
 
 
+def decoder_description(out):
+    """Names the artifact, not the source folder: a compiled model keeps its description in its metadata."""
+    return f"Tiny autoencoder decoder {Path(out).stem} for sd-cli --coreml-tae"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--vae", required=True, help="diffusers AutoencoderTiny folder (SDXS's vae/, madebyollin/taesd) or taesd/taef2 .safetensors")
@@ -146,7 +151,7 @@ def main():
             minimum_deployment_target=getattr(ct.target, args.target),
         )
         print(f"{width}x{height}: converted in {time.time() - t0:.1f} s")
-        mlmodel.short_description = f"Tiny autoencoder decoder {Path(args.vae).resolve()} for sd-cli --coreml-tae"
+        mlmodel.short_description = decoder_description(args.out)
         name = f"tae_{width}x{height}" if len(sizes) > 1 else None
         path = str(Path(args.out).with_suffix("")) + f"_{width}x{height}.mlpackage" if name else args.out
         mlmodel.save(path)
