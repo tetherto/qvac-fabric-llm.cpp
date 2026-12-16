@@ -10,7 +10,7 @@ Two ways to reach a phone are supported:
 | phone | how it is driven | entry point |
 |---|---|---|
 | attached to a machine with adb | that machine builds, runs and reports | `../desktop-weekly/weekly.sh` with `TARGET=android` |
-| AWS Device Farm | a GitHub workflow builds a bundle and runs it on Device Farm; a lab machine starts it and keeps the results | `trigger.sh` and `.github/workflows/speech-benchmark-mobile.yml` |
+| AWS Device Farm | a GitHub workflow builds a bundle and runs it on Device Farm; a lab machine starts it and keeps the results | `trigger.sh` and `speech-benchmark-mobile.yml` in `tetherto/qvac` |
 
 Android is covered (CPU and OpenCL on the Adreno GPU). iOS is not: an iPhone cannot run a command-line binary, so
 it needs a signed app that hosts the bench programs. See "What iOS still needs".
@@ -73,8 +73,9 @@ saves <phone>/runs/<date>, writes summary.json and report.md, mails when configu
   `timeout_minutes` add up to at most `shard_minutes`, so one Device Farm run stays inside its time limit.
 - `make-bundle.sh` cross-builds the selected families and packs a self-contained bench home: the benchmark
   binaries per backend, the speech tree with the tools, a static `whisper-cli` and `jq` for the test host.
-- `presign-registry.sh` gives the shard's registry model files time-limited download URLs from the model bucket.
-  Hugging Face files are fetched by their pinned URL and checked against their pinned sha256 on the test host.
+- The workflow gives the shard's registry model files time-limited download URLs from the model bucket
+  (`registry-urls.json` in the package). Hugging Face files are fetched by their pinned URL and checked against
+  their pinned sha256 on the test host.
 - `devicefarm/android-test-spec.yml` runs `run-bundle.sh` on the test host. It provisions the models, runs the
   shard and leaves `speech-bench-results.tar.gz` in the Device Farm artifacts. Cells that would start after the
   time budget are reported with status `budget` instead of being cut off by Device Farm.
@@ -85,13 +86,16 @@ saves <phone>/runs/<date>, writes summary.json and report.md, mails when configu
 Device Farm needs an app for every run, so `build-stub-app.sh` builds a code-free one; the benchmark itself does
 not use it.
 
-### What the repository needs
+### Where the workflow lives
 
-- secret `AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH`: the Device Farm project the runs are created in;
-- the role behind `AWS_OIDC_ROLE_ARN` allowed to use that project (`devicefarm:CreateUpload`, `GetUpload`,
-  `ScheduleRun`, `GetRun`, `StopRun`, `ListJobs`, `ListSuites`, `ListArtifacts`) and to read the model bucket named
-  by `MODEL_S3_BUCKET`;
-- the workflow file on the default branch, which is what `workflow_dispatch` requires.
+`speech-benchmark-mobile.yml` is in `tetherto/qvac`, not here: the Device Farm project, the AWS role and the model
+bucket belong to that repository's CI, which already runs the mobile tests on the same phones. The workflow checks
+out this repository at `fabric_ref` and uses the scripts in this directory. Jobs that build and run this code hold
+no secrets; the jobs that hold the AWS credentials only upload what was built.
+
+The phones in `devices.json` are Device Farm model names from that fleet (`Samsung Galaxy S25`,
+`Apple iPhone 17`). The workflow checks each name against the fleet before it builds anything and lists the valid
+names when one does not match.
 
 ### On the lab machine that triggers it
 
@@ -101,6 +105,7 @@ cp ../desktop-weekly/config.example.env ~/speech-bench-mobile/config.env   # mai
 chmod 600 ~/speech-bench-mobile/config.env
 trigger.sh --quick --no-mail          # smoke run
 trigger.sh                            # every phone, every family
+trigger.sh --ref my-branch            # benchmark another fabric branch, tag or commit
 ```
 
 `gh` must be signed in with permission to run workflows. For the weekly schedule add a cron line next to the
@@ -133,12 +138,11 @@ Everything above the wrapper (families, driver, bundle, shards, collection, repo
 | `devices.json` | the Device Farm phones: platform, model filter, families to leave out |
 | `plan-shards.sh` | phones and families to a shard matrix |
 | `make-bundle.sh`, `run-bundle.sh` | pack a prebuilt bench home, and run it on a host that has the phone on adb |
-| `presign-registry.sh` | download URLs for the registry model files of a shard |
 | `build-stub-app.sh` | the placeholder app Device Farm installs |
 | `devicefarm/android-test-spec.yml` | the Device Farm test spec |
 | `collect-results.sh` | shard archives to one result tree per phone |
 | `trigger.sh` | start the workflow from a lab machine and save the results there |
-| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `aws` and `gh` |
+| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb` and `gh` |
 
 ## Tests
 

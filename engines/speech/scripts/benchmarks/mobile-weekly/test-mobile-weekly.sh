@@ -120,24 +120,14 @@ check_plan_packs_shards() {
   ok "the planner packs families into shards by timeout, per device, and accepts only known names"
 }
 
-check_presign_lists_present_keys() {
-  jq -n --argjson spec "$(family_spec bin/a 20)" \
-    '{a: ($spec + {provision: [{registry: "group/2026/a.gguf"}, {registry: "group/2026/missing.gguf"}, {fixture: "x.wav"}]})}' > "$TMP/presign-families.json"
-  PATH="$SUPPORT:$PATH" CONFIG_FILE="$TMP/none" BENCH_HOME="$TMP/plan-home" FAMILIES_JSON="$TMP/presign-families.json" MODEL_S3_BUCKET=bucket \
-    bash "$HERE/presign-registry.sh" a > "$TMP/urls.json" 2> "$TMP/presign.err" || fail "presign-registry.sh failed"
-  [ "$(jq -r 'keys | join(",")' "$TMP/urls.json")" = "group/2026/a.gguf" ] || fail "presigned keys: $(cat "$TMP/urls.json")"
-  jq -e '."group/2026/a.gguf" | startswith("https://signed.example/bucket/qvac_models_compiled/ggml/group/2026/a.gguf")' "$TMP/urls.json" > /dev/null ||
-    fail "presigned URL: $(cat "$TMP/urls.json")"
-  grep -q "missing.gguf is not in the model bucket" "$TMP/presign.err" || fail "a missing object was not reported"
-  ok "registry files in the bucket get a download URL and a missing one is reported"
-}
-
 check_models_download_from_urls() {
   local home="$TMP/fetch-home"
   mkdir -p "$home" "$TMP/remote"
+  jq -n --argjson spec "$(family_spec bin/a 20)" \
+    '{a: ($spec + {provision: [{registry: "group/2026/a.gguf"}, {registry: "group/2026/missing.gguf"}, {fixture: "x.wav"}]})}' > "$TMP/url-families.json"
   echo "weights" > "$TMP/remote/a.gguf"
   jq -n --arg url "file://$TMP/remote/a.gguf" '{"group/2026/a.gguf": $url}' > "$TMP/fetch-urls.json"
-  if CONFIG_FILE="$TMP/none" BENCH_HOME="$home" FAMILIES_JSON="$TMP/presign-families.json" REGISTRY_URLS_FILE="$TMP/fetch-urls.json" \
+  if CONFIG_FILE="$TMP/none" BENCH_HOME="$home" FAMILIES_JSON="$TMP/url-families.json" REGISTRY_URLS_FILE="$TMP/fetch-urls.json" \
     bash "$DESKTOP/fetch-models.sh" a > "$TMP/fetch.log" 2>&1; then fail "a registry file without a URL did not count as a failure"; fi
   [ "$(cat "$home/models/families/a/a.gguf")" = "weights" ] || fail "the listed registry file was not downloaded: $(cat "$TMP/fetch.log")"
   [ "$(cat "$home/models/store/a.gguf.source")" = "registry qvac_models_compiled/ggml/group/2026/a.gguf" ] || fail "download origin record"
@@ -231,7 +221,7 @@ check_trigger_saves_reports() {
   [ -f "$run/DONE" ] && [ -f "$run/report.md" ] || fail "no saved report under $run: $(cat "$TMP/trigger.log")"
   jq -e '.counts.ok == 1 and .counts.expected == 1' "$run/summary.json" > /dev/null || fail "summary counts: $(jq -c .counts "$run/summary.json")"
   grep -q "test-phone" "$run/report.md" || fail "the report does not name the phone"
-  grep -q "workflow run speech-benchmark-mobile.yml .*-f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
+  grep -q "workflow run speech-benchmark-mobile.yml --repo tetherto/qvac --ref main -f fabric_ref=temp-12429 -f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
     fail "dispatch arguments: $(cat "$TMP/gh.log")"
   grep -q "run download 4242" "$TMP/gh.log" || fail "the run found by its request id was not downloaded"
   ok "the trigger starts the workflow, downloads its results and saves a report per phone on this machine"
@@ -244,7 +234,6 @@ main() {
   check_wrapper_version
   check_build_rejects_unknown_backend
   check_plan_packs_shards
-  check_presign_lists_present_keys
   check_models_download_from_urls
   check_bundle_runs_on_a_device
   check_bundle_honours_shard_and_budget
