@@ -10,6 +10,7 @@ readonly DEFAULT_DARWIN_BACKENDS="cpu,metal"
 readonly DEFAULT_ANDROID_BACKENDS="cpu,opencl"
 readonly TARGET_HOST="host"
 readonly TARGET_ANDROID="android"
+readonly ANDROID_PLATFORM_NAME="Android"
 readonly MOBILE_TOOLS_DIR="$TOOLS_DIR/../mobile-weekly"
 readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
 readonly DEFAULT_GPU_LOCK="/tmp/gpu-bench.lock"

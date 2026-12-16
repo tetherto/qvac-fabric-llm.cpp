@@ -59,7 +59,9 @@ family_skipped() {
 
 family_platform() { family_field "$1" platform; }
 
-host_platform() { echo "${BENCH_TEST_PLATFORM:-$OS_NAME}"; }
+target_platform() { if target_is_android; then echo "$ANDROID_PLATFORM_NAME"; else echo "$OS_NAME"; fi; }
+
+host_platform() { echo "${BENCH_TEST_PLATFORM:-$(target_platform)}"; }
 
 family_off_platform() {
   local platform; platform="$(family_platform "$1")"
