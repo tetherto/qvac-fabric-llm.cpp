@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -359,6 +360,17 @@ bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_t
         down->type == GGML_TYPE_F32 && down->ne[0] == wd->ne[1] && down->ne[1] == gate->src[2]->ne[0] && ggml_is_contiguous(down);
 }
 
+// kernel_moe_sp_ch (the two passes of kernel_moe_sp in one dispatch): steps of up to GGML_METAL_MOE_SP_CHAIN_MAX
+// tokens (64) and at most MOE_SP_CH_MAX_DN (64) down column tiles of 64 rows
+static int64_t ggml_metal_moe_sp_chain_max(void) {
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_CHAIN_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_CHAIN_MAX")) : 64;
+    return mx;
+}
+
+bool ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down) {
+    return gate->src[2]->ne[1] <= ggml_metal_moe_sp_chain_max() && down->src[0]->ne[1] <= 64*64;
+}
+
 size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
     if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
         return 0;
@@ -373,7 +385,11 @@ size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
     // GGML_METAL_MOE_SP_KPG_MAX (8) threadgroup K parts, f32
     const int64_t nsrt = ne20*ne21 + ne02;
     static const bool parts = getenv("GGML_METAL_MOE_SP_KPG") && atoi(getenv("GGML_METAL_MOE_SP_KPG")) > 1;
-    return 32 + sizeof(uint16_t)*nf*(nsrt + 16) + (parts ? sizeof(float)*8*nsrt*2*nf : 0);
+    // then kernel_moe_sp_ch's counters at the partial sums' place (it runs with one part): 1 + hidden/64 words a tile,
+    // at most a tile a sorted entry
+    const int64_t ne00 = gate->src[0]->ne[0];
+    const size_t  cnt  = ne21 <= ggml_metal_moe_sp_chain_max() ? sizeof(uint32_t)*nsrt*(1 + ne00/64) : 0;
+    return 32 + sizeof(uint16_t)*nf*(nsrt + 16) + std::max<size_t>(parts ? sizeof(float)*8*nsrt*2*nf : 0, cnt);
 }
 
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {

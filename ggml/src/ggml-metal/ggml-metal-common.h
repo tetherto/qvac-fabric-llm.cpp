@@ -77,6 +77,7 @@ bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 void   ggml_metal_op_moe_sp_set_supported(bool ok);
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
+bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
 size_t ggml_metal_op_moe_sp_extra  (const struct ggml_tensor * gate);
 // the sorted pass of a few tokens on the SIMD units (kernel_mul_mm_id_vsrt): k-quant expert tiles below the sorted minimum
 bool ggml_metal_op_mul_mat_id_use_vsrt(const struct ggml_tensor * op);
