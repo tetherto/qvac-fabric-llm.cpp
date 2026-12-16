@@ -917,8 +917,9 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(std::make_unique<Impl>()) {
                                  "--clean-mode embed");
     }
     if (rc == kGgufLoadCleanModeNeedsGgml) {
-        throw std::runtime_error("parakeet::Engine: Clean Mode runs on ggml and cannot be combined "
-                                 "with coreml.use = require");
+        throw std::runtime_error("parakeet::Engine: Clean Mode with coreml.use = require needs an "
+                                 "encoder sidecar exported with --clean-mode next to '" +
+                                 opts.model_gguf_path + "'");
     }
     if (rc != 0) {
         throw std::runtime_error("parakeet::Engine: failed to load GGUF '" +

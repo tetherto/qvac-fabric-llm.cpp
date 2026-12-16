@@ -141,6 +141,20 @@ void verbatim_load_leaves_adapter_without_memory() {
     ggml_free(ctx);
 }
 
+void encoder_pairs_are_told_apart_from_decoder_biases() {
+    ggml_context * ctx = ggml_init({kContextBytes, nullptr, true});
+    expect(parakeet::is_clean_mode_encoder_tensor(named_tensor(ctx, kAdapterTensor)),
+           "a low-rank pair belongs to the encoder");
+    for (const char * decoder_bias : {parakeet::kCleanModeLstmInputBias, parakeet::kCleanModeJointPredictionBias}) {
+        const ggml_tensor * bias = named_tensor(ctx, decoder_bias);
+        expect(parakeet::is_clean_mode_tensor(bias) && !parakeet::is_clean_mode_encoder_tensor(bias),
+               "a Clean Mode decoder bias stays with the decoder");
+    }
+    expect(!parakeet::is_clean_mode_encoder_tensor(named_tensor(ctx, kEncoderTensor)),
+           "a verbatim encoder weight is not an adapter tensor");
+    ggml_free(ctx);
+}
+
 ggml_tensor * named_matrix(ggml_context * ctx, const std::string & name, int columns, int rows) {
     ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, columns, rows);
     ggml_set_name(tensor, name.c_str());
@@ -381,6 +395,7 @@ void gguf_without_adapter_is_rejected() {
 int main() {
     low_rank_update_matches_folded_weight();
     verbatim_load_leaves_adapter_without_memory();
+    encoder_pairs_are_told_apart_from_decoder_biases();
     block_binds_every_adapted_site();
     block_refuses_pairs_that_do_not_fit();
     pair_fits_matrix_and_pointwise_weights();

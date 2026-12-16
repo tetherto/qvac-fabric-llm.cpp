@@ -3405,6 +3405,14 @@ if (PARAKEET_BUILD_TESTS)
         # parakeet_register_test keeps one label; this test has two.
         set_tests_properties(test-coreml-encoder-owner-stub-tdt PROPERTIES
             LABELS "unit;coreml-runtime")
+        # Hermetic too: whether a sidecar serves Clean Mode is read from its
+        # metadata before anything is loaded.
+        parakeet_register_test(test-coreml-encoder-owner-stub-clean-mode
+            LABEL    "unit"
+            EXE      test-coreml-encoder-owner
+            ARGS     "--stub-clean-mode")
+        set_tests_properties(test-coreml-encoder-owner-stub-clean-mode PROPERTIES
+            LABELS "unit;coreml-runtime")
     endif()
 
     # Background Core ML sidecars on the device: a call whose
@@ -3447,6 +3455,20 @@ if (PARAKEET_BUILD_TESTS)
             ARGS     "--case" "fit-layouts" "--eu-gguf" "${_qvp_transcribepsy_eu_gguf}"
                      "--sortformer-gguf" "${_qvp_sfsv21_q8_gguf}"
             REQUIRES "${_qvp_transcribepsy_eu_gguf}" "${_qvp_sfsv21_q8_gguf}")
+        parakeet_register_test(test-parakeet-coreml-runtime-fit-clean-mode
+            LABEL    "fixture;coreml"
+            EXE      test-parakeet-coreml-runtime
+            ARGS     "--case" "fit-clean-mode" "--clean-gguf" "${_qvp_transcribepsy2_clean_gguf}"
+            REQUIRES "${_qvp_transcribepsy2_clean_gguf}")
+        # Needs the dual-mode sidecars export-encoder-coreml-ane.py and
+        # export-decoder-coreml-ane.py write with --clean-mode.
+        parakeet_register_test(test-parakeet-coreml-runtime-clean-mode
+            LABEL    "fixture;coreml"
+            EXE      test-parakeet-coreml-runtime
+            ARGS     "--case" "clean-mode" "--clean-gguf" "${_qvp_transcribepsy2_clean_gguf}" "--wav" "${_qvp_jfk_wav}"
+            REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_jfk_wav}"
+                     "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-encoder.mlmodelc"
+                     "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-decoder.mlmodelc")
         parakeet_register_test(test-parakeet-coreml-runtime-sortformer
             LABEL    "fixture;coreml"
             EXE      test-parakeet-coreml-runtime

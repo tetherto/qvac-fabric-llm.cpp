@@ -373,6 +373,9 @@ struct ParakeetCtcModel::Impl {
     // decode of the engine's offline transcribe path (tdt_decode_lanes);
     // streaming paths keep the sequential decoder.
     parakeet_coreml_decoder * ctx_coreml_dec = nullptr;
+    // The function the encoder and TDT decoder sidecars are loaded by: the
+    // bundle's default, or the Clean Mode one of a dual-mode bundle.
+    std::string coreml_function = kCoremlDefaultFunction;
     std::unique_ptr<CoremlDiarizers> coreml_diarizers;
     // The identity (fstat) of the one descriptor the GGUF's metadata and
     // tensor data were read through: a generated diarizer is prepared only
@@ -1911,6 +1914,19 @@ static bool path_is_directory(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static bool is_default_function(const std::string & function) {
+    return function == kCoremlDefaultFunction;
+}
+
+static const char * function_argument(const std::string & function) {
+    return is_default_function(function) ? nullptr : function.c_str();
+}
+
+static bool sidecar_serves_function(const std::string & path, const std::string & function) {
+    return path_is_directory(path) &&
+           (is_default_function(function) || parakeet_coreml_bundle_has_function(path.c_str(), function.c_str()));
+}
+
 static constexpr const char * kCoremlOnlyEnv    = "PARAKEET_COREML_ONLY";
 static constexpr const char * kCoremlDecoderUnitsEnv = "PARAKEET_COREML_DECODER_COMPUTE_UNITS";
 
@@ -1925,8 +1941,12 @@ static void maybe_init_coreml_decoder(const std::string & gguf_path,
     if (model.model_type != ParakeetModelType::TDT) return;
 
     const std::string path = coreml_decoder_sidecar_path(gguf_path);
-    if (!path_is_directory(path)) {
-        if (verbose) PARAKEET_LOG_INFO("parakeet: no Core ML decoder at '%s'; using ggml decoder\n", path.c_str());
+    const std::string & function = model.impl->coreml_function;
+    if (!sidecar_serves_function(path, function)) {
+        if (verbose) {
+            PARAKEET_LOG_INFO("parakeet: no Core ML decoder with function '%s' at '%s'; using ggml decoder\n",
+                              function.c_str(), path.c_str());
+        }
         return;
     }
     // Synchronous, with the resolved units like every other loader, after
@@ -1939,8 +1959,8 @@ static void maybe_init_coreml_decoder(const std::string & gguf_path,
     if (resolved.units_source != pcm::Source::explicit_field) {
         if (const char * decoder_units = std::getenv(kCoremlDecoderUnitsEnv)) units = decoder_units;
     }
-    model.impl->ctx_coreml_dec = parakeet_coreml_decoder_init_with_units(
-        path.c_str(), units, model.model_variant == "transcribepsy-250m-eu");
+    model.impl->ctx_coreml_dec = parakeet_coreml_decoder_init_function(
+        path.c_str(), function_argument(function), units, model.model_variant == "transcribepsy-250m-eu");
     if (model.impl->ctx_coreml_dec == nullptr) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML decoder at '%s'; falling back to ggml decoder\n", path.c_str());
         return;
@@ -2080,8 +2100,9 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
         return nullptr;
     }
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
-    if (!path_is_directory(path)) {
-        PARAKEET_LOG_WARN("parakeet: no Core ML encoder at '%s'\n", path.c_str());
+    if (!sidecar_serves_function(path, impl->coreml_function)) {
+        PARAKEET_LOG_WARN("parakeet: no Core ML encoder with function '%s' at '%s'\n",
+                          impl->coreml_function.c_str(), path.c_str());
         return nullptr;
     }
     // A standard TDT sidecar owns the encoder only with a validated seam
@@ -2098,7 +2119,8 @@ static parakeet_coreml_context * init_coreml_only_encoder(const gguf_context * g
     }
     // Synchronous on purpose: ownership fixes how the weights are
     // allocated, so it is decided before allocation and never in the background.
-    parakeet_coreml_context * ctx = parakeet_coreml_init_with_units(path.c_str(), loader_units(coreml));
+    parakeet_coreml_context * ctx = parakeet_coreml_init_function_with_units_error(
+        path.c_str(), function_argument(impl->coreml_function), loader_units(coreml), nullptr);
     if (ctx == nullptr) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML encoder at '%s'\n", path.c_str());
         return nullptr;
@@ -2207,8 +2229,8 @@ static void init_eu_coreml_encoders(const std::string & path, ParakeetCtcModel &
 static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     pcm::LoadResult result;
     parakeet_coreml_load_error error{};
-    parakeet_coreml_context * ctx = parakeet_coreml_init_with_units_error(
-        request.artifact_path.c_str(), pcm::to_string(request.units), &error);
+    parakeet_coreml_context * ctx = parakeet_coreml_init_function_with_units_error(
+        request.artifact_path.c_str(), function_argument(request.function), pcm::to_string(request.units), &error);
     if (ctx == nullptr) {
         result.error = sidecar_load_error("Core ML " + request.stage, error);
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML %s at '%s' (%s); falling back to ggml\n",
@@ -2225,11 +2247,13 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
 }
 
 static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path,
-                                              bool minimal) {
+                                              bool minimal,
+                                              const std::string & function = kCoremlDefaultFunction) {
     SidecarRequest request;
     request.stage = stage;
     request.path = path;
-    request.present = path_is_directory(path);
+    request.function = function;
+    request.present = sidecar_serves_function(path, function);
     // The fixed-window Neural Engine export is pinned to CPU and Neural
     // Engine; every other export keeps all processors (today's defaults).
     request.stage_default = request.present && parakeet_coreml_encoder_prefers_ane(path.c_str())
@@ -2300,7 +2324,7 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
 
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
     model.impl->encoder_slot = model.impl->coreml->add(
-        encoder_sidecar_request("encoder", path, encoder_minimal));
+        encoder_sidecar_request("encoder", path, encoder_minimal, model.impl->coreml_function));
     if (verbose) {
         PARAKEET_LOG_INFO("parakeet: Core ML encoder at '%s': %s\n", path.c_str(),
                           pcm::state_label(model.impl->encoder_slot->state(), "").c_str());
@@ -2488,7 +2512,7 @@ static ggml_backend_buffer_t alloc_ctx_tensors_without_encoder(ggml_context * ct
     size_t bytes = 0;
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
         if (t->data || t->view_src)              continue;
-        if (tensor_is_encoder(ggml_get_name(t))) continue;
+        if (tensor_is_encoder(ggml_get_name(t)) || is_clean_mode_encoder_tensor(t)) continue;
         keep.push_back(t);
         bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
     }
@@ -2661,20 +2685,31 @@ static void load_transcribepsy_eu_weights(const gguf_context * g,
     gate.mlp3_b = read("mlp.3.bias", 1);
 }
 
-static CoremlOptions coreml_switched_off(CoremlOptions coreml) {
-    coreml.use = CoremlOptions::Use::off;
-    return coreml;
-}
-
 static void bind_clean_mode_blocks(ggml_context * ctx, std::vector<BlockWeights> & blocks, int64_t rank) {
     for (size_t layer = 0; layer < blocks.size(); ++layer) {
         blocks[layer].clean = load_clean_mode_block(ctx, static_cast<int>(layer), rank);
     }
 }
 
-static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model) {
+static bool coreml_sidecar_serves_clean_mode(const std::string & gguf_path) {
+#ifdef PARAKEET_USE_COREML
+    return sidecar_serves_function(coreml_encoder_sidecar_path(gguf_path), kCleanModeCoremlFunction);
+#else
+    (void) gguf_path;
+    return false;
+#endif
+}
+
+bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml,
+                                      const std::string & gguf_path) {
+    return clean_mode && coreml.use == CoremlOptions::Use::require &&
+           !coreml_sidecar_serves_clean_mode(gguf_path);
+}
+
+static void bind_clean_mode_weights(const gguf_context * gguf, ggml_context * ctx, ParakeetCtcModel & model,
+                                    bool encoder_on_ggml) {
     if (model.tdt.lstm.empty()) throw std::runtime_error("gguf: Clean Mode needs a TDT prediction network");
-    bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
+    if (encoder_on_ggml) bind_clean_mode_blocks(ctx, model.blocks, clean_mode_rank(gguf));
     ggml_tensor *& lstm_input_bias = model.tdt.lstm.front().b_ih;
     lstm_input_bias        = load_clean_mode_bias(ctx, kCleanModeLstmInputBias, lstm_input_bias);
     model.tdt.joint_pred_b = load_clean_mode_bias(ctx, kCleanModeJointPredictionBias, model.tdt.joint_pred_b);
@@ -2695,17 +2730,17 @@ static int load_from_gguf_impl(const std::string & gguf_path,
                                const CoremlOptions & coreml = {},
                                bool memory_degraded = false,
                                bool clean_mode = false) {
-    if (clean_mode_conflicts_with_coreml(clean_mode, coreml)) {
-        PARAKEET_LOG_ERROR("gguf: Clean Mode runs on ggml and cannot be combined with a required "
-                           "Core ML sidecar\n");
+    if (clean_mode_conflicts_with_coreml(clean_mode, coreml, gguf_path)) {
+        PARAKEET_LOG_ERROR("gguf: Clean Mode with a required Core ML sidecar needs an encoder sidecar "
+                           "exported with --clean-mode next to %s\n", gguf_path.c_str());
         return kGgufLoadCleanModeNeedsGgml;
     }
     auto impl = std::make_shared<ParakeetCtcModel::Impl>();
 #ifdef PARAKEET_USE_COREML
+    if (clean_mode) impl->coreml_function = kCleanModeCoremlFunction;
     // Resolved once; a metadata-only load never touches Core ML.
     if (!measure) {
-        impl->coreml = std::make_unique<CoremlSidecars>(clean_mode ? coreml_switched_off(coreml) : coreml,
-                                                        nullptr, memory_degraded);
+        impl->coreml = std::make_unique<CoremlSidecars>(coreml, nullptr, memory_degraded);
     }
 #else
     (void) coreml;
@@ -3303,11 +3338,11 @@ static int load_from_gguf_impl(const std::string & gguf_path,
     }
 
     if (clean_mode) {
-        if (out_model.model_type != ParakeetModelType::TDT || owns_encoder) {
-            PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model that runs its ggml encoder\n");
+        if (out_model.model_type != ParakeetModelType::TDT) {
+            PARAKEET_LOG_ERROR("gguf: Clean Mode needs a TDT model\n");
             return kGgufLoadNoCleanMode;
         }
-        bind_clean_mode_weights(g, impl->ctx, out_model);
+        bind_clean_mode_weights(g, impl->ctx, out_model, /*encoder_on_ggml=*/!owns_encoder);
         if (verbose) PARAKEET_LOG_INFO("parakeet: Clean Mode adapter applied\n");
     }
 

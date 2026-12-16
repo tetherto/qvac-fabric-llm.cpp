@@ -7,6 +7,7 @@
 //                             [--full-gguf <q8.gguf> --wav <input.wav>]
 //   test-coreml-encoder-owner --standard-tdt <q8.gguf> --wav <input.wav>
 //   test-coreml-encoder-owner --stub-tdt-skip-load
+//   test-coreml-encoder-owner --stub-clean-mode
 //
 // On every platform it asserts that the encoder-less GGUF is rejected with
 // the documented code when no sidecar can take the encoder over (Core ML
@@ -35,6 +36,9 @@
 #include "mel_preprocess.h"
 #include "parakeet_coreml_path.h"
 #include "parakeet_ctc.h"
+#ifdef PARAKEET_USE_COREML
+#include "coreml/parakeet-encoder.h"
+#endif
 #include "parakeet_log.h"
 #include "gguf.h"
 
@@ -367,12 +371,112 @@ void check_stub_tdt_skips_throwaway_load() {
     fs::remove_all(dir);
 }
 
+constexpr const char * kNeuralEngineSchema =
+    R"("inputSchema":[{"name":"mel"},{"name":"pad_mask"},{"name":"key_bias"}])";
+constexpr const char * kNoCleanFunction = "no Core ML encoder with function 'clean'";
+constexpr const char * kFailedEncoderLoad = "failed to load Core ML encoder";
+constexpr uint32_t kStubCleanModeRank = 4;
+
+std::string bundle_metadata(const std::string & functions) {
+    return std::string("[{") + kNeuralEngineSchema + functions + "}]";
+}
+
+CoremlOptions coreml_with_use(CoremlOptions::Use use) {
+    CoremlOptions coreml;
+    coreml.use = use;
+    return coreml;
+}
+
+int load_clean_mode_logged(const std::string & gguf, CoremlOptions::Use use, std::string & log) {
+    log.clear();
+    log_set_callback(&capture_log, &log);
+    ParakeetCtcModel model;
+    const int rc = load_from_gguf(gguf, model, /*n_threads=*/0, /*n_gpu_layers=*/0, /*verbose=*/false,
+                                  "auto", coreml_with_use(use), /*memory_degraded=*/false, /*clean_mode=*/true);
+    log_set_callback(nullptr, nullptr);
+    return rc;
+}
+
+void check_function_lookup(const std::filesystem::path & bundle) {
+    const std::string path = bundle.string();
+    write_text(bundle / "metadata.json", bundle_metadata(R"(,"functions":[{"name":"main"},{"name":"clean"}])"));
+    expect(parakeet_coreml_bundle_has_function(path.c_str(), "clean") &&
+               parakeet_coreml_bundle_has_function(path.c_str(), "main"),
+           "a multifunction bundle serves each function its metadata names");
+    expect(!parakeet_coreml_bundle_has_function(path.c_str(), "other") &&
+               !parakeet_coreml_bundle_has_function(path.c_str(), nullptr) &&
+               !parakeet_coreml_bundle_has_function(nullptr, "clean"),
+           "an unnamed function, a null function and a null path are not served");
+    for (const char * functions : {"", R"(,"functions":"clean")", R"(,"functions":[{"name":7},"clean"])",
+                                   R"(,"functions":[{"name":"main"}])"}) {
+        write_text(bundle / "metadata.json", bundle_metadata(functions));
+        expect(!parakeet_coreml_bundle_has_function(path.c_str(), "clean"),
+               std::string("metadata '") + functions + "' names no clean function");
+    }
+    std::filesystem::remove(bundle / "metadata.json");
+    expect(!parakeet_coreml_bundle_has_function(path.c_str(), "clean"),
+           "a bundle without metadata names no function");
+}
+
+// A tensor-less TDT GGUF that declares a Clean Mode adapter, next to a stub
+// encoder bundle that holds only metadata.json: the loader decides from the
+// metadata whether the bundle can serve Clean Mode before it loads anything.
+void check_stub_clean_mode_function() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("parakeet-stub-clean-mode-" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path gguf = dir / "stub.gguf";
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> stub(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(stub.get(), "general.architecture", "parakeet-ctc");
+    gguf_set_val_str(stub.get(), "parakeet.model.type", "tdt");
+    gguf_set_val_u32(stub.get(), kCleanModeRankKey, kStubCleanModeRank);
+    expect(gguf_write_to_file(stub.get(), gguf.string().c_str(), false),
+           "write the tensor-less Clean Mode TDT GGUF");
+    const fs::path bundle = coreml_encoder_sidecar_path(gguf.string());
+    fs::create_directories(bundle);
+    check_function_lookup(bundle);
+
+    std::string log;
+    write_text(bundle / "metadata.json", bundle_metadata(""));
+    expect(load_clean_mode_logged(gguf.string(), CoremlOptions::Use::automatic, log) == kGgufLoadNoEncoderWeights &&
+               log.find(kNoCleanFunction) != std::string::npos &&
+               log.find(kFailedEncoderLoad) == std::string::npos,
+           "a verbatim-only sidecar is not loaded for Clean Mode");
+    expect(load_clean_mode_logged(gguf.string(), CoremlOptions::Use::require, log) == kGgufLoadCleanModeNeedsGgml,
+           "Clean Mode with a required Core ML sidecar refuses a verbatim-only encoder sidecar");
+    expect(clean_mode_conflicts_with_coreml(true, coreml_with_use(CoremlOptions::Use::require),
+                                            gguf.string()),
+           "the conflict is reported for a verbatim-only encoder sidecar");
+
+    write_text(bundle / "metadata.json", bundle_metadata(R"(,"functions":[{"name":"main"},{"name":"clean"}])"));
+    expect(load_clean_mode_logged(gguf.string(), CoremlOptions::Use::automatic, log) == kGgufLoadNoEncoderWeights &&
+               log.find(kNoCleanFunction) == std::string::npos &&
+               log.find(kFailedEncoderLoad) != std::string::npos,
+           "a dual-mode sidecar is loaded by its Clean Mode function");
+    expect(load_clean_mode_logged(gguf.string(), CoremlOptions::Use::require, log) != kGgufLoadCleanModeNeedsGgml,
+           "Clean Mode with a required Core ML sidecar accepts a dual-mode encoder sidecar");
+    expect(!clean_mode_conflicts_with_coreml(true, coreml_with_use(CoremlOptions::Use::require),
+                                             gguf.string()),
+           "no conflict is reported for a dual-mode encoder sidecar");
+    fs::remove_all(dir);
+}
+
 #endif  // PARAKEET_USE_COREML
 
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::string coreml_gguf, full_gguf, standard_tdt, wav;
+    if (argc == 2 && std::strcmp(argv[1], "--stub-clean-mode") == 0) {
+#ifdef PARAKEET_USE_COREML
+        check_stub_clean_mode_function();
+        if (g_failures == 0) std::printf("test-coreml-encoder-owner: stub Clean Mode checks OK\n");
+        return g_failures == 0 ? 0 : 1;
+#else
+        return kSkipExitCode;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "--stub-tdt-skip-load") == 0) {
 #ifdef PARAKEET_USE_COREML
         check_stub_tdt_skips_throwaway_load();
