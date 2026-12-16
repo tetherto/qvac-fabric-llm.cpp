@@ -17,11 +17,13 @@ void ggml_cl_load_kernels_pad(ggml_backend_opencl_context * backend_ctx) {
             cl_program prog =
                 build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
             CL_CHECK((backend_ctx->pad.kernel_pad = clCreateKernel(prog, "kernel_pad", &err), err));
+            CL_CHECK((backend_ctx->pad.kernel_pad_reflect_1d = clCreateKernel(prog, "kernel_pad_reflect_1d", &err), err));
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         } else {
             GGML_LOG_WARN("ggml_opencl: pad kernel source not found or empty. Pad operations will not be available.\n");
             backend_ctx->pad.kernel_pad = nullptr;
+            backend_ctx->pad.kernel_pad_reflect_1d = nullptr;
         }
     }
 }
@@ -117,6 +119,79 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
 
     size_t * local_work_size_ptr = local_work_size;
     if (d_ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
+        local_work_size_ptr = nullptr;
+    }
+
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+}
+
+void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
+    GGML_ASSERT(src0);
+    GGML_ASSERT(src0->extra);
+    GGML_ASSERT(dst);
+    GGML_ASSERT(dst->extra);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    if (backend_ctx->pad.kernel_pad_reflect_1d == nullptr) {
+        GGML_LOG_WARN("%s: pad_reflect_1d kernel not available, skipping OpenCL execution.\n", __func__);
+        return;
+    }
+
+    ggml_tensor_extra_cl * extra_src0 = (ggml_tensor_extra_cl *)src0->extra;
+    ggml_tensor_extra_cl * extra_dst  = (ggml_tensor_extra_cl *)dst->extra;
+
+    cl_ulong off_src0 = extra_src0->offset + src0->view_offs;
+    cl_ulong off_dst  = extra_dst->offset  + dst->view_offs;
+
+    const int ne00 = src0->ne[0];
+    const int ne0  = dst->ne[0];
+    const int ne1  = dst->ne[1];
+    const int ne2  = dst->ne[2];
+    const int ne3  = dst->ne[3];
+    const int p0   = ggml_get_op_params_i32(dst, 0);
+
+    const cl_ulong nb00 = src0->nb[0];
+    const cl_ulong nb01 = src0->nb[1];
+    const cl_ulong nb02 = src0->nb[2];
+    const cl_ulong nb03 = src0->nb[3];
+    const cl_ulong nb0  = dst->nb[0];
+    const cl_ulong nb1  = dst->nb[1];
+    const cl_ulong nb2  = dst->nb[2];
+    const cl_ulong nb3  = dst->nb[3];
+
+    cl_kernel kernel = backend_ctx->pad.kernel_pad_reflect_1d;
+
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra_src0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &off_src0));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra_dst->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &off_dst));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &nb00));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne0));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne1));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne2));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb0));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb3));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &p0));
+    const fastdiv_vals ne2_fd = init_fastdiv_values(ne2);
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(fastdiv_vals), &ne2_fd));
+
+    size_t lws0 = 64;
+    size_t gws0 = (((size_t)ne0 + lws0 - 1) / lws0) * lws0;
+
+    size_t global_work_size[] = { gws0, (size_t)ne1, (size_t)ne2*ne3 };
+    size_t local_work_size[]  = { lws0, 1, 1 };
+
+    size_t * local_work_size_ptr = local_work_size;
+    if (ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
         local_work_size_ptr = nullptr;
     }
 
