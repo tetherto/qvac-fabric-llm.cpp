@@ -46,7 +46,8 @@ typedef void (*sum_rows_compute_fn_t)(
     uint8_t * restrict       dst,
     uint32_t                 ne00,
     uint32_t                 nrows,
-    size_t                   src_row_stride
+    size_t                   src_row_stride,
+    float                    row_scale
 );
 
 struct sum_rows_context {
@@ -163,11 +164,13 @@ static void __attribute__((noinline)) sum_rows_block_f32_f32(
     uint8_t * restrict       dst,
     const uint32_t           ne00,
     const uint32_t           nrows,
-    const size_t             src_row_stride
+    const size_t             src_row_stride,
+    const float              row_scale
 ) {
-    HVX_Vector * restrict v_dst = (HVX_Vector *) dst;
+    const HVX_Vector      v_scale = hvx_vec_splat_f32(row_scale);
+    HVX_Vector * restrict v_dst   = (HVX_Vector *) dst;
     for (uint32_t b = 0; b < nrows; ++b) {
-        const HVX_Vector     sum_sf = hvx_row_reduce_sum_f32(src + b * src_row_stride, ne00);
+        const HVX_Vector     sum_sf = hvx_vec_mul_f32_f32(hvx_row_reduce_sum_f32(src + b * src_row_stride, ne00), v_scale);
         const uint32_t       b_off  = (b & 31u) * sizeof(float);
         const HVX_VectorPred b_mask = Q6_Q_vsetq_R(b_off);
         const HVX_VectorPred e_mask = Q6_Q_vsetq2_R(b_off + sizeof(float));
@@ -180,11 +183,13 @@ static void __attribute__((noinline)) sum_rows_block_f32_f16(
     uint8_t * restrict       dst,
     const uint32_t           ne00,
     const uint32_t           nrows,
-    const size_t             src_row_stride
+    const size_t             src_row_stride,
+    const float              row_scale
 ) {
-    HVX_Vector * restrict v_dst = (HVX_Vector *) dst;
+    const HVX_Vector      v_scale = hvx_vec_splat_f32(row_scale);
+    HVX_Vector * restrict v_dst   = (HVX_Vector *) dst;
     for (uint32_t b = 0; b < nrows; ++b) {
-        const HVX_Vector     sum_sf = hvx_vec_clamp_f16_f32(hvx_row_reduce_sum_f32(src + b * src_row_stride, ne00));
+        const HVX_Vector     sum_sf = hvx_vec_clamp_f16_f32(hvx_vec_mul_f32_f32(hvx_row_reduce_sum_f32(src + b * src_row_stride, ne00), v_scale));
         const HVX_Vector     sum_hf = hvx_vec_f32_to_f16_shuff(sum_sf, sum_sf);
         const uint32_t       b_off  = (b & 63u) * sizeof(__fp16);
         const HVX_VectorPred b_mask = Q6_Q_vsetq_R(b_off);
@@ -198,11 +203,13 @@ static void __attribute__((noinline)) sum_rows_block_f16_f32(
     uint8_t * restrict       dst,
     const uint32_t           ne00,
     const uint32_t           nrows,
-    const size_t             src_row_stride
+    const size_t             src_row_stride,
+    const float              row_scale
 ) {
-    HVX_Vector * restrict v_dst = (HVX_Vector *) dst;
+    const HVX_Vector      v_scale = hvx_vec_splat_f32(row_scale);
+    HVX_Vector * restrict v_dst   = (HVX_Vector *) dst;
     for (uint32_t b = 0; b < nrows; ++b) {
-        const HVX_Vector     sum_sf = hvx_row_reduce_sum_f16(src + b * src_row_stride, ne00);
+        const HVX_Vector     sum_sf = hvx_vec_mul_f32_f32(hvx_row_reduce_sum_f16(src + b * src_row_stride, ne00), v_scale);
         const uint32_t       b_off  = (b & 31u) * sizeof(float);
         const HVX_VectorPred b_mask = Q6_Q_vsetq_R(b_off);
         const HVX_VectorPred e_mask = Q6_Q_vsetq2_R(b_off + sizeof(float));
@@ -215,11 +222,13 @@ static void __attribute__((noinline)) sum_rows_block_f16_f16(
     uint8_t * restrict       dst,
     const uint32_t           ne00,
     const uint32_t           nrows,
-    const size_t             src_row_stride
+    const size_t             src_row_stride,
+    const float              row_scale
 ) {
-    HVX_Vector * restrict v_dst = (HVX_Vector *) dst;
+    const HVX_Vector      v_scale = hvx_vec_splat_f32(row_scale);
+    HVX_Vector * restrict v_dst   = (HVX_Vector *) dst;
     for (uint32_t b = 0; b < nrows; ++b) {
-        const HVX_Vector     sum_sf = hvx_vec_clamp_f16_f32(hvx_row_reduce_sum_f16(src + b * src_row_stride, ne00));
+        const HVX_Vector     sum_sf = hvx_vec_clamp_f16_f32(hvx_vec_mul_f32_f32(hvx_row_reduce_sum_f16(src + b * src_row_stride, ne00), v_scale));
         const HVX_Vector     sum_hf = hvx_vec_f32_to_f16_shuff(sum_sf, sum_sf);
         const uint32_t       b_off  = (b & 63u) * sizeof(__fp16);
         const HVX_VectorPred b_mask = Q6_Q_vsetq_R(b_off);
@@ -248,6 +257,7 @@ struct sum_rows_pipe_state {
     const struct fastdiv_values * div_ne012;
     uint32_t                      ir;
     uint32_t                      ir_end;
+    float                         row_scale;
 };
 
 static bool sum_rows_next_task(void * ctx, struct dma_pipe_task * task) {
@@ -274,7 +284,7 @@ static void sum_rows_push_in(dma_queue * dma_q, void * ctx, const struct dma_pip
 
 static void sum_rows_pipe_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
     struct sum_rows_pipe_state * s = (struct sum_rows_pipe_state *) ctx;
-    s->compute((const uint8_t *) in_spad, (uint8_t *) out_spad, s->ne00, task->len, s->src0_row_size_aligned);
+    s->compute((const uint8_t *) in_spad, (uint8_t *) out_spad, s->ne00, task->len, s->src0_row_size_aligned, s->row_scale);
 }
 
 static void sum_rows_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
@@ -326,6 +336,7 @@ static void sum_rows_thread(const htp_thread_t * th, unsigned int nth, unsigned 
         .div_ne012             = &smctx->kparams->div_ne012,
         .ir                    = src0_start_row,
         .ir_end                = src0_end_row,
+        .row_scale             = smctx->kparams->row_scale,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
