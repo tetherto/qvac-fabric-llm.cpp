@@ -101,7 +101,7 @@ public:
      */
     void start_loop(int64_t idle_sleep_ms = -1);
     void start_cooperative();
-    void step_cooperative();
+    void step_cooperative(const std::function<bool()> & after_admission);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
@@ -229,6 +229,7 @@ struct server_response_reader {
     size_t received_count = 0;
     bool cancelled = false;
     int polling_interval_seconds;
+    std::shared_ptr<bool> slot_admitted;
 
     // tracking generation state and partial tool calls
     // only used by streaming completions

@@ -389,10 +389,13 @@ void server_queue::start_cooperative() {
     time_last_task = ggml_time_ms();
 }
 
-void server_queue::step_cooperative() {
+void server_queue::step_cooperative(const std::function<bool()> & after_admission) {
     GGML_ASSERT(cooperative);
-    if (!process_new_tasks(false)) {
-        callback_update_slots();
+    while (!process_new_tasks(false)) {
+        if (!after_admission()) {
+            callback_update_slots();
+            break;
+        }
     }
 }
 
@@ -577,6 +580,7 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks,
     size_t index = 0;
     for (auto & task : tasks) {
         task.index = index++;
+        task.slot_admitted = slot_admitted;
         states.push_back(task_result_state(session));
         // for child tasks
         for (auto & child_task : task.child_tasks) {

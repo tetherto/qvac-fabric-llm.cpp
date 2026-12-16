@@ -78,7 +78,7 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
     void start_cooperative();
-    void step_cooperative();
+    void step_cooperative(const std::function<bool()> & after_admission);
 
     // terminate main loop (will unblock start_loop)
     void terminate();
@@ -173,7 +173,9 @@ struct server_routes {
     std::unique_ptr<server_response_reader> qvac_submit_chat(const server_http_req & req,
                                                             std::vector<raw_buffer> files,
                                                             std::string & reasoning_prefix,
-                                                            bool & tool_definitions_dropped);
+                                                            bool & tool_definitions_dropped,
+                                                            server_task_admission * admission,
+                                                            const std::shared_ptr<bool> & slot_admitted);
 
   private:
     json qvac_prepare(const server_http_req &   req,

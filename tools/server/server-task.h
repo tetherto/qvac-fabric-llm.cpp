@@ -192,6 +192,8 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
+    // Set on slot launch for a cooperative group, including before its first output.
+    std::shared_ptr<bool> slot_admitted;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context

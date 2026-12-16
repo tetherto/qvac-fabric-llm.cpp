@@ -2134,6 +2134,9 @@ private:
             task.params.qvac_contract || task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        if (slot.task->slot_admitted) {
+            *slot.task->slot_admitted = true;
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3315,6 +3318,27 @@ private:
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
                         break;
+                    }
+
+                    if (task.slot_admitted) {
+                        // Browser batches reserve per-slot position and KV capacity before prefill.
+                        const auto positions = task.tokens.pos_next();
+                        const auto cells = task.tokens.size();
+                        const auto cap = size_t(slot->n_ctx);
+                        const auto predict = task.params.n_predict;
+                        std::string error;
+                        if (cells > cap) {
+                            error = string_format("ContinuousBatchScheduler::submit: prompt of %zu KV cells exceeds per-sequence cap %zu (ctxTotalTokens / n_parallel)", cells, cap);
+                        } else if (positions >= slot->n_ctx) {
+                            error = string_format("ContinuousBatchScheduler::submit: prompt of %d tokens leaves no room under per-sequence cap %zu (ctxTotalTokens / n_parallel)", positions, cap);
+                        } else if (predict > 0 && size_t(predict) > cap - std::max(cells, size_t(positions))) {
+                            error = string_format("ContinuousBatchScheduler::submit: n_predict %d + prompt %zu KV cells exceeds per-sequence cap %zu (ctxTotalTokens / n_parallel)", predict, cells, cap);
+                        }
+                        if (!error.empty()) {
+                            send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
+                            queue_tasks.pop_deferred_task(slot->id);
+                            break;
+                        }
                     }
 
                     std::vector<server_slot *> child_slots;
@@ -5827,8 +5851,8 @@ void server_context::start_cooperative() {
     impl->queue_tasks.start_cooperative();
 }
 
-void server_context::step_cooperative() {
-    impl->queue_tasks.step_cooperative();
+void server_context::step_cooperative(const std::function<bool()> & after_admission) {
+    impl->queue_tasks.step_cooperative(after_admission);
 }
 
 void server_context::terminate() {
@@ -6137,15 +6161,33 @@ json server_routes::qvac_prepare_chat(const server_http_req & req,
 std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const server_http_req & req,
                                                                        std::vector<raw_buffer> files,
                                                                        std::string & reasoning_prefix,
-                                                                       bool & tool_definitions_dropped) {
+                                                                       bool & tool_definitions_dropped,
+                                                                       server_task_admission * admission,
+                                                                       const std::shared_ptr<bool> & slot_admitted) {
     if (!ctx_server.has_cap_chat()) {
         throw std::invalid_argument("this server does not support chat/completions");
     }
     common_chat_session session;
     auto prepared = qvac_prepare_chat(req, files, session, reasoning_prefix, tool_definitions_dropped);
+    if (admission && ctx_server.mctx) {
+        for (const auto & file : files) {
+            mtmd_helper_media_meta info;
+            const auto limit = ctx_server.init_opt.max_image_pixels;
+            if (mtmd_helper_get_media_meta(file.data(), file.size(), ctx_server.init_opt, &info) != 0 ||
+                (info.type == MTMD_HELPER_MEDIA_TYPE_IMAGE && (info.width == 0 || info.height == 0))) {
+                throw std::invalid_argument("[ImagePixelLimit] Unsupported or corrupt image: cannot determine dimensions before decoding.");
+            }
+            if (info.type == MTMD_HELPER_MEDIA_TYPE_IMAGE && limit && uint64_t(info.width) * info.height > limit) {
+                throw std::invalid_argument(string_format(
+                    "[ImagePixelLimit] Image %u x %u exceeds the %" PRIu64 " MP limit. Increase image-max-megapixels to allow larger images.",
+                    info.width, info.height, limit / 1000000));
+            }
+        }
+    }
     auto reader = std::make_unique<server_response_reader>(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+    reader->slot_admitted = slot_admitted;
     submit_completions(*reader, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
-                       nullptr, nullptr);
+                       nullptr, admission);
     return reader;
 }
 

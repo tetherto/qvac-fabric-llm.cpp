@@ -59,10 +59,19 @@ struct qvac_ram_entry {
 };
 
 struct qvac_fabric_server {
-    struct cooperative_job {
+    struct cooperative_request {
         std::unique_ptr<server_response_reader> reader;
+        std::shared_ptr<bool> slot_admitted;
         std::string reasoning_prefix;
+        std::string id;
+        std::string output;
+        int64_t enqueued_at_us = 0;
         qvac_fabric_server_stats stats{};
+    };
+    struct cooperative_job {
+        std::vector<cooperative_request> requests;
+        std::string error;
+        bool batch = false;
         bool cancel_requested = false;
     };
     common_params                                          params;
@@ -706,6 +715,43 @@ void flush_caches(qvac_fabric_server & server) {
     server.ram.clear();
 }
 
+struct batch_item {
+    std::string id;
+    const json * messages;
+    size_t offset;
+    size_t media_count;
+};
+
+std::vector<batch_item> parse_batch(const json & input, size_t media_count) {
+    if (!input.is_array()) {
+        throw std::invalid_argument("Batch input must be a non-empty array");
+    }
+    std::vector<batch_item> items;
+    items.reserve(input.size());
+    std::set<std::string> names;
+    size_t                offset = 0;
+    for (const auto & value : input) {
+        const auto name = value.at("id").get<std::string>();
+        if (name.empty() || !names.insert(name).second) {
+            throw std::invalid_argument("duplicate or empty batch id");
+        }
+        const auto & media_count_json = value.at("mediaCount");
+        if (!media_count_json.is_number_integer()) {
+            throw std::invalid_argument("invalid batch media count");
+        }
+        const auto count = media_count_json.get<int64_t>();
+        if (count < 0 || uint64_t(count) > media_count - offset) {
+            throw std::invalid_argument("invalid batch media count");
+        }
+        items.push_back({ name, &value.at("messages"), offset, size_t(count) });
+        offset += size_t(count);
+    }
+    if (items.empty() || offset != media_count) {
+        throw std::invalid_argument("empty batch or unused media buffers");
+    }
+    return items;
+}
+
 void run_group(qvac_fabric_server &                       server,
                const json &                               input,
                const qvac_fabric_server_media *           media,
@@ -717,36 +763,11 @@ void run_group(qvac_fabric_server &                       server,
     if (server.params.n_parallel < 2) {
         throw std::invalid_argument("Batch run() requires parallel >= 2");
     }
-
-    struct item {
-        std::string id;
-        std::string payload;
-        size_t      offset;
-        size_t      media_count;
-    };
-
-    std::vector<item>     items;
-    std::set<std::string> names;
-    size_t                offset = 0;
-    for (const auto & value : input) {
-        const auto name = value.at("id").get<std::string>();
-        if (name.empty() || !names.insert(name).second) {
-            throw std::invalid_argument("duplicate or empty batch id");
-        }
-        const auto count = value.at("mediaCount").get<size_t>();
-        if (count > media_count - offset) {
-            throw std::invalid_argument("invalid batch media count");
-        }
-        items.push_back({ name, value.at("messages").dump(), offset, count });
-        offset += count;
-    }
-    if (items.empty() || offset != media_count) {
-        throw std::invalid_argument("empty batch or unused media buffers");
-    }
+    const auto items       = parse_batch(input, media_count);
     const auto wave        = std::min(items.size(), size_t(server.params.n_parallel));
     bool       independent = true;
     for (size_t i = 0; i < wave; ++i) {
-        for (const auto & envelope : json::parse(items[i].payload)) {
+        for (const auto & envelope : *items[i].messages) {
             if (envelope.contains("cacheKey") || envelope.contains("baseCacheKey")) {
                 independent = false;
             }
@@ -785,8 +806,9 @@ void run_group(qvac_fabric_server &                       server,
                 } out{ item.id, outputs[index], output_mutex, token, user, {} };
                 stats[index].struct_size = sizeof(qvac_fabric_server_stats);
                 char       error[2048]{};
+                const auto payload = item.messages->dump();
                 const auto status = qvac_fabric_server_run(
-                    &server, id, item.payload.data(), item.payload.size(),
+                    &server, id, payload.data(), payload.size(),
                     item.media_count ? media + item.offset : nullptr, item.media_count,
                     [](const char * data, size_t size, void * ptr) noexcept {
                         auto & out = *static_cast<delivery *>(ptr);
@@ -1129,28 +1151,245 @@ int qvac_fabric_server_submit_cooperative(qvac_fabric_server * server, uint64_t 
     return qvac_fabric_server_submit_cooperative_media(server, id, payload, size, nullptr, 0, error, error_size);
 }
 
+namespace {
+
+qvac_fabric_server::cooperative_request submit_cooperative_request(
+    qvac_fabric_server & server, const json & input, const qvac_fabric_server_media * media, size_t media_count,
+    std::string id = {}, server_task_admission * admission = nullptr) {
+    auto prepared = chat_body(input, media, media_count, true);
+    auto & body = prepared.body;
+    if (body.contains("qvac_cacheKey") || body.contains("qvac_baseCacheKey") || json_value(body, "qvac_prefill", false)) {
+        throw std::invalid_argument("the cooperative proof does not support named caches or prefill-only requests");
+    }
+    // Reuse anonymous prompt prefixes in the live slots without named caches.
+    body["cache_prompt"] = server.share_cache;
+    qvac_fabric_server::cooperative_request item;
+    item.id = std::move(id);
+    if (admission) {
+        item.slot_admitted = std::make_shared<bool>(false);
+    }
+    bool tool_definitions_dropped = false;
+    item.reader = server.routes->qvac_submit_chat(request(body, [] { return false; }), std::move(prepared.files),
+                                                 item.reasoning_prefix, tool_definitions_dropped, admission,
+                                                 item.slot_admitted);
+    item.stats.backend_device = server.backend_device;
+    item.stats.tool_definitions_dropped = tool_definitions_dropped;
+    return item;
+}
+
+void validate_cooperative_job(const qvac_fabric_server * server, uint64_t id) {
+    if (!server || !server->cooperative || server->cooperative_jobs.count(id)) {
+        throw std::invalid_argument("invalid cooperative completion job");
+    }
+}
+
+std::string cooperative_error(const std::string & message, const char * code) {
+    return json{{"error", message}, {"code", code}}.dump();
+}
+
+void cancel_cooperative_job(qvac_fabric_server::cooperative_job & job) {
+    if (job.cancel_requested) {
+        return;
+    }
+    // A multi-item browser batch cannot return a successful partial result if any item never got a slot.
+    if (job.error.empty() && job.requests.size() > 1 &&
+        std::any_of(job.requests.begin(), job.requests.end(), [](const auto & item) { return !*item.slot_admitted; })) {
+        job.error = cooperative_error("ContinuousBatchScheduler: request cancelled before it could run "
+                                      "(queued behind the parallel limit when its group was cancelled)",
+                                      "[ LLM :: Cancelled ]");
+    }
+    for (auto & item : job.requests) {
+        item.reader->stop();
+    }
+    job.cancel_requested = true;
+}
+
+json cooperative_stats(const qvac_fabric_server & server, const qvac_fabric_server::cooperative_job & job) {
+    auto stats = job.requests.front().stats;
+    bool has_stop_reason = true;
+    if (job.batch) {
+        stats = {};
+        stats.backend_device = server.backend_device;
+        stats.stop_reason = job.requests.front().stats.stop_reason;
+        has_stop_reason = *job.requests.front().slot_admitted;
+        size_t ttft_count = 0;
+        size_t tps_count = 0;
+        double weighted_concurrency = 0;
+        for (const auto & item : job.requests) {
+            const auto & part = item.stats;
+            stats.prompt_tokens += part.prompt_tokens;
+            stats.generated_tokens += part.generated_tokens;
+            stats.cached_tokens += part.cached_tokens;
+            stats.tool_definitions_dropped += part.tool_definitions_dropped;
+            stats.prompt_work_ms += part.prompt_work_ms;
+            weighted_concurrency += (part.prompt_tokens + part.generated_tokens) * part.avg_concurrent_seq;
+            if (part.ttft_ms > 0) {
+                stats.ttft_ms += part.ttft_ms;
+                ++ttft_count;
+            }
+            if (part.tokens_per_second > 0) {
+                stats.tokens_per_second += part.tokens_per_second;
+                ++tps_count;
+            }
+            has_stop_reason &= part.stop_reason == stats.stop_reason;
+        }
+        stats.ttft_ms /= std::max(ttft_count, size_t(1));
+        stats.tokens_per_second /= std::max(tps_count, size_t(1));
+        const auto tokens = stats.prompt_tokens + stats.generated_tokens;
+        stats.avg_concurrent_seq = tokens > 0 ? weighted_concurrency / tokens : 1;
+        stats.prompt_tokens_per_second = stats.prompt_work_ms > 0 ? 1000.0 * stats.prompt_tokens / stats.prompt_work_ms : 0;
+    }
+    json result{
+        {"TTFT", stats.ttft_ms}, {"TPS", stats.tokens_per_second}, {"ppTPS", stats.prompt_tokens_per_second},
+        {"CacheTokens", (job.batch || server.share_cache) ? stats.cached_tokens : 0}, {"promptTokens", stats.prompt_tokens},
+        {"generatedTokens", stats.generated_tokens}, {"avgConcurrentSeq", stats.avg_concurrent_seq},
+        {"toolDefinitionsDropped", stats.tool_definitions_dropped}, {"backendDevice", stats.backend_device},
+    };
+    if (!job.batch) {
+        result["visionEncodeMs"] = stats.vision_encode_ms;
+        result["visionEncodeTiles"] = stats.vision_encode_tiles;
+    }
+    if (has_stop_reason) {
+        result["stopReason"] = stats.stop_reason;
+    }
+    return result;
+}
+
+template <typename Emit>
+bool drain_cooperative_request(qvac_fabric_server::cooperative_request & item, bool batch, std::string & error,
+                               const Emit & emit) {
+    const auto output = [&](const std::string & text) {
+        if (text.empty()) {
+            return true;
+        }
+        if (!batch) {
+            return !emit("Output", text);
+        }
+        item.output += text;
+        return !emit("BatchOutput", json{{"type", "batch_output"}, {"id", item.id}, {"output", text}}.dump());
+    };
+
+    auto & stats = item.stats;
+    while (const auto result = item.reader->try_next()) {
+        const auto data = result->to_json();
+        if (result->is_error()) {
+            const auto type = json_value(data, "type", std::string());
+            const auto code = batch && type == "invalid_request_error" ? "[ LLM :: InvalidArgument ]" :
+                              type == "exceed_context_size_error" ? "[ LLM :: ContextLengthExeeded ]" : "INTERNAL_ERROR";
+            error = cooperative_error(json_value(data, "message", std::string("Generation failed")), code);
+            return false;
+        }
+        stats.generated_tokens = json_value(data, "tokens_predicted", int64_t(0));
+        stats.cached_tokens = json_value(data, "tokens_cached", stats.cached_tokens);
+        if (data.contains("tokens_evaluated")) {
+            stats.prompt_tokens = json_value(data, "tokens_evaluated", int64_t(0)) -
+                                  json_value(data, "prompt_tokens_cached", int64_t(0));
+        }
+        if (data.contains("timings")) {
+            const auto & timing = data.at("timings");
+            stats.prompt_tokens = json_value(timing, "prompt_n", stats.prompt_tokens);
+            stats.prompt_work_ms = json_value(timing, "qvac_prompt_ms", 0.0);
+            if (!batch) {
+                stats.ttft_ms = stats.prompt_work_ms;
+            }
+            stats.tokens_per_second = json_value(timing, "predicted_per_second", 0.0);
+            stats.avg_concurrent_seq = json_value(timing, "avg_concurrent_seq", 1.0);
+            stats.vision_encode_ms = json_value(timing, "vision_encode_ms", 0.0);
+            stats.vision_encode_tiles = json_value(timing, "vision_encode_tiles", int64_t(0));
+            stats.prompt_tokens_per_second = stats.prompt_work_ms > 0
+                ? 1000.0 * stats.prompt_tokens / stats.prompt_work_ms
+                : json_value(timing, "prompt_per_second", 0.0);
+        }
+        if (batch && stats.generated_tokens > 0 && stats.ttft_ms == 0) {
+            // A cancelled request may never get a final result with sampling timestamps.
+            stats.ttft_ms = (ggml_time_us() - item.enqueued_at_us) / 1000.0;
+        }
+        if (batch && result->is_stop() && stats.generated_tokens > 0) {
+            const auto & timing = static_cast<const server_task_result_cmpl_final &>(*result).stats;
+            stats.ttft_ms = (timing.t_prompt_last - item.enqueued_at_us) / 1000.0;
+        }
+        if (stats.generated_tokens > 0 && !item.reasoning_prefix.empty() &&
+            !output(std::exchange(item.reasoning_prefix, {}))) {
+            return false;
+        }
+        if (!result->is_stop()) {
+            if (!output(json_value(data, "content", std::string()))) {
+                return false;
+            }
+            continue;
+        }
+        const auto reason = json_value(data, "stop_type", std::string());
+        stats.stop_reason = json_value(data, "truncated", false) ? 5 :
+                            reason == "eos" ? 1 : reason == "word" ? 2 : reason == "limit" ? 3 : 0;
+        if (reason == "eos" && stats.generated_tokens > 0) {
+            const auto sampled = stats.generated_tokens--;
+            stats.tokens_per_second *= double(stats.generated_tokens) / sampled;
+        }
+        if (reason == "word" && !output(json_value(data, "stopping_word", std::string()))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Emit>
+bool drain_cooperative_job(qvac_fabric_server::cooperative_job & job, const Emit & emit) {
+    for (auto & item : job.requests) {
+        if (!drain_cooperative_request(item, job.batch, job.error, emit)) {
+            cancel_cooperative_job(job);
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uint64_t id,
                                                const char * payload, size_t size,
                                                const qvac_fabric_server_media * media, size_t media_count,
                                                char * error, size_t error_size) {
     return guarded(error, error_size, [&] {
-        if (!server || !server->cooperative || server->cooperative_jobs.count(id)) {
-            throw std::invalid_argument("invalid cooperative completion job");
-        }
-        auto prepared = chat_body(parse(payload, size), media, media_count, true);
-        auto & body = prepared.body;
-        if (body.contains("qvac_cacheKey") || body.contains("qvac_baseCacheKey") ||
-            json_value(body, "qvac_prefill", false)) {
-            throw std::invalid_argument("the cooperative proof does not support named caches or prefill-only requests");
-        }
-        // Reuse anonymous prompt prefixes in the live slots without named caches.
-        body["cache_prompt"] = server->share_cache;
+        validate_cooperative_job(server, id);
         qvac_fabric_server::cooperative_job job;
-        bool tool_definitions_dropped = false;
-        job.reader = server->routes->qvac_submit_chat(request(body, [] { return false; }), std::move(prepared.files),
-                                                      job.reasoning_prefix, tool_definitions_dropped);
-        job.stats.backend_device = server->backend_device;
-        job.stats.tool_definitions_dropped = tool_definitions_dropped;
+        job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
+        server->cooperative_jobs.emplace(id, std::move(job));
+    });
+}
+
+int qvac_fabric_server_submit_cooperative_batch(qvac_fabric_server * server, uint64_t id,
+                                               const char * payload, size_t size,
+                                               const qvac_fabric_server_media * media, size_t media_count,
+                                               char * error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        validate_cooperative_job(server, id);
+        if (server->params.n_parallel < 2) {
+            throw std::invalid_argument("Batch run() requires the model loaded with parallel >= 2");
+        }
+        if (media_count && !media) {
+            throw std::invalid_argument("missing batch media buffers");
+        }
+        const auto input = parse(payload, size);
+        auto items = parse_batch(input, media_count);
+        server_task_admission admission(items.size());
+        qvac_fabric_server::cooperative_job job;
+        job.batch = true;
+        job.requests.reserve(items.size());
+        try {
+            for (auto & item : items) {
+                const auto * buffers = item.media_count ? media + item.offset : nullptr;
+                job.requests.push_back(submit_cooperative_request(*server, *item.messages, buffers, item.media_count,
+                                                                 std::move(item.id), &admission));
+            }
+        } catch (const std::invalid_argument & e) {
+            // A prepared sibling has no scheduled inference until all prompts reach the admission gate.
+            job.requests.clear();
+            job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
+        }
+        const auto enqueued_at_us = ggml_time_us();
+        for (auto & item : job.requests) {
+            item.enqueued_at_us = enqueued_at_us;
+        }
         server->cooperative_jobs.emplace(id, std::move(job));
     });
 }
@@ -1162,14 +1401,20 @@ int qvac_fabric_server_cancel_cooperative(qvac_fabric_server * server, uint64_t 
         }
         const auto job = server->cooperative_jobs.find(id);
         if (job != server->cooperative_jobs.end()) {
-            job->second.reader->stop();
-            job->second.cancel_requested = true;
+            cancel_cooperative_job(job->second);
         }
     });
 }
 
 size_t qvac_fabric_server_pending_cooperative(const qvac_fabric_server * server) {
-    return server ? server->cooperative_jobs.size() : 0;
+    size_t pending = 0;
+    if (server) {
+        for (const auto & [id, job] : server->cooperative_jobs) {
+            pending += std::count_if(job.requests.begin(), job.requests.end(),
+                                     [](const auto & item) { return item.reader->has_next(); });
+        }
+    }
+    return pending;
 }
 
 int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric_server_event_cb callback,
@@ -1178,89 +1423,48 @@ int qvac_fabric_server_step_cooperative(qvac_fabric_server * server, qvac_fabric
         if (!server || !server->cooperative || !callback) {
             throw std::invalid_argument("invalid cooperative server step");
         }
-        server->context->step_cooperative();
+        const auto emit = [&](uint64_t id, const char * event, const std::string & data) {
+            return callback(id, event, data.data(), data.size(), user) != 0;
+        };
+        const auto drain = [&](uint64_t id, qvac_fabric_server::cooperative_job & job) {
+            return drain_cooperative_job(job, [&](const char * event, const std::string & data) {
+                return emit(id, event, data);
+            });
+        };
+        server->context->step_cooperative([&] {
+            // Reject a failed admission wave before generating output from its siblings.
+            bool cancelled = false;
+            for (auto & [id, job] : server->cooperative_jobs) {
+                if (!job.cancel_requested && !drain(id, job)) {
+                    cancelled = true;
+                }
+            }
+            return cancelled;
+        });
         for (auto it = server->cooperative_jobs.begin(); it != server->cooperative_jobs.end();) {
             const auto id = it->first;
             auto & job = it->second;
-            const auto emit = [&](const char * event, const std::string & data) {
-                return callback(id, event, data.data(), data.size(), user) != 0;
-            };
-            auto & stats = job.stats;
-            const auto finish = [&] {
-                emit("JobEnded", json{
-                    {"TTFT", stats.ttft_ms}, {"TPS", stats.tokens_per_second},
-                    {"ppTPS", stats.prompt_tokens_per_second},
-                    {"CacheTokens", server->share_cache ? stats.cached_tokens : 0},
-                    {"promptTokens", stats.prompt_tokens}, {"generatedTokens", stats.generated_tokens},
-                    {"avgConcurrentSeq", stats.avg_concurrent_seq},
-                    {"visionEncodeMs", stats.vision_encode_ms}, {"visionEncodeTiles", stats.vision_encode_tiles},
-                    {"toolDefinitionsDropped", stats.tool_definitions_dropped},
-                    {"backendDevice", stats.backend_device}, {"stopReason", stats.stop_reason}
-                }.dump());
-            };
-            if (job.cancel_requested) {
-                // A single browser request settles with any output produced before cancellation.
-                finish();
-                it = server->cooperative_jobs.erase(it);
-                continue;
-            }
-            const auto output = [&](const std::string & data) {
-                if (data.empty() || !emit("Output", data)) {
-                    return true;
-                }
-                job.reader->stop();
-                job.cancel_requested = true;
-                return false;
-            };
-            while (const auto result = job.reader->try_next()) {
-                const auto data = result->to_json();
-                if (result->is_error()) {
-                    emit("Error", json_value(data, "message", std::string("Generation failed")));
-                    break;
-                }
-                stats.generated_tokens = json_value(data, "tokens_predicted", int64_t(0));
-                stats.cached_tokens = json_value(data, "tokens_cached", stats.cached_tokens);
-                if (data.contains("tokens_evaluated")) {
-                    stats.prompt_tokens = json_value(data, "tokens_evaluated", int64_t(0)) -
-                                          json_value(data, "prompt_tokens_cached", int64_t(0));
-                }
-                if (data.contains("timings")) {
-                    const auto & timing = data.at("timings");
-                    stats.prompt_tokens = json_value(timing, "prompt_n", stats.prompt_tokens);
-                    stats.ttft_ms = json_value(timing, "qvac_prompt_ms", 0.0);
-                    stats.tokens_per_second = json_value(timing, "predicted_per_second", 0.0);
-                    stats.avg_concurrent_seq = json_value(timing, "avg_concurrent_seq", 1.0);
-                    stats.vision_encode_ms = json_value(timing, "vision_encode_ms", 0.0);
-                    stats.vision_encode_tiles = json_value(timing, "vision_encode_tiles", int64_t(0));
-                    stats.prompt_tokens_per_second = stats.ttft_ms > 0
-                        ? 1000.0 * stats.prompt_tokens / stats.ttft_ms
-                        : json_value(timing, "prompt_per_second", 0.0);
-                }
-                if (stats.generated_tokens > 0 && !job.reasoning_prefix.empty()) {
-                    if (!output(std::exchange(job.reasoning_prefix, {}))) {
-                        break;
-                    }
-                }
-                if (!result->is_stop()) {
-                    const auto text = json_value(data, "content", std::string());
-                    if (!output(text)) {
-                        break;
-                    }
+            if (!job.cancel_requested) {
+                // Let the next step process queued slot releases before delivering the terminal.
+                if (!drain(id, job) || std::any_of(job.requests.begin(), job.requests.end(),
+                                                  [](const auto & item) { return item.reader->has_next(); })) {
+                    ++it;
                     continue;
                 }
-                const auto reason = json_value(data, "stop_type", std::string());
-                stats.stop_reason = json_value(data, "truncated", false) ? 5 :
-                                    reason == "eos" ? 1 : reason == "word" ? 2 : reason == "limit" ? 3 : 0;
-                if (reason == "eos" && stats.generated_tokens > 0) {
-                    const auto sampled = stats.generated_tokens--;
-                    stats.tokens_per_second *= double(stats.generated_tokens) / sampled;
-                }
-                if (reason == "word" && !output(json_value(data, "stopping_word", std::string()))) {
-                    break;
-                }
-                finish();
             }
-            it = job.cancel_requested || job.reader->has_next() ? std::next(it) : server->cooperative_jobs.erase(it);
+            if (!job.error.empty()) {
+                emit(id, "Error", job.error);
+            } else {
+                if (job.batch) {
+                    json result = json::array();
+                    for (const auto & item : job.requests) {
+                        result.push_back(item.output);
+                    }
+                    emit(id, "BatchResult", result.dump());
+                }
+                emit(id, "JobEnded", cooperative_stats(*server, job).dump());
+            }
+            it = server->cooperative_jobs.erase(it);
         }
     });
 }
