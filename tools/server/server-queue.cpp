@@ -76,6 +76,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
 void server_queue::defer(server_task && task) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     QUE_DBG("defer task, id = %d\n", task.id);
+    task.cooperative_wake_slot = -1;
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -89,12 +90,21 @@ int server_queue::get_new_id() {
 
 void server_queue::pop_deferred_task(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    pop_deferred_task_locked(id_slot);
+    time_last_task = ggml_time_ms();
+    condition_tasks.notify_one();
+}
+
+void server_queue::pop_deferred_task_locked(int id_slot) {
     if (!queue_tasks_deferred.empty()) {
         // try to find a task that uses the specified slot
         bool found = false;
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
             if (it->id_slot == id_slot) {
                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+                if (cooperative) {
+                    it->cooperative_wake_slot = id_slot;
+                }
                 queue_tasks.emplace_front(std::move(*it));
                 queue_tasks_deferred.erase(it);
                 found = true;
@@ -111,13 +121,14 @@ void server_queue::pop_deferred_task(int id_slot) {
             }
             if (next != queue_tasks_deferred.end()) {
                 QUE_DBG("pop deferred task, id_task = %d\n", next->id);
+                if (cooperative) {
+                    next->cooperative_wake_slot = id_slot;
+                }
                 queue_tasks.emplace_front(std::move(*next));
                 queue_tasks_deferred.erase(next);
             }
         }
     }
-    time_last_task = ggml_time_ms();
-    condition_tasks.notify_one();
 }
 
 void server_queue::wait_until_no_sleep() {
@@ -419,6 +430,8 @@ void server_queue::cleanup_pending_task(int id_target) {
     auto rm_func = [id_target](const server_task & task) {
         return task.id == id_target;
     };
+    const auto pending = std::find_if(queue_tasks.begin(), queue_tasks.end(), rm_func);
+    const int wake_slot = pending == queue_tasks.end() ? -1 : pending->cooperative_wake_slot;
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
         queue_tasks.end());
@@ -429,6 +442,10 @@ void server_queue::cleanup_pending_task(int id_target) {
     queue_tasks_unhandled.erase(
         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
         queue_tasks_unhandled.end());
+    if (wake_slot >= 0) {
+        // Cancelling a woken waiter must hand its available slot to the next task.
+        pop_deferred_task_locked(wake_slot);
+    }
 }
 
 //

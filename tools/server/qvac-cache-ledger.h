@@ -28,6 +28,22 @@ struct Ledger {
     std::vector<Entry> entries;
 };
 
+inline size_t reusable_prefix(const Ledger & saved, const Ledger & prompt, bool trimmable) {
+    const auto same = [](const Entry & a, const Entry & b) {
+        return a.kind == b.kind && a.identity == b.identity && a.positions == b.positions && a.cacheTokens == b.cacheTokens;
+    };
+    const auto end = std::mismatch(saved.entries.begin(), saved.entries.end(), prompt.entries.begin(),
+                                   prompt.entries.end(), same).first;
+    if (!trimmable && end != saved.entries.end()) {
+        return 0;
+    }
+    size_t cells = 0;
+    for (auto it = saved.entries.begin(); it != end; ++it) {
+        cells += it->cacheTokens;
+    }
+    return cells;
+}
+
 inline uint64_t hashBytes(const void * data, size_t size) {
     // Stable FNV-1a identity. This is not a security boundary; it prevents a
     // media span from being reused for different content.

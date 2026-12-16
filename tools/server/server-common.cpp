@@ -742,7 +742,7 @@ std::vector<char> server_tokens::serialize() const {
     return writer.take();
 }
 
-std::vector<char> server_tokens::qvac_serialize() const {
+qvac_cache::Ledger server_tokens::qvac_ledger() const {
     qvac_cache::Ledger ledger;
     for (size_t i = 0; i < tokens.size();) {
         const auto media = map_idx_to_media.find(i);
@@ -758,7 +758,11 @@ std::vector<char> server_tokens::qvac_serialize() const {
             ledger.entries.push_back({ qvac_cache::EntryKind::Token, tokens[i++], 1, 1 });
         }
     }
-    const auto   words = qvac_cache::serialize(ledger, pos_next(), tokens.size());
+    return ledger;
+}
+
+std::vector<char> server_tokens::qvac_serialize() const {
+    const auto   words = qvac_cache::serialize(qvac_ledger(), pos_next(), tokens.size());
     const auto * bytes = reinterpret_cast<const char *>(words.data());
     return { bytes, bytes + words.size() * sizeof(llama_token) };
 }

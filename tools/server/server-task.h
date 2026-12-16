@@ -179,7 +179,7 @@ struct server_task_cache_hooks {
     bool named = false;
     std::function<int()> select_slot;
     std::function<void(server_task &, int)> prepare_slot;
-    std::function<void(bool completed, bool sampled)> release_slot;
+    std::function<void(bool completed, bool prefill_completed)> release_slot;
 };
 
 struct server_task {
@@ -191,6 +191,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+    int cooperative_wake_slot = -1;
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
@@ -227,6 +228,7 @@ struct server_task {
     bool                                             qvac_disk_snapshot = false;
     std::shared_ptr<const server_prompt_cache_state> qvac_state;
     std::shared_ptr<const server_tokens>             qvac_reference;
+    std::shared_ptr<const llama_tokens>              qvac_cache_words;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;

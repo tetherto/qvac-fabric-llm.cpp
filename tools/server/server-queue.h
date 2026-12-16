@@ -153,6 +153,7 @@ private:
     // returns true if the queue is terminated, false if there is no more task to process
     // while yielding, declined tasks are moved to queue_tasks_unhandled
     bool process_new_tasks(bool is_yielding);
+    void pop_deferred_task_locked(int id_slot);
 
     // for worker_t
     void worker_loop();

@@ -10,6 +10,8 @@
 
 #include "json.h"
 
+namespace qvac_cache { struct Ledger; }
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -253,6 +255,7 @@ public:
     llama_tokens get_text_tokens() const;
 
     std::vector<char> serialize() const;
+    qvac_cache::Ledger qvac_ledger() const;
     std::vector<char>    qvac_serialize() const;
     static server_tokens deserialize(const llama_tokens &  packed,
                                      bool                  has_mtmd,

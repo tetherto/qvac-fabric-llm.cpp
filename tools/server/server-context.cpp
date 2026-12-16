@@ -427,7 +427,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
-    std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+    std::function<void(const server_slot &, bool)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
@@ -687,6 +687,7 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            const bool prefill_completed = state == SLOT_STATE_DONE_PROMPT || state == SLOT_STATE_GENERATING;
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -700,7 +701,7 @@ struct server_slot {
                 prompt_clear();
             }
 
-            callback_on_reset(*this);
+            callback_on_reset(*this, prefill_completed);
 
             reset();
 
@@ -1644,13 +1645,13 @@ private:
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
-            slot.callback_on_reset = [this](const server_slot & slot) {
+            slot.callback_on_reset = [this](const server_slot & slot, bool prefill_completed) {
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
                 if (slot.task && slot.task->cache_hooks) {
-                    slot.task->cache_hooks->release_slot(slot.completion_sent, slot.stats.n_gen > 0);
+                    slot.task->cache_hooks->release_slot(slot.completion_sent, prefill_completed);
                 }
             };
 
@@ -2448,7 +2449,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
-        slot.completion_sent = true;
+        slot.completion_sent = !slot.truncated;
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -3695,6 +3696,9 @@ private:
                                 input.read(reinterpret_cast<char *>(packed.data()), n_packed * sizeof(llama_token));
                                 if (!input) throw std::runtime_error("Truncated cache token metadata");
                                 const llama_tokens words(packed.begin(), packed.begin() + n_packed);
+                                if (task.qvac_cache_words && words != *task.qvac_cache_words) {
+                                    throw std::runtime_error("Cache donor changed after indexing");
+                                }
                                 const size_t       saved_tokens =
                                     qvac_cache::hasMarker(words.data(), words.size()) ?
                                         qvac_cache::deserialize(words.data(), words.size()).cacheTokens :
@@ -3712,6 +3716,9 @@ private:
                             throw std::runtime_error("No available space in KV cache or invalid slot save file");
                         }
                         packed.resize(n_packed);
+                        if (task.qvac_cache_words && packed != *task.qvac_cache_words) {
+                            throw std::runtime_error("Cache donor changed while restoring");
+                        }
 
                         server_tokens restored =
                             server_tokens::deserialize(packed, mctx != nullptr, task.qvac_reference.get());
@@ -4534,7 +4541,8 @@ private:
                                 return;
                             }
                         } else {
-                            if (slot.task->n_tokens() >= slot.n_ctx) {
+                            const bool prefill = slot.task->cache_hooks && slot.task->params.n_predict == 0;
+                            if (slot.task->n_tokens() > slot.n_ctx || (!prefill && slot.task->n_tokens() == slot.n_ctx)) {
                                 send_error(slot,
                                            slot.task->params.qvac_contract ? [&] {
                                                const auto cached = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -5885,6 +5893,48 @@ void server_context::step_cooperative(const std::function<bool()> & after_admiss
 bool server_context::cooperative_slot_idle(int id) const {
     const auto * slot = impl->get_slot_by_id(id);
     return slot && !slot->is_processing();
+}
+
+bool server_context::cooperative_slot_empty(int id) const {
+    const auto * slot = impl->get_slot_by_id(id);
+    return slot && !slot->is_processing() && slot->prompt.n_tokens() == 0;
+}
+
+bool server_context::cooperative_cache_trimmable() const {
+    return !impl->qvac_untrimmable() && impl->n_swa == 0;
+}
+
+size_t server_context::cooperative_cache_prefix(int id, const server_tokens & tokens, bool prefill) const {
+    const auto * slot = impl->get_slot_by_id(id);
+    if (!slot) {
+        return 0;
+    }
+    auto prefix = slot->prompt.tokens.get_common_prefix(tokens);
+    if (cooperative_cache_trimmable()) {
+        return prefix;
+    }
+    if (!prefill && prefix == tokens.size()) {
+        while (prefix > 0 && tokens[prefix - 1] == LLAMA_TOKEN_NULL) {
+            --prefix;
+        }
+        if (prefix > 0) {
+            --prefix;
+        }
+    }
+    if (!impl->qvac_untrimmable() && prefix > 0) {
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(impl->ctx_tgt), id);
+        return pos_min < 0 ? 0 : slot->prompt.get_reuse(prefix, prefix < tokens.size(), impl->n_swa, pos_min).n_past;
+    }
+    if (prefix == slot->prompt.tokens.size()) {
+        return prefix;
+    }
+    size_t reusable = 0;
+    for (const auto & checkpoint : slot->prompt.checkpoints) {
+        if (checkpoint->n_tokens <= prefix) {
+            reusable = std::max(reusable, size_t(checkpoint->n_tokens));
+        }
+    }
+    return reusable;
 }
 
 void server_context::terminate() {

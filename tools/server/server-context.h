@@ -81,6 +81,9 @@ struct server_context {
     void start_cooperative();
     void step_cooperative(const std::function<bool()> & after_admission);
     bool cooperative_slot_idle(int id) const;
+    bool cooperative_slot_empty(int id) const;
+    bool cooperative_cache_trimmable() const;
+    size_t cooperative_cache_prefix(int id, const server_tokens & tokens, bool prefill) const;
 
     // terminate main loop (will unblock start_loop)
     void terminate();
