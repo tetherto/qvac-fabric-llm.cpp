@@ -2,9 +2,8 @@
 set -uo pipefail
 
 readonly MOBILE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly DEFAULT_GITHUB_REPO="tetherto/qvac"
+readonly DEFAULT_GITHUB_REPO="tetherto/qvac-fabric"
 readonly DEFAULT_WORKFLOW="speech-benchmark-mobile.yml"
-readonly DEFAULT_WORKFLOW_REF="main"
 readonly RESULTS_ARTIFACT="speech-bench-mobile-results"
 readonly RUN_LOOKUP_ATTEMPTS=30
 readonly RUN_LOOKUP_SECONDS="${RUN_LOOKUP_SECONDS:-10}"
@@ -21,11 +20,10 @@ FAMILIES_REQUEST="$ALL"
 
 trigger_usage() {
   cat <<USAGE >&2
-usage: trigger.sh [--devices a,b|all] [--families a,b|all] [--quick] [--ref REF] [--workflow-ref BRANCH] [--label NAME] [--no-mail]
+usage: trigger.sh [--devices a,b|all] [--families a,b|all] [--quick] [--ref BRANCH] [--label NAME] [--no-mail]
   Starts the Device Farm benchmark workflow, waits for it, and saves each phone's results and report
   under \$MOBILE_HOME/<phone>/runs/<date>[-NAME] on this machine (MOBILE_HOME defaults to ~/speech-bench-mobile).
-  --ref           the qvac-fabric-llm.cpp branch, tag or commit to benchmark (default: ENGINE_BRANCH)
-  --workflow-ref  the branch of the repository that hosts the workflow (default: main)
+  --ref  the branch or tag to benchmark; the workflow of that ref runs (default: ENGINE_BRANCH)
 USAGE
 }
 
@@ -36,7 +34,6 @@ parse_trigger_arguments() {
       --families) FAMILIES_REQUEST="$2"; shift 2 ;;
       --quick) QUICK=1; shift ;;
       --ref) FABRIC_REF="$2"; shift 2 ;;
-      --workflow-ref) WORKFLOW_REF="$2"; shift 2 ;;
       --label) valid_label "$2" || { trigger_usage; exit 2; }; LABEL="$2"; shift 2 ;;
       --no-mail) MAIL=0; shift ;;
       -h|--help) trigger_usage; exit 0 ;;
@@ -50,7 +47,6 @@ load_trigger_config() {
   setup_path
   GITHUB_REPO="${GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
   WORKFLOW="${WORKFLOW:-$DEFAULT_WORKFLOW}"
-  WORKFLOW_REF="${WORKFLOW_REF:-$DEFAULT_WORKFLOW_REF}"
   FABRIC_REF="${FABRIC_REF:-$ENGINE_BRANCH}"
 }
 
@@ -61,7 +57,7 @@ new_request_id() { echo "$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)-$$"; }
 quick_flag() { if [ "$QUICK" = 1 ]; then echo true; else echo false; fi; }
 
 dispatch_workflow() {
-  gh workflow run "$WORKFLOW" --repo "$GITHUB_REPO" --ref "$WORKFLOW_REF" -f fabric_ref="$FABRIC_REF" -f devices="$DEVICES" \
+  gh workflow run "$WORKFLOW" --repo "$GITHUB_REPO" --ref "$FABRIC_REF" -f devices="$DEVICES" \
     -f families="$FAMILIES_REQUEST" -f quick="$(quick_flag)" -f request_id="$1"
 }
 
@@ -137,7 +133,7 @@ main() {
   request="$(new_request_id)"
   downloads="$(mktemp -d)"
   trap "rm -rf '$downloads'" EXIT
-  log "dispatch $WORKFLOW on $GITHUB_REPO@$WORKFLOW_REF fabric=$FABRIC_REF devices=$DEVICES families=$FAMILIES_REQUEST request=$request"
+  log "dispatch $WORKFLOW on $GITHUB_REPO@$FABRIC_REF devices=$DEVICES families=$FAMILIES_REQUEST request=$request"
   dispatch_workflow "$request" || trigger_fail "could not start the workflow"
   run="$(find_run "$request")" || trigger_fail "the workflow run for $request did not appear"
   log "watching run $run"

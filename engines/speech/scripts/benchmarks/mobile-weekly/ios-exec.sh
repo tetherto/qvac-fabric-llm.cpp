@@ -3,11 +3,18 @@ set -euo pipefail
 
 readonly WRAPPER_NAME="ios-exec"
 readonly TRANSPORT="${IOS_BENCH_TRANSPORT:-simulator}"
-readonly KNOWN_TRANSPORTS="simulator device"
+readonly KNOWN_TRANSPORTS="simulator device devicefarm"
 readonly DEVICE="${IOS_BENCH_DEVICE:-booted}"
 readonly BUNDLE_ID="${IOS_BENCH_BUNDLE_ID:-to.tether.qvac.SpeechBenchHost}"
 readonly HOST_APP="${IOS_BENCH_APP:-}"
 readonly XCRUN_TOOL="${XCRUN:-xcrun}"
+readonly AFC_TOOL="${PYMOBILEDEVICE3:-pymobiledevice3}"
+readonly CURL_TOOL="${CURL:-curl}"
+readonly APPIUM_SESSION_URL="${IOS_BENCH_APPIUM_SESSION_URL:-}"
+readonly APP_POLL_SECONDS="${IOS_BENCH_POLL_SECONDS:-2}"
+readonly APP_RUNNING_STATES="2 3 4"
+readonly PROGRAM_SET="${IOS_BENCH_PROGRAM_SET:-}"
+readonly PROGRAM_SET_SEPARATOR="-"
 readonly WORK_DIR="Documents/speech-bench"
 readonly MIRROR_NAME="host"
 readonly REQUEST_NAME="request"
@@ -20,6 +27,9 @@ readonly STDOUT_FILE="stdout"
 readonly STDERR_FILE="stderr"
 readonly MEASUREMENTS_FILE="measurements"
 readonly LAUNCH_LOG="launch.log"
+readonly TRANSFER_LOG="transfer.log"
+readonly PUSH_TREE_NAME="push-tree"
+readonly PULL_SCRATCH_NAME="pulled"
 readonly INSTALLED_APPS_FILE="installed-apps.json"
 readonly BUILD_ID_FILE="build-id"
 readonly RUN_ID_KEY="run_id"
@@ -29,6 +39,7 @@ readonly PEAK_MEMORY_KEY="peak_rss_kib"
 readonly DEVICE_STATE_KEYS="physical_memory_kib thermal_state processor_count system_version device_model device_name cpu_brand kernel_release gpu_name"
 readonly DEVICE_FILE_DOMAIN="appDataContainer"
 readonly OUTPUT_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+readonly PUSH_RECORDS_DIR="$OUTPUT_ROOT/.ios-pushed"
 readonly TIME_FLAGS="-v -l"
 readonly VERSION_FLAG="--version"
 readonly RELEASE_FLAG="--release"
@@ -98,6 +109,79 @@ device_push() { device_copy to --source "$(followed_link "$1")" --destination "$
 device_pull() { device_copy from --source "$WORK_DIR/$1" --destination "$2"; }
 
 device_launch() { "$XCRUN_TOOL" devicectl device process launch --device "$DEVICE" --terminate-existing --console "$BUNDLE_ID"; }
+
+app_files() {
+  local direction="$1"
+  shift
+  "$AFC_TOOL" apps "$direction" --udid "$DEVICE" --documents "$BUNDLE_ID" "$@" >> "$STAGING/$TRANSFER_LOG" 2>&1
+}
+
+device_work_root() { printf '/%s' "$WORK_DIR"; }
+
+content_signature() { ls -lLR "$1" 2> /dev/null | cksum; }
+
+push_record() { printf '%s/%s' "$PUSH_RECORDS_DIR" "$(printf '%s' "$1" | cksum | tr ' ' '-')"; }
+
+push_is_recorded() { [ "$(cat "$(push_record "$2")" 2> /dev/null)" = "$(content_signature "$1")" ]; }
+
+record_push() {
+  mkdir -p "$PUSH_RECORDS_DIR"
+  content_signature "$1" > "$(push_record "$2")"
+}
+
+forget_pushes() { rm -rf "$PUSH_RECORDS_DIR"; }
+
+stage_push_tree() {
+  local tree="$STAGING/$PUSH_TREE_NAME"
+  rm -rf "$tree"
+  mkdir -p "$tree/$(dirname "$2")"
+  ln -s "$1" "$tree/$2"
+  printf '%s/%s' "$tree" "${2%%/*}"
+}
+
+devicefarm_installed_build() { :; }
+
+devicefarm_install() {
+  echo "$WRAPPER_NAME: the $TRANSPORT transport runs the app the Device Farm installed; unset IOS_BENCH_APP" >&2
+  return 2
+}
+
+devicefarm_push() {
+  if push_is_recorded "$1" "$2"; then return 0; fi
+  app_files push "$(stage_push_tree "$1" "$2")" "$(device_work_root)" || return 1
+  record_push "$1" "$2"
+}
+
+devicefarm_pull() {
+  local scratch="$STAGING/$PULL_SCRATCH_NAME" pulled
+  rm -rf "$scratch"
+  mkdir -p "$scratch"
+  app_files pull "$(device_work_root)/$1" "$scratch" || return 1
+  pulled="$scratch/$(basename "$1")"
+  if [ -d "$pulled" ]; then mkdir -p "$2" && cp -R "$pulled/." "$2/"; else cp "$pulled" "$2"; fi
+}
+
+app_command() {
+  jq -n --arg script "mobile: $1" --arg bundle "$BUNDLE_ID" '{script: $script, args: [{bundleId: $bundle}]}' |
+    "$CURL_TOOL" -sS -X POST -H "Content-Type: application/json" --data-binary @- "$APPIUM_SESSION_URL/execute/sync"
+}
+
+app_state() { app_command queryAppState 2> /dev/null | jq -r '.value' 2> /dev/null; }
+
+app_is_running() {
+  case " $APP_RUNNING_STATES " in *" $(app_state) "*) return 0 ;; *) return 1 ;; esac
+}
+
+wait_until_app_stops() {
+  while app_is_running; do sleep "$APP_POLL_SECONDS"; done
+}
+
+devicefarm_launch() {
+  [ -n "$APPIUM_SESSION_URL" ] || { echo "IOS_BENCH_APPIUM_SESSION_URL is not set"; return 2; }
+  app_command terminateApp || true
+  app_command launchApp || true
+  wait_until_app_stops
+}
 
 transport_installed_build() { "${TRANSPORT}_installed_build"; }
 
@@ -193,7 +277,7 @@ relay_streams() {
 }
 
 explain_missing_result() {
-  cat "$STAGING/$LAUNCH_LOG" >&2 2> /dev/null || true
+  cat "$STAGING/$TRANSFER_LOG" "$STAGING/$LAUNCH_LOG" >&2 2> /dev/null || true
   echo "$WRAPPER_NAME: the app did not report a result for this run" >&2
 }
 
@@ -227,11 +311,13 @@ pull_outputs() {
   for host in ${PULL_BACK[@]+"${PULL_BACK[@]}"}; do transport_pull "$(mirror_path "$host")" "$host" || true; done
 }
 
+program_name() { printf '%s%s' "${PROGRAM_SET:+$PROGRAM_SET$PROGRAM_SET_SEPARATOR}" "$(basename "$1")"; }
+
 run_program() {
   begin_request
   install_current_app
   append_field "$REMOVALS_FILE" "$(mirror_path "$OUTPUT_ROOT")"
-  append_field "$ARGUMENTS_FILE" "$(basename "$1")"
+  append_field "$ARGUMENTS_FILE" "$(program_name "$1")"
   shift
   add_arguments "$@"
   perform_request || return $?
@@ -256,6 +342,7 @@ release_mirrors() {
   [ $# -ge 1 ] || usage
   begin_request
   add_mirror_removals "$@"
+  forget_pushes
   perform_request
 }
 

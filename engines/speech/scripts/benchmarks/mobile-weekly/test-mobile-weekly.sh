@@ -15,13 +15,16 @@ readonly IOS_MISSING_RESULT_EXIT_CODE=125
 readonly IOS_FIRST_BUILD_ID=100
 readonly IOS_SECOND_BUILD_ID=200
 readonly IOS_WORK_DIR="Documents/speech-bench"
+readonly IOS_BUNDLE_ID="to.tether.qvac.SpeechBenchHost"
+readonly FARM_SESSION_URL="http://appium.test/wd/hub/session/fake-session"
+readonly FARM_RUNNING_POLLS=2
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 
 check_scripts_parse() {
   local script
-  for script in "$HERE"/*.sh "$SUPPORT"/*; do bash -n "$script" || fail "$script does not parse"; done
+  for script in "$HERE"/*.sh "$HERE"/devicefarm/*.sh "$SUPPORT"/*; do bash -n "$script" || fail "$script does not parse"; done
   sh -n "$HERE/device-run.sh" || fail "device-run.sh does not parse as a POSIX shell script"
   ok "every script parses"
 }
@@ -125,7 +128,8 @@ write_plan_fixtures() {
 {
   "phone-one": {"platform": "Android", "target": "android", "model": "Phone One", "model_operator": "EQUALS"},
   "phone-two": {"platform": "Android", "target": "android", "model": "Phone Two", "model_operator": "EQUALS",
-    "skip_families": "b,a:opencl", "family_minutes": {"c": 30}}
+    "skip_families": "b,a:opencl", "family_minutes": {"c": 30}},
+  "phone-three": {"platform": "iOS", "target": "ios", "model": "Phone Three", "model_operator": "EQUALS", "minutes_like": "phone-two"}
 }
 DEVICES
 }
@@ -143,7 +147,10 @@ check_plan_packs_shards() {
   [ "$(jq -c '[.[] | select(.machine == "phone-two") | .families]' "$TMP/plan.json")" = '["a,c"]' ] ||
     fail "a device's skip_families or measured family_minutes were not honoured: $(cat "$TMP/plan.json")"
   [ "$(jq -c '[.[] | .skip_cells] | unique' "$TMP/plan.json")" = '["","a:opencl"]' ] || fail "skipped cells of the devices: $(cat "$TMP/plan.json")"
-  jq -e 'all(.[]; .model != null and .platform == "Android" and (has("skip_families") or has("family_minutes") | not))' "$TMP/plan.json" > /dev/null ||
+  [ "$(plan --devices phone-three --shard-minutes 70 | jq -c '[.[].families]')" = '["a,b,c"]' ] ||
+    fail "a device without measurements did not pack with the minutes of the device it names"
+  [ "$(jq -c '[.[] | .platform + ":" + .target] | unique' "$TMP/plan.json")" = '["Android:android","iOS:ios"]' ] || fail "platforms of the plan rows"
+  jq -e 'all(.[]; .model != null and (has("skip_families") or has("family_minutes") or has("minutes_like") | not))' "$TMP/plan.json" > /dev/null ||
     fail "plan rows lack the device fields"
   [ "$(plan --devices phone-one --families c | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
   if plan --families "a;id" 2> /dev/null; then fail "an unknown family was accepted"; fi
@@ -262,7 +269,7 @@ check_trigger_saves_reports() {
   [ -f "$run/DONE" ] && [ -f "$run/report.md" ] || fail "no saved report under $run: $(cat "$TMP/trigger.log")"
   jq -e '.counts.ok == 1 and .counts.expected == 1' "$run/summary.json" > /dev/null || fail "summary counts with a skipped cell: $(jq -c .counts "$run/summary.json")"
   grep -q "test-phone" "$run/report.md" || fail "the report does not name the phone"
-  grep -q "workflow run speech-benchmark-mobile.yml --repo tetherto/qvac --ref main -f fabric_ref=temp-12429 -f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
+  grep -q "workflow run speech-benchmark-mobile.yml --repo tetherto/qvac-fabric --ref temp-12429 -f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
     fail "dispatch arguments: $(cat "$TMP/gh.log")"
   grep -q "run download 4242" "$TMP/gh.log" || fail "the run found by its request id was not downloaded"
   ok "the trigger starts the workflow, downloads its results and saves a report per phone on this machine"
@@ -278,7 +285,9 @@ make_fake_ios_app() {
 
 run_through_ios_wrapper() {
   TMPDIR="$TMP/out" XCRUN="$SUPPORT/xcrun" FAKE_IOS_ROOT="$TMP/ios-$IOS_TRANSPORT" FAKE_XCRUN_LOG="$TMP/xcrun-$IOS_TRANSPORT.log" \
-    IOS_BENCH_TRANSPORT="$IOS_TRANSPORT" IOS_BENCH_DEVICE=test-phone IOS_BENCH_APP="$TMP/ios-build/SpeechBenchHost.app" \
+    PYMOBILEDEVICE3="$SUPPORT/pymobiledevice3" CURL="$SUPPORT/appium-curl" FAKE_AFC_LOG="$TMP/afc.log" FAKE_APPIUM_LOG="$TMP/appium.log" \
+    IOS_BENCH_APPIUM_SESSION_URL="$FARM_SESSION_URL" IOS_BENCH_POLL_SECONDS=0 IOS_BENCH_PROGRAM_SET="${IOS_PROGRAM_SET:-}" \
+    IOS_BENCH_TRANSPORT="$IOS_TRANSPORT" IOS_BENCH_DEVICE=test-phone IOS_BENCH_APP="${IOS_APP-$TMP/ios-build/SpeechBenchHost.app}" \
     bash "$HERE/ios-exec.sh" "$@"
 }
 
@@ -397,6 +406,129 @@ check_ios_device_transport() {
   ok "the cabled-device transport installs, copies and launches through devicectl"
 }
 
+preinstall_farm_app() {
+  local app="$1/app"
+  make_fake_tool
+  mkdir -p "$app/Frameworks"
+  cp "$TMP/build/bin/tool" "$app/Frameworks/metal-tool.bundle"
+}
+
+logged() { grep -c "$1" "$2" 2> /dev/null || true; }
+
+check_ios_devicefarm_transport() {
+  local pushes code
+  IOS_TRANSPORT=devicefarm IOS_APP="" IOS_PROGRAM_SET=metal
+  preinstall_farm_app "$TMP/ios-devicefarm"
+  check_ios_run_round_trip
+  grep -q "apps push --udid test-phone --documents $IOS_BUNDLE_ID .*/push-tree/host /$IOS_WORK_DIR" "$TMP/afc.log" ||
+    fail "files were not pushed into the app's Documents folder: $(cat "$TMP/afc.log")"
+  grep -q "apps pull --udid test-phone --documents $IOS_BUNDLE_ID /$IOS_WORK_DIR/result " "$TMP/afc.log" || fail "the result was not pulled: $(cat "$TMP/afc.log")"
+  grep -q "mobile: launchApp $IOS_BUNDLE_ID" "$TMP/appium.log" || fail "the app was not launched through the Appium session"
+  pushes="$(logged "push-tree/host" "$TMP/afc.log")"
+  [ "$(FAKE_APP_RUNNING_POLLS=$FARM_RUNNING_POLLS run_fake_tool_on_ios)" = "$TOOL_EXIT_CODE" ] || fail "a second run on the Device Farm transport failed"
+  [ "$(logged "push-tree/host" "$TMP/afc.log")" = "$pushes" ] || fail "an unchanged model was pushed again"
+  [ "$(logged "queryAppState" "$TMP/appium.log")" -gt "$FARM_RUNNING_POLLS" ] || fail "the wrapper did not wait while the app was running"
+  run_through_ios_wrapper --release "$TMP/models" || fail "ios-exec.sh --release failed on the Device Farm transport"
+  run_fake_tool_on_ios > /dev/null
+  [ "$(logged "push-tree/host" "$TMP/afc.log")" -gt "$pushes" ] || fail "a released model was not pushed again"
+  code="$(IOS_APP="$TMP/ios-build/SpeechBenchHost.app" run_fake_tool_on_ios)"
+  [ "$code" != 0 ] && grep -q "Device Farm installed" "$TMP/ios.err" || fail "an app to install was accepted on the Device Farm transport: $(cat "$TMP/ios.err")"
+  unset IOS_APP IOS_PROGRAM_SET
+  ok "the Device Farm transport copies through the app's Documents folder, launches through Appium, runs a backend's program set and pushes a model once"
+}
+
+check_appium_session_opens() {
+  local url
+  url="$(APPIUM_SERVER_URL=http://appium.test/wd/hub CURL="$SUPPORT/appium-curl" FAKE_IOS_ROOT="$TMP/ios-devicefarm" FAKE_APPIUM_LOG="$TMP/session.log" \
+    bash "$HERE/devicefarm/open-appium-session.sh" --udid farm-udid --app /tmp/host.ipa --agent-build /tmp/wda)" || fail "open-appium-session.sh failed"
+  [ "$url" = "$FARM_SESSION_URL" ] || fail "session URL: $url"
+  sed -n 's/^session //p' "$TMP/session.log" | jq -e '.capabilities.alwaysMatch | ."appium:udid" == "farm-udid" and ."appium:app" == "/tmp/host.ipa"
+    and ."appium:autoLaunch" == false and ."appium:noReset" == true and ."appium:derivedDataPath" == "/tmp/wda"' > /dev/null ||
+    fail "session capabilities: $(cat "$TMP/session.log")"
+  if APPIUM_READY_ATTEMPTS=1 APPIUM_READY_WAIT_SECONDS=0 CURL="$SUPPORT/appium-curl" FAKE_IOS_ROOT="$TMP/ios-devicefarm" FAKE_APPIUM_DOWN=1 \
+    bash "$HERE/devicefarm/open-appium-session.sh" --udid farm-udid 2> "$TMP/session.err"; then fail "a session opened without a server"; fi
+  grep -q "no Appium server answers" "$TMP/session.err" || fail "the missing server was not explained: $(cat "$TMP/session.err")"
+  ok "the session helper waits for Appium and opens a session that installs the app without starting it"
+}
+
+make_fake_ios_bundle() {
+  local bundle="$1"
+  make_fake_bundle "$bundle"
+  mkdir -p "$bundle/home/builds/metal/speech/bin"
+  cp "$bundle/home/builds/cpu/speech/bin/tool" "$bundle/home/builds/metal/speech/bin/tool"
+  printf 'TARGET=ios\nBACKENDS=metal\nIOS_PLATFORM=device\nIOS_BENCH_TRANSPORT=devicefarm\nFAMILIES_JSON="$BENCH_HOME/families.json"\n' > "$bundle/home/config.env"
+  echo '{"families": "tool-family", "backends": "metal"}' > "$bundle/bundle.json"
+}
+
+run_ios_bundle() {
+  env -u CONFIG_FILE -u BENCH_HOME TMPDIR="$TMP/tmp" XCRUN="$SUPPORT/xcrun" FAKE_IOS_ROOT="$TMP/ios-farm-bundle" \
+    PYMOBILEDEVICE3="$SUPPORT/pymobiledevice3" CURL="$SUPPORT/appium-curl" FAKE_AFC_LOG="$TMP/bundle-afc.log" \
+    IOS_BENCH_APPIUM_SESSION_URL="$FARM_SESSION_URL" IOS_BENCH_POLL_SECONDS=0 DEVICEFARM_DEVICE_UDID=farm-udid \
+    bash "$HERE/run-bundle.sh" --bundle "$TMP/ios-bundle" "$@"
+}
+
+check_bundle_runs_on_a_farm_iphone() {
+  local out="$TMP/ios-bundle-out"
+  mkdir -p "$TMP/tmp" "$TMP/ios-farm-bundle/app/Frameworks"
+  printf '#!/bin/sh\nsleep 0.1\n' > "$TMP/ios-farm-bundle/app/Frameworks/metal-tool.bundle"
+  make_fake_ios_bundle "$TMP/ios-bundle"
+  run_ios_bundle --machine test-iphone --out "$out" > "$TMP/ios-bundle.log" 2>&1 || fail "run-bundle.sh failed for an iOS bundle: $(cat "$TMP/ios-bundle.log")"
+  [ "$(jq -r .status "$out/results/metal/tool-family.json")" = "ok" ] ||
+    fail "iOS bundle cell: $(cat "$out/results/metal/tool-family.json") $(cat "$out/results/metal/tool-family.log")"
+  jq -e '.machine == "test-iphone" and .backends == "metal"' "$out/run.json" > /dev/null || fail "run.json of the iOS bundle"
+  grep -q -- "--udid farm-udid" "$TMP/bundle-afc.log" || fail "the Device Farm's phone was not addressed: $(cat "$TMP/bundle-afc.log")"
+  [ ! -e "$TMP/ios-bundle/home/builds/ios-probe" ] || fail "the bundle run built a host app instead of using the installed one"
+  rm -rf "$TMP/ios-farm-bundle/app"
+  if run_ios_bundle --machine test-iphone --out "$TMP/ios-bundle-none" > "$TMP/ios-bundle.log" 2>&1; then fail "a bundle ran without the app on the phone"; fi
+  grep -q "host app does not answer" "$TMP/ios-bundle.log" || fail "the unreachable iPhone was not explained: $(cat "$TMP/ios-bundle.log")"
+  ok "an iOS bundle runs on the Device Farm's phone through the installed app and says when the app does not answer"
+}
+
+presign() {
+  AWS="$SUPPORT/bucket-aws" FAKE_AWS_LOG="$TMP/aws.log" FAKE_AWS_MISSING="missing.gguf" bash "$HERE/presign-models.sh" \
+    --families-json "$TMP/url-families.json" --bucket test-bucket --region test-region --out "$TMP/presigned.json" "$@" 2> "$TMP/presign.err"
+}
+
+check_models_are_presigned() {
+  presign --families a --expires-seconds 60 || fail "presign-models.sh failed: $(cat "$TMP/presign.err")"
+  [ "$(jq -c . "$TMP/presigned.json")" = '{"group/2026/a.gguf":"https://signed.example/test-bucket/qvac_models_compiled/ggml/group/2026/a.gguf?expires=60"}' ] ||
+    fail "presigned URLs: $(cat "$TMP/presigned.json")"
+  grep -q "qvac_models_compiled/ggml/group/2026/missing.gguf is not in the model bucket" "$TMP/presign.err" || fail "the missing file was not reported"
+  grep -q "s3 presign s3://test-bucket/qvac_models_compiled/ggml/group/2026/a.gguf --region test-region --expires-in 60" "$TMP/aws.log" || fail "presign call: $(cat "$TMP/aws.log")"
+  if presign --families other; then fail "an unknown family was presigned"; fi
+  jq '.a.provision = [{registry: "group/../secret"}]' "$TMP/url-families.json" > "$TMP/bad-families.json"
+  if AWS="$SUPPORT/bucket-aws" bash "$HERE/presign-models.sh" --families a --families-json "$TMP/bad-families.json" --bucket test-bucket \
+    --out "$TMP/bad-presigned.json" 2> /dev/null; then fail "a key that leaves the registry prefix was presigned"; fi
+  ok "registry files of the requested families get download URLs, a missing file gets a warning, and odd keys are refused"
+}
+
+make_backend_app() {
+  local app="$TMP/ios-merge/$1/SpeechBenchHost.app"
+  mkdir -p "$app/Frameworks"
+  echo "$1 program" > "$app/Frameworks/tool.bundle"
+  bash "$SUPPORT/PlistBuddy" -c "Add :tool string entry_of_$1" "$app/programs.plist"
+}
+
+merge_ios() {
+  XCRUN="$SUPPORT/xcrun" PLIST_BUDDY="$SUPPORT/PlistBuddy" FAKE_IOS_ROOT="$TMP/ios-simulator" bash "$HERE/build-ios.sh" \
+    --out "$TMP/ios-merge" --platform device "$@" > "$TMP/merge.log" 2>&1
+}
+
+check_ios_build_merges_backends() {
+  local app="$TMP/ios-merge/merged/SpeechBenchHost.app"
+  make_backend_app cpu
+  make_backend_app metal
+  merge_ios --merge-backends "cpu metal" --archive "$TMP/ios-merge/host.ipa" || fail "build-ios.sh --merge-backends failed: $(cat "$TMP/merge.log")"
+  [ "$(cat "$app/Frameworks/cpu-tool.bundle")" = "cpu program" ] && [ "$(cat "$app/Frameworks/metal-tool.bundle")" = "metal program" ] ||
+    fail "the merged app lacks a backend's program"
+  [ "$(bash "$SUPPORT/PlistBuddy" -c "Print :metal-tool" "$app/programs.plist")" = "entry_of_metal" ] || fail "the merged entry table"
+  [ -s "$app/SpeechBenchHost" ] && [ -s "$app/Info.plist" ] || fail "the merged app lacks its executable or description"
+  unzip -l "$TMP/ios-merge/host.ipa" | grep -q "Payload/SpeechBenchHost.app/Frameworks/cpu-tool.bundle" || fail "the archive does not hold the app under Payload"
+  if merge_ios --merge-backends "cpu vulkan"; then fail "a backend that was not built was merged"; fi
+  grep -q "no vulkan app" "$TMP/merge.log" || fail "the missing backend was not named: $(cat "$TMP/merge.log")"
+  ok "the iOS build merges the programs of several backends into one app and archives it as an .ipa"
+}
+
 build_ios() {
   bash "$HERE/build-ios.sh" --ggml-source "$TMP" --engine-source "$TMP" --out "$TMP/ios-out" --targets tool "$@" 2> "$TMP/build.err"
 }
@@ -447,6 +579,7 @@ main() {
   check_build_rejects_unknown_backend
   check_plan_packs_shards
   check_models_download_from_urls
+  check_models_are_presigned
   check_bundle_runs_on_a_device
   check_bundle_honours_shard_and_budget
   check_bundle_skips_shard_cells
@@ -462,9 +595,13 @@ main() {
   check_ios_wrapper_probes_device
   check_ios_wrapper_version
   check_ios_device_transport
+  check_ios_devicefarm_transport
+  check_appium_session_opens
+  check_bundle_runs_on_a_farm_iphone
   check_ios_build_rejects_bad_requests
   check_ios_build_packs_host_only_app
   check_ios_build_discards_another_platform
+  check_ios_build_merges_backends
   echo "all $PASS checks passed"
 }
 

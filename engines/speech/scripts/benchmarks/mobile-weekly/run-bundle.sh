@@ -45,7 +45,10 @@ parse_arguments() {
   [ -n "$BUNDLE" ] && [ -n "$OUT" ] || { usage; exit 2; }
 }
 
+bundle_tools_run_here() { "$BUNDLE/$BUNDLE_HOST_BIN/jq" --version > /dev/null 2>&1; }
+
 use_bundle_tools() {
+  bundle_tools_run_here || return 0
   export EXTRA_PATH="$BUNDLE/$BUNDLE_HOST_BIN:$PATH"
   export PATH="$EXTRA_PATH"
 }
@@ -65,6 +68,7 @@ adopt_bundle() {
   [ -n "$MACHINE" ] || { usage; exit 2; }
   export BENCH_HOME="$BUNDLE/home" MACHINE_NAME="$MACHINE"
   export ADB="${ADB:-$(command -v adb)}"
+  export IOS_BENCH_DEVICE="${IOS_BENCH_DEVICE:-${DEVICEFARM_DEVICE_UDID:-}}"
   . "$MOBILE_DIR/../desktop-weekly/lib.sh"
   load_config
   SKIP_FAMILIES="${SHARD_SKIP_CELLS:-$SKIP_FAMILIES}"
@@ -115,7 +119,7 @@ main() {
   use_bundle_tools
   apply_shard
   adopt_bundle
-  target_is_reachable || { echo "run-bundle.sh: the phone does not answer on adb" >&2; exit 1; }
+  target_is_reachable || { echo "run-bundle.sh: $(unreachable_target_message)" >&2; exit 1; }
   mkdir -p "$OUT/logs" "$OUT/results"
   OUT="$(cd "$OUT" && pwd)"
   start_budget

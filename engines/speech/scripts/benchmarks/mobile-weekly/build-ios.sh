@@ -26,17 +26,24 @@ readonly AD_HOC_IDENTITY="-"
 readonly EMBEDDED_PROFILE_NAME="embedded.mobileprovision"
 readonly FILE_API_QUERY=".cmake/api/v1/query/codemodel-v2"
 readonly FILE_API_REPLY=".cmake/api/v1/reply"
-readonly PLIST_BUDDY="/usr/libexec/PlistBuddy"
+readonly PLIST_BUDDY="${PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
 readonly XCRUN_TOOL="${XCRUN:-xcrun}"
 readonly HOST_ONLY_FLAG="--host-only"
+readonly MERGED_BUILD_NAME="merged"
+readonly PROGRAM_SET_SEPARATOR="-"
+readonly ARCHIVE_APP_DIR="Payload"
+readonly ARCHIVE_NAME="app.ipa"
 
 usage() {
   echo "usage: $0 --ggml-source <ggml dir> --engine-source <engines/speech dir> --out <build root> --targets \"<cmake targets>\" --platform <simulator|device> [--backend <metal|cpu>] [--jobs N] [--bundle-id <id>] [--sign-identity <codesign identity> --provisioning-profile <.mobileprovision>]" >&2
   echo "       $0 $HOST_ONLY_FLAG --out <app parent dir> --platform <simulator|device> [--bundle-id <id>] [signing arguments]" >&2
+  echo "       $0 --merge-backends \"<backends>\" --out <build root> --platform <simulator|device> [--archive <.ipa>] [--bundle-id <id>] [signing arguments]" >&2
+  echo "         packs the programs each listed backend built under <build root> into one app, <build root>/$MERGED_BUILD_NAME, as <backend>$PROGRAM_SET_SEPARATOR<program>" >&2
   exit 2
 }
 
 GGML_SOURCE_DIR="" ENGINE_SOURCE_DIR="" OUT_DIR="" TARGETS="" PLATFORM="" BACKEND="$BACKEND_METAL" JOBS="" HOST_ONLY=0
+MERGE_BACKENDS="" ARCHIVE=""
 BUNDLE_ID="${IOS_BENCH_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
 SIGN_IDENTITY="${IOS_SIGN_IDENTITY:-}" PROVISIONING_PROFILE="${IOS_PROVISIONING_PROFILE:-}"
 
@@ -52,6 +59,8 @@ set_option() {
     --bundle-id) BUNDLE_ID="$2" ;;
     --sign-identity) SIGN_IDENTITY="$2" ;;
     --provisioning-profile) PROVISIONING_PROFILE="$2" ;;
+    --merge-backends) MERGE_BACKENDS="$2" ;;
+    --archive) ARCHIVE="$2" ;;
     *) usage ;;
   esac
 }
@@ -67,9 +76,13 @@ parse_arguments() {
 
 is_host_only() { [ "$HOST_ONLY" = 1 ]; }
 
+is_merge() { [ -n "$MERGE_BACKENDS" ]; }
+
+builds_programs() { ! is_host_only && ! is_merge; }
+
 require_arguments() {
   [ -n "$OUT_DIR" ] && [ -n "$PLATFORM" ] || usage
-  if is_host_only; then return 0; fi
+  if ! builds_programs; then return 0; fi
   [ -n "$GGML_SOURCE_DIR" ] && [ -n "$ENGINE_SOURCE_DIR" ] && [ -n "$TARGETS" ] || usage
 }
 
@@ -98,7 +111,13 @@ compiler_target() {
   if is_device_build; then echo "$target"; else echo "$target-simulator"; fi
 }
 
-build_root() { if is_host_only; then echo "$OUT_DIR"; else echo "$OUT_DIR/$BACKEND"; fi; }
+build_root() {
+  if is_host_only; then echo "$OUT_DIR"
+  elif is_merge; then echo "$OUT_DIR/$MERGED_BUILD_NAME"
+  else echo "$OUT_DIR/$BACKEND"; fi
+}
+
+backend_app_dir() { echo "$OUT_DIR/$1/$APP_NAME.app"; }
 
 ggml_build_dir() { echo "$(build_root)/ggml"; }
 
@@ -211,6 +230,27 @@ embed_programs() {
   for target in "${targets[@]}"; do embed_program "$target"; done
 }
 
+merge_program() {
+  local backend="$1" program="$2" name symbol merged
+  name="$(basename "$program" ".$PROGRAM_EXTENSION")"
+  symbol="$("$PLIST_BUDDY" -c "Print :$name" "$(backend_app_dir "$backend")/$ENTRY_TABLE_NAME")"
+  merged="$backend$PROGRAM_SET_SEPARATOR$name"
+  cp "$program" "$(app_dir)/$PROGRAMS_DIR_NAME/$merged.$PROGRAM_EXTENSION"
+  "$PLIST_BUDDY" -c "Add :$merged string $symbol" "$(app_dir)/$ENTRY_TABLE_NAME" > /dev/null
+}
+
+merge_backend_programs() {
+  local backend="$1" program
+  [ -d "$(backend_app_dir "$backend")/$PROGRAMS_DIR_NAME" ] || { echo "no $backend app with programs under $OUT_DIR; build that backend first" >&2; exit 1; }
+  for program in "$(backend_app_dir "$backend")/$PROGRAMS_DIR_NAME"/*."$PROGRAM_EXTENSION"; do merge_program "$backend" "$program"; done
+}
+
+merge_programs() {
+  local backend
+  mkdir -p "$(app_dir)/$PROGRAMS_DIR_NAME"
+  for backend in $MERGE_BACKENDS; do merge_backend_programs "$backend"; done
+}
+
 build_host_executable() {
   compile_for_ios -fobjc-arc -framework UIKit -framework Foundation -framework Metal "$APP_SOURCE_DIR/$APP_NAME.m" -o "$(app_dir)/$APP_NAME"
 }
@@ -229,7 +269,8 @@ package_app() {
   mkdir -p "$(app_dir)"
   build_host_executable
   write_app_description
-  if ! is_host_only; then embed_programs; fi
+  if is_merge; then merge_programs
+  elif ! is_host_only; then embed_programs; fi
 }
 
 sign_code() { "$XCRUN_TOOL" codesign --force --timestamp=none --sign "${SIGN_IDENTITY:-$AD_HOC_IDENTITY}" "$@"; }
@@ -259,6 +300,18 @@ sign_app() {
   if [ -n "$SIGN_IDENTITY" ]; then sign_app_with_profile; else sign_code "$(app_dir)"; fi
 }
 
+archive_app() {
+  local staging
+  [ -n "$ARCHIVE" ] || return 0
+  staging="$(mktemp -d)"
+  mkdir -p "$staging/$ARCHIVE_APP_DIR" "$(dirname "$ARCHIVE")"
+  cp -R "$(app_dir)" "$staging/$ARCHIVE_APP_DIR/"
+  rm -f "$ARCHIVE"
+  (cd "$staging" && zip -qry "$ARCHIVE_NAME" "$ARCHIVE_APP_DIR")
+  mv "$staging/$ARCHIVE_NAME" "$ARCHIVE"
+  rm -rf "$staging"
+}
+
 build_programs() {
   JOBS="${JOBS:-$(default_jobs)}"
   discard_builds_of_another_platform
@@ -275,9 +328,10 @@ main() {
   require_listed "platform" "$PLATFORM" "$SUPPORTED_PLATFORMS"
   require_listed "backend" "$BACKEND" "$SUPPORTED_BACKENDS"
   require_complete_signing_material
-  if ! is_host_only; then build_programs; fi
+  if builds_programs; then build_programs; fi
   package_app
   sign_app
+  archive_app
 }
 
 main "$@"

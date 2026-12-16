@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SUPPORT_DIR="$(cd "$(dirname "$0")" && pwd)"
+readonly DEVICE_ROOT="${FAKE_IOS_ROOT:?set FAKE_IOS_ROOT to the fake phone directory}"
+readonly POLLS_FILE="$DEVICE_ROOT/running-polls"
+readonly SESSION_ID="fake-session"
+readonly STATE_NOT_RUNNING=1
+readonly STATE_FOREGROUND=4
+readonly CONNECTION_REFUSED_EXIT_CODE=7
+readonly BODY_FROM_STDIN="@-"
+
+URL="" BODY=""
+
+record_call() {
+  if [ -n "${FAKE_APPIUM_LOG:-}" ]; then echo "$*" >> "$FAKE_APPIUM_LOG"; fi
+}
+
+parse_arguments() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --data-binary) if [ "$2" = "$BODY_FROM_STDIN" ]; then BODY="$(cat)"; else BODY="$2"; fi; shift 2 ;;
+      -X|-H) shift 2 ;;
+      -*) shift ;;
+      *) URL="$1"; shift ;;
+    esac
+  done
+}
+
+answer() { jq -cn --argjson value "$1" '{value: $value}'; }
+
+launch_app() {
+  echo "${FAKE_APP_RUNNING_POLLS:-0}" > "$POLLS_FILE"
+  "$SUPPORT_DIR/xcrun" simctl launch booted app > /dev/null 2>&1 || true
+}
+
+remaining_polls() { cat "$POLLS_FILE" 2> /dev/null || echo 0; }
+
+app_state() {
+  local remaining
+  remaining="$(remaining_polls)"
+  if [ "$remaining" -le 0 ]; then echo "$STATE_NOT_RUNNING"; return; fi
+  echo $((remaining - 1)) > "$POLLS_FILE"
+  echo "$STATE_FOREGROUND"
+}
+
+run_script() {
+  local script
+  script="$(jq -r '.script' <<< "$BODY")"
+  record_call "$script $(jq -r '.args[0].bundleId' <<< "$BODY")"
+  case "$script" in
+    "mobile: launchApp") launch_app; answer null ;;
+    "mobile: queryAppState") answer "$(app_state)" ;;
+    *) answer null ;;
+  esac
+}
+
+open_session() {
+  record_call "session $BODY"
+  answer "$(jq -cn --arg id "$SESSION_ID" '{sessionId: $id}')"
+}
+
+main() {
+  parse_arguments "$@"
+  if [ -n "${FAKE_APPIUM_DOWN:-}" ]; then exit "$CONNECTION_REFUSED_EXIT_CODE"; fi
+  case "$URL" in
+    */status) answer '{"ready": true}' ;;
+    */execute/sync) run_script ;;
+    */session) open_session ;;
+    *) echo "fake appium-curl: unsupported URL $URL" >&2; return 2 ;;
+  esac
+}
+
+main "$@"

@@ -12,15 +12,17 @@ readonly NDK_STRIP_GLOB="toolchains/llvm/prebuilt/*/bin/llvm-strip"
 
 OUT=""
 HOST_JQ=""
+HOST_APP_ARCHIVE=""
 
 bundle_usage() {
   cat <<USAGE >&2
-usage: make-bundle.sh --out DIR [--families a,b] [--backends a,b] [--quick] [--jq PATH]
+usage: make-bundle.sh --out DIR [--families a,b] [--backends a,b] [--quick] [--jq PATH] [--host-app FILE]
   --out       directory the bundle is written to (replaced when it exists)
   --families  comma-separated family names from families.json (default: every family the phone target can run)
   --backends  comma-separated backends (default: the target's)
   --quick     one timed iteration per family
   --jq        a jq binary for the host that will run the bundle
+  --host-app  for an iOS target: the .ipa to write, one app holding the programs of every backend
 USAGE
 }
 
@@ -32,6 +34,7 @@ parse_bundle_arguments() {
       --backends) BACKENDS_ARG="$2"; shift 2 ;;
       --quick) QUICK=1; shift ;;
       --jq) HOST_JQ="$2"; shift 2 ;;
+      --host-app) HOST_APP_ARCHIVE="$2"; shift 2 ;;
       -h|--help) bundle_usage; exit 0 ;;
       *) bundle_usage; exit 2 ;;
     esac
@@ -50,10 +53,20 @@ build_bundle_backends() {
   done
 }
 
+android_package_host_app() { :; }
+
+ios_package_host_app() {
+  [ -n "$HOST_APP_ARCHIVE" ] || return 0
+  bash "$MOBILE_DIR/build-ios.sh" --merge-backends "$(echo $(split_list "$(resolve_backends)"))" --out "$BUILDS_DIR" \
+    --platform "$IOS_PLATFORM" --archive "$HOST_APP_ARCHIVE" > "$OUT/logs/host-app.log" 2>&1 ||
+    bundle_fail "packing the host app failed: $(tail -n 5 "$OUT/logs/host-app.log")"
+}
+
 build_bundle_binaries() {
   REFERENCE_ASR_STATIC=1
   build_reference_asr "$OUT/logs" || bundle_fail "build $REFERENCE_ASR_BUILD failed, see $OUT/logs/build-$REFERENCE_ASR_BUILD"
   build_bundle_backends
+  on_phone package_host_app
 }
 
 copy_engine_sources() {
@@ -88,11 +101,17 @@ copy_family_binaries() {
   for family in $(split_list "$FAMILIES"); do copy_device_binary "$backend/speech/$(family_binary "$family")"; done
 }
 
+android_copy_runtime() {
+  mkdir -p "$(bundle_home)/builds/$1/runtime"
+  cp -R "$BUILDS_DIR/$1/runtime/." "$(bundle_home)/builds/$1/runtime/"
+}
+
+ios_copy_runtime() { :; }
+
 copy_backend_build() {
   local backend="$1"
   copy_family_binaries "$backend"
-  mkdir -p "$(bundle_home)/builds/$backend/runtime"
-  cp -R "$BUILDS_DIR/$backend/runtime/." "$(bundle_home)/builds/$backend/runtime/"
+  on_phone copy_runtime "$backend"
 }
 
 copy_backend_builds() {
@@ -108,13 +127,23 @@ copy_host_tools() {
   chmod +x "$OUT/$BUNDLE_HOST_BIN/jq"
 }
 
+android_bundle_config() {
+  echo "ANDROID_NDK_REVISION=$(sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2> /dev/null)"
+}
+
+ios_bundle_config() {
+  echo "IOS_PLATFORM=$IOS_PLATFORM"
+  echo "IOS_BENCH_TRANSPORT=$IOS_FARM_TRANSPORT"
+  if [ -n "${IOS_BENCH_BUNDLE_ID:-}" ]; then echo "IOS_BENCH_BUNDLE_ID=$IOS_BENCH_BUNDLE_ID"; fi
+}
+
 write_bundle_config() {
   cp "$FAMILIES_JSON" "$(bundle_home)/families.json"
   cat > "$(bundle_home)/config.env" <<CONFIG
 TARGET=$TARGET
 BACKENDS=$(resolve_backends)
 FAMILIES_JSON="\$BENCH_HOME/families.json"
-ANDROID_NDK_REVISION=$(sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2> /dev/null)
+$(on_phone bundle_config)
 CONFIG
 }
 

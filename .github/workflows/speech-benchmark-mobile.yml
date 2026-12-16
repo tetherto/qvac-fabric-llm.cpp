@@ -1,0 +1,382 @@
+# The weekly speech benchmark on AWS Device Farm phones.
+#
+# workflow_dispatch only. A lab machine dispatches it once a week with
+# engines/speech/scripts/benchmarks/mobile-weekly/trigger.sh and downloads the
+# speech-bench-mobile-results artifact; it can also be dispatched by hand. The
+# branch it is dispatched on is the branch it benchmarks.
+#
+# The phones, their families and the shard plan come from mobile-weekly/devices.json
+# and desktop-weekly/families.json, so adding a phone or a family does not touch this file.
+#
+# Needs these repository secrets:
+#   AWS_OIDC_ROLE_ARN                         a role this repository may assume, allowed to use the Device Farm
+#                                             project and to read the model bucket
+#   AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH  the Device Farm project the runs are scheduled in
+#   MODEL_S3_BUCKET                           the bucket of the model registry
+# and, to sign the iPhone app with a team's own identity instead of ad hoc:
+#   SPEECH_BENCH_IOS_CERTIFICATE_P12 (base64), SPEECH_BENCH_IOS_CERTIFICATE_PASSWORD,
+#   SPEECH_BENCH_IOS_PROVISIONING_PROFILE (base64), and the variable SPEECH_BENCH_IOS_BUNDLE_ID the profile covers.
+
+name: speech-benchmark-mobile
+
+run-name: speech-benchmark-mobile ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: Comma-separated phone names from mobile-weekly/devices.json, or all
+        type: string
+        default: all
+      families:
+        description: Comma-separated family names from desktop-weekly/families.json, or all
+        type: string
+        default: all
+      quick:
+        description: One timed iteration per family
+        type: boolean
+        default: false
+      shard_minutes:
+        description: A Device Farm run holds families whose measured minutes (their timeouts when unmeasured) add up to at most this
+        type: string
+        default: "60"
+      request_id:
+        description: Free text shown in the run name; trigger.sh finds its run by it
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: speech-benchmark-mobile
+  cancel-in-progress: false
+
+env:
+  BENCH_TOOLS: engines/speech/scripts/benchmarks/mobile-weekly
+  NDK_VERSION: "29.0.14206865"
+  ANDROID_API_LEVEL: "29"
+  JQ_RELEASE_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1
+  JQ_LINUX_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
+  JQ_MACOS_SHA256: a9fe3ea2f86dfc72f6728417521ec9067b343277152b114f4e98d8cb0e263603
+  DEVICE_FARM_REGION: us-west-2
+  MODEL_REGION: eu-central-1
+  JOB_TIMEOUT_MINUTES: "100"
+  BENCH_BUDGET_MINUTES: "80"
+  WAIT_SECONDS: "6600"
+
+jobs:
+  # Every value that reaches the matrix is a phone name from devices.json or a family name from families.json.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      android-families: ${{ steps.plan.outputs.android-families }}
+      ios-families: ${{ steps.plan.outputs.ios-families }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: engines/speech/scripts/benchmarks
+          persist-credentials: false
+      - id: plan
+        env:
+          DEVICES: ${{ inputs.devices }}
+          FAMILIES: ${{ inputs.families }}
+          SHARD_MINUTES: ${{ inputs.shard_minutes }}
+        run: |
+          set -euo pipefail
+          matrix=$(bash "$BENCH_TOOLS/plan-shards.sh" --devices "$DEVICES" --families "$FAMILIES" --shard-minutes "$SHARD_MINUTES")
+          families_of() { jq -r --arg target "$1" '[.[] | select(.target == $target) | .families | split(",")[]] | unique | join(",")' <<< "$matrix"; }
+          {
+            echo "matrix=$matrix"
+            echo "android-families=$(families_of android)"
+            echo "ios-families=$(families_of ios)"
+          } >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "- \(.model), shard \(.shard): \(.families)"' <<< "$matrix" >> "$GITHUB_STEP_SUMMARY"
+
+  bundle-android:
+    needs: plan
+    if: needs.plan.outputs.android-families != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BENCH_HOME: ${{ github.workspace }}/speech-bench
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: speech-bench/src/speech
+          persist-credentials: false
+      - name: Install ninja
+        run: sudo apt-get update -q && sudo apt-get install -y ninja-build
+      - uses: tetherto/qvac-actions/setup-android-ndk@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          api-level: ${{ env.ANDROID_API_LEVEL }}
+      - name: Fetch jq for the Device Farm host
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/jq" "$JQ_RELEASE_URL/jq-linux-amd64"
+          echo "$JQ_LINUX_SHA256  $RUNNER_TEMP/jq" | sha256sum -c -
+      - name: Build the bundle
+        working-directory: speech-bench/src/speech
+        env:
+          FAMILIES: ${{ needs.plan.outputs.android-families }}
+          QUICK: ${{ inputs.quick && '--quick' || '' }}
+        run: |
+          set -euo pipefail
+          bash "$BENCH_TOOLS/build-opencl-android.sh" --out "$RUNNER_TEMP/opencl-android"
+          {
+            echo "TARGET=android"
+            echo "ENGINE_BRANCH=$GITHUB_REF_NAME"
+            echo "ANDROID_OPENCL_DIR=$RUNNER_TEMP/opencl-android"
+          } > "$BENCH_HOME/config.env"
+          chmod 600 "$BENCH_HOME/config.env"
+          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" $QUICK
+          bash "$BENCH_TOOLS/build-stub-app.sh" --out "$RUNNER_TEMP/package/speech-bench-host.apk"
+          cp "$BENCH_TOOLS/devicefarm/android-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
+          tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speech-bench-bundle-android
+          path: ${{ runner.temp }}/speech-bench-bundle.tar.gz
+          retention-days: 3
+
+  # macos-15 on purpose: the Device Farm test host is macOS Sequoia and runs the reference ASR built here.
+  bundle-ios:
+    needs: plan
+    if: needs.plan.outputs.ios-families != ''
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      BENCH_HOME: ${{ github.workspace }}/speech-bench
+      KEYCHAIN: ${{ runner.temp }}/speech-bench.keychain-db
+      PROFILE: ${{ runner.temp }}/speech-bench.mobileprovision
+      BUNDLE_ID: ${{ vars.SPEECH_BENCH_IOS_BUNDLE_ID }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: speech-bench/src/speech
+          persist-credentials: false
+      - name: Fetch jq for the Device Farm host
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/jq" "$JQ_RELEASE_URL/jq-macos-arm64"
+          echo "$JQ_MACOS_SHA256  $RUNNER_TEMP/jq" | shasum -a 256 -c -
+      - id: signing
+        name: Import the signing identity
+        env:
+          CERTIFICATE_P12: ${{ secrets.SPEECH_BENCH_IOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.SPEECH_BENCH_IOS_CERTIFICATE_PASSWORD }}
+          PROVISIONING_PROFILE: ${{ secrets.SPEECH_BENCH_IOS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERTIFICATE_P12" ] || [ -z "$PROVISIONING_PROFILE" ]; then
+            echo "::notice::no signing secrets; the app is signed ad hoc and relies on the Device Farm re-signing it"
+            exit 0
+          fi
+          keychain_password="$(uuidgen)"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          echo "$PROVISIONING_PROFILE" | base64 --decode > "$PROFILE"
+          security create-keychain -p "$keychain_password" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$KEYCHAIN" > /dev/null
+          security list-keychain -d user -s "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          identity="$(security find-identity -p codesigning -v "$KEYCHAIN" | sed -n 's/^ *1) \([0-9A-F]*\) .*/\1/p')"
+          [ -n "$identity" ] || { echo "::error::the certificate holds no code signing identity"; exit 1; }
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - name: Build the bundle
+        working-directory: speech-bench/src/speech
+        env:
+          FAMILIES: ${{ needs.plan.outputs.ios-families }}
+          QUICK: ${{ inputs.quick && '--quick' || '' }}
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: |
+          set -euo pipefail
+          {
+            echo "TARGET=ios"
+            echo "IOS_PLATFORM=device"
+            echo "ENGINE_BRANCH=$GITHUB_REF_NAME"
+            if [ -n "$BUNDLE_ID" ]; then echo "IOS_BENCH_BUNDLE_ID=$BUNDLE_ID"; fi
+            if [ -n "$IDENTITY" ]; then
+              echo "IOS_SIGN_IDENTITY=$IDENTITY"
+              echo "IOS_PROVISIONING_PROFILE=$PROFILE"
+            fi
+          } > "$BENCH_HOME/config.env"
+          chmod 600 "$BENCH_HOME/config.env"
+          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" \
+            --host-app "$RUNNER_TEMP/package/speech-bench-host.ipa" $QUICK
+          cp "$BENCH_TOOLS/devicefarm/ios-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
+          tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
+      - name: Remove the signing identity
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN" 2> /dev/null || true
+          rm -f "$PROFILE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speech-bench-bundle-ios
+          path: ${{ runner.temp }}/speech-bench-bundle.tar.gz
+          retention-days: 3
+
+  # A row whose platform has no bundle fails at the download; the other platform's rows still run.
+  bench:
+    needs: [plan, bundle-android, bundle-ios]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    name: ${{ matrix.row.machine }} shard ${{ matrix.row.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PROJECT_ARN: ${{ secrets.AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH }}
+      SHARD: ${{ matrix.row.machine }}-shard-${{ matrix.row.shard }}
+      PACKAGE: ${{ runner.temp }}/package
+    steps:
+      - name: Require the Device Farm project
+        run: |
+          [ -n "$PROJECT_ARN" ] || { echo "::error::the secret AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH is not set"; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: speech-bench-bundle-${{ matrix.row.target }}
+          path: ${{ runner.temp }}
+      - name: Unpack the bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$PACKAGE"
+          tar -xzf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$PACKAGE" --no-same-owner
+      # One session for the presigned model URLs and the Device Farm run: a URL dies with the session that signed it.
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.DEVICE_FARM_REGION }}
+          role-duration-seconds: 7200
+      - name: Presign the shard's models
+        env:
+          BUCKET: ${{ secrets.MODEL_S3_BUCKET }}
+          FAMILIES: ${{ matrix.row.families }}
+        run: |
+          set -euo pipefail
+          bash "$PACKAGE/bundle/home/src/speech/$BENCH_TOOLS/presign-models.sh" --families "$FAMILIES" \
+            --families-json "$PACKAGE/bundle/home/families.json" --bucket "$BUCKET" --region "$MODEL_REGION" \
+            --out "$PACKAGE/bundle/registry-urls.json"
+      - id: shard
+        name: Pack the shard
+        env:
+          MACHINE: ${{ matrix.row.machine }}
+          FAMILIES: ${{ matrix.row.families }}
+          SKIP_CELLS: ${{ matrix.row.skip_cells }}
+          PLATFORM: ${{ matrix.row.platform }}
+        run: |
+          set -euo pipefail
+          jq -n --arg machine "$MACHINE" --arg families "$FAMILIES" --arg cells "$SKIP_CELLS" --argjson budget "$BENCH_BUDGET_MINUTES" \
+            '{machine: $machine, families: $families, budget_minutes: $budget, skip_cells: $cells}' > "$PACKAGE/bundle/shard.json"
+          (cd "$PACKAGE/bundle" && zip -qr "$RUNNER_TEMP/$SHARD.zip" .)
+          cp "$PACKAGE/test-spec.yml" "$RUNNER_TEMP/$SHARD.yml"
+          if [ "$PLATFORM" = "iOS" ]; then app_type=IOS_APP; app="$PACKAGE/speech-bench-host.ipa"
+          else app_type=ANDROID_APP; app="$PACKAGE/speech-bench-host.apk"; fi
+          {
+            echo "specs=$(jq -cn --arg name "$SHARD" --arg file "$RUNNER_TEMP/$SHARD.yml" '[{name: $name, file: $file}]')"
+            echo "app-type=$app_type"
+            echo "app=$app"
+          } >> "$GITHUB_OUTPUT"
+      - id: app
+        uses: tetherto/qvac-actions/devicefarm-upload@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          project-arn: ${{ env.PROJECT_ARN }}
+          type: ${{ steps.shard.outputs.app-type }}
+          files: ${{ steps.shard.outputs.app }}
+          max-wait-seconds: "900"
+      - id: package
+        uses: tetherto/qvac-actions/devicefarm-upload@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          project-arn: ${{ env.PROJECT_ARN }}
+          type: APPIUM_NODE_TEST_PACKAGE
+          files: ${{ runner.temp }}/${{ env.SHARD }}.zip
+          max-wait-seconds: "900"
+      - id: spec-uploads
+        uses: tetherto/qvac-actions/devicefarm-upload@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          project-arn: ${{ env.PROJECT_ARN }}
+          type: APPIUM_NODE_TEST_SPEC
+          files: ${{ steps.shard.outputs.specs }}
+      - id: schedule
+        uses: tetherto/qvac-actions/devicefarm-schedule-runs@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          platform: ${{ matrix.row.platform }}
+          project-arn: ${{ env.PROJECT_ARN }}
+          app-arn: ${{ steps.app.outputs.arn }}
+          test-type: APPIUM_NODE
+          test-package-arn: ${{ steps.package.outputs.arn }}
+          specs: ${{ steps.spec-uploads.outputs.uploads }}
+          devices: ${{ matrix.row.model }}
+          device-model-operator: ${{ matrix.row.model_operator }}
+          job-timeout-minutes: ${{ env.JOB_TIMEOUT_MINUTES }}
+          max-devices: "1"
+          max-runs: "1"
+      - id: wait
+        uses: tetherto/qvac-actions/devicefarm-wait-runs@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          run-arns: ${{ steps.schedule.outputs.run-arns }}
+          specs: ${{ steps.spec-uploads.outputs.uploads }}
+          max-wait-seconds: ${{ env.WAIT_SECONDS }}
+      # Fresh credentials before the cancel: an expired session fails the wait and would leave the run billing.
+      - if: always() && steps.schedule.outputs.run-count != '' && steps.schedule.outputs.run-count != '0'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.DEVICE_FARM_REGION }}
+      - if: (failure() || cancelled()) && steps.schedule.outputs.run-arns != '' && steps.schedule.outputs.run-arns != '[]'
+        uses: tetherto/qvac-actions/devicefarm-cancel-runs@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          run-arns: ${{ steps.schedule.outputs.run-arns }}
+      - id: logs
+        if: always() && steps.schedule.outputs.run-count != '' && steps.schedule.outputs.run-count != '0'
+        uses: tetherto/qvac-actions/devicefarm-download-logs@b2f15789246e8b188ce5fb09961a3d2fb520c059 # 0.8.0
+        with:
+          platform: ${{ matrix.row.platform }}
+          run-arns: ${{ steps.schedule.outputs.run-arns }}
+          files: |
+            speech-bench-results.tar.gz
+            speech-bench.log
+          skip-extensions: mp4
+      - if: always() && steps.logs.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speech-bench-shard-${{ env.SHARD }}
+          path: ${{ steps.logs.outputs.console-dir }}
+          retention-days: 14
+          if-no-files-found: warn
+
+  collect:
+    needs: [plan, bench]
+    if: ${{ always() && needs.plan.result == 'success' && needs.bench.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: engines/speech/scripts/benchmarks
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: speech-bench-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Merge the shards per phone
+        run: |
+          set -euo pipefail
+          bash "$BENCH_TOOLS/collect-results.sh" --from "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/results"
+          jq -r '"- \(.machine): \(.families) on \(.backends)"' "$RUNNER_TEMP"/results/*/run.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speech-bench-mobile-results
+          path: ${{ runner.temp }}/results
+          retention-days: 90

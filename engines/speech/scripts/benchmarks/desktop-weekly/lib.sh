@@ -19,6 +19,7 @@ readonly DEFAULT_IOS_DEVICE="booted"
 readonly IOS_HOST_APP="SpeechBenchHost.app"
 readonly IOS_PROBE_BUILD="ios-probe"
 readonly IOS_PROBE_FILE="ios-probe.txt"
+readonly IOS_FARM_TRANSPORT="devicefarm"
 readonly UNSAMPLED_LOAD="null"
 readonly MOBILE_TOOLS_SUBDIR="scripts/benchmarks/mobile-weekly"
 readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
@@ -440,8 +441,12 @@ reference_asr_ggml_options() {
   if reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF"; fi
 }
 
+static_executable_options() {
+  if [ "$OS_NAME" != "Darwin" ]; then echo " -DCMAKE_EXE_LINKER_FLAGS=-static"; fi
+}
+
 engine_build_options() {
-  if [ "$1" = "$REFERENCE_ASR_BUILD" ] && reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS=-static"; fi
+  if [ "$1" = "$REFERENCE_ASR_BUILD" ] && reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF$(static_executable_options)"; fi
 }
 
 ggml_backend_options() {
@@ -684,8 +689,12 @@ android_export_wrapper() {
   export BENCH_TIME_COMMAND="$(mobile_tools_dir)/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
 }
 
+ios_app_is_preinstalled() { [ "$IOS_BENCH_TRANSPORT" = "$IOS_FARM_TRANSPORT" ]; }
+
 ios_export_wrapper() {
-  export BENCH_TIME_COMMAND="$(mobile_tools_dir)/ios-exec.sh" IOS_BENCH_APP="$BUILDS_DIR/$1/$IOS_HOST_APP"
+  export BENCH_TIME_COMMAND="$(mobile_tools_dir)/ios-exec.sh"
+  if ios_app_is_preinstalled; then export IOS_BENCH_APP="" IOS_BENCH_PROGRAM_SET="$1"
+  else export IOS_BENCH_APP="$BUILDS_DIR/$1/$IOS_HOST_APP"; fi
 }
 
 export_target_environment() {
@@ -727,7 +736,10 @@ ios_ask_host_app() {
   echo "$answer" > "$(ios_probe_file)"
 }
 
-ios_probe_with_current_app() { ios_build_probe_app && ios_ask_host_app "$(ios_probe_app)"; }
+ios_probe_with_current_app() {
+  if ios_app_is_preinstalled; then ios_ask_host_app ""; return; fi
+  ios_build_probe_app && ios_ask_host_app "$(ios_probe_app)"
+}
 
 ios_probe_installed_app() { ios_ask_host_app "" || ios_probe_with_current_app; }
 

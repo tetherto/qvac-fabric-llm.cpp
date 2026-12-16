@@ -37,5 +37,13 @@
       "acestep-sft-q8_0": 45,
       "acestep-base-q4_k_m": 49
     }
+  },
+  "iphone-17": {
+    "platform": "iOS",
+    "target": "ios",
+    "model": "Apple iPhone 17",
+    "model_operator": "EQUALS",
+    "skip_families": "moss-tts-f16,moss-tts-q8_0,moss-tts-clone-f16",
+    "minutes_like": "galaxy-s25"
   }
 }

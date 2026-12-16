@@ -17,7 +17,8 @@ usage: plan-shards.sh [--devices a,b|all] [--families a,b|all] [--shard-minutes 
   Prints a JSON array with one entry per device and shard:
   {machine, platform, target, model, model_operator, skip_cells, shard, families}.
   A shard holds consecutive families whose minutes add up to at most --shard-minutes (default: $DEFAULT_SHARD_MINUTES).
-  A family weighs the device's measured family_minutes, or its timeout_minutes when the device has no measurement.
+  A family weighs the device's measured family_minutes (those of the device named by minutes_like until it has its own),
+  or its timeout_minutes when there is no measurement.
 USAGE
 }
 
@@ -63,7 +64,13 @@ require_positive_integer() {
   [[ "$1" =~ ^[1-9][0-9]*$ ]] || plan_fail "$2 must be a positive integer, got '$1'"
 }
 
-measured_minutes() { jq -r --arg d "$1" --arg f "$2" '.[$d].family_minutes[$f] // empty' "$DEVICES_JSON"; }
+minutes_source() {
+  local like
+  like="$(device_field "$1" minutes_like)"
+  echo "${like:-$1}"
+}
+
+measured_minutes() { jq -r --arg d "$(minutes_source "$1")" --arg f "$2" '.[$d].family_minutes[$f] // empty' "$DEVICES_JSON"; }
 
 family_weight() {
   local measured
@@ -99,10 +106,11 @@ device_skipped_cells() {
 
 device_plan() {
   local device="$1" families
+  TARGET="$(device_field "$device" target)"
   families="$(device_families "$device")"
   [ -n "$families" ] || plan_fail "no family is left to run on $device"
   jq -c --arg d "$device" --arg cells "$(device_skipped_cells "$device")" --argjson shards "$(shards_json "$device" "$families")" \
-    '(.[$d] | del(.skip_families, .family_minutes)) as $device | $shards[] | {machine: $d, skip_cells: $cells} + $device + .' "$DEVICES_JSON"
+    '(.[$d] | del(.skip_families, .family_minutes, .minutes_like)) as $device | $shards[] | {machine: $d, skip_cells: $cells} + $device + .' "$DEVICES_JSON"
 }
 
 print_plan() {
