@@ -1117,6 +1117,9 @@ struct Pruner {
         } else {
             remove_tree(src);
         }
+        // Deleted once it is gone from artifacts/: one that could be neither
+        // moved aside nor removed stays, and is not reported.
+        if (exists(src)) return;
         ::unlink(l.used_path(key).c_str());
         rep.deleted_artifacts.push_back(name);
     }

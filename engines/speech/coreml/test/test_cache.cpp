@@ -2381,6 +2381,34 @@ void case_host_prune_relative_dead_path() {
     CHECK(env.artifacts() == 0);
 }
 
+// An artifact the prune cannot remove (its directory is not writable, so it
+// can be neither moved aside nor emptied) is not reported deleted; once it
+// can be, it is.
+void case_host_prune_failed_removal() {
+    Env env;
+    const host::Library lib{{env.tpl}, {}};
+    const std::string a = env.source("a.gguf");
+    std::string ka;
+    {
+        PrepareOutcome o = env.prepare(a);
+        CHECK(ready(o));
+        ka = "toy-dac." + o.key32;
+    }
+    const std::string dir = env.layout().artifacts + "/" + ka;
+    std::error_code ec;
+    fs::permissions(dir, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                    fs::perm_options::remove, ec);
+    CHECK(!ec);
+    json j = host_doc(host::prune_cache_json(lib, prune_req(env, "all")));
+    const bool stayed = fs::exists(dir);
+    fs::permissions(dir, fs::perms::owner_write, fs::perm_options::add, ec);
+    CHECK(stayed || ::geteuid() == 0);  // root removes it anyway
+    if (stayed) CHECK_MSG(j["deleted"].empty(), "an artifact that stayed: " + j.dump());
+    j = host_doc(host::prune_cache_json(lib, prune_req(env, "all")));
+    if (stayed) CHECK_MSG(names_of(j["deleted"]) == std::vector<std::string>{ka}, j.dump());
+    CHECK(env.artifacts() == 0);
+}
+
 // A copy of toy template `id` named `as_id`, its template.json edited by `edit`.
 std::shared_ptr<const recipe::Template> toy_copy(const TempDir & td, const std::string & id, const std::string & as_id,
                                                  const std::string & tag, const std::function<void(json &)> & edit) {
@@ -2656,6 +2684,7 @@ int main(int argc, char ** argv) {
                          {"host-prune-modes", case_host_prune_modes},
                          {"host-prune-ownership", case_host_prune_ownership},
                          {"host-prune-relative-dead-path", case_host_prune_relative_dead_path},
+                         {"host-prune-failed-removal", case_host_prune_failed_removal},
                          {"host-eligibility-toys", case_host_eligibility_toys},
 #endif
                      },
