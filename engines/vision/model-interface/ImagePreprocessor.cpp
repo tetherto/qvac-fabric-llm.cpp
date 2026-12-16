@@ -215,33 +215,41 @@ std::vector<float> normalizeToWhcn(std::span<const uint8_t> rgb224) {
   return out;
 }
 
+namespace {
+
+std::vector<float> preprocessImage(
+    std::span<const uint8_t> input, std::optional<RawRgbDims> raw) {
+  if (input.empty())
+    raise("Input image buffer is empty");
+
+  if (raw) {
+    validateRawRgb(input, raw->width, raw->height, raw->channels);
+    return normalizeToWhcn(resizeToInput(input, raw->width, raw->height));
+  }
+  if (!isEncodedImage(input)) {
+    raise(
+        "Unsupported image format: expected JPEG or PNG, or pass "
+        "'{ width, height, channels: 3 }' with raw RGB bytes");
+  }
+  uint32_t width = 0;
+  uint32_t height = 0;
+  const auto rgb = decodeToRgb(input, width, height);
+  return normalizeToWhcn(resizeToInput(rgb, width, height));
+}
+
+} // namespace
+
+std::vector<float> preprocessToTensor(const ImageInput& image) {
+  return preprocessImage(image.data, image.rawRgb);
+}
+
 std::vector<float> preprocessToTensor(
     std::span<const uint8_t> input, uint32_t declaredWidth,
     uint32_t declaredHeight, uint32_t declaredChannels) {
-  if (input.empty()) {
-    raise("Input image buffer is empty");
-  }
-
-  std::vector<uint8_t> rgb;
-  uint32_t width = 0;
-  uint32_t height = 0;
-
-  if (declaredWidth > 0 || declaredHeight > 0 || declaredChannels > 0) {
-    validateRawRgb(input, declaredWidth, declaredHeight, declaredChannels);
-    rgb.assign(input.begin(), input.end());
-    width = declaredWidth;
-    height = declaredHeight;
-  } else {
-    if (!isEncodedImage(input)) {
-      raise(
-          "Unsupported image format: expected JPEG or PNG, or pass "
-          "'{ width, height, channels: 3 }' with raw RGB bytes");
-    }
-    rgb = decodeToRgb(input, width, height);
-  }
-
-  std::vector<uint8_t> resized = resizeToInput(rgb, width, height);
-  return normalizeToWhcn(resized);
+  if (declaredWidth == 0 && declaredHeight == 0 && declaredChannels == 0)
+    return preprocessImage(input, std::nullopt);
+  return preprocessImage(
+      input, RawRgbDims{declaredWidth, declaredHeight, declaredChannels});
 }
 
 } // namespace classification_ggml::preprocess

@@ -64,8 +64,8 @@ ModelFootprint measureFootprint(
   if (result.kind == ModelKind::MobileNet) {
     measured = ClassificationModel::measure(path, backendsDir);
   } else if (result.kind == ModelKind::MegaLoc) {
-    measured =
-        megaloc::MegaLocModel::measure({path, backendsDir, backend, threads});
+    measured = megaloc::MegaLocModel::measure(
+        {path, backendsDir, backend, threads}, width, height);
   } else if (result.kind == ModelKind::CleanPose) {
     measured = cleanpose::CleanPoseModel::measure(
         {path, backendsDir, backend, threads});

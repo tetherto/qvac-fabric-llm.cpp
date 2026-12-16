@@ -15,6 +15,15 @@
 
 namespace mega = classification_ggml::megaloc;
 
+TEST(MegaLocPreprocess, StagingCoversDecodeAndResizePeaks) {
+  EXPECT_GE(mega::preprocessingBytes(3840, 2160), 16ULL * 3840 * 2160);
+  const uint64_t rows = 8192ULL * mega::IMAGE_SIZE * 3 * sizeof(float);
+  const uint64_t patches = mega::PATCH_COUNT * mega::PATCH_WIDTH * sizeof(float);
+  EXPECT_GE(mega::preprocessingBytes(32, 8192), 32 * 8192 * 3 + rows + patches);
+  EXPECT_THROW(mega::preprocessingBytes(0, 1), classification_ggml::StatusError);
+  EXPECT_THROW(mega::preprocessingBytes(1, 16385), classification_ggml::StatusError);
+}
+
 TEST(MegaLocBackendNames, MatchesFabricDeviceNamesAndPublicIds) {
   for (const auto& [name, expected] :
        {std::pair{"CPU", 0},

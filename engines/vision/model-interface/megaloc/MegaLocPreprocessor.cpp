@@ -26,6 +26,7 @@ std::vector<Filter> filters(int sourceSize) {
     const int end =
         std::min(sourceSize, static_cast<int>(center + support + 0.5F));
     Filter filter{static_cast<size_t>(start), {}};
+    filter.weights.reserve(end - start);
     float sum = 0;
     for (int j = start; j < end; ++j) {
       const float weight = std::max(
@@ -42,6 +43,28 @@ std::vector<Filter> filters(int sourceSize) {
 }
 
 } // namespace
+
+uint64_t preprocessingBytes(int width, int height) {
+  constexpr int limit = classification_ggml::preprocess::MAX_IMAGE_DIMENSION;
+  if (width < 1 || height < 1 || width > limit || height > limit)
+    throw StatusError(ErrorCode::InvalidArgument, "MegaLoc: invalid image size");
+
+  // Each output filter spans at most twice the rounded-up support plus
+  // one tap for rounding. Account for both axes without building the tables.
+  const auto filterBytes = [](int size) {
+    const int support = (size + IMAGE_SIZE - 1) / IMAGE_SIZE;
+    return IMAGE_SIZE * (sizeof(Filter) + (2 * support + 1) * sizeof(float));
+  };
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
+  const uint64_t decodeBytes =
+      classification_ggml::preprocess::DECODE_PEAK_BYTES_PER_PIXEL * pixels;
+  // The decoder scratch is released before resizing. The RGB copy lives
+  // through patch generation alongside the rows and one normalized row.
+  const uint64_t resizeBytes = 3 * pixels + filterBytes(width) +
+      filterBytes(height) + sizeof(float) *
+      (height * IMAGE_SIZE * 3ULL + width * 3ULL + PATCH_COUNT * PATCH_WIDTH);
+  return std::max(decodeBytes, resizeBytes);
+}
 
 std::vector<float> preprocess(const ImageInput& input) {
   uint32_t width = 0;

@@ -38,7 +38,8 @@ public:
 
   // The buffers a load with `config` plus one inference would allocate. Reads
   // only GGUF metadata and allocates none of them.
-  static MeasuredBuffers measure(const Config& config);
+  static MeasuredBuffers measure(
+      const Config& config, int width = IMAGE_SIZE, int height = IMAGE_SIZE);
   // The buffers this loaded model holds.
   [[nodiscard]] BufferFootprint allocatedBuffers() const;
 
@@ -50,6 +51,7 @@ private:
   double lastInferenceMs_ = 0;
 };
 
+uint64_t preprocessingBytes(int width, int height);
 std::vector<float> preprocess(const ImageInput& input);
 using classification_ggml::backendId;
 

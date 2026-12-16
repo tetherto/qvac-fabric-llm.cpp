@@ -55,7 +55,9 @@ Reuse a loaded model for subsequent calls. The table uses names relative to
 MobileNet runs on CPU. The other models accept a ggml device name or an empty
 string for automatic selection. Use [`fit::assessModelFit`](model-interface/ModelFit.hpp)
 for a memory check before loading. [`measureFootprint`](model-interface/ModelFootprint.hpp)
-returns the individual estimates. [`StatusError`](model-interface/Runtime.hpp)
+returns the individual estimates. Pass the source image dimensions for MegaLoc
+so the estimate covers decoding and resize buffers. For compatibility, two
+zero dimensions assume a 322×322 source. [`StatusError`](model-interface/Runtime.hpp)
 distinguishes invalid inputs from internal failures.
 
 ## Tests
@@ -88,3 +90,14 @@ lists the expected files and checksums.
 `QVAC_FOOTPRINT_BACKEND` selects the device for fit and buffer comparisons.
 `QVAC_BRIDGEDEPTH_BACKEND` selects the device for stereo reference tests.
 Both default to CPU.
+
+Set `QVAC_VISION_REQUIRE_CHECKPOINTS=public` to require both MegaLoc models and
+RTMDet, or `1` to require all six external checkpoints. Missing required paths
+fail the affected tests. The Linux dynamic backend job downloads the public
+models and checks their SHA-256 digests. Pushes to `temp-12429` and manual runs
+also test the full set from the SDK bucket, including BridgeDepth and CleanPose.
+
+With Clang and libFuzzer, configure with `-DVISION_BUILD_FUZZING=ON` and build
+`vision-preprocess-fuzz`. It accepts a corpus of JPEG and PNG files or RGB
+buffers prefixed by three bytes for width, height and channels. The Linux
+AddressSanitizer job runs 250 iterations with all three seed formats.

@@ -235,6 +235,11 @@ bool isOpenClDevice(ggml_backend_dev_t device) {
 GgmlBackends::GgmlBackends(
     const std::string& backend, const std::string& /*backendsDir*/, int threads,
     const std::string& who, OpenClPolicy openClPolicy) {
+  if (threads < 1 || threads > GGML_MAX_N_THREADS)
+    throw StatusError(
+        InvalidArgument, who + ": threads must be between 1 and " +
+                             std::to_string(GGML_MAX_N_THREADS));
+
   const bool disallowOpenCl = openClPolicy == OpenClPolicy::Disallow;
   if (disallowOpenCl && isOpenClName(backend))
     rejectOpenCl(who);

@@ -1,4 +1,5 @@
 option(VISION_BUILD_TESTS "vision: build the C++ inference tests" OFF)
+option(VISION_BUILD_FUZZING "vision: build the Clang libFuzzer preprocessing target" OFF)
 
 find_path(VISION_STB_INCLUDE_DIR stb_image_resize2.h PATH_SUFFIXES stb)
 if (NOT VISION_STB_INCLUDE_DIR)
@@ -61,4 +62,19 @@ if (VISION_BUILD_TESTS)
     endif()
     add_test(NAME test-vision COMMAND test-vision)
     set_tests_properties(test-vision PROPERTIES TIMEOUT 600)
+endif()
+
+if (VISION_BUILD_FUZZING)
+    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "VISION_BUILD_FUZZING requires Clang with libFuzzer")
+    endif()
+    # Instrument the decoder itself without imposing libFuzzer on library users.
+    add_executable(vision-preprocess-fuzz
+        test/fuzz/preprocess_fuzz.cpp
+        model-interface/ImagePreprocessor.cpp)
+    target_compile_features(vision-preprocess-fuzz PRIVATE cxx_std_20)
+    target_include_directories(vision-preprocess-fuzz PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(vision-preprocess-fuzz SYSTEM PRIVATE "${VISION_STB_INCLUDE_DIR}")
+    target_compile_options(vision-preprocess-fuzz PRIVATE -fsanitize=fuzzer,address -fno-omit-frame-pointer)
+    target_link_options(vision-preprocess-fuzz PRIVATE -fsanitize=fuzzer,address)
 endif()

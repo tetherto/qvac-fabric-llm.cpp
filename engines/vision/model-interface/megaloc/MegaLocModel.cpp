@@ -445,7 +445,7 @@ struct MegaLocModel::Impl {
 
   // The buffers load() and run() would allocate, from metadata alone. The
   // weights sit on empty buffers so the graph is the one build() allocates.
-  MeasuredBuffers measure(const std::string& path) {
+  MeasuredBuffers measure(const std::string& path, uint64_t preprocessBytes) {
     declareWeights(path);
     MeasuredBuffers result;
     const uint64_t weightBytes = ctxBufferBytes(weights.get(), device);
@@ -458,7 +458,7 @@ struct MegaLocModel::Impl {
         (static_cast<uint64_t>(PATCH_WIDTH) * PATCH_COUNT + DESCRIPTOR_LENGTH) *
         sizeof(float);
     result.hostStagingBytes =
-        std::max<uint64_t>(READ_CHUNK_BYTES, inferenceBytes);
+        std::max<uint64_t>({READ_CHUNK_BYTES, preprocessBytes, inferenceBytes});
     return result;
   }
 };
@@ -466,9 +466,6 @@ struct MegaLocModel::Impl {
 namespace {
 std::unique_ptr<GgmlBackends> makeBackends(const Config& config) {
   check(!config.modelPath.empty(), "modelPath is required");
-  check(
-      config.threads > 0 && config.threads <= 1024,
-      "threads must be between 1 and 1024");
   return std::make_unique<GgmlBackends>(
       config.backend,
       config.backendsDir,
@@ -494,12 +491,16 @@ void MegaLocModel::load() {
   impl_ = std::move(state);
 }
 
-MeasuredBuffers MegaLocModel::measure(const Config& config) {
+MeasuredBuffers MegaLocModel::measure(
+    const Config& config, int width, int height) {
+  if (width == 0 && height == 0)
+    width = height = IMAGE_SIZE;
+  const auto preprocessBytes = preprocessingBytes(width, height);
   Impl state;
   state.backends = makeBackends(config);
   state.device = state.backends->device();
   state.cpu = state.backends->cpu();
-  MeasuredBuffers result = state.measure(config.modelPath);
+  MeasuredBuffers result = state.measure(config.modelPath, preprocessBytes);
   result.deviceName = deviceName(state.device);
   result.deviceIsCpu = state.device == state.cpu;
   return result;

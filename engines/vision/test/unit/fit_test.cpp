@@ -176,14 +176,34 @@ void expectRowsMatchFootprint(const std::string& path) {
 }
 
 TEST(AssessModelFit, MegaLocRowsMatchTheFootprint) {
-  const std::string path = envOr("QVAC_MEGALOC_F16_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_MEGALOC_F16_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_MEGALOC_F16_MODEL_PATH not set";
   expectRowsMatchFootprint(path);
 }
 
+TEST(AssessModelFit, MegaLocChargesResizeRowsToTheHost) {
+  const auto path =
+      vision_test::checkpointPath("QVAC_MEGALOC_F16_MODEL_PATH");
+  if (path.empty())
+    GTEST_SKIP() << "QVAC_MEGALOC_F16_MODEL_PATH not set";
+  const auto backend = envOr("QVAC_FOOTPRINT_BACKEND", "CPU");
+  const auto hostBytes = [&](int width, int height) {
+    const auto fitResult = fit::assessModelFit(
+        path, backend, "", width, height, classification_ggml::DEFAULT_THREADS, 0);
+    return fitResult.devices.back().usedBytes;
+  };
+  const auto small = hostBytes(322, 322);
+  EXPECT_EQ(hostBytes(0, 0), small);
+  // The 322-wide intermediate alone takes 30 MiB instead of the small
+  // image's 8 MiB load peak. The decoder alone would take only 4 MiB.
+  EXPECT_GT(hostBytes(32, 8192), small + 22 * MIB);
+}
+
 TEST(AssessModelFit, BridgeDepthRowsMatchTheFootprint) {
-  const std::string path = envOr("QVAC_BRIDGEDEPTH_MODEL_PATH", "");
+  const auto path =
+      vision_test::checkpointPath("QVAC_BRIDGEDEPTH_MODEL_PATH");
   if (path.empty())
     GTEST_SKIP() << "QVAC_BRIDGEDEPTH_MODEL_PATH not set";
   expectRowsMatchFootprint(path);

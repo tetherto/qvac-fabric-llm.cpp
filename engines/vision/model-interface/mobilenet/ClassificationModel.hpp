@@ -37,7 +37,6 @@ struct ClassifyOutput {
 class ClassificationModel {
 public:
   explicit ClassificationModel(std::string modelPath);
-  ~ClassificationModel();
 
   ClassificationModel(const ClassificationModel&) = delete;
   ClassificationModel& operator=(const ClassificationModel&) = delete;
@@ -62,11 +61,13 @@ public:
 private:
   std::string modelPath_;
   std::string backendsDir_;
-  ggml_backend_t backend_ = nullptr;
+  // Members are destroyed in reverse order. Keep the backend alive until
+  // both the graph and weight buffers have been freed.
+  std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend_{
+      nullptr, ggml_backend_free};
   graph::WeightsBundle weights_;
   graph::ComputeGraph compute_;
   std::vector<std::string> labels_;
-  bool loaded_ = false;
   uint64_t lastInferenceUs_ = 0;
   mutable std::mutex mutex_;
 };
