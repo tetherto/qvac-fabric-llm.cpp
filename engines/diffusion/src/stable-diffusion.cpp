@@ -2,6 +2,9 @@
 #include "abot_world.hpp"
 #include "conditioning/conditioner.hpp"
 #include "core/fit_params.h"
+#ifdef SD_USE_COREML
+#include "coreml_fit.h"
+#endif
 #include "generation_info.h"
 #include "model/vae/wan_vae.hpp"
 #include "upscaler.h"
@@ -1276,11 +1279,22 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         LOG_ERROR("fit-params: set at most one complete generation request");
         return SD_FIT_ERROR;
     }
+    bool coreml_fit = false;
+    bool cpu_vae    = false;
+#ifdef SD_USE_COREML
+    sd::fit_params::CoreMLMemory coreml;
+    if (!coreml.read(*sd_ctx_params)) {
+        LOG_WARN("fit-params: Core ML bundle metadata unavailable");
+        return SD_FIT_FAILURE;
+    }
+    cpu_vae = coreml.active() && coreml.cpu_vae;
+#endif
     const bool offload_params_to_cpu = strcmp(SAFE_STR(sd_ctx_params->params_backend), "*=cpu") == 0;
-    if (strlen(SAFE_STR(sd_ctx_params->backend)) > 0 ||
+    if ((!cpu_vae && strlen(SAFE_STR(sd_ctx_params->backend)) > 0) ||
         (strlen(SAFE_STR(sd_ctx_params->params_backend)) > 0 && !offload_params_to_cpu)) {
-        LOG_WARN("fit-params: explicit backend placement cannot be validated; clear backend and "
-                 "params_backend before fitting (params_backend *=cpu is supported)");
+        LOG_WARN(
+            "fit-params: explicit backend placement cannot be validated; clear backend and "
+            "params_backend before fitting (params_backend *=cpu is supported)");
         return SD_FIT_FAILURE;
     }
 
@@ -1290,6 +1304,12 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
     sd_ctx_params_t dry_params = *sd_ctx_params;
     dry_params.auto_fit        = false;
     dry_params.eager_load      = false;
+#ifdef SD_USE_COREML
+    dry_params.coreml_diffusion_path   = nullptr;
+    dry_params.coreml_unet_path        = nullptr;
+    dry_params.coreml_te_path          = nullptr;
+    dry_params.coreml_tae_decoder_path = nullptr;
+#endif
 
     sd_ctx_t sd_ctx_storage{};
     sd_ctx_t* sd_ctx        = &sd_ctx_storage;
@@ -1309,6 +1329,14 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         return SD_FIT_ERROR;
     }
 
+#ifdef SD_USE_COREML
+    // The legacy environment override belongs to FLUX.2 only.
+    if (sd_ctx->sd->version == VERSION_FLUX2_KLEIN && !coreml.read_flux_override(*sd_ctx_params)) {
+        delete sd_ctx->sd;
+        return SD_FIT_FAILURE;
+    }
+    coreml_fit = coreml.active();
+#endif
     const int workload_width = workload->image_gen_params != nullptr ? workload->image_gen_params->width
                                : workload->video_gen_params != nullptr ? workload->video_gen_params->width
                                                                        : workload->width;
@@ -1513,6 +1541,12 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         }
     }
 
+#ifdef SD_USE_COREML
+    if (coreml_fit && !coreml.apply(sd_ctx->sd->version, sd_ctx->sd->uses_tae() && !sd_ctx->sd->tae_preview_only(), module_map)) {
+        delete sd_ctx->sd;
+        return SD_FIT_FAILURE;
+    }
+#endif
     std::vector<sd::fit_params::ModuleMemory> modules;
     for (const auto& kv : module_map) {
         modules.push_back(kv.second);
@@ -1532,12 +1566,14 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         modules.push_back(std::move(memory));
     }
     sd::fit_params::FitPlan plan;
-    bool planned = sd::fit_params::plan_placement(modules,
-                                                  sd_ctx->sd->max_vram_assignment,
-                                                  &plan,
-                                                  offload_params_to_cpu,
-                                                  false,
-                                                  upscaler != nullptr);
+    const bool cpu_only = coreml_fit && (sd_ctx_params->preferred_gpu_backend == SD_BACKEND_PREF_CPU ||
+                                         std::all_of(modules.begin(), modules.end(), [](const auto& m) { return m.runtime_on_cpu; }));
+    bool planned        = sd::fit_params::plan_placement(modules,
+                                                         sd_ctx->sd->max_vram_assignment,
+                                                         &plan,
+                                                         offload_params_to_cpu,
+                                                         cpu_only,
+                                                         coreml_fit || upscaler != nullptr);
 
     delete sd_ctx->sd;
     sd_ctx->sd = nullptr;
