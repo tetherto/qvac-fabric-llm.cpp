@@ -28,11 +28,12 @@ namespace IPAdapter {
 namespace sd::model_builders {
 
     struct Context {
-        const sd_ctx_params_t& params;
+        sd_ctx_params_t params;
         SDVersion version;
         const String2TensorStorage& tensor_storage_map;
         SDBackendManager& backends;
         std::shared_ptr<DeviceResidencyManager> weight_manager;
+        bool flux2_ggml_fallback = false;
     };
 
     struct CoreRunners {

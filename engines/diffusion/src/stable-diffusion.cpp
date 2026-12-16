@@ -1319,7 +1319,7 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
     bool init_ok = false;
     try {
         SDMetadataOnlyReadScope metadata_only;
-        init_ok = sd_ctx->sd->init(&dry_params);
+        init_ok = sd_ctx->sd->init(&dry_params) && sd_ctx->sd->prepare_flux2_fit(*sd_ctx_params);
     } catch (const std::exception& error) {
         LOG_ERROR("fit-params: dry-run model init failed: %s", error.what());
     }

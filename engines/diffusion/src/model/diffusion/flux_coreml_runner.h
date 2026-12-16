@@ -165,6 +165,16 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
 
     bool loads_on_demand() const { return coreml_requested && load_on_demand; }
     bool is_coreml_requested() const { return coreml_requested; }
+#ifdef SD_USE_COREML
+    std::optional<std::vector<FluxCoreMLInputs>> input_shapes() {
+        if (coreml)
+            return flux_coreml_input_shapes(coreml);
+        if (coreml_requested)
+            return flux_coreml_inspect_inputs(coreml_path.c_str());
+        return std::nullopt;
+    }
+#endif
+
     bool is_coreml_ready() const {
 #ifdef SD_USE_COREML
         return coreml_requested && (coreml || (load_on_demand && std::filesystem::exists(coreml_path)));

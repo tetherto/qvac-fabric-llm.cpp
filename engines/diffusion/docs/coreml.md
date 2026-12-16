@@ -141,7 +141,11 @@ sd-cli -m sdxs-f16.gguf --coreml-diffusion sdxs_unet_fp16.mlmodelc --coreml-tae 
 
 The two options are independent. `-m` still has to point at the full model: the text encoder and VAE come from it, and the UNet tensors in it are skipped. `--coreml-tae` needs the image tiny autoencoder (SDXS, or `--taesd` with an SD, SDXL or FLUX.2 model); with `--vae-tiling` the decoder falls back to ggml, because the CoreML decoder has one fixed latent shape. `SD_COREML_COMPUTE_UNITS` picks where CoreML runs: `cpu_ne` (default), `all`, `cpu_gpu` or `cpu`.
 
-The sidecars run fixed graphs, so some options are rejected instead of being silently ignored. With `--coreml-diffusion`, a generation with circular padding (`--circular`, `--circularx`, `--circulary`) or any LoRA fails with an error. FLUX.2 reference editing requires its own denoiser export. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny autoencoder, which stays loaded.
+FLUX.2 [klein] uses the regular GGML pipeline when the denoiser bundle has no function for the requested output and reference shapes. This includes rectangular sizes with the square exports and reference editing with the text-to-image exports. Multiple references also use GGML. A compatible request on the same context can use Core ML again. Keep the regular denoiser, text encoder and autoencoder weights available for fallback.
+
+For FLUX.2, pass the complete image request to `sd_fit_params` so that resolution and reference checks match generation. The dry run inspects compiled denoiser metadata and measures the GGML graph without loading Core ML weights. If the selected bundle cannot be inspected without loading or compiling it, the fit check reports an error.
+
+The sidecars run fixed graphs. A generation that uses the Core ML denoiser still rejects circular padding (`--circular`, `--circularx`, `--circulary`) and LoRAs. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny autoencoder. FLUX.2 [klein] also uses the ggml decoder when the requested size is absent from the decoder bundle.
 
 CFG with a scale above 1 uses the pipeline's batched CFG (`--batched-cfg`, on by default): a UNet exported with `--batch 2` takes both passes in one call, and a batch-1 UNet runs them one after the other.
 
@@ -382,6 +386,8 @@ SD_TEST_SDXS_DIR=artifacts build/bin/test-coreml build/coreml-fixtures
 python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py
 (cd script && python -m unittest test_export_flux2_klein_coreml test_compare_flux_coreml_fixture)
 ```
+
+Set `SD_TEST_FLUX2_DIR` when running `test-coreml` to compare projected fallback bytes against GGML for a 640×512 request and a two-reference edit. The directory must contain `flux-2-klein-4b.safetensors`, `qwen_3_4b.safetensors`, `flux2-vae.safetensors`, `taef2.safetensors`, `flux2-denoiser-512.mlmodelc-set` (512×512 text-to-image only), `flux2-text-encoder.mlmodelc-set` and `taef2_decoder_512.mlmodelc`.
 
 ### Notes on accuracy
 
