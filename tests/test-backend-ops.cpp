@@ -8532,8 +8532,11 @@ struct test_ssm_conv_verify : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label && !extra_reader; }
-    bool expect_no_fusion() override { return has_fusion_label &&  extra_reader; }
+    // Metal fuses verify batches of 2 to 64 tokens (GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS)
+    bool fused_size() const { return n_t >= 2 && n_t <= 64; }
+
+    bool expect_fusion()    override { return has_fusion_label && !extra_reader &&  fused_size(); }
+    bool expect_no_fusion() override { return has_fusion_label && (extra_reader || !fused_size()); }
 
     test_ssm_conv_verify(int64_t channels = 64, int64_t n_t = 4, int64_t n_s = 1, int64_t K = 4, bool inplace = false, bool extra_reader = false)
         : channels(channels), n_t(n_t), n_s(n_s), K(K), inplace(inplace), extra_reader(extra_reader) {}
@@ -21595,6 +21598,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 4, true,  1000, n, k, 0, false, true));
         }
     }
+    // experts per token with an instance of Metal's kernel_mul_mm_id_map0 (7: the sorted and the batched matrix kernels)
+    // and without one (13: the mat-vec kernel takes the batch)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        for (int n_used : {7, 13}) {
+            for (int64_t n : {12, 40}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, n_used, false, 256, n, 512));
+            }
+        }
+    }
     // the first column counts of the per-type few-row ranges that the lists above skip
     for (int64_t n : {2, 3, 4, 6, 7}) {
         for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
@@ -23911,6 +23923,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_verify(130, 2, 3, 4));
     test_cases.emplace_back(new test_ssm_conv_verify(130, 4, 2, 4, true));
     test_cases.emplace_back(new test_ssm_conv_verify(130, 4, 1, 4, false, true)); // another concat reader: no fusion
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 64, 1, 4));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 65, 2, 4)); // past the fused sizes: the batched conv
 
     // the decode conv step with its state copy (Metal CONCAT + CPY + SSM_CONV + SILU); 10240 = Qwen3.5 27B channels
     for (bool inplace : {false, true}) {

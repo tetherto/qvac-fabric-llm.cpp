@@ -1575,9 +1575,11 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm(lib, w->type, nt);
 
-    const int E   = 16; // HC_PRE_MM_E
-    const int nsg = 8;  // HC_PRE_MM_NSG
-    const int tc  = 8;  // HC_PRE_MM_TC
+    const int E   = GGML_METAL_HC_PRE_MM_E;
+    const int nsg = GGML_METAL_HC_PRE_MM_NSG;
+    const int tc  = GGML_METAL_HC_PRE_MM_TC;
+
+    GGML_ASSERT(pre->ne[0] % E == 0);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -1586,8 +1588,8 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),  4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre), 5);
-    // the activated gates [hc*E][nt], then the silu inputs of a token chunk [tc][256]
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) (hc*E*nt + tc*256)*sizeof(float), 16), 0);
+    // the activated gates [hc*E][nt], then the silu inputs of a token chunk [tc][GGML_METAL_HC_PRE_MM_K]
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) (hc*E*nt + tc*GGML_METAL_HC_PRE_MM_K)*sizeof(float), 16), 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/E, 1, 1, 32, nsg, 1);
 
@@ -4527,7 +4529,8 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 
     // row map of kernel_mul_mm_id: total tile count + one
     // (expert, first entry, valid rows) descriptor per tile; the sorted grouped kernel has the smaller tiles
-    const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MMID_SRT_NTILE);
+    const int64_t max_tiles = ggml_metal_op_mul_mat_id_use_srt(op) ?
+        ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MMID_SRT_NTILE) : ggml_metal_op_mul_mat_id_max_tiles(op);
 
     return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
 }
@@ -4919,11 +4922,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     // Ultra than the grouped few-row kernels
     const bool use_mm = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
 
-    if (props_dev->has_tensor_mmid && ggml_metal_op_mul_mat_id_use_srt(op)) {
+    if (ggml_metal_op_mul_mat_id_use_srt(op)) {
         return ggml_metal_op_mul_mat_id_srt(ctx, idx);
     }
 
-    if (props_dev->has_tensor_mmid && ggml_metal_op_mul_mat_id_use_grp(op)) {
+    if (ggml_metal_op_mul_mat_id_use_grp(op)) {
         return ggml_metal_op_mul_mat_id_grp(ctx, idx);
     }
 

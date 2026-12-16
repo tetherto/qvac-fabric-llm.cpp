@@ -345,6 +345,11 @@ static bool ggml_metal_fusion_conv_verify_in_place(const ggml_tensor * st, const
         st->nb[1] == sr->nb[2] && st->nb[2] == sr->nb[3];
 }
 
+// most tokens of a fused verify conv: its kernel runs a channel's tokens in one thread, the batched SSM_CONV kernel a
+// thread per token. M5 Ultra, 8192 channels (Qwen4-35B-A3B), one sequence, us per conv: 32 tokens 25.3 vs 33.0
+// unfused, 64 40.8 vs 44.7, 128 69.5 vs 63.9, 512 222 vs 184
+static constexpr int64_t GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS = 64;
+
 // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu): the conv of a verify batch as build_conv_state_store builds it when the
 // memory keeps rollback slots: the concat of the conv state and the n_t new columns feeds the conv and a SET_ROWS of
 // its 3-column windows into slot rows of the conv state cache. the kernel reads the state and the input directly and
@@ -379,9 +384,10 @@ static bool ggml_metal_fusion_check_ssm_conv_verify(
         return false;
     }
 
-    // a single new token is left to the decode fusions. the graph optimizer still packs the group, so the node order
-    // does not depend on the ubatch size and the allocator can reuse the plan of the reserved graph
-    if (mode == GGML_METAL_FUSION_FULL && n_t < 2) {
+    // a single new token is left to the decode fusions, and above GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS the batched
+    // SSM_CONV kernel is faster. the graph optimizer still packs the group, so the node order does not depend on the
+    // ubatch size and the allocator can reuse the plan of the reserved graph
+    if (mode == GGML_METAL_FUSION_FULL && (n_t < 2 || n_t > GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS)) {
         return false;
     }
 
@@ -433,7 +439,8 @@ static bool ggml_metal_fusion_check_ssm_conv_verify(
             return false;
         }
         if (ggml_metal_fusion_overlap(un, st) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, sr) ||
-            ggml_metal_fusion_overlap(un, ids) || ggml_metal_fusion_overlap(sr, x) || ggml_metal_fusion_overlap(sr, w) ||
+            ggml_metal_fusion_overlap(un, ids) || ggml_metal_fusion_overlap(un, w) || ggml_metal_fusion_overlap(sr, x) ||
+            ggml_metal_fusion_overlap(sr, w) ||
             ggml_metal_fusion_overlap(sr, ids)) {
             return false;
         }
@@ -473,23 +480,29 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     const int64_t hc     = x->ne[1];
 
     if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
-        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1 || nt > GGML_METAL_HC_PRE_MM_MAX_TOKENS) {
+        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1) {
+        return false;
+    }
+
+    // the kernel's limit is a FULL check only: the graph optimizer packs the group at any token count, so a graph
+    // reserved at the ubatch size orders its nodes as a decode graph does
+    if (mode == GGML_METAL_FUSION_FULL && nt > GGML_METAL_HC_PRE_MM_MAX_TOKENS) {
         return false;
     }
 
     if (ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un) ||
-        lo->op != GGML_OP_VIEW || lo->view_src != sc || lo->view_offs != 0 || lo->ne[0] != 256 || lo->ne[1] != nt ||
-        lo->nb[1] != sc->nb[1] || r->ne[0] < 256) {
+        lo->op != GGML_OP_VIEW || lo->view_src != sc || lo->view_offs != 0 || lo->ne[0] != GGML_METAL_HC_PRE_MM_K || lo->ne[1] != nt ||
+        lo->nb[1] != sc->nb[1] || r->ne[0] < GGML_METAL_HC_PRE_MM_K) {
         return false;
     }
 
-    if (mm->src[1] != un || (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[0] != 256 ||
+    if (mm->src[1] != un || (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[0] != GGML_METAL_HC_PRE_MM_K ||
         w->ne[1] != hc*n_embd || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(mm)) {
         return false;
     }
 
     if (ggml_get_op_params_i32(pre, 1) != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
-        x->ne[0] != n_embd || x->ne[2] != nt || hc < 1 || hc > 8 || n_embd % 16 != 0 ||
+        x->ne[0] != n_embd || x->ne[2] != nt || hc < 1 || hc > 8 || n_embd % GGML_METAL_HC_PRE_MM_E != 0 ||
         g->op != GGML_OP_RESHAPE || g->view_src != mm || g->ne[0] != n_embd || g->ne[1] != hc || g->ne[2] != nt ||
         pre->ne[1] != nt || pre->nb[0] != sizeof(float)) {
         return false;

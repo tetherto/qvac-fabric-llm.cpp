@@ -55,6 +55,13 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// the device's has_tensor_mmid, set at device init (false once any Metal device lacks it): the grouped and sorted
+// matrix-unit MUL_MAT_ID paths are taken only with it, so the fusion checks and the scratch sizes see what dispatch does
+void ggml_metal_set_tensor_mmid(bool ok);
+bool ggml_metal_has_tensor_mmid(void);
+// true if kernel_mul_mm_id_map0 is instantiated for ne20 experts per token
+bool ggml_metal_mmid_map0_ok(int64_t ne20);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);

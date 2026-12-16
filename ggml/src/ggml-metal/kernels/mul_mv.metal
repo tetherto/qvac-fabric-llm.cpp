@@ -5321,10 +5321,15 @@ kernel void kernel_mul_mat_id_back_b_q8_0(
 // inputs of up to HC_PRE_MM_TC tokens in registers. the arithmetic of the SCALE, SILU and DSV4_HC_PRE kernels
 constant short FC_hc_pre_mm_nt [[function_constant(FC_HC_PRE_MM + 0)]];
 
-#define HC_PRE_MM_E   16
-#define HC_PRE_MM_NSG 8
-#define HC_PRE_MM_TC  8
+#define HC_PRE_MM_E   GGML_METAL_HC_PRE_MM_E
+#define HC_PRE_MM_NSG GGML_METAL_HC_PRE_MM_NSG
+#define HC_PRE_MM_TC  GGML_METAL_HC_PRE_MM_TC
+#define HC_PRE_MM_K   GGML_METAL_HC_PRE_MM_K
 
+static_assert(HC_PRE_MM_K == 32*8, "kernel_hc_pre_mm: a lane holds 8 of the silu inputs");
+static_assert(HC_PRE_MM_TC == 8, "kernel_hc_pre_mm: hc_pre_mm_reduce8 sums the rows of 8 tokens");
+
+#if defined(GGML_METAL_HAS_BF16)
 static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, bfloat) {
     device const bfloat4 * p = (device const bfloat4 *) (w + l*16);
     const float4 a = float4(p[0]);
@@ -5332,6 +5337,7 @@ static inline void hc_pre_mm_row(device const char * w, ushort l, thread float *
     v[0] = a[0]; v[1] = a[1]; v[2] = a[2]; v[3] = a[3];
     v[4] = b[0]; v[5] = b[1]; v[6] = b[2]; v[7] = b[3];
 }
+#endif
 
 static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, block_q8_0) {
     device const block_q8_0 * bq = (device const block_q8_0 *) w + (l >> 2);
@@ -5360,6 +5366,13 @@ static inline float hc_pre_mm_reduce8(thread const float * v, ushort l) {
     s += simd_shuffle_xor(s, 2);
     s += simd_shuffle_xor(s, 1);
     return s;
+}
+
+// the weight row of gate row j (stream j / E, column e0 + j % E)
+static inline device const char * hc_pre_mm_row_ptr(device const char * src_w, constant ggml_metal_kargs_hc_pre_mm & args, int e0, int j) {
+    const int c  = j / HC_PRE_MM_E;
+    const int el = j % HC_PRE_MM_E;
+    return src_w + (uint64_t) (c*args.n_embd + e0 + el)*args.nb_w1;
 }
 
 template<typename T>
@@ -5392,23 +5405,17 @@ kernel void kernel_hc_pre_mm(
     const int n_rows = hc*HC_PRE_MM_E;
 
     threadgroup float * gs  = shmem;                // [hc*E][nt] the activated gates
-    threadgroup float * sxs = shmem + n_rows*nt;    // [TC][256] the silu inputs of a token chunk
+    threadgroup float * sxs = shmem + n_rows*nt;    // [TC][HC_PRE_MM_K] the silu inputs of a token chunk
 
     // the token of this lane's sum after hc_pre_mm_reduce8
     const short tl = 4*((tiisg >> 4) & 1) + 2*((tiisg >> 3) & 1) + ((tiisg >> 2) & 1);
 
-    auto row_ptr = [&](int j) {
-        const int c  = j / HC_PRE_MM_E;
-        const int el = j % HC_PRE_MM_E;
-        return src_w + (uint64_t) (c*args.n_embd + e0 + el)*args.nb_w1;
-    };
-
     for (short t0 = 0; t0 < nt; t0 += HC_PRE_MM_TC) {
         const short tc = min((short) HC_PRE_MM_TC, (short) (nt - t0));
 
-        for (int i = tiitg; i < tc*256; i += nth) {
-            const int t = i / 256;
-            const int k = i % 256;
+        for (int i = tiitg; i < tc*HC_PRE_MM_K; i += nth) {
+            const int t = i / HC_PRE_MM_K;
+            const int k = i % HC_PRE_MM_K;
             const float x = args.s_scale * *(device const float *) (src_r + k*sizeof(float) + (t0 + t)*args.nb_r1) + args.s_bias;
             sxs[i] = x / (1 + exp(-x));
         }
@@ -5416,7 +5423,7 @@ kernel void kernel_hc_pre_mm(
         // the first row's weights load while the silu inputs are written
         float w[8];
         if (sgitg < n_rows) {
-            hc_pre_mm_row(row_ptr(sgitg), tiisg, w, T());
+            hc_pre_mm_row(hc_pre_mm_row_ptr(src_w, args, e0, sgitg), tiisg, w, T());
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5424,7 +5431,7 @@ kernel void kernel_hc_pre_mm(
         float sx[HC_PRE_MM_TC][8];
         for (short tt = 0; tt < HC_PRE_MM_TC; ++tt) {
             for (short i = 0; i < 8; ++i) {
-                sx[tt][i] = tt < tc ? sxs[tt*256 + tiisg*8 + i] : 0.0f;
+                sx[tt][i] = tt < tc ? sxs[tt*HC_PRE_MM_K + tiisg*8 + i] : 0.0f;
             }
         }
 
@@ -5432,7 +5439,7 @@ kernel void kernel_hc_pre_mm(
             // the next row loads while this one is reduced
             float wn[8];
             if (j + HC_PRE_MM_NSG < n_rows) {
-                hc_pre_mm_row(row_ptr(j + HC_PRE_MM_NSG), tiisg, wn, T());
+                hc_pre_mm_row(hc_pre_mm_row_ptr(src_w, args, e0, j + HC_PRE_MM_NSG), tiisg, wn, T());
             }
 
             if (nt == 1) {
@@ -5460,8 +5467,10 @@ kernel void kernel_hc_pre_mm(
                 }
             }
 
-            for (short i = 0; i < 8; ++i) {
-                w[i] = wn[i];
+            if (j + HC_PRE_MM_NSG < n_rows) {
+                for (short i = 0; i < 8; ++i) {
+                    w[i] = wn[i];
+                }
             }
         }
 
@@ -5483,8 +5492,10 @@ kernel void kernel_hc_pre_mm(
     }
 }
 
-typedef decltype(kernel_hc_pre_mm<bfloat>) kernel_hc_pre_mm_t;
+typedef decltype(kernel_hc_pre_mm<block_q8_0>) kernel_hc_pre_mm_t;
 
+#if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_hc_pre_mm_bf16")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<bfloat>;
+#endif
 template [[host_name("kernel_hc_pre_mm_q8_0")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<block_q8_0>;
 

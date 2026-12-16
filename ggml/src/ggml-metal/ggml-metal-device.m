@@ -1546,6 +1546,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
         }
     }
 
+    ggml_metal_set_tensor_mmid(dev->props.has_tensor_mmid);
+
     return dev;
 }
 
@@ -2544,6 +2546,8 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
     dev->props.has_tensor      = false;
     dev->props.has_tensor_mmid = false;
+
+    ggml_metal_set_tensor_mmid(false);
 }
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {

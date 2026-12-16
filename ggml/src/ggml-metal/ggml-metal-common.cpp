@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <atomic>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -51,12 +52,40 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// -1 until a device sets it, then 1 while every Metal device has has_tensor_mmid
+static std::atomic<int> g_ggml_metal_tensor_mmid{-1};
+
+void ggml_metal_set_tensor_mmid(bool ok) {
+    if (!ok) {
+        g_ggml_metal_tensor_mmid = 0;
+        return;
+    }
+    int expected = -1;
+    g_ggml_metal_tensor_mmid.compare_exchange_strong(expected, 1);
+}
+
+bool ggml_metal_has_tensor_mmid(void) {
+    return g_ggml_metal_tensor_mmid.load() == 1;
+}
+
+bool ggml_metal_mmid_map0_ok(int64_t ne20) {
+    // the instantiations of kernel_mul_mm_id_map0 in kernels/mul_mm.metal
+    switch (ne20) {
+        case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
+        case 14: case 16: case 17: case 22:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20);
 }
 
 // fewest tokens of q8_0 experts on the few-row MMA kernels
@@ -215,9 +244,8 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
     return 1;
 }
 
-// MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), for the devices with has_tensor_mmid: iq4_nl, at
-// most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
-// the grouped matrix-unit kernel over the expert-sorted list of kernel_mul_mm_id_map0: only the active (expert, 16-pair)
+// MUL_MAT_ID on the matrix units over the expert-sorted list of kernel_mul_mm_id_map0 (kernel_mul_mm_id_srt), on devices
+// with has_tensor_mmid: only the active (expert, 16-pair)
 // tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
 // expert to 32 tokens
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
@@ -239,7 +267,7 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
         src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
         src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
 
-    return type_ok &&
+    return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
         src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= GGML_METAL_MMID_SRT_MAX &&
         ids->nb[0] == sizeof(int32_t) &&
@@ -247,6 +275,8 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
 }
 
+// MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), on devices with has_tensor_mmid: iq4_nl, the
+// K-quants and iq4_xs, at most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
 bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -266,7 +296,7 @@ bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
         ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
           src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
 
-    return type_ok &&
+    return ggml_metal_has_tensor_mmid() && type_ok &&
         src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
         ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX && !ggml_metal_op_mul_mat_id_use_mm(op, true) &&
         ids->nb[0] == sizeof(int32_t) &&

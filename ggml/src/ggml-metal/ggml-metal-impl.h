@@ -1957,6 +1957,13 @@ typedef struct {
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
 
+// kernel_hc_pre_mm: columns of a threadgroup, its simdgroups, tokens a chunk keeps in registers, and the silu width
+// (the up projection's inputs: a simdgroup's 32 lanes x 8)
+#define GGML_METAL_HC_PRE_MM_E   16
+#define GGML_METAL_HC_PRE_MM_NSG 8
+#define GGML_METAL_HC_PRE_MM_TC  8
+#define GGML_METAL_HC_PRE_MM_K   256
+
 // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), see GGML_METAL_FUSION_HC_PRE_MM
 typedef struct {
     int32_t  n_embd;  // stream width
