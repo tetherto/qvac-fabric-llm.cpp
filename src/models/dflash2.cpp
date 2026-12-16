@@ -238,4 +238,18 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens, draft_ids ? logits_draft : res->t_logits, draft_ids);
+
+    // the tree of ctx_other's next verify from the lattice, on the device (llama_set_spec_tree): rooted at the block's
+    // anchor, the target's next token, so the verify can be queued behind this batch without a host step
+    if (spec_accept != nullptr && spec_tree != nullptr && spec_tree_dst != nullptr && res->t_h_nextn != nullptr) {
+        ggml_tensor * lat = res->t_h_nextn;
+        const int64_t n_blocks = ubatch.n_seqs_unq;
+        GGML_ASSERT(n_blocks == 1 && lat->ne[1] % n_blocks == 0 && spec_tree_dst->ne[0] == 1 + spec_tree->n_nodes);
+        ggml_tensor * lat3   = ggml_reshape_3d(ctx0, lat, lat->ne[0], lat->ne[1]/n_blocks, n_blocks);
+        ggml_tensor * anchor = ggml_view_1d(ctx0, inp_tokens, 1, 0);
+        ggml_tensor * tree   = ggml_spec_tree(ctx0, lat3, anchor, (int32_t) hparams.dflash_selector_top_k, spec_tree->n_nodes,
+                spec_tree->cal.data(), (int32_t) spec_tree->cal.size());
+        cb(tree, "spec_tree", -1);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, tree, tree->ne[0], tree->ne[1]), spec_tree_dst));
+    }
 }

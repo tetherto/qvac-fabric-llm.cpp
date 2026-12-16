@@ -180,9 +180,16 @@ struct llama_spec_accept_seq {
 // k1 inject rows), both in the order of seqs. They take the accepted path's rows, the next token, the positions, cells
 // and mask entries from the target's arg-max on the device (ggml_spec_accept), with no host step between the batches.
 // After the draft batch, the cells past each accepted path belong to that sequence until the caller removes them
-// (llama_memory_seq_rm from the root position + path length). Cleared by the draft batch
+// (llama_memory_seq_rm from the root position + path length). Cleared by the draft batch.
+// tree NULL: the target batch was a tree verify from the device (llama_tree_dev_next, one sequence of
+// llama_tree_dev_n_out rows): the acceptance reads its tree there (tree_last)
 LLAMA_API bool llama_spec_accept_set  (struct llama_context * ctx, const struct llama_spec_accept_seq * seqs, int32_t n_seq,
         const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token);
+
+// A draft context (DFlash2) whose deferred draft batches (llama_spec_accept_set) also build the tree of the target's next
+// verify on the device, n_nodes nodes from the block's lattice (ggml_spec_tree, cal: its calibration), into the target's
+// tree_dev (llama_set_tree_dev with the same n_nodes). n_nodes 0: off
+LLAMA_API bool llama_set_spec_tree    (struct llama_context * ctx, int32_t n_nodes, const float * cal, int32_t n_cal);
 LLAMA_API void llama_spec_accept_clear(struct llama_context * ctx);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0

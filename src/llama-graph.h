@@ -447,10 +447,18 @@ struct llama_spec_accept_shape {
     int32_t k1         = 0; // inject rows a sequence: the longest path a tree allows
     int32_t nb         = 0; // draft rows a sequence
     int32_t mask_token = 0;
+    bool    tree_dev   = false; // the trees are ctx_other's device tree (llama_set_tree_dev), not the host's
 
     bool operator==(const llama_spec_accept_shape & o) const {
-        return n_seq == o.n_seq && n_rows == o.n_rows && k1 == o.k1 && nb == o.nb && mask_token == o.mask_token;
+        return n_seq == o.n_seq && n_rows == o.n_rows && k1 == o.k1 && nb == o.nb && mask_token == o.mask_token &&
+               tree_dev == o.tree_dev;
     }
+};
+
+// a draft context's tree for ctx_other's next verify, built on the device from its lattice (llama_set_spec_tree)
+struct llama_spec_tree_cfg {
+    int32_t            n_nodes = 0; // 0: none
+    std::vector<float> cal;         // see ggml_spec_tree
 };
 
 struct llama_spec_accept_state {
@@ -1011,6 +1019,9 @@ struct llm_graph_params {
     ggml_tensor * tree_dev      = nullptr; // a tree verify's tree on the device (read), see llama_set_tree_dev
     ggml_tensor * tree_last     = nullptr; // its copy (write)
     ggml_tensor * tree_probe    = nullptr; // debug, LLAMA_TREE_PROBE
+    ggml_tensor * spec_tree_dst = nullptr; // ctx_other's tree_dev (write): the tree of its next verify
+    ggml_tensor * spec_tree_src = nullptr; // ctx_other's tree_last (read): the trees of a deferred acceptance
+    const llama_spec_tree_cfg * spec_tree = nullptr;
 
     // device-side acceptance of ctx_other's last batch for this draft context's batches (llama_spec_accept_set)
     const llama_spec_accept_state * spec_accept = nullptr;
@@ -1140,6 +1151,9 @@ struct llm_graph_params {
             tok_embd_src  == other.tok_embd_src  &&
             tree_dev      == other.tree_dev      &&
             tree_last     == other.tree_last     &&
+            spec_tree_dst == other.spec_tree_dst &&
+            spec_tree_src == other.spec_tree_src &&
+            spec_tree     == other.spec_tree     &&
             tok_embd_tree == other.tok_embd_tree &&
             ple_embd_tree == other.ple_embd_tree &&
             spec_accept_shape == other.spec_accept_shape &&
@@ -1341,6 +1355,9 @@ struct llm_graph_context {
     ggml_tensor * tree_dev;
     ggml_tensor * tree_last;
     ggml_tensor * tree_probe;
+    ggml_tensor * spec_tree_dst;
+    ggml_tensor * spec_tree_src;
+    const llama_spec_tree_cfg * spec_tree;
     ggml_tensor * tok_embd_tree;
     ggml_tensor * ple_embd_tree;
 

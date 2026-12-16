@@ -1835,6 +1835,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     tree_dev         (params.tree_dev),
     tree_last        (params.tree_last),
     tree_probe       (params.tree_probe),
+    spec_tree_dst    (params.spec_tree_dst),
+    spec_tree_src    (params.spec_tree_src),
+    spec_tree        (params.spec_tree),
     tok_embd_tree    (params.tok_embd_tree),
     ple_embd_tree    (params.ple_embd_tree),
     spec_accept      (params.spec_accept_shape.n_seq > 0 ? params.spec_accept : nullptr),
@@ -5219,7 +5222,9 @@ void llm_graph_input_spec_accept::set_input(const llama_ubatch * /*ubatch*/) {
         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
     };
 
-    set(tree,          st->tree);
+    if (!st->shape.tree_dev) {
+        set(tree, st->tree); // else a view of ctx_other's tree_last
+    }
     set(seqs,          st->seqs);
     set(inj_cells,     st->inj_cells);
     set(inj_cells_swa, st->inj_cells_swa);
@@ -5230,7 +5235,7 @@ bool llm_graph_input_spec_accept::can_reuse(const llm_graph_params & params) {
 
     bool res = params.spec_accept == st && sh.n_seq > 0;
 
-    res &= tree->ne[1] == sh.n_rows;
+    res &= tree->ne[1] == sh.n_rows && (tree->view_src != nullptr) == sh.tree_dev;
     res &= seqs->ne[1] == sh.n_seq;
     res &= (!inj_cells     || (inj_cells->ne[0]     == sh.k1 && inj_cells->ne[1]     == sh.n_seq));
     res &= (!inj_cells_swa || (inj_cells_swa->ne[0] == sh.k1 && inj_cells_swa->ne[1] == sh.n_seq));
@@ -5249,9 +5254,15 @@ llm_graph_input_spec_accept * llm_graph_context::build_inp_spec_accept() const {
 
     auto inp = std::make_unique<llm_graph_input_spec_accept>(spec_accept);
 
-    inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);
+    if (sh.tree_dev) {
+        // ctx_other's device tree (planes 4-5 of tree_last: the (token, parent) pairs), which its verify copied
+        GGML_ASSERT(spec_tree_src != nullptr && spec_tree_src->ne[0] == sh.n_rows && sh.n_seq == 1);
+        inp->tree = ggml_view_2d(ctx0, spec_tree_src, 2, sh.n_rows, 2*sizeof(int32_t), 4*spec_tree_src->nb[1]);
+    } else {
+        inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);
+        ggml_set_input(inp->tree);
+    }
     inp->seqs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_seq);
-    ggml_set_input(inp->tree);
     ggml_set_input(inp->seqs);
     ggml_set_name(inp->tree, "spec_accept_tree");
     ggml_set_name(inp->seqs, "spec_accept_seqs");

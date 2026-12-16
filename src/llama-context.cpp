@@ -2367,9 +2367,19 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         st.seqs[2*s + 0] = seqs[s].root;
         st.seqs[2*s + 1] = seqs[s].n_rows;
     }
-    st.tree.assign(tree, tree + 2*n_rows);
+    const bool tree_dev = tree == nullptr;
+    if (tree_dev) {
+        // the target's tree verify from the device: its tree is in tree_last
+        if (tgt->get_tree_last() == nullptr || n_seq != 1 || n_rows != tgt->get_tree_dev_n_out()) {
+            st = {};
+            return false;
+        }
+        st.tree.clear();
+    } else {
+        st.tree.assign(tree, tree + 2*n_rows);
+    }
 
-    st.shape = { n_seq, n_rows, k1, nb, mask_token };
+    st.shape = { n_seq, n_rows, k1, nb, mask_token, tree_dev };
 
     return true;
 }
@@ -4755,6 +4765,9 @@ llm_graph_params llama_context::graph_params(
         /*.tree_dev      =*/ ubatch.tree_dev ? tree_dev  : nullptr,
         /*.tree_last     =*/ ubatch.tree_dev ? tree_last : nullptr,
         /*.tree_probe    =*/ ubatch.tree_dev ? tree_probe : nullptr,
+        /*.spec_tree_dst =*/ spec_tree_dst_get(),
+        /*.spec_tree_src =*/ spec_accept.shape.tree_dev && cparams.ctx_other ? cparams.ctx_other->get_tree_last() : nullptr,
+        /*.spec_tree     =*/ spec_tree_dst_get() ? &spec_tree_cfg : nullptr,
         /*.spec_accept   =*/ spec_accept.shape.n_seq > 0 ? &spec_accept : nullptr,
         /*.spec_accept_shape =*/ spec_accept.shape,
         /*.samplers    =*/ sampling.samplers,
@@ -6726,6 +6739,15 @@ bool llama_tree_dev_upload(llama_context * ctx, const int32_t * planes) {
         return false;
     }
     ggml_backend_tensor_set(t, planes, 0, ggml_nbytes(t));
+    return true;
+}
+
+bool llama_set_spec_tree(llama_context * ctx, int32_t n_nodes, const float * cal, int32_t n_cal) {
+    if (n_nodes < 0 || n_cal < 0 || n_cal > GGML_SPEC_TREE_CAL_MAX || (n_cal > 0 && cal == nullptr)) {
+        return false;
+    }
+    ctx->spec_tree_cfg.n_nodes = n_nodes;
+    ctx->spec_tree_cfg.cal.assign(cal, cal + n_cal);
     return true;
 }
 

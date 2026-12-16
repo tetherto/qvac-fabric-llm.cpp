@@ -122,8 +122,18 @@ struct llama_context {
     bool set_tree_dev(int32_t n_nodes);
     ggml_tensor * get_tree_dev()  const { return tree_dev; }
     ggml_tensor * get_tree_last() const { return tree_last; }
+
+    // a draft context's deferred draft batch writes the target's next tree there (llama_set_spec_tree)
+    ggml_tensor * spec_tree_dst_get() const {
+        llama_context * tgt = cparams.ctx_other;
+        return spec_accept.shape.n_seq > 0 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
+            tgt->get_tree_dev_n_out() == 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
+    }
     ggml_tensor * get_tree_probe() const { return tree_probe; }
     int32_t       get_tree_dev_n_out() const { return tree_dev_n_out; }
+
+    // a draft context: its deferred draft batches build the target's next tree (llama_set_spec_tree)
+    llama_spec_tree_cfg spec_tree_cfg;
     void          set_tree_dev_next(bool value) { tree_dev_next = value; }
 
     // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()

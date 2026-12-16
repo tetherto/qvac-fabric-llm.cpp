@@ -1529,6 +1529,28 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        // LLAMA_TREE_DEV: the verify takes its tokens from the device tree, and a token embedding lookup on the CPU would
+        // split its graph there, the host waiting for the drafter before it queues the rest. The lookup goes to the GPU
+        // (on unified memory the mapped weights are not copied), unless the user placed token_embd themselves
+        if (tree_dev_nodes() > 0) {
+            ggml_backend_dev_t gpu = nullptr;
+            for (size_t i = 0; i < ggml_backend_dev_count() && gpu == nullptr; ++i) {
+                const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    gpu = ggml_backend_dev_get(i);
+                }
+            }
+            auto & ov = params_base.tensor_buft_overrides;
+            auto it = std::find_if(ov.begin(), ov.end(), [](const llama_model_tensor_buft_override & o) { return o.pattern == nullptr; });
+            const bool user = std::any_of(ov.begin(), it, [](const llama_model_tensor_buft_override & o) {
+                return strstr(o.pattern, "token_embd") != nullptr;
+            });
+            if (gpu != nullptr && !user && it != ov.end() && it + 1 != ov.end()) {
+                *it = { "^token_embd\\.weight$", ggml_backend_dev_buffer_type(gpu) };
+            }
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1853,7 +1875,19 @@ private:
                     llama_set_argmax_dev(ctx_tgt, true)) {
                 SRV_INF("%s", "the drafter accepts its trees on the device\n");
             }
-            if (tree_dev_test_nodes() > 0) {
+            if (tree_dev_nodes() > 0) {
+                // the drafter builds each next tree on the device and the verify reads it there (see tree_dev_on)
+                const auto & cal = common_speculative_lattice_tree_cal();
+                if (params_base.speculative.draft.n_auto || common_spec_lookup_n() > 0 || params_base.n_parallel != 1 ||
+                        !llama_set_tree_dev(ctx_tgt, tree_dev_nodes()) ||
+                        !llama_set_spec_tree(ctx_dft, tree_dev_nodes(), cal.data(), (int32_t) cal.size())) {
+                    SRV_WRN("%s", "LLAMA_TREE_DEV: needs one slot, no n-auto, no lookup chain and a device tree; off\n");
+                    llama_set_tree_dev(ctx_tgt, 0);
+                    tree_dev_off = true;
+                } else {
+                    SRV_INF("LLAMA_TREE_DEV: trees of %d draft entries built and verified on the device\n", tree_dev_nodes());
+                }
+            } else if (tree_dev_test_nodes() > 0) {
                 if (!llama_set_tree_dev(ctx_tgt, tree_dev_test_nodes())) {
                     SRV_ERR("%s", "LLAMA_TREE_DEV_TEST: no tree on the device\n");
                 } else {
@@ -4170,6 +4204,11 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
+        // the drafter's tree of the last deferred batch, for this step (LLAMA_TREE_DEV)
+        const llama_seq_id tree_dev_avail_step = tree_dev_avail;
+        tree_dev_avail = -1;
+        tree_dev_step  = -1;
+
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
@@ -4334,6 +4373,24 @@ private:
                             slot.spec_lk_room = n_draft_room;
                         }
 
+                        // the drafter built this tree on the device (LLAMA_TREE_DEV): placeholders here, the verify reads it
+                        // there, and the accept learns it after the verify (tree_dev_fill)
+                        const int32_t n_dev = tree_dev_nodes();
+                        // v1: past the dense QSA steps (at most top_k + kpool - 1 cells, 2051 for Qwen4-35B-A3B), whose
+                        // attention mask the host builds from the batch's tree
+                        if (n_dev > 0 && tree_dev_avail_step == slot.id && tree_slots.size() == 1 && is_tree_slot(&slot) &&
+                                n_draft_max >= n_dev && slot.prompt.tokens.pos_next() >= 4096) {
+                            common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+                            slot.spec_draft.assign(n_dev, slot.sampled);
+                            slot.spec_draft_parents.assign(n_dev, -1);
+                            slot.spec_draft_est.clear();
+                            const size_t n_rec = std::min<size_t>(slot.spec_prompt.size(), 16);
+                            tree_dev_recent.assign(slot.spec_prompt.end() - n_rec, slot.spec_prompt.end());
+                            tree_dev_recent.push_back(slot.sampled);
+                            tree_dev_step = slot.id;
+                            return;
+                        }
+
                         drafting.push_back(&slot);
                     }
                 }
@@ -4363,7 +4420,7 @@ private:
         // average, best first over the trees, k at most the smallest tree, 0 when a slot drafted nothing this step (the end
         // of its budget: every slot then verifies its sampled token alone). With --spec-draft-n-auto, k from the expected
         // tokens and the step times of n-auto, see below
-        if (!tree_slots.empty()) {
+        if (!tree_slots.empty() && tree_dev_step < 0) {
             const int32_t n_gen = (int32_t) tree_slots.size();
 
             int32_t n_min = INT32_MAX;
@@ -5418,6 +5475,59 @@ private:
     std::vector<llama_token> tree_dev_test_tok;
     std::vector<llama_pos>   tree_dev_test_pos;
 
+    // LLAMA_TREE_DEV=N: one greedy tree slot drafts trees of N entries on the device: the drafter's deferred draft batch
+    // builds the next tree from its lattice (llama_set_spec_tree), and the next verify reads it there (llama_tree_dev_next)
+    // with placeholders in the batch, so it is queued right after the target's results without waiting for the drafter.
+    // The host learns the tree after the verify (llama_tree_last_get) for its accept
+    bool         tree_dev_off   = false;
+    llama_seq_id tree_dev_avail = -1;    // the drafter's last deferred batch built the next tree of this slot
+    llama_seq_id tree_dev_step  = -1;    // the batch being built / just decoded verifies this slot's device tree
+    std::vector<llama_token> tree_dev_recent;
+
+    int32_t tree_dev_nodes() const {
+        static const int32_t n = getenv("LLAMA_TREE_DEV") ? atoi(getenv("LLAMA_TREE_DEV")) : 0;
+        return tree_dev_off ? 0 : n;
+    }
+
+    // after a verify from the device tree: its tree into the slot's draft (placeholders until now), for the accept
+    void tree_dev_fill(server_slot & slot) {
+        const int32_t n = llama_tree_dev_n_out(ctx_tgt);
+        std::vector<int32_t> planes(6*(size_t) n);
+        if (!llama_tree_last_get(ctx_tgt, planes.data())) {
+            GGML_ABORT("LLAMA_TREE_DEV: no tree after the verify");
+        }
+        GGML_ASSERT(slot.spec_draft.size() == (size_t) n - 1 && planes[0*n] == slot.sampled && planes[1*n] == -1);
+        const llama_pos root = slot.prompt.tokens.pos_next() - (llama_pos) n;
+        tree_dev_test_tok.assign(n, 0);
+        tree_dev_test_pos.assign(n, 0);
+        for (int32_t i = 0; i < n; ++i) {
+            tree_dev_test_tok[i] = planes[0*n + i];
+            tree_dev_test_pos[i] = root + planes[2*n + i];
+            if (i > 0) {
+                slot.spec_draft[i - 1]         = planes[0*n + i];
+                slot.spec_draft_parents[i - 1] = planes[1*n + i] - 1;
+            }
+        }
+        tree_dev_test_slot = slot.id;
+
+        // LLAMA_TREE_DEV_TRACE=path (debug): each verified tree, its root position, then tokens and parents
+        static const char * trace = getenv("LLAMA_TREE_DEV_TRACE");
+        if (trace) {
+            FILE * f = fopen(trace, "a");
+            fprintf(f, "%d |", (int) root);
+            for (int32_t i = 0; i < n; ++i) {
+                fprintf(f, " %d:%d", planes[0*n + i], planes[1*n + i]);
+            }
+            fprintf(f, "\n");
+            fclose(f);
+        }
+
+        static int64_t n_fill = 0;
+        if (getenv("LLAMA_TREE_DEV_LOG") && ++n_fill % 32 == 0) {
+            SRV_INF("LLAMA_TREE_DEV: %lld verifies from the device tree\n", (long long) n_fill);
+        }
+    }
+
     static int32_t tree_dev_test_nodes() {
         static const int32_t n = getenv("LLAMA_TREE_DEV_TEST") ? atoi(getenv("LLAMA_TREE_DEV_TEST")) : 0;
         return n;
@@ -5479,6 +5589,7 @@ private:
     // accept below runs while the drafter does. M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto trees: -3.2/-1.9/-3.5% a
     // step at 1/4/8 requests. LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
     bool spec_draft_deferred(int32_t off) {
+        tree_dev_avail = -1;
         // 0: off, 2: also count the steps by outcome on stderr
         static const int mode = getenv("LLAMA_SPEC_GPU_ACCEPT") ? atoi(getenv("LLAMA_SPEC_GPU_ACCEPT")) : 1;
         if (mode == 0 || !spec) {
@@ -5530,6 +5641,10 @@ private:
                 return count(6);
             }
             seqs.push_back({ slot.id, root, (int32_t) slot.spec_i_batch.size(), batch.view.tokens[root].pos[0] });
+            if (tree_dev_step == slot.id) {
+                seqs.back().tree_dev = true;
+                seqs.back().recent   = &tree_dev_recent;
+            }
             n_rows += (int32_t) slot.spec_i_batch.size();
         }
         if (seqs.empty() || n_rows != n) {
@@ -5540,7 +5655,11 @@ private:
         const int32_t n_max   = common_speculative_n_max(spec.get());
         const int32_t n_draft = params_base.speculative.draft.n_auto ? std::min(n_max, spec_tree_plan((int32_t) seqs.size()) + 1) : n_max;
 
-        return count(common_speculative_draft_deferred(spec.get(), seqs, tree, n_draft) ? 0 : 5);
+        const bool ok = common_speculative_draft_deferred(spec.get(), seqs, tree, n_draft);
+        if (ok && tree_dev_nodes() > 0 && seqs.size() == 1 && n_draft >= tree_dev_nodes()) {
+            tree_dev_avail = seqs[0].seq_id; // its draft batch built the next tree on the device
+        }
+        return count(ok ? 0 : 5);
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -5582,7 +5701,12 @@ private:
         spec_deferred_batch = false;
         queue_tasks.yield_to_queue([&]() {
             std::vector<common_batch::token> tree_saved;
-            const bool tree_dev_test = tree_dev_test_prepare(off, tree_saved);
+            const bool tree_dev_test = tree_dev_step < 0 && tree_dev_test_prepare(off, tree_saved);
+            if (tree_dev_step >= 0) {
+                // the verify of the drafter's device tree: the batch is its placeholders
+                GGML_ASSERT(off == 0 && batch.view.size() == batch.size() && batch.size() == llama_tree_dev_n_out(ctx_tgt));
+                llama_tree_dev_next(ctx_tgt, true);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (tree_dev_test) {
                 batch.view.tokens = std::move(tree_saved);
@@ -6015,6 +6139,10 @@ private:
                 }
 
                 std::vector<llama_token> accepted;
+                if (tree_dev_step == slot.id) {
+                    tree_dev_fill(slot); // the device's tree, which the verify read
+                    tree_dev_step = -1;
+                }
                 if (!slot.spec_draft_parents.empty()) {
                     // walk the tree: sample at the current node, go to the child that drafted the sampled token
                     GGML_ASSERT(synth_probs.empty() && !use_rejection && !slot.spec_is_replay);
