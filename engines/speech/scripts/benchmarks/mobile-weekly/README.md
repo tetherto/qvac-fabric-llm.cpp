@@ -9,11 +9,13 @@ Two ways to reach a phone are supported:
 
 | phone | how it is driven | entry point |
 |---|---|---|
-| attached to a machine with adb | that machine builds, runs and reports | `../desktop-weekly/weekly.sh` with `TARGET=android` |
+| Android phone attached with adb | that machine builds, runs and reports | `../desktop-weekly/weekly.sh` with `TARGET=android` |
+| iPhone or iOS simulator on a Mac | that Mac builds, runs and reports | `../desktop-weekly/weekly.sh` with `TARGET=ios` |
 | AWS Device Farm | a GitHub workflow builds a bundle and runs it on Device Farm; a lab machine starts it and keeps the results | `trigger.sh` and `speech-benchmark-mobile.yml` in `tetherto/qvac` |
 
-Android is covered (CPU and OpenCL on the Adreno GPU). iOS is not: an iPhone cannot run a command-line binary, so
-it needs a signed app that hosts the bench programs. See "What iOS still needs".
+Android runs on CPU and on OpenCL (the Adreno GPU), on an attached phone and on Device Farm. iOS runs on CPU and
+Metal through a host app, because an iPhone cannot run a command-line binary; it is verified on the simulator
+only. See "What iOS still needs" for the Device Farm part.
 
 ## How a cell runs on the phone
 
@@ -27,11 +29,17 @@ it needs a signed app that hosts the bench programs. See "What iOS still needs".
    memory it measured there, so adb transfer time is not part of any number;
 4. the exit code of the command is returned.
 
+On iOS `ios-exec.sh` does the same through `SpeechBenchHost.app`. `build-ios.sh` links every bench program as a
+loadable bundle inside that app; the wrapper copies the inputs into the app's container, launches the app with one
+program and its arguments, and reads back its output, exit code, wall clock and peak memory. The peak is the whole
+app process, about 110 MB above a bare program.
+
 TTS intelligibility is scored on the driving machine with a host build of `whisper-cli`, from the audio pulled
 back from the phone.
 
-Between cells the tools wait until Android reports thermal status 0 (up to `DEVICE_COOL_WAIT_MINUTES`), sample the
-phone's load, and remove the pushed model files so storage does not fill up.
+Between cells the tools wait until the phone reports a nominal thermal state (up to `DEVICE_COOL_WAIT_MINUTES`),
+sample the phone's load where the system exposes it (Android), and remove the pushed model files so storage does
+not fill up.
 
 ## Which models run
 
@@ -55,6 +63,21 @@ ANDROID_OPENCL_DIR=/path/to/opencl-android
 `build-opencl-android.sh --out /path/to/opencl-android` writes the OpenCL headers and the link stub once. Then
 `weekly.sh --quick --no-mail` is the smoke run and `weekly.sh` the full one. The run locks the phone
 (`/tmp/phone-bench-<serial>.lock`), not the host GPU.
+
+## An iPhone or a simulator on a Mac
+
+```sh
+TARGET=ios
+MACHINE_NAME=iphone-17
+IOS_PLATFORM=device                # or simulator
+IOS_BENCH_DEVICE=<devicectl device id, or a simulator udid>
+IOS_SIGN_IDENTITY=<signing identity>            # device only
+IOS_PROVISIONING_PROFILE=/path/to/profile.mobileprovision
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+```
+
+Backends are `cpu,metal`. The simulator runs the CPU backend; Metal needs a real phone. The device transport
+(`xcrun devicectl`) and signing are written but have not run against a physical iPhone yet.
 
 ## Device Farm
 
@@ -119,14 +142,14 @@ Mail uses the same `MAIL_TO` and SMTP settings as the desktop report, one messag
 
 ## What iOS still needs
 
-- an iOS app that links the bench programs and runs one command per launch, writing the same wall clock and
-  peak memory lines `device-run.sh` writes;
-- a wrapper like `android-exec.sh` that pushes inputs into the app's container, launches the app and pulls the
-  outputs (`pymobiledevice3` and Appium on the Device Farm macOS host);
-- signing material for that app (distribution certificate, provisioning profile, team id) as repository secrets;
-- an `iphone-17` entry in `devices.json` and an iOS test spec next to the Android one.
+Built and verified on the simulator: the host app, the wrapper and `TARGET=ios` in the weekly tools. Not built:
 
-Everything above the wrapper (families, driver, bundle, shards, collection, report) is shared.
+- a Device Farm transport for `ios-exec.sh`. A Device Farm iPhone is reached from its macOS test host through
+  Appium and `pymobiledevice3`, not `devicectl`; the wrapper keeps each transport behind five functions so this is
+  one more set;
+- the iOS half of the workflow: a macOS job that builds and signs the app with the mobile tests' signing material
+  (its provisioning profile fixes the bundle id), an iOS test spec, and an `iphone-17` entry in `devices.json`;
+- a run on a physical iPhone, which is also the first run of the Metal backend and of the signed app.
 
 ## Files
 
@@ -135,6 +158,8 @@ Everything above the wrapper (families, driver, bundle, shards, collection, repo
 | `build-android.sh` | cross-builds ggml and the speech engines for arm64 Android, CPU or OpenCL |
 | `build-opencl-android.sh` | OpenCL headers and link stub for the NDK build |
 | `android-exec.sh`, `device-run.sh` | run one command on the phone and report its wall clock and peak memory |
+| `build-ios.sh`, `ios/` | builds the bench programs for iOS and the app that hosts them |
+| `ios-exec.sh` | runs one command in that app on a simulator or an iPhone and reports the same measurements |
 | `devices.json` | the Device Farm phones: platform, model filter, families to leave out |
 | `plan-shards.sh` | phones and families to a shard matrix |
 | `make-bundle.sh`, `run-bundle.sh` | pack a prebuilt bench home, and run it on a host that has the phone on adb |
@@ -142,7 +167,7 @@ Everything above the wrapper (families, driver, bundle, shards, collection, repo
 | `devicefarm/android-test-spec.yml` | the Device Farm test spec |
 | `collect-results.sh` | shard archives to one result tree per phone |
 | `trigger.sh` | start the workflow from a lab machine and save the results there |
-| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb` and `gh` |
+| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `xcrun` and `gh` |
 
 ## Tests
 
