@@ -107,7 +107,7 @@ namespace DFlow {
             if (w->type == GGML_TYPE_F32) {
                 w = ggml_cast(c, w, GGML_TYPE_BF16);
             }
-            x = round_bf16(c, x);
+            x              = round_bf16(c, x);
             ggml_tensor* y = nullptr;
             // GELU projection epilogues can retain BF16 storage for the next matmul.
             if (backend != nullptr && w->type == GGML_TYPE_Q4_K && x->op == GGML_OP_CPY &&
