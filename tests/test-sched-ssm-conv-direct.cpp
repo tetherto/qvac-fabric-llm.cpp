@@ -156,6 +156,10 @@ int main() {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (dev == nullptr) {
+        // unified-memory boards such as the DGX Spark report their GPU as integrated
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (dev == nullptr) {
         std::printf("no GPU device, skipping\n");
         return skip_return_code;
     }

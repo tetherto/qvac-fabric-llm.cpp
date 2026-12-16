@@ -19001,6 +19001,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(64,    5, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(512,   5, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(16384, 3, true));
+    // the edges between those block sizes: 256 and 1024 float4 per row
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(1024, 5, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(4096, 5, true));
     // a row the float4 path cannot take: stays unfused
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2047, 5, true));
     test_cases.emplace_back(new test_situ({67, 3, 1}));
