@@ -133,13 +133,14 @@ struct Engine::Impl {
         }
 
         // Fit's memory-degrade: with a budget, Core ML is dropped when only
-        // the ggml projection fits it. Only a generated route can degrade, so
-        // only then is the projection measured; it runs after the backend
-        // configuration above (its backend probe would otherwise initialise
-        // the registry first) and before the weights load, so it reads the
-        // same free memory fit_params reports.
+        // the ggml projection fits it. Only generated stages can degrade
+        // (also beside a prebuilt one), so only then is the projection
+        // measured; it runs after the backend configuration above (its
+        // backend probe would otherwise initialise the registry first) and
+        // before the weights load, so it reads the same free memory
+        // fit_params reports.
         if (coreml.memory_budget_bytes &&
-            detail::coreml_route_for_fit(opts.s3gen_gguf_path, coreml).route == "generate") {
+            detail::coreml_route_for_fit(opts.s3gen_gguf_path, coreml).generates) {
             FitOptions fit;
             fit.t3_gguf_path = opts.t3_gguf_path;
             fit.s3gen_gguf_path = opts.s3gen_gguf_path;

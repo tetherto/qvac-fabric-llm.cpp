@@ -597,12 +597,18 @@ struct s3gen_source_probe {
     pcm::SourceStat before;
     bool ok = false;
     bool recorded = false;
+    // The failed outcome's map node, allocated before the load: the
+    // destructor may run while the load unwinds from an allocation failure,
+    // so it never allocates.
+    std::map<std::string, load_outcome>::node_type failed;
     // A load that never reached coreml_s3gen_source_loaded (it threw)
     // records a failed outcome for its path.
     ~s3gen_source_probe() {
         if (recorded || path.empty()) return;
         std::lock_guard<std::mutex> lock(loaded_sources_mu());
-        load_outcomes()[path] = load_outcome{};
+        auto it = load_outcomes().find(path);
+        if (it != load_outcomes().end()) it->second = load_outcome{};
+        else if (failed) load_outcomes().insert(std::move(failed));
     }
 #endif
 };
@@ -611,6 +617,13 @@ std::shared_ptr<s3gen_source_probe> coreml_s3gen_source_before(const std::string
     auto probe = std::make_shared<s3gen_source_probe>();
 #ifdef TTS_CPP_USE_COREML
     probe->path = path;
+    std::map<std::string, load_outcome> node;
+    node.emplace(path, load_outcome{});
+    probe->failed = node.extract(node.begin());
+    {  // the tables' first use allocates; it happens here, not in the destructor
+        std::lock_guard<std::mutex> lock(loaded_sources_mu());
+        (void) load_outcomes();
+    }
     probe->ok = pcm::generation::source_stat(path, probe->before);
 #else
     (void) path;
@@ -1849,7 +1862,8 @@ coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const Core
         validated = validated && c.validated;
     }
     out.route = prebuilt ? "prebuilt" : generated ? "generate" : "none";
-    if (out.route == "generate") {
+    out.generates = generated;
+    if (generated) {
         out.envelope_bytes = (uint64_t) std::ceil((double) (resident + transient) * margin);
         out.validated = validated;
     }

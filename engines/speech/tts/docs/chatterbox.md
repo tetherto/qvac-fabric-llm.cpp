@@ -443,8 +443,11 @@ initial noise that its Core ML integration keeps (`[80, 1536]` float32). With
 `min(free, budget)`, and when only the ggml projection fits the budget the
 Engine resolves `use = off` (`coreml.disabled_reason` is `memory`); without a
 generated route the budget leaves today's ggml verdict alone. The Engine
-measures fit for this only on a generated route with a budget, after its
-backend configuration. `tts-cli --coreml-memory-budget-mib` applies the same
+measures fit for this only when a stage generates and a budget is set, after
+its backend configuration. Beside a prebuilt sidecar (whose memory fit does
+not price, so its route is `prebuilt`) the generated stages are still held to
+the budget: their envelope over the ggml projection decides the same
+memory-degrade. `tts-cli --coreml-memory-budget-mib` applies the same
 decision before any sidecar slot is made: with `--model` on fit's T3 and
 S3Gen projection, and on speech tokens alone (`--s3gen-gguf` with
 `--tokens-file`) on the projection of that one S3Gen call on the S3Gen

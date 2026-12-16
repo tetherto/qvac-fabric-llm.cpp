@@ -121,12 +121,15 @@ std::vector<std::string> coreml_template_ids(int stage);
 // from options, OS, build, template match and adjacent sidecars, never from
 // the cache. `route` is "prebuilt" when any stage has an adjacent sidecar
 // (its memory is not priced), else "generate" when any stage generates, else
-// "none". For a generated route `envelope_bytes` is the stages' Core ML
-// envelope: the resident part of every generated stage plus the largest
-// stage transient, times the templates' margin (coreml_resident_weight_copies
-// says how many weight copies a stage's resident part holds).
+// "none". When any stage generates (`generates`, also beside a prebuilt
+// stage) `envelope_bytes` is the generated stages' Core ML envelope: the
+// resident part of every generated stage plus the largest stage transient,
+// times the templates' margin (coreml_resident_weight_copies says how many
+// weight copies a stage's resident part holds). A budget holds the generated
+// stages to it whatever the route (coreml_memory_degrades).
 struct coreml_fit_route {
     std::string route = "none";
+    bool generates = false;
     uint64_t envelope_bytes = 0;
     bool validated = false;  // every generated stage's envelope was measured for its units
 };

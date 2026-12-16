@@ -321,13 +321,18 @@ coreml_memory_projection project_coreml_memory(const FitOptions & fit, int speec
     } catch (const std::invalid_argument &) {
         return p;
     }
-    p.generate = route.route == "generate";
+    // The generated stages, also beside a prebuilt stage: the budget holds
+    // them to their envelope, though fit does not price the prebuilt one.
+    p.generate = route.generates;
     if (!p.generate) return p;
     p.coreml_bytes = route.envelope_bytes;
     if (!fit.t3_gguf_path.empty()) {
-        // fit_params' own requirement (its verdict compares the same sum).
+        // fit_params' own requirement (its verdict compares the same sum);
+        // it refuses a route with a prebuilt stage, and its ggml projection
+        // is the same with Core ML off.
         FitOptions plain = fit;
         plain.coreml.memory_budget_bytes.reset();
+        if (route.route != "generate") plain.coreml.use = CoremlOptions::Use::off;
         const FitResult r = fit_params(plain);
         if (r.status == FitStatus::Error) return p;
         uint64_t required = sat_add(r.device.total_bytes, fit.margin_bytes);
