@@ -32,6 +32,10 @@
 #include "tts-cpp/coreml_options.h"
 #include "tts-cpp/pocket/engine.h"
 
+#if defined(QVAC_COREML_NS)
+#include "qvac_coreml/options.h"
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -258,6 +262,13 @@ CoremlEngineOptions coreml_engine_options(const EngineOptions & opts);
 // including an explicit cpu_and_ane for the step (Core ML state cannot be
 // placed on the Neural Engine, so that load would fail after seconds).
 CoremlRoute coreml_plan_route(CoremlStage stage, const CoremlEngineOptions & opts);
+
+#if defined(QVAC_COREML_NS)
+// One stage's options as the Engine resolves them, with the same throws: a
+// step asked for cpu_and_ane by the environment or the legacy units keeps its
+// default units.
+QVAC_COREML_NS::Resolved coreml_resolve_stage(const CoremlEngineOptions & opts, CoremlStage stage);
+#endif
 
 // The Core ML envelope of the generated stages of `routes`: their resident
 // parts summed plus the largest transient (one Core ML job runs at a time per

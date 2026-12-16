@@ -67,6 +67,10 @@ struct EligibilityRequest {
     // The engine's device preference: true when this device's class is in
     // the template's prefer_ggml_on. Null: no template is excluded.
     std::function<bool(const std::vector<std::string> & prefer_ggml_on)> prefers_ggml;
+    // The engine's own resolution of `options` (with `cache_dir`) for a
+    // template stage, where it goes beyond resolve_coreml (legacy variables,
+    // per-stage units). Null: resolve_coreml with env_prefix.
+    std::function<Resolved(const std::string & stage)> resolve_stage;
 };
 
 // Whether a model of `family` would generate its sidecar. Decided as engine

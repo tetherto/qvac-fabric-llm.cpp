@@ -78,8 +78,11 @@ json prune_json(const std::string & mode, bool generation_build) {
                  {{"memos", 0}, {"staging", 0}, {"tmp", 0}, {"failed", 0}, {"quarantine", 0}, {"hints", 0}}}};
 }
 
-Resolved resolve(const Facts & facts, const EligibilityRequest & req) {
+// The request's options resolved for a template `stage`: the engine's own
+// resolution when the request carries one.
+Resolved resolve(const Facts & facts, const EligibilityRequest & req, const std::string & stage) {
     if (req.family.empty()) throw std::invalid_argument("coreml eligibility: the family is empty");
+    if (req.resolve_stage) return req.resolve_stage(stage);
     Options o = req.options;
     if (!req.cache_dir.empty()) o.cache_dir = req.cache_dir;
     return resolve_coreml(o, req.env_prefix, facts.getenv_fn, facts.platform);
@@ -298,11 +301,11 @@ std::string capabilities_json(const Library & lib, const Facts & facts) {
 }
 
 std::string eligibility_json(const Library & lib, const Facts & facts, const EligibilityRequest & req) {
-    const Resolved r = resolve(facts, req);
     std::vector<TemplatePtr> family;
     for (const TemplatePtr & t : lib.templates) {
         if (t->info().family == req.family) family.push_back(t);
     }
+    const Resolved r = resolve(facts, req, family.empty() ? std::string() : family.front()->info().stage);
     if (family.empty()) return no_template_answer(facts, r);
 
     // The candidates, matched against the GGUF as engine construction does
@@ -326,17 +329,18 @@ std::string eligibility_json(const Library & lib, const Facts & facts, const Eli
     for (size_t i = 0; i < family.size(); ++i) {
         const recipe::Template & t = *family[i];
         const generation::Candidate & c = cands[i];
+        const Resolved rs = req.resolve_stage ? req.resolve_stage(t.info().stage) : r;
         PlanInput in = base_input(facts);
         in.template_available = c.available;
         in.template_matched = c.available && c.matched;
         in.validated_units = c.memory.validated_units;
         in.multifunction_ane = template_facts(t).multifunction_ane;
-        in.units = r.units_or(c.default_units ? *c.default_units : ComputeUnits::all);
+        in.units = rs.units_or(c.default_units ? *c.default_units : ComputeUnits::all);
         // The template's device preference holds for use = automatic; use =
         // require generates anyway.
-        in.device_excluded = !r.strict() && req.prefers_ggml && !c.prefer_ggml_on.empty() &&
+        in.device_excluded = !rs.strict() && req.prefers_ggml && !c.prefer_ggml_on.empty() &&
                              req.prefers_ggml(c.prefer_ggml_on);
-        const Plan p = plan(in, r);
+        const Plan p = plan(in, rs);
 
         Verdict v;
         v.id = t.id();
@@ -345,7 +349,7 @@ std::string eligibility_json(const Library & lib, const Facts & facts, const Eli
         v.units = to_string(in.units);
         if (p.route == Route::generate) {
             std::string why;
-            const bool fs_ok = facts.cache_fs ? facts.cache_fs(r.cache_dir, why) : default_cache_fs(r.cache_dir, why);
+            const bool fs_ok = facts.cache_fs ? facts.cache_fs(rs.cache_dir, why) : default_cache_fs(rs.cache_dir, why);
             v.generate = fs_ok;
             if (!fs_ok) {
                 v.state = to_string(SlotState::unsupported);
@@ -428,7 +432,7 @@ std::string capabilities_json(const Library &, const Facts & facts) {
 }
 
 std::string eligibility_json(const Library &, const Facts & facts, const EligibilityRequest & req) {
-    return no_template_answer(facts, resolve(facts, req));
+    return no_template_answer(facts, resolve(facts, req, std::string()));
 }
 
 std::string prune_cache_json(const Library &, const PruneRequest & req) {

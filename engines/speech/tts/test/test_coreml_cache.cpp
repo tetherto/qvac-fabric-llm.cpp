@@ -7,9 +7,89 @@
 #include "host_api_check.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+using json = nlohmann::json;
+
+// Eligibility resolves a family's options as its engine does: CosyVoice's
+// legacy COSYVOICE_COREML_COMPUTE_UNITS=disabled turns Core ML off, and
+// Pocket's step keeps its cpu_and_gpu default when the environment asks for
+// cpu_and_ane (Core ML state cannot run on the Neural Engine). Builds with
+// the generator only.
+int engine_resolution() {
+    int failures = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    };
+    std::map<std::string, bool> os_ok;  // embedded template id -> os_supported
+    const json cap = json::parse(tts_cpp::coreml_capabilities_json());
+    for (const json & t : cap.value("templates", json::array())) {
+        os_ok[t.value("id", "")] = t.value("os_supported", false);
+    }
+    check(os_ok.count("cosyvoice3-frontend-f1024") != 0 && os_ok.count("pocket-step-c1024") != 0 &&
+              os_ok.count("pocket-mimi") != 0,
+          "the CosyVoice and Pocket templates are embedded");
+    namespace fs = std::filesystem;
+    const fs::path cache = fs::temp_directory_path() / ("tts-coreml-cache-" + std::to_string(::getpid()));
+    // The answer for `family` with `name`=`value` in the environment.
+    auto eligibility = [&](const std::string & family, const char * name, const char * value) {
+        ::setenv(name, value, 1);
+        json j;
+        try {
+            j = json::parse(tts_cpp::coreml_eligibility_json(cache.string(), tts_cpp::CoremlOptions{}, family));
+        } catch (const std::exception & e) {
+            j = json{{"error", e.what()}};
+        }
+        ::unsetenv(name);
+        return j;
+    };
+    auto entry = [](const json & doc, const std::string & id) -> json {
+        for (const json & t : doc.value("templates", json::array())) {
+            if (t.value("id", "") == id) return t;
+        }
+        return json::object();
+    };
+
+    if (os_ok.count("cosyvoice3-frontend-f1024") != 0) {
+        const json j = eligibility("cosyvoice3", "COSYVOICE_COREML_COMPUTE_UNITS", "disabled");
+        bool disabled = j.contains("templates") && !j["templates"].empty();
+        for (const json & t : j.value("templates", json::array())) {
+            disabled = disabled && !t.value("generate", true) && t.value("state", "") == "disabled";
+        }
+        check(!j.value("generate", true) && disabled,
+              "eligibility cosyvoice3, COSYVOICE_COREML_COMPUTE_UNITS=disabled: Core ML off, as the engine: " +
+                  j.dump());
+    }
+    if (os_ok.count("pocket-step-c1024") != 0 && os_ok.count("pocket-mimi") != 0) {
+        const json j = eligibility("pocket", "POCKET_COREML_COMPUTE_UNITS", "cpu_and_ane");
+        const json step = entry(j, "pocket-step-c1024");
+        const json mimi = entry(j, "pocket-mimi");
+        check(step.value("compute_units", "") == "cpu_and_gpu" &&
+                  step.value("generate", false) == os_ok["pocket-step-c1024"],
+              "eligibility pocket, POCKET_COREML_COMPUTE_UNITS=cpu_and_ane: the step keeps cpu_and_gpu, as the "
+              "engine: " +
+                  step.dump());
+        check(mimi.value("compute_units", "") == "cpu_and_ane" && mimi.value("generate", false) == os_ok["pocket-mimi"],
+              "eligibility pocket, POCKET_COREML_COMPUTE_UNITS=cpu_and_ane: Mimi takes it: " + mimi.dump());
+    }
+    std::error_code ec;
+    check(!fs::exists(cache, ec), "eligibility creates no cache directory");
+    return failures;
+}
+
+}  // namespace
 
 int main() {
     host_api_check::Api api;
@@ -25,5 +105,7 @@ int main() {
     ex.coreml_build = QVAC_HOST_EXPECT_COREML != 0;
     ex.generation_build = QVAC_HOST_EXPECT_GENERATION != 0;
     ex.template_ids = host_api_check::split_ids(QVAC_HOST_EXPECT_TEMPLATES);
-    return host_api_check::run("test-tts-coreml-cache", api, ex);
+    int rc = host_api_check::run("test-tts-coreml-cache", api, ex);
+    if (ex.generation_build && engine_resolution() != 0) rc = 1;
+    return rc;
 }

@@ -434,6 +434,8 @@ cosyvoice_coreml_plan summarize(const planned_stage (&stages)[COSYVOICE_STAGE_CO
 
 }  // namespace
 
+pcm::Resolved cosyvoice_resolve_coreml(const tts_cpp::CoremlOptions & options) { return resolve(options); }
+
 cosyvoice_coreml_plan cosyvoice_plan_coreml(const std::string & flow_gguf, const std::string & hift_gguf,
                                             const tts_cpp::CoremlOptions & options, bool ignore_prebuilt) {
     const pcm::Resolved r = resolve(options);

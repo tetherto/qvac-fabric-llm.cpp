@@ -1,6 +1,8 @@
 #include "tts-cpp/coreml_cache.h"
 
 #if defined(QVAC_COREML_NS)
+#include "cosyvoice_coreml_stages.h"
+#include "pocket/coreml.h"
 #include "qvac_coreml/host.h"
 #include "supertonic_vocoder_coreml.h"
 #endif
@@ -66,6 +68,21 @@ std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlO
         req.prefers_ggml = [](const std::vector<std::string> & prefer_ggml_on) {
             return supertonic::detail::supertonic_prefers_ggml(prefer_ggml_on,
                                                                supertonic::detail::supertonic_cpu_brand());
+        };
+    }
+    // CosyVoice and Pocket resolve their options beyond the common variables
+    // (the legacy COSYVOICE_COREML_COMPUTE_UNITS=disabled; Pocket's step,
+    // which keeps its default units for cpu_and_ane): ask them.
+    CoremlOptions resolved = options;
+    if (!cache_dir.empty()) resolved.cache_dir = cache_dir;
+    if (family == "cosyvoice3") {
+        req.resolve_stage = [resolved](const std::string &) { return cosyvoice_resolve_coreml(resolved); };
+    } else if (family == "pocket") {
+        req.resolve_stage = [resolved](const std::string & stage) {
+            namespace pd = pocket::detail;
+            pd::CoremlEngineOptions engine;
+            engine.coreml = resolved;
+            return pd::coreml_resolve_stage(engine, stage == "step" ? pd::CoremlStage::step : pd::CoremlStage::decoder);
         };
     }
     return host::eligibility_json(req);
