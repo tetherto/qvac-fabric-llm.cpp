@@ -12,6 +12,10 @@ readonly TARGET_HOST="host"
 readonly TARGET_ANDROID="android"
 readonly MOBILE_TOOLS_DIR="$TOOLS_DIR/../mobile-weekly"
 readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
+readonly DEFAULT_GPU_LOCK="/tmp/gpu-bench.lock"
+readonly DEVICE_LOCK_PREFIX="/tmp/phone-bench"
+readonly DEFAULT_DEVICE_NAME="default"
+readonly MEMORY_SAMPLER_NONE="none"
 readonly DEVICE_COOL_POLL_SECONDS="${DEVICE_COOL_POLL_SECONDS:-20}"
 readonly DEVICE_COOL_THERMAL_STATUS=0
 readonly REFERENCE_ASR_BUILD="reference-asr"
@@ -53,7 +57,6 @@ load_config() {
   fi
   if [ -n "$backends_override" ]; then BACKENDS="$backends_override"; fi
   MODELS_DIR="${MODELS_DIR:-$BENCH_HOME/models}"
-  GPU_LOCK="${GPU_LOCK:-/tmp/gpu-bench.lock}"
   LOCK_WAIT_HOURS="${LOCK_WAIT_HOURS:-$DEFAULT_LOCK_WAIT_HOURS}"
   ENGINE_REPO="${ENGINE_REPO:-$DEFAULT_ENGINE_REPO}"
   ENGINE_BRANCH="${ENGINE_BRANCH:-$DEFAULT_ENGINE_BRANCH}"
@@ -73,6 +76,7 @@ load_config() {
   COREML_PYTHON="${COREML_PYTHON:-}"
   FAMILIES_JSON="${FAMILIES_JSON:-$TOOLS_DIR/families.json}"
   TARGET="${TARGET:-$TARGET_HOST}"
+  GPU_LOCK="${GPU_LOCK:-$(default_bench_lock)}"
   MACHINE_NAME="${MACHINE_NAME:-$(hostname -s)}"
   ANDROID_OPENCL_DIR="${ANDROID_OPENCL_DIR:-}"
   DEVICE_COOL_WAIT_MINUTES="${DEVICE_COOL_WAIT_MINUTES:-$DEFAULT_DEVICE_COOL_WAIT_MINUTES}"
@@ -89,6 +93,12 @@ load_config() {
 }
 
 target_is_android() { [ "$TARGET" = "$TARGET_ANDROID" ]; }
+
+target_is_host() { [ "$TARGET" = "$TARGET_HOST" ]; }
+
+device_lock() { echo "$DEVICE_LOCK_PREFIX-${ANDROID_SERIAL:-$DEFAULT_DEVICE_NAME}.lock"; }
+
+default_bench_lock() { if target_is_host; then echo "$DEFAULT_GPU_LOCK"; else device_lock; fi; }
 
 machine_name() { echo "$MACHINE_NAME"; }
 
@@ -122,7 +132,7 @@ gpu_backends_requested() {
 }
 
 needs_gpu_lease() {
-  ! inside_gpu_lease && command -v "$GPU_LEASE_TOOL" > /dev/null 2>&1 && gpu_backends_requested
+  target_is_host && ! inside_gpu_lease && command -v "$GPU_LEASE_TOOL" > /dev/null 2>&1 && gpu_backends_requested
 }
 
 gpu_lease_timeout_seconds() { echo $(( LOCK_WAIT_HOURS * SECONDS_PER_HOUR )); }
@@ -202,6 +212,7 @@ gpu_busy_darwin() {
 }
 
 gpu_busy() {
+  target_is_host || return 1
   if [ "$OS_NAME" = "Darwin" ]; then gpu_busy_darwin; else gpu_busy_linux; fi
 }
 
@@ -554,7 +565,7 @@ sample_system_memory() {
 
 memory_sampler_kind() {
   if [ "$MEMORY_SAMPLER" != "auto" ]; then echo "$MEMORY_SAMPLER"; return; fi
-  if command -v nvidia-smi > /dev/null; then echo "nvidia-smi"; else echo "none"; fi
+  if target_is_host && command -v nvidia-smi > /dev/null; then echo "nvidia-smi"; else echo "$MEMORY_SAMPLER_NONE"; fi
 }
 
 start_gpu_sampler() {
