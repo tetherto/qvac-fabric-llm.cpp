@@ -123,6 +123,14 @@ QVAC_SERVER_API int qvac_fabric_server_assess_fit(const char *                pa
                                                   char *                      error,
                                                   size_t                      error_size);
 
+// Browser fit validation. The host handles the explicit CPU shortcut. Budget
+// flags keep absent values distinct and pass non-finite doubles unchanged.
+// The callback receives a borrowed {"reason": ...} result without a memory estimate.
+QVAC_SERVER_API int qvac_fabric_server_validate_browser_fit(
+    const char * path, const char * config, size_t config_size,
+    int has_min_ctx, double min_ctx, int has_margin, double margin,
+    qvac_fabric_server_token_cb result, void * user, char * error, size_t error_size);
+
 // Runs exclusively; progress and terminal events retain the existing JS schema.
 QVAC_SERVER_API int qvac_fabric_server_finetune(qvac_fabric_server *        server,
                                                 uint64_t                    id,

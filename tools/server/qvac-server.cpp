@@ -194,6 +194,27 @@ int integer(const std::string & value, int low, int high) {
     return n;
 }
 
+uint64_t parse_image_max_pixels(const std::string & value) {
+    constexpr uint64_t pixels_per_megapixel = 1000000;
+    uint64_t megapixels = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), megapixels);
+    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || !megapixels ||
+        megapixels > UINT64_MAX / pixels_per_megapixel) {
+        throw std::invalid_argument("image-max-megapixels must be a positive integer, got: " + value);
+    }
+    return megapixels * pixels_per_megapixel;
+}
+
+load_fit_normalization::NormalizedLoad normalize_load(const std::string & path, load_fit_normalization::ConfigMap config) {
+    ModelMetaData metadata;
+    metadata.parse(path, "llm-llamacpp");
+    return load_fit_normalization::normalizeLoadForFit(
+        path, std::move(config), metadata, {},
+        load_fit_normalization::productionDependencies([](ggml_log_level level, const char * text, void *) {
+            common_log_add(common_log_main(), level, "%s", text);
+        }));
+}
+
 void configure(qvac_fabric_server & server, const json & config, bool assess_fit = false) {
     const auto path = config.at("path").get<std::string>();
     if (path.empty() || !std::filesystem::is_regular_file(utf8_path(path))) {
@@ -239,14 +260,7 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
         }
     }
     if (special.count("image-max-megapixels")) {
-        const auto & value  = special.at("image-max-megapixels");
-        uint64_t     pixels = 0;
-        const auto   parsed = std::from_chars(value.data(), value.data() + value.size(), pixels);
-        if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || !pixels ||
-            pixels > UINT64_MAX / 1000000) {
-            throw std::invalid_argument("image-max-megapixels must be a positive integer");
-        }
-        server.max_image_pixels = pixels * 1000000;
+        server.max_image_pixels = parse_image_max_pixels(special.at("image-max-megapixels"));
     }
     if (special.count("cache-share-across-keys")) {
         const auto & value = special.at("cache-share-across-keys");
@@ -277,13 +291,7 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
     }
     policy.try_emplace("device", "gpu");
     policy.try_emplace("parallel", "1");
-    ModelMetaData metadata;
-    metadata.parse(path, "llm-llamacpp");
-    auto normalized = load_fit_normalization::normalizeLoadForFit(
-        path, std::move(policy), metadata, {},
-        load_fit_normalization::productionDependencies([](ggml_log_level level, const char * text, void *) {
-            common_log_add(common_log_main(), level, "%s", text);
-        }));
+    auto normalized = normalize_load(path, std::move(policy));
     server.params         = std::move(normalized.params);
     server.backend_device = int(normalized.runtimeBackendDevice);
     auto & p              = server.params;
@@ -2292,6 +2300,86 @@ int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
         const json result = json::parse(response->data);
         *count = input.contains("history") || input.contains("tools") ? result.at("input_tokens").get<int64_t>() :
                                                                         int64_t(result.at("tokens").size());
+    });
+}
+
+namespace {
+
+common_params normalize_browser_fit(const std::string & path, const json & options) {
+    if (!options.is_object()) {
+        throw std::invalid_argument("Model config must be an object");
+    }
+    load_fit_normalization::ConfigMap config;
+    for (const auto & option : options.items()) {
+        if (!option.value().is_string()) {
+            throw std::invalid_argument("Expected property " + option.key() + " to be of type string");
+        }
+        config.emplace(option.key(), option.value().get<std::string>());
+    }
+    const auto dashed = config.find("image-max-megapixels");
+    const auto underscored = config.find("image_max_megapixels");
+    if (dashed != config.end() && underscored != config.end()) {
+        throw std::invalid_argument("Set only one of image-max-megapixels and image_max_megapixels");
+    }
+    if (const auto image = dashed != config.end() ? dashed : underscored; image != config.end()) {
+        parse_image_max_pixels(image->second);
+        config.erase(image);
+    }
+
+    const auto speculative = qvac_service_compat::speculative::parseSpeculativeConfig(config);
+    qvac_service_compat::speculative::requireDraftModelFile(speculative);
+    auto params = normalize_load(path, std::move(config)).params;
+    qvac_service_compat::speculative::applySpeculativeConfig(speculative, params);
+    if (const auto & draft = params.speculative.draft.mparams.path; !draft.empty()) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(utf8_path(draft), error) || !std::ifstream(utf8_path(draft), std::ios::binary)) {
+            throw std::invalid_argument("cannot open the draft model file");
+        }
+    }
+    return params;
+}
+
+const char * browser_fit_reason(const common_params & params, const std::string & path,
+                                bool has_min_ctx, double min_ctx, bool has_margin, double margin) {
+    if (!params.lora_adapters.empty()) {
+        return "lora-adapter";
+    }
+    if (!params.mmproj.path.empty()) {
+        return "projector";
+    }
+    if (has_min_ctx && (!std::isfinite(min_ctx) || min_ctx < 0)) {
+        throw std::invalid_argument("minCtxSize must be a non-negative count");
+    }
+    if (has_margin && (!std::isfinite(margin) || margin < 0)) {
+        throw std::invalid_argument("marginBytes must be a non-negative byte count");
+    }
+    if (params.tensor_buft_overrides.size() > llama_max_tensor_buft_overrides()) {
+        throw std::invalid_argument("the load sets more tensor buffer overrides than llama accepts");
+    }
+    if (!params.fit_params) {
+        return "fit-disabled";
+    }
+    if (const auto mismatch = common_speculative_draft_mismatch(params, path); !mismatch.empty()) {
+        throw std::invalid_argument("the draft model does not match the model: " + mismatch);
+    }
+    // WebGPU exposes buffer limits, not available device memory.
+    return "measurement-failed";
+}
+
+} // namespace
+
+int qvac_fabric_server_validate_browser_fit(const char * path, const char * config, size_t config_size,
+                                           int has_min_ctx, double min_ctx, int has_margin, double margin,
+                                           qvac_fabric_server_token_cb callback, void * user,
+                                           char * error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        if (!path || !callback) {
+            throw std::invalid_argument("invalid browser fit arguments");
+        }
+        const auto params = normalize_browser_fit(path, parse(config, config_size));
+        const auto reason = browser_fit_reason(params, path, has_min_ctx != 0, min_ctx, has_margin != 0, margin);
+        const auto payload = json{{"reason", reason}}.dump();
+        callback(payload.data(), payload.size(), user);
     });
 }
 
