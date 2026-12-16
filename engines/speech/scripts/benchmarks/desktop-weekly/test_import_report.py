@@ -86,9 +86,12 @@ class ImportReportTest(unittest.TestCase):
         self.assertNotEqual(whisper["group"], self.rows[0]["group"])
 
     def test_older_component_labels_use_the_current_engine_name(self):
-        page = PAGE.replace("qvac-fabric", "qvac-fabric-legacy.cpp")
+        page = PAGE.replace(importer.QVAC, importer.QVAC + "-speech.cpp")
         context = importer.page_context(page, "2026-11-04", "report-rows.json")
         self.assertEqual(importer.page_rows(context, page, 0), self.rows)
+
+    def test_custom_component_labels_keep_their_identity(self):
+        self.assertEqual(importer.split_name("qvac-fabric-custom.cpp (Q8)"), ("qvac-fabric-custom.cpp", "Q8"))
 
     def test_a_model_qualifier_moves_into_the_model_detail(self):
         self.assertEqual(importer.split_model("MOSS-TTS v1.5 8.5B (OpenMOSS)"), ("MOSS-TTS v1.5 8.5B", "OpenMOSS"))

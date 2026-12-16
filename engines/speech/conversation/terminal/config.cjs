@@ -289,12 +289,10 @@ function migrateFactorySpeechVad(input, defaults) {
   if (typeof input.speechVadModel !== 'string') return input;
   const workspaceRoot = runtimeWorkspaceRoot(path.dirname(defaults.executable));
   const comparable = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
-  // Match only the bundled classifier in a former checkout under this workspace.
-  const relative = path.relative(comparable(workspaceRoot), comparable(input.speechVadModel));
-  const [checkout, ...parts] = relative.split(path.sep);
-  if (checkout !== 'qvac-ext-lib-whisper.cpp' && !/^qvac-fabric-[\w-]+\.cpp$/.test(checkout)) return input;
-  const model = parts.join('/');
-  if (model !== SPEECH_VAD_MODEL && model !== 'engines/speech/' + SPEECH_VAD_MODEL) return input;
+  const fabric = 'qvac-fabric';
+  const factoryRoots = ['qvac-ext-lib-whisper.cpp', fabric + '-speech.cpp', fabric + '-llm.cpp/engines/speech'];
+  const selected = comparable(input.speechVadModel);
+  if (!factoryRoots.some(root => comparable(path.join(workspaceRoot, root, SPEECH_VAD_MODEL)) === selected)) return input;
   return { ...input, speechVadModel: defaults.speechVadModel };
 }
 

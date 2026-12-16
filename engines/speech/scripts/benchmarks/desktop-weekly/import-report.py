@@ -17,9 +17,10 @@ import pathlib
 import re
 import statistics
 
+from report_engines import QVAC, canonical_engine
+
 HERE = pathlib.Path(__file__).resolve().parent
 REPORT = "report"
-QVAC = "qvac-fabric"
 QVAC_ENGINES = (QVAC, "QVAC bundled whisper.cpp")
 MACHINE_HOSTS = {"DGX Spark": "spark-d9ca", "RTX 5090": "qvac-dev-linux-x64", "Strix Halo": "qvac-dev-strix-1", "Jetson Orin": "qvac-dev-linux-arm64",
                  "Mac Studio M3 Ultra": "qvac-dev-mac-arm64", "Mac mini M4": "mac-mini-m4-gpu"}
@@ -81,11 +82,6 @@ def split_known_name(label):
     engine = next((name for name in ENGINES_WITH_PARENTHESES if label.startswith(name)), "")
     rest = label[len(engine):].strip()
     return engine, rest[1:-1] if rest.startswith("(") and rest.endswith(")") else rest
-
-
-def canonical_engine(engine):
-    # Older comparison pages used component checkout names for the Fabric engine.
-    return QVAC if re.fullmatch(r"qvac-fabric-[\w-]+\.cpp", engine) else engine
 
 
 def split_name(label):
