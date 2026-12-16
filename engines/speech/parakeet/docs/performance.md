@@ -95,7 +95,7 @@ fixture, ~11 s).
 | Whisper tiny | linux | (CPU) | 1035 | 0.0940 | 182 |
 | Whisper tiny | macos | Metal | 565 | 0.0510 | 240 |
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ### TDT decode on CUDA and Metal
 

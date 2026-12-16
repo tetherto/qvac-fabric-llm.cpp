@@ -1,7 +1,6 @@
 # Chatterbox native Hexagon validation
 
-This procedure extends the implementation merged in [PR #355](https://github.com/tetherto/qvac-fabric-speech.cpp/pull/355).
-It provides reproducible collection for Turbo and Multilingual on one recorded
+This procedure provides reproducible collection for Turbo and Multilingual on one recorded
 Snapdragon device. It does not introduce another Hexagon implementation or change
 automatic backend selection. The commands, manifests and retained artifacts are
 part of the evidence; a successful process exit alone is insufficient.
