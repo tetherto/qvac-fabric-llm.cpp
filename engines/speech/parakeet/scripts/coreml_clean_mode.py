@@ -27,6 +27,7 @@ GGUF = load_script(Path(__file__).resolve().parent, "clean_mode.py", "parakeet_c
 
 VERBATIM_FUNCTION = "main"
 CLEAN_FUNCTION = "clean"
+FUNCTIONS = (VERBATIM_FUNCTION, CLEAN_FUNCTION)
 FUNCTION_METADATA_KEY = "parakeet.clean_mode.function"
 SOURCE_FUNCTION = "main"
 ENCODER_SITES = tuple(GGUF.ENCODER_SITES.values())
@@ -94,11 +95,19 @@ def weight_bytes(package):
     return sum(path.stat().st_size for path in Path(package).rglob("*.bin"))
 
 
+def source_package(directory, function):
+    return Path(directory) / f"{function}.mlpackage"
+
+
+def function_sources(directory):
+    """The single-function packages of a dual-mode package, by function name."""
+    return {function: source_package(directory, function) for function in FUNCTIONS}
+
+
 def save_sources(verbatim, clean, directory):
     """Save the two converted models as single-function packages, by function name."""
-    sources = {}
-    for function, model in ((VERBATIM_FUNCTION, verbatim), (CLEAN_FUNCTION, clean)):
-        sources[function] = Path(directory) / f"{function}.mlpackage"
+    sources = function_sources(directory)
+    for function, model in zip(FUNCTIONS, (verbatim, clean)):
         model.save(str(sources[function]))
     return sources
 

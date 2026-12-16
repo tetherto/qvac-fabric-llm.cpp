@@ -214,7 +214,21 @@ bool bundle_present(const std::string & bundle) {
 }
 
 bool bundle_serves_mode(const std::string & bundle, bool clean_mode) {
-    return !clean_mode || parakeet_coreml_bundle_has_function(bundle.c_str(), kCleanModeCoremlFunction);
+    return !clean_mode || parakeet_coreml_bundle_serves_function(bundle.c_str(), kCleanModeCoremlFunction);
+}
+
+constexpr const char * kTranscribePsyEuVariant = "transcribepsy-250m-eu";
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+constexpr bool kEuDecoderDefaultsToCpu = false;
+#else
+constexpr bool kEuDecoderDefaultsToCpu = true;
+#endif
+
+// The decoder loader's placement: the resolved units, else the Neural Engine
+// (the CPU for the TranscribePsy EU decoder on macOS).
+CoremlFitUnits decoder_fit_units(const ParakeetCtcModel & model, const pcm::Resolved & resolved) {
+    const bool on_cpu = kEuDecoderDefaultsToCpu && model.model_variant == kTranscribePsyEuVariant;
+    return fit_units(resolved.units_or(on_cpu ? pcm::ComputeUnits::cpu_only : pcm::ComputeUnits::cpu_and_ane));
 }
 
 #endif
@@ -359,7 +373,7 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
                                                : pcm::ComputeUnits::all));
     };
     const std::string & gguf = opts.model_gguf_path;
-    if (model.model_variant == "transcribepsy-250m-eu") {
+    if (model.model_variant == kTranscribePsyEuVariant) {
         // The fixed programs load at construction: on the Neural Engine, or on
         // the CPU when the units exclude it (then only the English one). An
         // owner load (no ggml encoder weights, or PARAKEET_COREML_ONLY) loads
@@ -432,6 +446,33 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
     (void) window_enc;
 #endif
     return programs;
+}
+
+// The TDT decoder sidecar a load keeps resident whether or not an encoder
+// sidecar serves the call: present next to the GGUF and, in Clean Mode,
+// holding the Clean Mode function. Empty otherwise.
+std::vector<CoremlFitProgram> coreml_decoder_fit_programs(const ParakeetCtcModel & model,
+                                                          const FitOptions & opts, bool enabled) {
+    std::vector<CoremlFitProgram> programs;
+#ifdef PARAKEET_USE_COREML
+    if (!enabled || model.model_type != ParakeetModelType::TDT) return programs;
+    const std::string decoder = coreml_decoder_sidecar_path(opts.model_gguf_path);
+    if (!bundle_present(decoder) || !bundle_serves_mode(decoder, opts.clean_mode)) return programs;
+    CoremlFitProgram program;
+    program.weight_file_bytes = bundle_weight_bytes(decoder);
+    program.io_bytes = parakeet_coreml_declared_io_bytes(decoder.c_str());
+    program.units = decoder_fit_units(model, resolve_parakeet_coreml(opts.coreml));
+    programs.push_back(program);
+#else
+    (void) model;
+    (void) opts;
+    (void) enabled;
+#endif
+    return programs;
+}
+
+CoremlCharge coreml_decoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts, bool enabled) {
+    return coreml_programs_charge(coreml_decoder_fit_programs(model, opts, enabled));
 }
 
 // The encoder sidecars' charge for the worst window (zero with no route).
@@ -945,7 +986,8 @@ FitResult fit_params(const FitOptions & opts) {
                 : CoremlDiarizersCharge{};
         apply_coreml_verdicts(r, required, enabled, disabled_reason,
                               diarizers.prebuilt ? diarizers.charge : CoremlCharge{}, encoder_prebuilt, encoder,
-                              diarizers.prebuilt ? CoremlCharge{} : diarizers.charge);
+                              diarizers.prebuilt ? CoremlCharge{} : diarizers.charge,
+                              coreml_decoder_fit_charge(model, opts, enabled));
     }
 
     // ── Report ─────────────────────────────────────────────────────────────

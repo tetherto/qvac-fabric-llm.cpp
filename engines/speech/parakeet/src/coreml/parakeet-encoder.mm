@@ -12,6 +12,7 @@
 #endif
 
 #import "coreml/parakeet-encoder.h"
+#include "coreml/parakeet_coreml_functions.h"
 #include "coreml/parakeet_coreml_load_error.h"
 #include "coreml/parakeet_coreml_shape.h"
 #include "coreml/parakeet_coreml_units.h"
@@ -20,6 +21,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -847,6 +849,23 @@ bool parakeet_coreml_bundle_has_function(const char * path_mlmodelc, const char 
     }
 }
 
+static std::atomic<bool> g_named_functions_hidden{false};
+
+void parakeet_coreml_hide_named_functions_for_testing(bool hidden) {
+    g_named_functions_hidden.store(hidden);
+}
+
+bool parakeet_coreml_named_functions_available(void) {
+    if (g_named_functions_hidden.load()) return false;
+    if (@available(PARAKEET_COREML_NAMED_FUNCTIONS_OS)) return true;
+    return false;
+}
+
+bool parakeet_coreml_bundle_serves_function(const char * path_mlmodelc, const char * function_name) {
+    return parakeet_coreml_named_functions_available() &&
+           parakeet_coreml_bundle_has_function(path_mlmodelc, function_name);
+}
+
 int parakeet_coreml_encoder_export_kind(const char * path_mlmodelc) {
     if (path_mlmodelc == nullptr) return -1;
     @autoreleasepool {
@@ -947,12 +966,8 @@ static parakeet_coreml_context * init_coreml_model(const char * path_mlmodelc,
         // available, since their few GPU-preferred operations would otherwise
         // fall back to the CPU and erase the encoder speedup.
         MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
-        if (function_name != nullptr) {
-            if (@available(macOS 15.0, iOS 18.0, *)) {
-                config.functionName = [NSString stringWithUTF8String:function_name];
-            } else {
-                return incompatible("a named Core ML function needs macOS 15 or iOS 18");
-            }
+        if (function_name != nullptr && !parakeet_coreml_select_function(config, function_name)) {
+            return incompatible("a named Core ML function needs macOS 15 or iOS 18");
         }
         std::string label;
         config.computeUnits = parakeet_coreml_units_for(

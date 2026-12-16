@@ -52,6 +52,7 @@ operations on the GPU.
 """
 
 import argparse
+import gc
 import importlib.util
 import math
 import tempfile
@@ -114,8 +115,8 @@ CLEAN_SITE_CONVS = {
     "ff2.linear1": ("ff2_l1", 1.0),
     "ff2.linear2": ("ff2_l2", MACARON_SCALE),
 }
-CLEAN_DOWN_TAG = "_down"
-CLEAN_UP_TAG = "_up"
+CLEAN_DOWN_TAG = "_clean_down"
+CLEAN_UP_TAG = "_clean_up"
 
 
 def conv_out_len(length, k=3, s=2, p=1):
@@ -661,16 +662,27 @@ def report_function_placements(sources, directory):
         report_compute_placement(compile_package(source, directory))
 
 
+def merge_dual_mode_package(sources, metadata, out, compile_dir, directory):
+    stored = CLEAN_MODE.merge_sources(sources, metadata, out)
+    print(f"[export] saved {out}: functions {' and '.join(sources)}, "
+          f"{stored / BYTES_PER_MIB:.1f} MiB of weights")
+    if compile_dir is not None:
+        compile_package(out, compile_dir)
+        report_function_placements(sources, directory)
+
+
 def save_dual_mode_package(verbatim, clean, out, compile_dir):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
         sources = CLEAN_MODE.save_sources(verbatim, clean, temporary)
-        stored = CLEAN_MODE.merge_sources(sources, verbatim.user_defined_metadata, out)
-        print(f"[export] saved {out}: functions {' and '.join(sources)}, "
-              f"{stored / BYTES_PER_MIB:.1f} MiB of weights")
-        if compile_dir is not None:
-            compile_package(out, compile_dir)
-            report_function_placements(sources, temporary)
+        merge_dual_mode_package(sources, verbatim.user_defined_metadata, out, compile_dir, temporary)
+
+
+def save_single_mode_package(mlmodel, out, compile_dir):
+    mlmodel.save(str(out))
+    print(f"[export] saved {out}")
+    if compile_dir is not None:
+        report_compute_placement(compile_package(out, compile_dir))
 
 
 def save_package(verbatim, clean, out, compile_dir):
@@ -679,10 +691,7 @@ def save_package(verbatim, clean, out, compile_dir):
     if clean is not None:
         save_dual_mode_package(verbatim, clean, out, compile_dir)
         return
-    verbatim.save(str(out))
-    print(f"[export] saved {out}")
-    if compile_dir is not None:
-        report_compute_placement(compile_package(out, compile_dir))
+    save_single_mode_package(verbatim, out, compile_dir)
 
 
 def parsed_arguments():
@@ -722,10 +731,6 @@ def parsed_arguments():
     return args
 
 
-def exported_modes(clean_mode):
-    return (False, True) if clean_mode else (False,)
-
-
 def tag_eu_route(mlmodel, args, n_layers):
     if args.eu_route is None:
         return
@@ -733,6 +738,61 @@ def tag_eu_route(mlmodel, args, n_layers):
     mlmodel.user_defined_metadata["parakeet.eu.route"] = args.eu_route
     mlmodel.user_defined_metadata["parakeet.encoder.precision"] = args.precision
     mlmodel.user_defined_metadata["parakeet.encoder.n_layers"] = str(n_layers)
+
+
+def converted_mode(ref, weights, meta, args, clean_mode):
+    """One mode's converted model, or None when its parity check fails. Its
+    PyTorch graph is alive only inside this call."""
+    model = checked_encoder(ref, weights, meta, args, clean_mode)
+    if model is None:
+        return None
+    mlmodel = converted_encoder(model, args)
+    if not clean_mode:
+        tag_eu_route(mlmodel, args, model.n_layers)
+    return mlmodel
+
+
+def save_mode_source(ref, weights, meta, args, function, directory):
+    """Convert one function of a dual-mode package and save it as a
+    single-function package; returns its metadata, or None when its parity
+    check fails. Nothing of the conversion outlives the call but the package."""
+    mlmodel = converted_mode(ref, weights, meta, args, function == CLEAN_MODE.CLEAN_FUNCTION)
+    if mlmodel is None:
+        return None
+    mlmodel.save(str(CLEAN_MODE.source_package(directory, function)))
+    return dict(mlmodel.user_defined_metadata)
+
+
+def save_mode_sources(ref, weights, meta, args, directory):
+    """Convert and save the two functions one after the other, releasing each
+    before the next starts; returns the verbatim metadata, or None when a
+    parity check fails."""
+    metadata = {}
+    for function in CLEAN_MODE.FUNCTIONS:
+        metadata[function] = save_mode_source(ref, weights, meta, args, function, directory)
+        gc.collect()
+        if metadata[function] is None:
+            return None
+    return metadata[CLEAN_MODE.VERBATIM_FUNCTION]
+
+
+def export_dual_mode(ref, weights, meta, args):
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
+        metadata = save_mode_sources(ref, weights, meta, args, temporary)
+        if metadata is None:
+            return False
+        merge_dual_mode_package(CLEAN_MODE.function_sources(temporary), metadata, args.out,
+                                args.compile_dir, temporary)
+    return True
+
+
+def export_single_mode(ref, weights, meta, args):
+    mlmodel = converted_mode(ref, weights, meta, args, clean_mode=False)
+    if mlmodel is None:
+        return False
+    save_single_mode_package(mlmodel, args.out, args.compile_dir)
+    return True
 
 
 def main():
@@ -743,15 +803,8 @@ def main():
     if args.eu_route == "gate" and args.window_mel_frames < EU_GATE_WINDOW_MEL_FRAMES:
         args.window_mel_frames = EU_GATE_WINDOW_MEL_FRAMES
 
-    exported = [checked_encoder(ref, weights, meta, args, clean_mode)
-                for clean_mode in exported_modes(args.clean_mode)]
-    if None in exported:
-        return 1
-    verbatim = converted_encoder(exported[0], args)
-    tag_eu_route(verbatim, args, exported[0].n_layers)
-    clean = converted_encoder(exported[1], args) if args.clean_mode else None
-    save_package(verbatim, clean, args.out, args.compile_dir)
-    return 0
+    exported = (export_dual_mode if args.clean_mode else export_single_mode)(ref, weights, meta, args)
+    return 0 if exported else 1
 
 
 if __name__ == "__main__":

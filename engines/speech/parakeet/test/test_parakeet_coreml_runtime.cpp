@@ -47,10 +47,12 @@
 //                         byte less it is degraded (encoder slot disabled), although fit
 //                         with the defaults (longer audio, larger margin)
 //                         would not fit ggml there and so would keep it
-//   fit-clean-mode        in Clean Mode fit_params charges an encoder
-//                         sidecar only when it declares the Clean Mode
-//                         function; with use = require a sidecar without it
-//                         is an invalid-arguments verdict
+//   fit-clean-mode        in Clean Mode fit_params charges an encoder or
+//                         decoder sidecar only when it declares the Clean
+//                         Mode function, a dual-mode decoder also beside a
+//                         verbatim-only encoder; with use = require an
+//                         encoder sidecar without it is an invalid-arguments
+//                         verdict
 //   clean-mode            a dual-mode encoder and decoder sidecar run Clean
 //                         Mode on Core ML: a phrase spliced in twice is
 //                         dropped as on ggml, and kept by the same sidecars
@@ -530,9 +532,20 @@ constexpr const char * kNeuralEngineInputs =
     R"("inputSchema":[{"name":"mel"},{"name":"pad_mask"},{"name":"key_bias"}])";
 constexpr const char * kDualModeFunctions = R"(,"functions":[{"name":"main"},{"name":"clean"}])";
 constexpr const char * kInvalidArguments = "invalid-arguments";
+constexpr const char * kNoEncoderRoute = "none";
+constexpr uint64_t kNeuralEngineTransientDivisor = 4;
 
 void write_encoder_metadata(const fs::path & bundle, const char * functions) {
     std::ofstream(bundle / "metadata.json") << "[{" << kNeuralEngineInputs << functions << "}]";
+}
+
+void write_decoder_bundle(const fs::path & bundle, uint64_t bytes, const char * functions) {
+    write_sized_bundle(bundle, bytes);
+    std::ofstream(bundle / "metadata.json") << R"([{"inputSchema":[])" << functions << "}]";
+}
+
+uint64_t neural_engine_charge(uint64_t weights) {
+    return with_margin(weights) + with_margin(weights / kNeuralEngineTransientDivisor);
 }
 
 parakeet::FitResult fit_in_mode(const fs::path & staged, bool clean_mode,
@@ -574,6 +587,26 @@ void case_fit_clean_mode(const std::string & clean_gguf) {
            "fit-clean-mode: Clean Mode charges a dual-mode sidecar as a verbatim load does");
     expect(fit_in_mode(staged, true, CoremlOptions::Use::require).reason != kInvalidArguments,
            "fit-clean-mode: requiring Core ML with a dual-mode sidecar is accepted");
+
+    constexpr uint64_t kDecoderWeights = 16ull << 20;
+    const fs::path decoder = dir / "transcribepsy2-decoder.mlmodelc";
+    write_decoder_bundle(decoder, kDecoderWeights, kDualModeFunctions);
+    const parakeet::FitResult both = fit_in_mode(staged, true);
+    write_encoder_metadata(bundle, "");
+    const parakeet::FitResult decoder_only = fit_in_mode(staged, true);
+    std::printf("       dual-mode decoder: with dual-mode encoder=%llu with verbatim-only encoder=%llu route=%s\n",
+                (unsigned long long) both.coreml.bytes, (unsigned long long) decoder_only.coreml.bytes,
+                decoder_only.coreml.encoder_route.c_str());
+    expect(decoder_only.coreml.encoder_route == kNoEncoderRoute &&
+               decoder_only.coreml.bytes == neural_engine_charge(kDecoderWeights),
+           "fit-clean-mode: a dual-mode decoder beside a verbatim-only encoder is charged on its own");
+    expect(both.coreml.bytes == served.coreml.bytes + with_margin(kDecoderWeights),
+           "fit-clean-mode: a dual-mode decoder adds its resident weights to the encoder's charge");
+    expect(fit_in_mode(staged, false).coreml.bytes == verbatim.coreml.bytes + with_margin(kDecoderWeights),
+           "fit-clean-mode: a verbatim load charges the decoder sidecar too");
+    write_decoder_bundle(decoder, kDecoderWeights, "");
+    expect(fit_in_mode(staged, true).coreml.bytes == 0,
+           "fit-clean-mode: Clean Mode charges no decoder that lacks its function");
     std::error_code ec;
     fs::remove_all(dir, ec);
 }

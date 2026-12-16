@@ -134,10 +134,11 @@ struct FitOptions {
     CoremlOptions coreml;
 
     // Same semantics as EngineOptions::clean_mode: charges the Clean Mode
-    // adapter and its graph, and the encoder sidecar only when it is a
-    // dual-mode one. With coreml.use = require and no dual-mode encoder
-    // sidecar the projection reports "invalid-arguments", as construction
-    // throws.
+    // adapter and its graph, and each of the encoder and decoder sidecars
+    // only when the loader would use it: a dual-mode bundle on an OS that
+    // loads named functions (macOS 15, iOS 18). With coreml.use = require
+    // and no such encoder sidecar the projection reports
+    // "invalid-arguments", as construction throws.
     bool clean_mode = false;
 };
 
@@ -145,7 +146,9 @@ struct FitOptions {
 // weights stay resident for the fallback) plus the Core ML envelope of the
 // routes the engine would activate: the encoder sidecar (its fp16 runtime
 // weights, I/O and one load transient, with a 1.25 margin until a measured
-// envelope replaces the defaults) and the diarizer sidecars (`coreml_bytes`).
+// envelope replaces the defaults), the TDT decoder sidecar, which is loaded
+// with or without an encoder sidecar, and the diarizer sidecars
+// (`coreml_bytes`).
 struct FitCoreml {
     bool        fits = false;
     uint64_t    bytes = 0;            // Core ML envelope charged on top of ggml_required_bytes

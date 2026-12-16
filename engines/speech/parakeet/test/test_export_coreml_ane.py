@@ -119,6 +119,43 @@ def toy_encoder_weights(d_model=8, n_layers=2, n_heads=2, n_mels=8, channels=4, 
 
 
 BLOCK_NORM_MARK = "norm"
+PALETTIZED_BITS = 4
+PALETTIZED_SOURCE = "constexpr_lut_to_dense"
+UNCOMPRESSED_SOURCE = "const"
+CAFE_SIDES = ("down", "up")
+
+
+def add_cafe_adapters(weights, meta, rank):
+    """Marks `meta` as full TranscribePsy EU and adds a random CAFE adapter to every layer."""
+    layers = list(range(meta["parakeet.encoder.n_layers"]))
+    width = meta["parakeet.encoder.d_model"]
+    meta.update({"parakeet.model_variant": ENCODER.EU_VARIANT,
+                 "parakeet.eu.adapter_layers": layers,
+                 "parakeet.eu.gate_layer": 0})
+    for index in layers:
+        for name, shape in (("down.weight", (rank, width)), ("down.bias", (rank,)),
+                            ("up.weight", (width, rank)), ("up.bias", (width,))):
+            weights[f"eu.adapter.{index}.{name}"] = torch.randn(*shape) * 0.2
+
+
+def cafe_adapter_weights(meta):
+    return [f"eu{layer}_{side}_w" for layer in meta["parakeet.eu.adapter_layers"] for side in CAFE_SIDES]
+
+
+def main_convs(mlmodel):
+    return [op for op in mlmodel._mil_program.functions["main"].operations if op.op_type == "conv"]
+
+
+def cafe_adapter_convs(mlmodel, meta):
+    """Names of the convs that apply a CAFE adapter weight."""
+    weights = cafe_adapter_weights(meta)
+    return [op.name for op in main_convs(mlmodel)
+            if any(weight in op.inputs["weight"].name for weight in weights)]
+
+
+def conv_weight_sources(mlmodel):
+    """The kind of operation that produces each conv's weight, by conv name."""
+    return {op.name: op.inputs["weight"].op.op_type for op in main_convs(mlmodel)}
 
 
 def is_block_projection_bias(name):
@@ -239,15 +276,32 @@ class EuEncoderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--nbits 0"):
             ENCODER.validate_fixed_precision("fp32", 6)
 
+    def test_cafe_adapter_weights_are_not_clean_mode_pairs(self):
+        model = ENCODER.AneEncoder(REFERENCE, self.weights, self.meta, 64, eu_route="other").eval()
+        buffers = [name for name, _ in model.named_buffers()]
+        for name in cafe_adapter_weights(self.meta):
+            self.assertIn(name, buffers)
+            self.assertFalse(ENCODER.is_clean_pair_weight(name), name)
+
+    def test_cafe_adapters_stay_palettized(self):
+        import coremltools as ct
+
+        if not hasattr(ct, "convert"):
+            self.skipTest("coremltools is not installed")
+        weights, meta = toy_encoder_weights(d_model=PALETTIZED_WIDTH, n_layers=1, ff_dim=PALETTIZED_WIDTH)
+        add_cafe_adapters(weights, meta, rank=PALETTIZED_WIDTH)
+        model = ENCODER.AneEncoder(REFERENCE, weights, meta, 64, eu_route="other").eval()
+        args = types.SimpleNamespace(precision="fp16", nbits=0, palettize_workers=1)
+        converted = ENCODER.converted_encoder(model, args)
+        adapters = cafe_adapter_convs(converted, meta)
+        self.assertEqual(len(adapters), len(cafe_adapter_weights(meta)))
+        self.assertEqual(ENCODER.clean_pair_convs(converted), [])
+        palettized = ENCODER.palettize(converted, PALETTIZED_BITS)
+        self.assertEqual({conv_weight_sources(palettized)[name] for name in adapters}, {PALETTIZED_SOURCE})
+
     def setUp(self):
         self.weights, self.meta = toy_encoder_weights()
-        self.meta.update({"parakeet.model_variant": ENCODER.EU_VARIANT,
-                          "parakeet.eu.adapter_layers": [0, 1],
-                          "parakeet.eu.gate_layer": 0})
-        for index in range(2):
-            for name, shape in (("down.weight", (3, 8)), ("down.bias", (3,)),
-                                ("up.weight", (8, 3)), ("up.bias", (8,))):
-                self.weights[f"eu.adapter.{index}.{name}"] = torch.randn(*shape) * 0.2
+        add_cafe_adapters(self.weights, self.meta, rank=3)
 
     def test_full_eu_requires_explicit_export_route(self):
         with self.assertRaisesRegex(ValueError, "requires --eu-route"):
@@ -469,15 +523,13 @@ class CleanModeEncoderTests(unittest.TestCase):
         weights, meta = toy_encoder_weights(d_model=PALETTIZED_WIDTH, n_layers=1, ff_dim=PALETTIZED_WIDTH)
         adapted = with_clean_mode_pairs(weights, meta, rank=PALETTIZED_WIDTH)
         model = ENCODER.AneEncoder(REFERENCE, adapted, meta, self.WINDOW, clean_mode=True).eval()
-        args = types.SimpleNamespace(precision="fp16", nbits=4, palettize_workers=1)
+        args = types.SimpleNamespace(precision="fp16", nbits=PALETTIZED_BITS, palettize_workers=1)
         converted = ENCODER.converted_encoder(model, args)
         pairs = set(ENCODER.clean_pair_convs(converted))
         self.assertEqual(len(pairs), 2 * len(ENCODER.CLEAN_SITE_CONVS))
-        weight_sources = {op.name: op.inputs["weight"].op.op_type
-                          for op in converted._mil_program.functions["main"].operations
-                          if op.op_type == "conv"}
-        self.assertEqual({weight_sources[name] for name in pairs}, {"const"})
-        self.assertIn("constexpr_lut_to_dense",
+        weight_sources = conv_weight_sources(converted)
+        self.assertEqual({weight_sources[name] for name in pairs}, {UNCOMPRESSED_SOURCE})
+        self.assertIn(PALETTIZED_SOURCE,
                       {source for name, source in weight_sources.items() if name not in pairs})
 
     @unittest.skipUnless(runs_multifunction_predictions(),
@@ -514,6 +566,60 @@ class CleanModeEncoderTests(unittest.TestCase):
             got = torch.from_numpy(default.predict(inputs)["encoder_out"][0, :, 0, :count].T.copy())
             want = ENCODER.reference_frames(REFERENCE, self.weights, self.meta, mel)
             self.assertLess(ENCODER.relative_error(got, want), 0.01)
+
+
+class ExportedGraph:
+    """Stands in for one mode's PyTorch graph; `alive` counts those not yet released."""
+    alive = 0
+    n_layers = 1
+
+    def __init__(self):
+        type(self).alive += 1
+
+    def __del__(self):
+        type(self).alive -= 1
+
+
+class SavedModel:
+    def __init__(self):
+        self.user_defined_metadata = {}
+
+    def save(self, path):
+        Path(path).mkdir()
+
+
+class DualModeExportMemoryTests(unittest.TestCase):
+    def setUp(self):
+        ExportedGraph.alive = 0
+        self.alive_at_build = []
+        self.failing_modes = set()
+        self.merged = []
+
+    def build_graph(self, ref, weights, meta, args, clean_mode):
+        self.alive_at_build.append(ExportedGraph.alive)
+        return None if clean_mode in self.failing_modes else ExportedGraph()
+
+    def exported(self, directory):
+        args = types.SimpleNamespace(out=Path(directory) / "dual.mlpackage", compile_dir=None,
+                                     eu_route=None)
+        with mock.patch.object(ENCODER, "checked_encoder", self.build_graph), \
+                mock.patch.object(ENCODER, "converted_encoder", lambda model, args: SavedModel()), \
+                mock.patch.object(ENCODER, "merge_dual_mode_package",
+                                  lambda sources, *rest: self.merged.append(sources)):
+            return ENCODER.export_dual_mode(REFERENCE, {}, {}, args)
+
+    def test_each_graph_is_released_before_the_next_is_built(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertTrue(self.exported(directory))
+        self.assertEqual(self.alive_at_build, [0, 0])
+        self.assertEqual([list(sources) for sources in self.merged], [list(CLEAN_MODE.FUNCTIONS)])
+
+    def test_a_failed_parity_check_merges_nothing(self):
+        self.failing_modes = {True}
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(self.exported(directory))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(self.merged, [])
 
 
 def toy_tdt_weights(h_pred=4, h_joint=3, d_enc=5, vocab=6, n_durations=3, layers=2):
