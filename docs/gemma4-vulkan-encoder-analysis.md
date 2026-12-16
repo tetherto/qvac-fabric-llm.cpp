@@ -6,7 +6,7 @@ on-device measurement.
 
 ## Method & caveats
 
-- Built `qvac-fabric-llm.cpp` natively with `-DGGML_VULKAN=ON` and ran the
+- Built `qvac-fabric` natively with `-DGGML_VULKAN=ON` and ran the
   **encoder-only** pass (`llama-mtmd-debug -p encode -n 768 --image gray`,
   Gemma 4 E2B Q8_0 + mmproj).
 - The only Vulkan device available locally is **`llvmpipe`** (software Vulkan on

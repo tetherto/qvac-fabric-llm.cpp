@@ -66,7 +66,7 @@ The existing full-context-versus-chunks test reproduced the fault before this
 fix and passed afterward. The mask's device arena and host upload staging are
 included in preflight.
 
-[CI at the tested commit](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/38778583428)
+CI run 38778583428 at the tested commit
 passed 161 tests in each of Ubuntu portable, Ubuntu tinyBLAS and macOS, plus
 the macOS Metal and Core ML parity checks. Model-backed Pocket tests were
 disabled in CI because it lacked their assets; host/device fixture runs supply

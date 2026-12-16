@@ -21,7 +21,7 @@ COPIED_SETS = (REPORT, CAMPAIGN)
 TASK_PAGES = (("tts", "TTS and voice cloning", ("TTS", "TTS cloning")), ("asr", "ASR", ("ASR",)), ("music", "Music generation", ("Music",)))
 BACKEND_LABELS = {"cpu": "CPU", "cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal", "coreml": "Core ML"}
 BACKEND_ORDER = tuple(BACKEND_LABELS)
-ENGINE_CLASSES = {"qvac-fabric-speech.cpp": "e-qvac", "QVAC bundled whisper.cpp": "e-qvac", "audio.cpp": "e-audiocpp",
+ENGINE_CLASSES = {"qvac-fabric": "e-qvac", "QVAC bundled whisper.cpp": "e-qvac", "audio.cpp": "e-audiocpp",
                   "LocalAI / parakeet.cpp": "e-localai", "transcribe.cpp": "e-transcribe", "NeMo-Speech.cpp": "e-nemo",
                   "whisper.cpp (upstream)": "e-whispercpp", "cosyvoice.cpp": "e-cosy", "TTS.cpp": "e-ttscpp", "acestep.cpp": "e-acestep",
                   "minimaxmusic.cpp": "e-minimax", "faster-whisper (CTranslate2)": "e-fw", "vLLM": "e-vllm", "SGLang-Omni": "e-sglang",

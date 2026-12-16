@@ -2,7 +2,7 @@ tts-cpp
 Copyright 2026 QVAC contributors
 
 The tts-cpp package code is licensed under MIT. It is the multi-engine
-tts component of qvac-fabric-speech.cpp, not a bundled copy of one
+tts component of qvac-fabric, not a bundled copy of one
 model project. Model checkpoints, upstream reference implementations, and
 optional conversion-time Python packages remain under their own licenses.
 No model weights are distributed in this source directory.
@@ -92,7 +92,7 @@ C++ dependencies
 MIT
 
   ggml (fabric)
-    https://github.com/tetherto/qvac-fabric-llm.cpp/tree/master/ggml
+    https://github.com/tetherto/qvac-fabric/tree/master/ggml
     The default and vcpkg paths use find_package(ggml CONFIG REQUIRED).
     Bundled development builds may manually stage the same ggml tree under
     tts/ggml; no ggml source or patch overlay is tracked in this

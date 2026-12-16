@@ -5,7 +5,7 @@
 // Regression fixture for the fit host+shared-memory fold: a name-based check
 // in common/fit.cpp once matched a registry name that did not exist, so the
 // fold was dead code and no fixture could tell "fold works" from "fold never
-// runs" (qvac-fabric-llm.cpp#214 review).
+// runs" (qvac-fabric#214 review).
 
 #include "ggml-backend.h"
 

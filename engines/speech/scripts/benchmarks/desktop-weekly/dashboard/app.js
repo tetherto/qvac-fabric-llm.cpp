@@ -3,7 +3,7 @@
   const QUALITY_FLAG_PCT = 10;
   const DURATION_TOLERANCE = 0.02;
   const ENGINE_COLORS = {
-    'qvac-fabric-speech.cpp': '#2f6fdb',
+    'qvac-fabric': '#2f6fdb',
     'QVAC bundled whisper.cpp': '#2f6fdb',
     'audio.cpp': '#e0663a',
     'LocalAI / parakeet.cpp': '#2aa5c9',

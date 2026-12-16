@@ -1,13 +1,13 @@
 {
   "_schema": {
-    "description": "Paired measurements of qvac-fabric-speech.cpp against other engines, shown on the weekly page under each task. Rows are taken from a campaign that measured both engines on the same machine with the same inputs; they are dated and are not on the weekly clock. ratio is competitor time divided by qvac time (above 1x means qvac is faster), given as 'short / long' input where the campaign used two input lengths.",
+    "description": "Paired measurements of qvac-fabric against other engines, shown on the weekly page under each task. Rows are taken from a campaign that measured both engines on the same machine with the same inputs; they are dated and are not on the weekly clock. ratio is competitor time divided by qvac time (above 1x means qvac is faster), given as 'short / long' input where the campaign used two input lengths.",
     "fields": {
       "task": "ASR, TTS, TTS cloning or Music (the page's section).",
       "model": "Model as the weekly page names it.",
       "quantization": "qvac weights measured.",
       "engine": "Competitor engine as the campaign labels it.",
       "engine_version": "Competitor build and model from the campaign.",
-      "qvac_version": "fabric-speech and ggml commits of the campaign's qvac build.",
+      "qvac_version": "Speech engine and ggml commits of the campaign's qvac build.",
       "host": "Tailscale host when the campaign ran on a weekly machine, otherwise the device label.",
       "device": "Device label from the campaign.",
       "backend": "cpu, cuda, vulkan, metal or coreml.",
@@ -369,7 +369,7 @@
       "ratio": "6.78× / 7.58×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -385,7 +385,7 @@
       "ratio": "7.06× / 7.54×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -401,7 +401,7 @@
       "ratio": "10.95× / 5.80×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -417,7 +417,7 @@
       "ratio": "6.74× / 6.13×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -433,7 +433,7 @@
       "ratio": "7.68× / 6.43×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -449,7 +449,7 @@
       "ratio": "2.75× / 2.64×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -465,7 +465,7 @@
       "ratio": "2.88× / 2.61×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -481,7 +481,7 @@
       "ratio": "4.10× / 4.08×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -497,7 +497,7 @@
       "ratio": "5.77× / 4.97×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
@@ -513,7 +513,7 @@
       "ratio": "5.78× / 5.76×",
       "measured": "2026-09-30",
       "source": "QVAC speech engines report (Gustavo Araujo, 2026-10-01 edition)",
-      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at fabric-speech f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
+      "harness": "Ratios are competitor end-to-end process wall divided by QVAC wall, model load included; short is a 9-word prompt (~3.1 s of speech), long a 76-word prompt (~26 s). Core ML rows use the Metal build with the vocoder sidecar and compare against audio.cpp on Metal. Measured 2026-09-24 to 2026-09-30 at speech engine commit f265d81b on ggml speech@59a0ca2c (2026-09-15, before the ggml 0.20.2 merge). Strix Halo rows come from qvac-dev-strix-0 (32 CPU threads); Mac Studio rows from qvac-dev-mac-arm64 (16 threads); RTX 5090 rows from qvac-dev-linux-x64 (10 threads; the added quantization tiers ran on its second GPU with their competitors re-run on the same GPU). DGX Spark GB10 rows come from spark-d9ca and cover the GPU backends only (CUDA, Vulkan). RTX 3080 rows were not re-measured."
     },
     {
       "task": "TTS",
