@@ -319,6 +319,9 @@ void saveCheckpoint(ggml_opt_context_t optCtx, TrainingCheckpointState & state) 
     meta.globalStep    = state.globalStep;
     meta.currentStep   = state.scheduler ? state.scheduler->currentStep : 0;
     writeCheckpointMetadata(stepDir / "metadata.txt", meta);
+    if (state.checkpointCallback) {
+        state.checkpointCallback(stepDir);
+    }
 }
 
 bool parseCheckpointMetadata(const std::filesystem::path & metadataPath, CheckpointMetadata & meta) {
@@ -412,6 +415,10 @@ void savePauseCheckpoint(ggml_opt_context_t        optCtx,
     }
     writeCheckpointMetadata(pauseDir / "metadata.txt", meta);
 
+    if (state.checkpointCallback) {
+        state.checkpointCallback(pauseDir);
+    }
+
     state.pauseCheckpointPath = pauseDir;
     std::ostringstream msg;
     msg << "Pause checkpoint saved -> " << pauseDirStr;
@@ -499,6 +506,9 @@ void optEpochCallback(bool                      train,
                       int64_t                   ibatchMax,
                       int64_t                   tStartUs,
                       TrainingCheckpointState * checkpointState) {
+    if (checkpointState != nullptr && checkpointState->controlCallback) {
+        checkpointState->controlCallback();
+    }
     [[maybe_unused]] const bool isFinalBatch = (ibatch == ibatchMax);
     const int64_t               displayBatch = ibatch;
     const bool isReplayBatch = train && checkpointState != nullptr && checkpointState->resumeGlobalStepSkip > 0;

@@ -45,6 +45,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 struct qvac_service_slot {
     uint64_t    last_used = 0;
@@ -2641,6 +2642,9 @@ class training_host final : public qvac_training_host {
                 throw std::runtime_error("training model load failed");
             }
         } else {
+            if (server.cooperative) {
+                configure(server, server.configuration);
+            }
             auto context = std::make_unique<server_context>();
             auto routes  = std::make_unique<server_routes>(server.params, *context);
             if (!context->qvac_load_model(server.params, server.cooperative)) {
@@ -2666,19 +2670,52 @@ class training_host final : public qvac_training_host {
 
     const load_fit_normalization::ConfigMap & config() const override { return config_; }
 };
+
+[[noreturn]] void invalid_finetune_type(const char * key, const char * type) {
+    throw std::invalid_argument(std::string("Expected property ") + key + " to be of type " + type);
+}
+
+template <typename T>
+T read_finetune_param(const json & input, bool browser, const char * key, T fallback, bool required = false) {
+    if (!browser) {
+        return required ? input.at(key).get<T>() : input.value(key, fallback);
+    }
+    const json * item = input.contains(key) ? &input.at(key) : nullptr;
+    if (!required && (item == nullptr || item->is_null())) {
+        return fallback;
+    }
+    if constexpr (std::is_same_v<T, std::string>) {
+        if (item == nullptr || !item->is_string()) {
+            invalid_finetune_type(key, "string");
+        }
+    } else if constexpr (std::is_same_v<T, bool>) {
+        if (item == nullptr || !item->is_boolean()) {
+            invalid_finetune_type(key, "boolean");
+        }
+    } else {
+        if (item == nullptr || !item->is_number()) {
+            invalid_finetune_type(key, "number");
+        }
+        if constexpr (std::is_integral_v<T>) {
+            const double number = item->get<double>();
+            if (number >= double(std::numeric_limits<int64_t>::max())) {
+                return static_cast<T>(std::numeric_limits<int64_t>::max());
+            }
+            if (number <= double(std::numeric_limits<int64_t>::min())) {
+                return static_cast<T>(std::numeric_limits<int64_t>::min());
+            }
+            return static_cast<T>(static_cast<int64_t>(number));
+        }
+    }
+    return item->get<T>();
+}
 }  // namespace
 
-int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
-                                   uint64_t                    id,
-                                   const char *                payload,
-                                   size_t                      size,
-                                   qvac_fabric_server_token_cb callback,
-                                   qvac_fabric_server_token_cb terminal_callback,
-                                   void *                      user,
-                                   char *                      error,
-                                   size_t                      error_size) {
+static int finetune_service(qvac_fabric_server * server, uint64_t id, const char * payload, size_t size,
+                           qvac_fabric_server_event_cb callback, void * user, bool browser,
+                           char * error, size_t error_size) {
     const auto status = guarded(error, error_size, [&] {
-        if (!server || !callback || !terminal_callback) {
+        if (!server || !callback) {
             throw std::invalid_argument("invalid finetune arguments");
         }
         if (server->cooperative && (id == 0 || !server->context || server->active_training ||
@@ -2687,35 +2724,57 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
         }
         std::unique_lock<std::shared_mutex>        exclusive(server->engine_mutex);
         const auto                                 input = parse(payload, size);
+        if (browser && !input.is_object()) {
+            invalid_finetune_type("params", "object");
+        }
+        const auto read = [&](const char * key, auto fallback, bool required = false) {
+            return read_finetune_param(input, browser, key, fallback, required);
+        };
         qvac_service_compat::LlamaFinetuningParams params;
-        params.outputParametersDir = input.at("outputParametersDir").get<std::string>();
-        params.numberOfEpochs      = input.value("numberOfEpochs", params.numberOfEpochs);
-        params.learningRate        = input.value("learningRate", params.learningRate);
-        params.trainDatasetDir     = input.at("trainDatasetDir").get<std::string>();
-        params.evalDatasetPath     = input.value("evalDatasetPath", params.evalDatasetPath);
-        params.contextLength       = input.value("contextLength", params.contextLength);
-        params.microBatchSize      = input.value("microBatchSize", params.microBatchSize);
-        params.assistantLossOnly   = input.value("assistantLossOnly", params.assistantLossOnly);
-        params.checkpointSaveDir   = input.value("checkpointSaveDir", params.checkpointSaveDir);
-        params.loraModules         = input.value("loraModules", params.loraModules);
-        params.loraRank            = input.value("loraRank", params.loraRank);
-        params.loraAlpha           = input.value("loraAlpha", params.loraAlpha);
-        params.loraInitStd         = input.value("loraInitStd", params.loraInitStd);
-        params.loraSeed            = input.value("loraSeed", params.loraSeed);
-        params.chatTemplatePath    = input.value("chatTemplatePath", params.chatTemplatePath);
-        params.checkpointSaveSteps = input.value("checkpointSaveSteps", params.checkpointSaveSteps);
-        params.lrMin               = input.value("lrMin", params.lrMin);
-        params.lrScheduler         = input.value("lrScheduler", params.lrScheduler);
-        params.warmupRatio         = input.value("warmupRatio", params.warmupRatio);
-        params.batchSize           = input.value("batchSize", params.batchSize);
-        params.weightDecay         = input.value("weightDecay", params.weightDecay);
-        params.warmupStepsSet      = input.value("warmupStepsSet", params.warmupStepsSet);
-        params.warmupSteps         = input.value("warmupSteps", params.warmupSteps);
-        params.warmupRatioSet      = input.value("warmupRatioSet", params.warmupRatioSet);
-        params.validationSplit     = input.value("validationSplit", params.validationSplit);
+        params.outputParametersDir = read("outputParametersDir", params.outputParametersDir, true);
+        params.trainDatasetDir     = read("trainDatasetDir", params.trainDatasetDir, true);
+        params.numberOfEpochs      = read("numberOfEpochs", params.numberOfEpochs);
+        params.learningRate        = read("learningRate", params.learningRate);
+        params.evalDatasetPath     = read("evalDatasetPath", params.evalDatasetPath);
+        params.contextLength       = read("contextLength", params.contextLength);
+        params.microBatchSize      = read("microBatchSize", params.microBatchSize);
+        params.assistantLossOnly   = read("assistantLossOnly", params.assistantLossOnly);
+        params.checkpointSaveDir   = read("checkpointSaveDir", params.checkpointSaveDir);
+        params.loraModules         = read("loraModules", params.loraModules);
+        if (browser) {
+            constexpr double int32_range = 4294967296.0;
+            const auto rank = std::fmod(std::trunc(read("loraRank", double(params.loraRank))), int32_range);
+            params.loraRank = static_cast<int32_t>(static_cast<uint32_t>(rank < 0 ? rank + int32_range : rank));
+        } else {
+            params.loraRank = read("loraRank", params.loraRank);
+        }
+        params.loraAlpha           = read("loraAlpha", params.loraAlpha);
+        params.loraInitStd         = read("loraInitStd", params.loraInitStd);
+        params.loraSeed            = read("loraSeed", params.loraSeed);
+        params.chatTemplatePath    = read("chatTemplatePath", params.chatTemplatePath);
+        params.checkpointSaveSteps = read("checkpointSaveSteps", params.checkpointSaveSteps);
+        params.lrMin               = read("lrMin", params.lrMin);
+        params.lrScheduler         = read("lrScheduler", params.lrScheduler);
+        params.warmupRatio         = read("warmupRatio", params.warmupRatio);
+        params.batchSize           = read("batchSize", params.batchSize);
+        params.weightDecay         = read("weightDecay", params.weightDecay);
+        params.warmupStepsSet      = read("warmupStepsSet", params.warmupStepsSet);
+        params.warmupSteps         = read("warmupSteps", params.warmupSteps);
+        params.warmupRatioSet      = read("warmupRatioSet", params.warmupRatioSet);
+        params.validationSplit     = read("validationSplit", params.validationSplit);
         params.useEvalDatasetForValidation =
-            input.value("useEvalDatasetForValidation", params.useEvalDatasetForValidation);
-        params.flashAttn = input.value("flashAttn", params.flashAttn);
+            read("useEvalDatasetForValidation", params.useEvalDatasetForValidation);
+        if (!browser) {
+            params.flashAttn = read("flashAttn", params.flashAttn);
+        }
+
+        const auto emit = [&](const char * event, std::string_view data) {
+            return callback(id, event, data.data(), data.size(), user);
+        };
+        if (browser && emit("FinetuneControl", {}) != 0) {
+            emit("JobEnded", R"({"op":"finetune","status":"PAUSED"})");
+            return;
+        }
         training_host  host(*server);
         LlamaFinetuner finetuner(host);
         {
@@ -2734,6 +2793,21 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
                 server.active_training = nullptr;
             }
         } registration{ *server };
+        const auto request_stop = [&](int mode) {
+            if (mode != 0) {
+                finetuner.requestPause(mode == 2);
+            }
+        };
+        LlamaFinetuner::ControlCallback control;
+        LlamaFinetuner::CheckpointCallback checkpoint;
+        if (browser) {
+            control = [&] { request_stop(emit("FinetuneControl", {})); };
+            checkpoint = [&](const std::filesystem::path & directory) {
+                if (emit("FinetuneCheckpoint", directory.string()) != 0) {
+                    throw std::runtime_error("Unable to persist finetuning checkpoint to browser storage");
+                }
+            };
+        }
         FinetuneTerminalResult::Stats stats;
         const auto                    result   = finetuner.finetune(params, &stats, [&](const auto & progress) {
             const auto event = json({
@@ -2762,8 +2836,8 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
                                { "loss_uncertainty_wire_null", wire.at("loss_uncertainty").is_null()   }
                 });
             }
-            callback(event.data(), event.size(), user);
-        });
+            request_stop(emit("FinetuneProgress", event));
+        }, std::move(control), std::move(checkpoint));
         json                          terminal = {
             { "op",     "finetune"                              },
             { "status", result                                  },
@@ -2780,8 +2854,10 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
                 { "global_steps", stats.globalSteps },
                 { "epochs_completed", stats.epochsCompleted } } }
         };
-        const auto event = terminal.dump();
-        terminal_callback(event.data(), event.size(), user);
+        if (browser && stats.globalSteps == 0 && stats.epochsCompleted == 0) {
+            terminal.erase("stats");
+        }
+        emit("JobEnded", terminal.dump());
     });
     if (server) {
         std::lock_guard<std::mutex> lock(server->mutex);
@@ -2790,6 +2866,38 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
         server->pause_options.erase(id);
     }
     return status;
+}
+
+int qvac_fabric_server_finetune_ex(qvac_fabric_server * server, uint64_t id, const char * payload, size_t size,
+                                   qvac_fabric_server_token_cb progress, qvac_fabric_server_token_cb terminal,
+                                   void * user, char * error, size_t error_size) {
+    struct native_callbacks {
+        qvac_fabric_server_token_cb progress;
+        qvac_fabric_server_token_cb terminal;
+        void * user;
+    } callbacks{ progress, terminal, user };
+    const auto emit = [](uint64_t, const char * event, const char * data, size_t size, void * user) {
+        const auto & callbacks = *static_cast<native_callbacks *>(user);
+        const auto callback = std::strcmp(event, "JobEnded") == 0 ? callbacks.terminal : callbacks.progress;
+        callback(data, size, callbacks.user);
+        return 0;
+    };
+    return finetune_service(server, id, payload, size, progress && terminal ? +emit : nullptr,
+                            &callbacks, false, error, error_size);
+}
+
+int qvac_fabric_server_finetune_cooperative(qvac_fabric_server * server, uint64_t id, const char * payload, size_t size,
+                                            qvac_fabric_server_event_cb callback, void * user,
+                                            char * error, size_t error_size) {
+    if (!server || !server->cooperative || !callback || id == 0) {
+        set_error(error, error_size, "Finetuning requires an idle model and a positive job id");
+        return -2;
+    }
+    const int status = qvac_fabric_server_job_begin(server, id, error, error_size);
+    if (status != 0) {
+        return status;
+    }
+    return finetune_service(server, id, payload, size, callback, user, true, error, error_size);
 }
 
 int qvac_fabric_server_finetune(qvac_fabric_server *        server,

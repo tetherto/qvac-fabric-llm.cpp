@@ -59,6 +59,15 @@ QVAC_SERVER_API int qvac_fabric_server_poll_cache_cooperative(
 QVAC_SERVER_API int qvac_fabric_server_flush_caches_cooperative(
     qvac_fabric_server * server, char * error, size_t error_size);
 
+// Runs on the context owner and registers the job for the duration of the call.
+// FinetuneControl polls the host between batches. Return 1 to stop or 2 to pause
+// with a checkpoint. FinetuneProgress can return the same stop modes.
+// FinetuneCheckpoint carries a complete local directory path; return nonzero
+// if publication fails. JobEnded carries the terminal training result.
+QVAC_SERVER_API int qvac_fabric_server_finetune_cooperative(
+    qvac_fabric_server * server, uint64_t job, const char * payload, size_t size,
+    qvac_fabric_server_event_cb callback, void * user, char * error, size_t error_size);
+
 typedef struct qvac_fabric_server_stats {
     uint32_t struct_size;
     double   ttft_ms;  // Legacy JS prefill-evaluation time for generation requests.

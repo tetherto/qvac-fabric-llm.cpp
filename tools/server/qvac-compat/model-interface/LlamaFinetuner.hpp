@@ -51,6 +51,8 @@ struct FinetuneTerminalResult {
 class LlamaFinetuner {
   public:
     using ProgressCallback = std::function<void(const llama_finetuning_helpers::FinetuneProgressStats &)>;
+    using ControlCallback = std::function<void()>;
+    using CheckpointCallback = std::function<void(const std::filesystem::path &)>;
 
     explicit LlamaFinetuner(qvac_training_host & model) : model_(model) {}
 
@@ -63,7 +65,9 @@ class LlamaFinetuner {
 
     std::string finetune(const qvac_service_compat::LlamaFinetuningParams & params,
                          FinetuneTerminalResult::Stats *                    outStats         = nullptr,
-                         ProgressCallback                                   progressCallback = nullptr);
+                         ProgressCallback                                   progressCallback = nullptr,
+                         ControlCallback                                    controlCallback  = nullptr,
+                         CheckpointCallback                                 checkpointCallback = nullptr);
 
     bool isFinetuneRunning() const;
     bool requestPause(bool savePauseCheckpoint = true);
