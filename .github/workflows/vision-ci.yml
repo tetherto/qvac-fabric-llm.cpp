@@ -29,6 +29,9 @@ jobs:
           - os: ubuntu-24.04
             mode: Linux DL
             options: >-
+              -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+              -DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+              -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/gtest" -DGGML_OPENMP=OFF
               -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON
               -DBUILD_SHARED_LIBS=ON -DGGML_BLAS=OFF
           - os: ubuntu-24.04
@@ -53,6 +56,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtest-dev
+      # Fabric's Linux DL core uses libc++. Ubuntu's prebuilt GoogleTest
+      # uses libstdc++, so compile its packaged sources with the same ABI.
+      - name: Build GoogleTest with libc++
+        if: matrix.mode == 'Linux DL'
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-18 libc++-18-dev libc++abi-18-dev
+          cmake -S /usr/src/googletest -B "$RUNNER_TEMP/gtest-build" -DBUILD_GMOCK=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/gtest" \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-stdlib=libc++
+          cmake --build "$RUNNER_TEMP/gtest-build" --target install --parallel 3
       - name: Install GoogleTest on macOS
         if: runner.os == 'macOS'
         run: brew install googletest
