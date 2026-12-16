@@ -321,6 +321,10 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
     server.backend_device = int(normalized.runtimeBackendDevice);
     auto & p              = server.params;
     p.reasoning_format    = COMMON_REASONING_FORMAT_NONE;
+    // The addon option sets reasoning_budget; server chat reads the sampling cap.
+    if (options.contains("reasoning-budget") || options.contains("reasoning_budget")) {
+        p.sampling.reasoning_budget_tokens = p.reasoning_budget > 0 ? p.reasoning_budget : -1;
+    }
     if (p.reasoning_budget == 0) {
         p.enable_reasoning = 0;
     }
