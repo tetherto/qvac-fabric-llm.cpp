@@ -92,6 +92,7 @@ bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 // after the half copy of the input (bytes, 0 = none)
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
+bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
 size_t ggml_metal_op_moe_sp_extra  (const struct ggml_tensor * gate);
 // the sorted GLU rows of kernel_moe_sp fit in the GLU node's own output (none after it)
 bool   ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate);

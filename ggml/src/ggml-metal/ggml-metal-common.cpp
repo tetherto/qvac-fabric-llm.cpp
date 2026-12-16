@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -423,27 +424,44 @@ bool ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate) {
     return ggml_metal_op_moe_sp_rows_fit_n(gate, gate->src[2]->ne[1]);
 }
 
+// kernel_moe_sp_ch (the two passes of kernel_moe_sp in one dispatch): steps of up to GGML_METAL_MOE_SP_CHAIN_MAX
+// tokens (64) and at most MOE_SP_CH_MAX_DN (64) down column tiles of 64 rows
+static int64_t ggml_metal_moe_sp_chain_max(void) {
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_CHAIN_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_CHAIN_MAX")) : 64;
+    return mx;
+}
+
+bool ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down) {
+    return gate->src[2]->ne[1] <= ggml_metal_moe_sp_chain_max() && down->src[0]->ne[1] <= 64*64;
+}
+
 size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
     if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
         return 0;
     }
 
+    const int64_t ne00 = gate->src[0]->ne[0];
+    const int64_t ne02 = gate->src[0]->ne[2];
+    const int64_t ne20 = gate->src[2]->ne[0];
+    const int64_t ne21 = gate->src[2]->ne[1];
+
     // the extra must not shrink as the token count grows: the scheduler reserves the compute buffers with the largest
     // ubatch, and a smaller one must fit in that plan (GGML_SCHED_NO_REALLOC aborts otherwise). where the rows fit in the
     // GLU output, keep the extra of the largest token count whose rows did not (Qwen4-35B-A3B UD-Q4_K_M, 8 of 257
     // experts: 34 tokens, 0.53 MiB; without it a 26-token ubatch outgrew a 48-token reserve)
-    int64_t ne21 = gate->src[2]->ne[1];
-    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21)) {
-        const int64_t ne20 = gate->src[2]->ne[0];
-        const int64_t ne02 = gate->src[0]->ne[2];
-        ne21 = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
-        if (ne21 < 1) {
-            return 0;
-        }
+    int64_t ne21r = ne21;
+    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21r)) {
+        ne21r = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
     }
+    const size_t rows = ne21r >= 1 ? ggml_metal_op_moe_sp_rows_size_n(gate, ne21r) : 0;
+
+    // then kernel_moe_sp_ch's counters: 1 + hidden/64 words a tile, at most a tile a sorted entry, sized for the largest
+    // chained step up to this one so that they do not shrink either
+    const int64_t ne21c = std::min<int64_t>(ne21, ggml_metal_moe_sp_chain_max());
+    const size_t  cnt   = sizeof(uint32_t)*(ne20*ne21c + ne02)*(1 + ne00/64);
 
     // after the half input rows, 16-byte aligned
-    return 32 + ggml_metal_op_moe_sp_rows_size_n(gate, ne21);
+    return 32 + rows + cnt;
 }
 
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
