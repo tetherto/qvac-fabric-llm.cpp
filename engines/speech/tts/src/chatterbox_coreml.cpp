@@ -1862,7 +1862,8 @@ coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const Core
         validated = validated && c.validated;
     }
     out.route = prebuilt ? "prebuilt" : generated ? "generate" : "none";
-    if (out.route == "generate") {
+    out.generates = generated;
+    if (generated) {
         out.envelope_bytes = (uint64_t) std::ceil((double) (resident + transient) * margin);
         out.validated = validated;
     }

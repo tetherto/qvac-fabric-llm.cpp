@@ -1605,6 +1605,84 @@ void near_budget(const std::string & t3, const std::string & s3gen, const fs::pa
     cb::coreml_test().tracing = false;
 }
 
+// A prebuilt HiFT bundle next to the GGUF while the encoder and CFM still
+// generate: the route is prebuilt (fit does not price that stage), and a
+// budget still holds the generated stages to their envelope. A budget between
+// the ggml projection and that projection plus the generated stages'
+// envelope degrades to ggml, in the projection the CLI applies and in an
+// Engine constructed with it (one fit probe, every stage disabled for memory).
+void mixed_budget(const std::string & t3, const std::string & mixed, const fs::path & cache) {
+    const int failures = g_failures;
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    require(cb::coreml_route_for_fit(mixed, o).route == "prebuilt", "an adjacent HiFT bundle makes the route prebuilt");
+    // The generated stages' envelope: their resident parts plus the largest
+    // transient, with the templates' margin.
+    uint64_t resident = 0, transient = 0;
+    double margin = 0.0;
+    int generated = 0;
+    for (const cb::coreml_stage_charge & c : cb::coreml_stage_charges(mixed, o)) {
+        if (c.route != "generate") continue;
+        ++generated;
+        resident += c.resident_bytes;
+        transient = std::max({transient, c.prepare_bytes, c.load_bytes});
+        margin = std::max(margin, c.margin);
+    }
+    const uint64_t envelope = (uint64_t) std::ceil((double) (resident + transient) * margin);
+    require(generated == 2 && envelope > 0, "the encoder and CFM still generate beside the prebuilt HiFT");
+    tts_cpp::chatterbox::FitOptions fit;
+    fit.t3_gguf_path = t3;
+    fit.s3gen_gguf_path = mixed;
+    fit.n_gpu_layers = 99;
+    fit.coreml = o;
+    fit.coreml.use = CoremlOptions::Use::off;
+    const tts_cpp::FitResult plain = tts_cpp::chatterbox::fit_params(fit);
+    require(plain.status != tts_cpp::FitStatus::Error, "the ggml projection");
+    uint64_t required = plain.device.total_bytes + fit.margin_bytes;
+    if (plain.device_shares_host_memory) required += plain.host_bytes;
+    require(required + envelope <= plain.device_free_bytes, "this host fits the ggml projection and the generated stages");
+    const int64_t halfway = (int64_t) (required + envelope / 2);
+    std::printf("[mixed] ggml %.1f MiB, generated encoder and CFM %.1f MiB, budget %.1f MiB\n", mib(required),
+                mib(envelope), mib((uint64_t) halfway));
+    fit.coreml = o;
+    fit.coreml.memory_budget_bytes = halfway;
+    check(cb::coreml_memory_degrades(fit),
+          "mixed stages: a budget only the ggml projection fits degrades to ggml (the CLI's check)");
+    fit.coreml.memory_budget_bytes = (int64_t) (required + envelope + (64ull << 20));
+    check(!cb::coreml_memory_degrades(fit),
+          "mixed stages: a budget above the ggml projection plus the generated stages keeps Core ML");
+
+    tts_cpp::chatterbox::EngineOptions e;
+    e.t3_gguf_path = t3;
+    e.s3gen_gguf_path = mixed;
+    e.n_gpu_layers = 99;
+    e.coreml = o;
+    e.coreml.memory_budget_bytes = halfway;
+    cb::coreml_test().tracing = true;
+    cb::coreml_test().clear_events();
+    {
+        tts_cpp::chatterbox::Engine engine(e);
+        const Json status = Json::parse(engine.coreml_status());
+        std::printf("[mixed] Engine status: %s\n", status.dump().c_str());
+        size_t memory = 0, slots = 0;
+        for (const Json & st : status.at("stages")) {
+            slots += st.at("route") != "none" ? 1 : 0;
+            memory += st.at("state") == "disabled" && st.value("reason", "") == "memory" ? 1 : 0;
+        }
+        const auto events = cb::coreml_test().events();
+        const auto probes = std::count(events.begin(), events.end(), std::string("engine fit probe"));
+        check(probes == 1 && slots == 0 && memory == (size_t) cb::S3GEN_STAGES,
+              "mixed stages: an Engine with that budget measures fit once and runs every S3Gen stage on ggml (" +
+                  std::to_string(probes) + " probe(s), " + std::to_string(slots) + " slot(s))");
+        // An Engine that kept Core ML is loading the prebuilt bundle: let it
+        // finish before the fixture's directory goes.
+        engine.coreml_wait();
+    }
+    s3gen_unload();
+    cb::coreml_test().tracing = false;
+    require(g_failures == failures, "the budget holds the generated stages beside a prebuilt one");
+}
+
 // Core ML failing to allocate a feature buffer while a loaded generated
 // function is bound is a resource failure: transient, the published
 // artifacts stay where they are (nothing quarantined), and a new set loads
@@ -1754,7 +1832,11 @@ int generated_fixture(const std::string & gguf, const std::string & t3) {
                 cosine(all.wav, ref.wav));
     require(all.backend == "coreml-ane" && all_cos > 0.999 && all.wav.size() == ref.wav.size(), "all stages");
     s3gen_unload();
-    if (!t3.empty()) near_budget(t3, source, root.path / "budget-cache");
+    if (!t3.empty()) {
+        near_budget(t3, source, root.path / "budget-cache");
+        mixed_budget(t3, stage_dir(root.path, gguf, artifacts, {(int) cb::s3gen_stage::hift}, "mixed"),
+                     root.path / "mixed-cache");
+    }
     std::puts("test-chatterbox-coreml-generated --generated: ok");
     return 0;
 }
