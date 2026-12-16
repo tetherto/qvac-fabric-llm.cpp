@@ -1378,6 +1378,24 @@ static int ggml_metal_op_dflash2_conv(ggml_metal_op_t ctx, int idx, int n_fuse) 
     const ggml_tensor * base = wall->src[1];
     const ggml_tensor * x    = mul0->src[0];
 
+    // GGML_METAL_FUSION_DFLASH2_CONV_ADD: out is the residual ADD after the conv; GGML_METAL_FUSION_DFLASH2_CONV_NORM: then
+    // the RMS_NORM + MUL of it, nrm
+    const ggml_tensor * res = nullptr;
+    const ggml_tensor * nrm = nullptr;
+    const ggml_tensor * nw  = nullptr;
+    float eps = 0.0f;
+    if (n_fuse == 9) {
+        nrm = out;
+        out = ctx->node(idx + 6);
+        const ggml_tensor * norm = ctx->node(idx + 7);
+        nw  = nrm->src[0] == norm ? nrm->src[1] : nrm->src[0];
+        memcpy(&eps, norm->op_params, sizeof(float));
+    }
+    if (out->op == GGML_OP_ADD && n_fuse >= 7) {
+        const ggml_tensor * conv = ctx->node(idx + 5);
+        res = out->src[0] == conv ? out->src[1] : out->src[0];
+    }
+
     ggml_metal_kargs_dflash2_conv args = {
         /*.ne0   =*/ (int32_t) out->ne[0],
         /*.ne1   =*/ (int32_t) out->ne[1],
@@ -1388,12 +1406,15 @@ static int ggml_metal_op_dflash2_conv(ggml_metal_op_t ctx, int idx, int n_fuse) 
         /*.nbc2  =*/ coef->nb[3],
         /*.nbb1  =*/ base->nb[2],
         /*.nbd1  =*/ out->nb[1],
+        /*.nbr1  =*/ res ? res->nb[1] : 0,
+        /*.nbn1  =*/ nrm ? nrm->nb[1] : 0,
+        /*.eps   =*/ eps,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_dflash2_conv(lib);
+    auto pipeline = nrm ? ggml_metal_library_get_pipeline_dflash2_conv_norm(lib) : ggml_metal_library_get_pipeline_dflash2_conv(lib);
 
     const int n4  = args.ne0/4;
-    const int nth = std::min(256, (n4 + 31)/32*32);
+    const int nth = nrm ? std::min(1024, (n4 + 31)/32*32) : std::min(256, (n4 + 31)/32*32);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -1401,6 +1422,15 @@ static int ggml_metal_op_dflash2_conv(ggml_metal_op_t ctx, int idx, int n_fuse) 
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(coef), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(base), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res ? res : out), 5);
+
+    if (nrm) {
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nw),  6);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm), 7);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, args.ne1, 1, nth, 1, 1);
+        return n_fuse;
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (n4 + nth - 1)/nth, args.ne1, 1, nth, 1, 1);
 
@@ -1418,7 +1448,9 @@ int ggml_metal_op_repeat(ggml_metal_op_t ctx, int idx) {
 
             return ggml_metal_op_depth_mix(ctx, idx, n);
         }
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DFLASH2_CONV) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DFLASH2_CONV ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DFLASH2_CONV_ADD ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DFLASH2_CONV_NORM)) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_dflash2_conv(ctx, idx, n);

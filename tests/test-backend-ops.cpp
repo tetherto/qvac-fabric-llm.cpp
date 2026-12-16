@@ -6911,9 +6911,13 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
 struct test_dflash2_conv : public test_case {
     const int64_t H, gs, block, n_blocks;
     const int     side;
+    const int     resid; // 1: plus a residual (DFLASH2_CONV_ADD), 2: and the RMS_NORM + MUL of that sum (DFLASH2_CONV_NORM)
     mutable bool has_metal_fusion_label = false;
 
-    static constexpr const char * metal_fusion_label = "REPEAT+ADD+MUL+PAD+MUL+ADD";
+    const char * metal_fusion_label() const {
+        return resid == 0 ? "REPEAT+ADD+MUL+PAD+MUL+ADD" :
+               resid == 1 ? "REPEAT+ADD+MUL+PAD+MUL+ADD+ADD" : "REPEAT+ADD+MUL+PAD+MUL+ADD+ADD+RMS_NORM+MUL";
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6923,19 +6927,19 @@ struct test_dflash2_conv : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(H, gs, block, n_blocks, side);
+        return VARS_TO_STR6(H, gs, block, n_blocks, side, resid);
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label);
+        const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label());
         has_metal_fusion_label = label_count >= 0;
         return has_metal_fusion_label ? (uint64_t) label_count : 0;
     }
 
     bool expect_fusion() override { return has_metal_fusion_label; }
 
-    test_dflash2_conv(int64_t H, int64_t gs, int64_t block, int64_t n_blocks, int side)
-        : H(H), gs(gs), block(block), n_blocks(n_blocks), side(side) {}
+    test_dflash2_conv(int64_t H, int64_t gs, int64_t block, int64_t n_blocks, int side, int resid = 0)
+        : H(H), gs(gs), block(block), n_blocks(n_blocks), side(side), resid(resid) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t K        = 2;
@@ -6968,6 +6972,19 @@ struct test_dflash2_conv : public test_case {
                     weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2]);
             ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, values, weight), H, T);
             result = result ? ggml_add(ctx, result, term) : term;
+        }
+        if (resid > 0) {
+            // the drafter layers' residual, then the next block's input norm; the sum stays live (the next residual)
+            // a leaf, as the drafter's residual is computed before the conv
+            ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+            ggml_set_name(res, "res");
+            result = ggml_add(ctx, result, res);
+            if (resid > 1) {
+                ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                ggml_set_name(w, "norm_w");
+                ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, result, 1e-6f), w);
+                result = ggml_add(ctx, ggml_scale(ctx, normed, 0.5f), result);
+            }
         }
         ggml_set_name(result, "out");
         return result;
@@ -16326,17 +16343,19 @@ struct test_rms_norm_rope : public test_case {
     }
 
     // the multi-section chains a backend that reports fusion labels must fuse (Metal: rows a multiple of 32 up to 256
-    // wide, n_dims 64, 128 or 256) or keep unfused; the other modes are not checked
-    static constexpr const char * fusion_label = "RMS_NORM+MUL+ROPE";
+    // wide, n_dims 64, 128 or 256; with the SET_ROWS into the cache) or keep unfused; the other modes are not checked
+    const char * fusion_label() const {
+        return set_rows ? "RMS_NORM+MUL+ROPE+SET_ROWS" : "RMS_NORM+MUL+ROPE";
+    }
 
     mutable bool has_fusion_label = false;
 
     bool multi_fusable() const {
-        return ne0 % 32 == 0 && ne0 <= 256 && (n_dims == 64 || n_dims == 128 || n_dims == 256) && !extra_use && !set_rows;
+        return ne0 % 32 == 0 && ne0 <= 256 && (n_dims == 64 || n_dims == 128 || n_dims == 256) && !extra_use;
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        const int64_t count = backend_fusion_label_count(backend, fusion_label());
         has_fusion_label = count >= 0;
         return has_fusion_label ? (uint64_t) count : 0;
     }
@@ -21094,6 +21113,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 1, side));
         test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 4, side));
         test_cases.emplace_back(new test_dflash2_conv(64, 16, 5, 2, side));
+        for (int resid : { 1, 2 }) {
+            test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 1, side, resid));
+            test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 4, side, resid));
+            test_cases.emplace_back(new test_dflash2_conv(64, 16, 5, 2, side, resid));
+        }
     }
 
     // Inkling 2's width, a narrow one and an odd one
@@ -23242,6 +23266,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(144,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));        // keep
         test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, true));  // keep
         test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 192));       // keep: no q3 kernel
+        // K written into the cache: qwen4exp's (256 wide, 64 rotated) and its DFlash2 drafter's (128 wide), f16 and f32 rows
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 8, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  2, 8, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  2, 3, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 128));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 5, mode, true,  GGML_TYPE_F32, GGML_TYPE_I32, true,  0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 4, mode, true,  GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 32));        // keep
     }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches

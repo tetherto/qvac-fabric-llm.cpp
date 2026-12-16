@@ -2648,13 +2648,13 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
 
     // NEOX or normal rotation over the full row, or the multi-section modes over the first n_dims (kernel_rms_norm_rope_multi:
     // rows a multiple of 32 wide, n_dims 64, 128 or 256 (the instantiated q1, q2, q4: each rotation pair in one lane), no
-    // offset, no cache write)
+    // offset)
     const int32_t * rp = (const int32_t *) rope->op_params;
     const int rmode  = rp[2];
     const int n_dims = rp[1];
     const bool multi = rmode == GGML_ROPE_TYPE_MROPE || rmode == GGML_ROPE_TYPE_IMROPE;
     if (multi) {
-        if (n_ops != 3 || ne0 % 32 != 0 || (n_dims != 64 && n_dims != 128 && n_dims != 256) || n_dims > ne0 || rp[15] != 0 ||
+        if (ne0 % 32 != 0 || (n_dims != 64 && n_dims != 128 && n_dims != 256) || n_dims > ne0 || rp[15] != 0 ||
             rp[11] + rp[12] + rp[13] + rp[14] <= 0) {
             return false;
         }
@@ -3593,15 +3593,8 @@ static bool ggml_metal_fusion_span_closed(const ggml_cgraph * gf, const int * ra
     return true;
 }
 
-static bool ggml_metal_fusion_check_dflash2_conv(
-        const ggml_metal_fusion      * fusion,
-        const ggml_tensor * const    * nodes,
-        const ggml_cgraph            * gf,
-        const int                    * node_idxs,
-        int                            idx,
-        ggml_metal_fusion_mode         mode) {
-    GGML_UNUSED(mode);
-
+// the shapes of the conv nodes, nodes[0..5]
+static bool ggml_metal_fusion_dflash2_conv_shapes_ok(const ggml_tensor * const * nodes) {
     const ggml_tensor * rep  = nodes[0];
     const ggml_tensor * wall = nodes[1];
     const ggml_tensor * mul0 = nodes[2];
@@ -3679,9 +3672,106 @@ static bool ggml_metal_fusion_check_dflash2_conv(
         return false;
     }
 
+    return true;
+}
+
+static bool ggml_metal_fusion_check_dflash2_conv(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+        int                            idx,
+        ggml_metal_fusion_mode         mode) {
+    GGML_UNUSED(mode);
+
+    if (!ggml_metal_fusion_dflash2_conv_shapes_ok(nodes)) {
+        return false;
+    }
+
     int raw_idxs[GGML_METAL_FUSION_MAX];
     const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
     return raw_count != 0 && ggml_metal_fusion_span_closed(gf, raw_idxs, raw_count);
+}
+
+// the residual ADD after the conv, nodes[6]
+static bool ggml_metal_fusion_dflash2_conv_add_ok(const ggml_tensor * const * nodes, ggml_metal_fusion_mode mode) {
+    const ggml_tensor * out = nodes[5];
+    const ggml_tensor * add = nodes[6];
+    if (add->op != GGML_OP_ADD || add->src[0] == add->src[1] || (add->src[0] != out && add->src[1] != out)) {
+        return false;
+    }
+    const ggml_tensor * res = add->src[0] == out ? add->src[1] : add->src[0];
+    return add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && ggml_are_same_shape(res, out) &&
+        ggml_are_same_shape(add, out) && res->nb[0] == sizeof(float) && res->nb[1] % 16 == 0 && ggml_is_contiguous(add) &&
+        (mode != GGML_METAL_FUSION_FULL || !ggml_metal_fusion_overlap(add, res) || add->data == res->data);
+}
+
+// the conv and the residual ADD after it (cur + inp, as the drafter layers build it): the kernel adds the residual row
+// as it stores. the conv output must have no other reader (ggml_metal_fusion_span_closed covers it)
+static const std::vector<ggml_op> ops_dflash2_conv_add = [] {
+    std::vector<ggml_op> ops = ops_dflash2_conv;
+    ops.push_back(GGML_OP_ADD);
+    return ops;
+}();
+
+static bool ggml_metal_fusion_check_dflash2_conv_add(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+        int                            idx,
+        ggml_metal_fusion_mode         mode) {
+    // GGML_METAL_DFLASH2_CONV_ADD=0 leaves the ADD to its own kernel
+    static const bool enabled = !getenv("GGML_METAL_DFLASH2_CONV_ADD") || atoi(getenv("GGML_METAL_DFLASH2_CONV_ADD")) != 0;
+    return enabled && ggml_metal_fusion_check_dflash2_conv(fusion, nodes, gf, node_idxs, idx, mode) &&
+        ggml_metal_fusion_dflash2_conv_add_ok(nodes, mode);
+}
+
+// the conv, the residual ADD and the RMS_NORM + MUL of its sum (the next block's input norm), as one kernel per token:
+// the ADD stays an output (the next residual), only the norm reads it inside the span
+static const std::vector<ggml_op> ops_dflash2_conv_add_norm = [] {
+    std::vector<ggml_op> ops = ops_dflash2_conv_add;
+    ops.push_back(GGML_OP_RMS_NORM);
+    ops.push_back(GGML_OP_MUL);
+    return ops;
+}();
+
+static bool ggml_metal_fusion_check_dflash2_conv_add_norm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+        int                            idx,
+        ggml_metal_fusion_mode         mode) {
+    // GGML_METAL_DFLASH2_CONV_NORM=0 leaves the norm to its own kernel
+    static const bool enabled = !getenv("GGML_METAL_DFLASH2_CONV_NORM") || atoi(getenv("GGML_METAL_DFLASH2_CONV_NORM")) != 0;
+    static const bool add_on  = !getenv("GGML_METAL_DFLASH2_CONV_ADD")  || atoi(getenv("GGML_METAL_DFLASH2_CONV_ADD"))  != 0;
+    if (!enabled || !add_on || !ggml_metal_fusion_dflash2_conv_shapes_ok(nodes) || !ggml_metal_fusion_dflash2_conv_add_ok(nodes, mode)) {
+        return false;
+    }
+
+    const ggml_tensor * add  = nodes[6];
+    const ggml_tensor * norm = nodes[7];
+    const ggml_tensor * mul  = nodes[8];
+    const ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (norm->src[0] != add || norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm) ||
+        (mul->src[0] != norm && mul->src[1] != norm) || mul->src[0] == mul->src[1] || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(mul, add) || !ggml_is_contiguous(mul) || !w || w->type != GGML_TYPE_F32 ||
+        w->ne[0] != add->ne[0] || ggml_nrows(w) != 1 || !ggml_is_contiguous(w) || add->ne[0] % 4 != 0 || add->ne[0] > 4096) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL && (ggml_metal_fusion_overlap(mul, add) || ggml_metal_fusion_overlap(mul, w))) {
+        return false;
+    }
+
+    // the raw span: the conv nodes and the norm read only inside it; the ADD is an output
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
+    if (raw_count < 3 || !ggml_metal_fusion_span_closed(gf, raw_idxs, raw_count - 2)) {
+        return false;
+    }
+    const ggml_tensor * raw_norm = gf->nodes[raw_idxs[raw_count - 2]];
+    return raw_norm == norm && !(norm->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(gf, raw_idxs[raw_count - 2]) == 1;
 }
 
 
@@ -3969,6 +4059,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_VIEW), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_PERMUTE), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_NONE), {}, true, ggml_metal_fusion_check_depth_mix },
+    { GGML_METAL_FUSION_DFLASH2_CONV_NORM, ops_dflash2_conv_add_norm, {6},  true,  ggml_metal_fusion_check_dflash2_conv_add_norm },
+    { GGML_METAL_FUSION_DFLASH2_CONV_ADD, ops_dflash2_conv_add,     {},     true,  ggml_metal_fusion_check_dflash2_conv_add },
     { GGML_METAL_FUSION_DFLASH2_CONV,    ops_dflash2_conv,          {},     true,  ggml_metal_fusion_check_dflash2_conv },
     { GGML_METAL_FUSION_LOOP_CTRL,       ops_loop_ctrl,             {},     true,  ggml_metal_fusion_check_loop_ctrl },
 };

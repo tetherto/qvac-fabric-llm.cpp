@@ -1384,6 +1384,9 @@ typedef struct {
     uint64_t nbc2;   // coefficients: bytes between tokens
     uint64_t nbb1;   // base weights: bytes between the two taps
     uint64_t nbd1;   // dst: bytes between tokens
+    uint64_t nbr1;   // residual: bytes between tokens (GGML_METAL_FUSION_DFLASH2_CONV_ADD), 0 without one
+    uint64_t nbn1;   // normed sum: bytes between tokens (GGML_METAL_FUSION_DFLASH2_CONV_NORM)
+    float    eps;    // its RMS_NORM eps
 } ggml_metal_kargs_dflash2_conv;
 
 typedef struct {

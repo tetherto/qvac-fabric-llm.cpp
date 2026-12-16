@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+#define GGML_METAL_FUSION_MAX 20
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -67,6 +67,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_VERIFY, // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu) (the conv of a verify batch with its rollback slot writes)
     GGML_METAL_FUSION_HC_PRE_MM,       // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (the up projection of a hyper-connection mixer)
     GGML_METAL_FUSION_DFLASH2_CONV,    // REPEAT + ADD + (MUL, PAD + MUL) + ADD (the DFlash2 drafter's dynamic short conv, kernel 2)
+    GGML_METAL_FUSION_DFLASH2_CONV_ADD, // GGML_METAL_FUSION_DFLASH2_CONV + ADD (the residual added to the conv output)
+    GGML_METAL_FUSION_DFLASH2_CONV_NORM, // GGML_METAL_FUSION_DFLASH2_CONV_ADD + RMS_NORM + MUL (the sum's norm, one kernel per token)
     GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, // CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu) (the same for a tree verify)
     GGML_METAL_FUSION_SHEXP_GATE,      // MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD (a gated shared expert added to the MoE output)
     GGML_METAL_FUSION_HC_MIX,          // MUL_MAT + HC_PRE_MM (the mixer down projection in K slices, added up by the tail)
