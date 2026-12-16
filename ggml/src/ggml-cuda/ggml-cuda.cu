@@ -5978,31 +5978,57 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
 }
 
 // DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL, the hc combine and the next hc mix's grouped norm (qwen4exp), with
-// the SIGMOID -> SCALE of the post weights in front when present: one kernel writes the combine, which keeps its other
-// readers, and the normalized row. Returns the number of nodes taken, 0 when the pattern does not match.
+// the [SCALE ->] SIGMOID -> SCALE of the post weights in front when present: one kernel writes the combine, which keeps
+// its other readers, and the normalized row. The leading SCALE is the hc inject scale; the plain hc_post gate fusion
+// would take SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST first and leave the norm unfused, so this chain is matched from
+// that SCALE. Returns the number of nodes taken, 0 when the pattern does not match.
 static int ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i) {
-    const ggml_tensor * node  = cgraph->nodes[i];
-    const bool          gated = node->op == GGML_OP_UNARY;
-    const int           h     = gated ? i + 2 : i;
-    const int           n     = gated ? 5 : 3;
-
-    if (gated) {
-        if (ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID ||
-            !ggml_can_fuse_subgraph(cgraph, i,
-                { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { h, h + 2 })) {
-            return 0;
-        }
-        const ggml_tensor * scale = cgraph->nodes[i + 1];
-        // the chain must feed hc_post->src[2]; a bias on the scale is not handled
-        if (scale->src[0] != node || cgraph->nodes[h]->src[2] != scale || ggml_get_op_params_f32(scale, 1) != 0.0f ||
-            !ggml_are_same_shape(node->src[0], scale) || node->src[0]->type != GGML_TYPE_F32 ||
-            scale->type != GGML_TYPE_F32) {
-            return 0;
-        }
-    } else if (node->op != GGML_OP_DSV4_HC_POST ||
-               !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
-                                       { h, h + 2 })) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    // nodes of the post weight chain in front of the hc_post: none, SIGMOID -> SCALE, or SCALE -> SIGMOID -> SCALE
+    int                 lead = 0;
+    if (node->op == GGML_OP_SCALE) {
+        lead = 3;
+    } else if (node->op == GGML_OP_UNARY) {
+        lead = 2;
+    } else if (node->op != GGML_OP_DSV4_HC_POST) {
         return 0;
+    }
+    const int h = i + lead;
+    const int n = lead + 3;
+
+    bool fusable = false;
+    if (lead == 3) {
+        fusable = ggml_can_fuse_subgraph(
+            cgraph, i,
+            { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { h, h + 2 });
+    } else if (lead == 2) {
+        fusable = ggml_can_fuse_subgraph(
+            cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { h, h + 2 });
+    } else {
+        fusable =
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { h, h + 2 });
+    }
+    if (!fusable) {
+        return 0;
+    }
+
+    const ggml_tensor * scale_in = lead == 3 ? node : nullptr;
+    const ggml_tensor * sigmoid  = lead > 0 ? cgraph->nodes[h - 2] : nullptr;
+    if (sigmoid != nullptr) {
+        const ggml_tensor * scale_out = cgraph->nodes[h - 1];
+        // the chain must feed hc_post->src[2]; a bias on either scale is not handled
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || scale_out->src[0] != sigmoid ||
+            cgraph->nodes[h]->src[2] != scale_out || ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+            !ggml_are_same_shape(sigmoid->src[0], scale_out) || sigmoid->src[0]->type != GGML_TYPE_F32 ||
+            scale_out->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        if (scale_in != nullptr && (sigmoid->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f ||
+                                    scale_in->src[0]->type != GGML_TYPE_F32)) {
+            return 0;
+        }
     }
 
     const ggml_tensor * hc  = cgraph->nodes[h];
@@ -6014,7 +6040,7 @@ static int ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i) {
     const bool          rms_second = mul->src[1] == rms;
     const ggml_tensor * w          = rms_first ? mul->src[1] : mul->src[0];
     if (hc->src[3] != nullptr || rms->src[0] != hc || rms_first == rms_second || w == hc ||
-        !ggml_cuda_hc_post_rms_norm_mul_supported(hc, rms, mul, gated ? node : nullptr)) {
+        !ggml_cuda_hc_post_rms_norm_mul_supported(hc, rms, mul, sigmoid, scale_in)) {
         return 0;
     }
     const int out_nodes[] = { h, h + 2 };
@@ -6160,13 +6186,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         return 1;
     }
 
-    if (node->op == GGML_OP_UNARY || node->op == GGML_OP_DSV4_HC_POST) {
+    if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY || node->op == GGML_OP_DSV4_HC_POST) {
         const int n = ggml_cuda_match_hc_post_rms_norm(cgraph, i);
         if (n != 0) {
-            const bool gated = node->op == GGML_OP_UNARY;
-            ggml_tensor * hc = cgraph->nodes[gated ? i + 2 : i];
+            // n is 3 plus the post weight chain in front: 0, 2 (SIGMOID, SCALE) or 3 (SCALE, SIGMOID, SCALE)
+            const int     lead = n - 3;
+            ggml_tensor * hc   = cgraph->nodes[i + lead];
             ggml_cuda_op_hc_post_rms_norm_mul(*cuda_ctx, hc, cgraph->nodes[i + n - 2], cgraph->nodes[i + n - 1],
-                                              gated ? node : nullptr, gated ? cgraph->nodes[i + 1] : nullptr);
+                                              lead > 0 ? cgraph->nodes[i + lead - 2] : nullptr,
+                                              lead == 3 ? node : nullptr,
+                                              lead > 0 ? cgraph->nodes[i + lead - 1] : nullptr);
             return n - 1;
         }
     }

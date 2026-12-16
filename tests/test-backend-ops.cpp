@@ -6206,13 +6206,15 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 };
 
 // DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL(weight), the hc combine and the next hc mix's grouped norm, as
-// qwen4exp builds them: gated adds the 2*sigmoid(inject) post weights in front, so backends can fuse the whole chain.
+// qwen4exp builds them: gated adds the 2*sigmoid(inject) post weights in front, scaled_inject also the scale that
+// makes inject, so backends can fuse the whole chain.
 // Both the combine, which keeps other readers in the model, and the normalized row are checked.
 struct test_dsv4_hc_post_rms_norm : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
     const bool    gated;
     const float   eps;
+    const bool    scaled_inject;
 
     ggml_tensor * combine = nullptr;
 
@@ -6221,16 +6223,22 @@ struct test_dsv4_hc_post_rms_norm : public test_dsv4_hc {
         return "DSV4_HC_POST_RMS_NORM_MUL";
     }
 
-    std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, gated, eps);
-    }
+    std::string vars() override { return VARS_TO_STR5(n_embd, n_tokens, gated, eps, scaled_inject); }
 
     bool run_whole_graph() override { return true; }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { combine, out }; }
 
-    test_dsv4_hc_post_rms_norm(int64_t n_embd = 2048, int64_t n_tokens = 17, bool gated = true, float eps = 1e-6f)
-        : n_embd(n_embd), n_tokens(n_tokens), gated(gated), eps(eps) {}
+    test_dsv4_hc_post_rms_norm(int64_t n_embd        = 2048,
+                               int64_t n_tokens      = 17,
+                               bool    gated         = true,
+                               float   eps           = 1e-6f,
+                               bool    scaled_inject = false) :
+        n_embd(n_embd),
+        n_tokens(n_tokens),
+        gated(gated),
+        eps(eps),
+        scaled_inject(scaled_inject) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -6243,6 +6251,10 @@ struct test_dsv4_hc_post_rms_norm : public test_dsv4_hc {
         if (gated) {
             ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
             ggml_set_name(inject, "gate");
+            if (scaled_inject) {
+                // any scale that is not 1, so a dropped inject scale shows in the output
+                inject = ggml_scale(ctx, inject, 0.5f);
+            }
             post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
         } else {
             post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
@@ -18997,6 +19009,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 1,   true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 512, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 17,  false));
+    // with the inject scale in front, as qwen4exp builds it
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 1, true, 1e-6f, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 512, true, 1e-6f, true));
     // other float4 block sizes of the norm: 32, 128 and 1024 x 4 threads
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(64,    5, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(512,   5, true));

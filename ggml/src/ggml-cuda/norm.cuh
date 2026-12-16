@@ -26,9 +26,17 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL, with the optional SIGMOID -> SCALE of the post weights
-bool ggml_cuda_hc_post_rms_norm_mul_supported(const ggml_tensor * hc, const ggml_tensor * rms, const ggml_tensor * mul,
-                                              const ggml_tensor * sigmoid);
+// DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL, with the optional [SCALE ->] SIGMOID -> SCALE of the post weights
+bool ggml_cuda_hc_post_rms_norm_mul_supported(const ggml_tensor * hc,
+                                              const ggml_tensor * rms,
+                                              const ggml_tensor * mul,
+                                              const ggml_tensor * sigmoid,
+                                              const ggml_tensor * gate_scale_in);
 
-void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * hc, const ggml_tensor * rms,
-                                       ggml_tensor * mul, const ggml_tensor * sigmoid, const ggml_tensor * gate_scale);
+void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor *               hc,
+                                       const ggml_tensor *         rms,
+                                       ggml_tensor *               mul,
+                                       const ggml_tensor *         sigmoid,
+                                       const ggml_tensor *         gate_scale_in,
+                                       const ggml_tensor *         gate_scale_out);
