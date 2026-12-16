@@ -759,6 +759,116 @@ check_phone_target() {
   ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
 }
 
+make_fake_iphone() {
+  local phone="$1"
+  mkdir -p "$phone/models/families/small" "$phone/models/families/large"
+  head -c 1048576 /dev/zero > "$phone/models/families/small/model.gguf"
+  head -c 6291456 /dev/zero > "$phone/models/families/large/model.gguf"
+}
+
+use_fake_iphone() {
+  local phone="$1"
+  export XCRUN="$HERE/../mobile-weekly/test-support/xcrun" FAKE_IOS_ROOT="$phone/device" FAKE_IOS_MEMORY_KIB=8192
+  export TARGET=ios IOS_BENCH_DEVICE=IPHONE1 MACHINE_NAME=test-iphone
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/models" MEMORY_SAMPLER=auto
+  load_config
+}
+
+link_mobile_tools() {
+  mkdir -p "$(dirname "$(mobile_tools_dir)")"
+  ln -sfn "$HERE/../mobile-weekly" "$(mobile_tools_dir)"
+}
+
+assert_iphone_locks_itself() {
+  nvidia-smi() { echo 4242; }
+  [ "$(resolve_backends)" = "cpu,metal" ] || fail "iOS backends: $(resolve_backends)"
+  [ "$GPU_LOCK" = "/tmp/phone-bench-IPHONE1.lock" ] || fail "iOS lock path: $GPU_LOCK"
+  if gpu_busy; then fail "a busy host GPU blocked an iOS run"; fi
+  if BACKENDS=cuda needs_gpu_lease; then fail "an iOS run asked for a host GPU lease"; fi
+  [ "$(memory_sampler_kind)" = "none" ] || fail "an iOS run samples the host GPU: $(memory_sampler_kind)"
+  [ "$IOS_BENCH_TRANSPORT" = "simulator" ] || fail "the transport does not follow the default platform: $IOS_BENCH_TRANSPORT"
+  case "$(build_signature cpu)" in *"target=ios platform=simulator backend=cpu"*) ;; *) fail "iOS build signature: $(build_signature cpu)" ;; esac
+  case "$(IOS_PLATFORM=device build_signature cpu)" in *"platform=device"*) ;; *) fail "the platform is not part of the build signature" ;; esac
+}
+
+assert_iphone_answers_through_host_app() {
+  target_is_reachable || fail "an iOS target without host app sources yet did not defer its check"
+  [ ! -e "$(ios_probe_app)" ] || fail "a probe app was built without sources"
+  link_mobile_tools
+  target_is_reachable || fail "an iOS target that answers the probe counts as unreachable: $(cat "$BUILDS_DIR/ios-probe/build.log" 2> /dev/null)"
+  [ "$(cat "$FAKE_IOS_ROOT/app/build-id")" = "$(cat "$(ios_probe_app)/build-id")" ] || fail "the probe app was not installed"
+  if XCRUN=/nonexistent/xcrun target_is_reachable 2> /dev/null; then fail "an iOS target without xcrun counts as reachable"; fi
+  case "$(unreachable_target_message)" in *"IOS_BENCH_DEVICE=IPHONE1"*) ;; *) fail "unreachable message: $(unreachable_target_message)" ;; esac
+  target_is_reachable || fail "the iOS target did not answer again"
+}
+
+assert_iphone_fit_rule() {
+  [ "$(device_model_budget_mib)" = 4 ] || fail "iOS model budget: $(device_model_budget_mib)"
+  [ "$(families_fitting_target small,large 2> "$TMP/ios-fit.err")" = "small" ] || fail "iOS fit rule kept: $(families_fitting_target small,large 2>/dev/null)"
+  grep -Eq "skip large \(models of [67] MiB exceed the device budget of 4 MiB\)" "$TMP/ios-fit.err" || fail "iOS fit rule log: $(cat "$TMP/ios-fit.err")"
+}
+
+assert_iphone_storage_and_heat() {
+  local mirror="$FAKE_IOS_ROOT/data/Documents/speech-bench/host$(cd "$MODELS_DIR" && pwd -P)"
+  mkdir -p "$mirror"
+  release_target_storage
+  [ ! -e "$mirror" ] || fail "release_target_storage left the pushed models in the app's container"
+  [ -z "$(wait_for_cool_device)" ] || fail "a cool iPhone made the run wait"
+  DEVICE_COOL_WAIT_MINUTES=0
+  FAKE_IOS_THERMAL_STATE=2 wait_for_cool_device | grep -q "still warm" || fail "a warm iPhone past the wait limit was not logged"
+  stop_target_processes || fail "stopping the host app failed"
+}
+
+assert_iphone_load_is_unsampled() {
+  write_host_load "$TMP/ios-load.json"
+  jq -e '.busy_before_pct == null and .load1_before == null and .cpu_count == 6' "$TMP/ios-load.json" > /dev/null ||
+    fail "iOS load sample: $(cat "$TMP/ios-load.json")"
+}
+
+assert_iphone_build_and_run_commands() {
+  ( bash() { echo "$*" > "$TMP/ios-build-args"; }
+    SELECTED_FAMILIES=parakeet-tdt build_backend_binaries cpu "$TMP" ) || exit 1
+  grep -q "mobile-weekly/build-ios.sh --ggml-source .* --out $BUILDS_DIR --backend cpu --targets parakeet-cli whisper-cli  *--platform simulator --jobs " \
+    "$TMP/ios-build-args" || fail "iOS build command: $(cat "$TMP/ios-build-args")"
+  ( export_target_environment cpu
+    [ "$TMPDIR" = "$BENCH_HOME/scratch" ] || fail "iOS outputs do not get their own scratch directory: $TMPDIR"
+    [ "$BENCH_TIME_COMMAND" = "$ENGINE_SRC/scripts/benchmarks/mobile-weekly/ios-exec.sh" ] || fail "iOS time command: $BENCH_TIME_COMMAND"
+    [ "$IOS_BENCH_APP" = "$BUILDS_DIR/cpu/SpeechBenchHost.app" ] || fail "iOS host app: $IOS_BENCH_APP"
+    [ "$BENCH_REFERENCE_ASR_BINARY" = "$(reference_asr_binary)" ] || fail "iOS runs do not score TTS with the host whisper-cli" ) || exit 1
+}
+
+assert_iphone_machine_info() {
+  bash "$HERE/machine-info.sh" > "$TMP/iphone-machine.json" || fail "machine-info.sh failed for an iPhone"
+  jq -e '.os == "iOS" and .hostname == "test-iphone" and .os_version == "iOS 26.5" and .kernel == "25.5.0" and .arch == "arm64"
+    and .cpu == "Apple A18 Pro" and .cpu_count == 6 and .memory_gib != null and .gpu.name == "Apple A18 Pro GPU"
+    and .device.model == "iPhone17,1" and .device.name == "Test iPhone" and .device.platform == "simulator"
+    and .tools.compiler == "Xcode 99.0 clang"' "$TMP/iphone-machine.json" > /dev/null ||
+    fail "iPhone machine.json: $(cat "$TMP/iphone-machine.json")"
+}
+
+assert_iphone_platform_rule() {
+  ( . "$HERE/weekly.sh"
+    FAMILIES_ARG="parakeet-mlx,parakeet-tdt"
+    [ "$(target_platform)" = "iOS" ] || fail "iOS target platform: $(target_platform)"
+    [ "$(selected_families 2>/dev/null)" = "parakeet-tdt" ] || fail "a macOS-only family was selected for iOS: $(selected_families 2>/dev/null)" ) || exit 1
+}
+
+check_ios_target() {
+  make_fake_iphone "$TMP/iphone"
+  ( use_fake_iphone "$TMP/iphone"
+    assert_iphone_locks_itself
+    assert_iphone_answers_through_host_app
+    assert_iphone_fit_rule
+    assert_iphone_storage_and_heat
+    assert_iphone_load_is_unsampled
+    assert_iphone_build_and_run_commands
+    assert_iphone_machine_info
+    assert_iphone_platform_rule ) || exit 1
+  rm -f "$(mobile_tools_dir)"
+  [ "$(load_average_one)" != "null" ] && [ "$(host_busy_percent)" != "null" ] || fail "a host run lost its load sample"
+  ok "an iOS target builds and runs through the host app, asks it for memory, heat and the device description, and reports no load"
+}
+
 check_run_budget() {
   ( [ "$(cell_timeout_minutes parakeet-tdt)" = 20 ] || fail "cell timeout without a run deadline"
     if run_budget_spent; then fail "a run without a deadline reported a spent budget"; fi
@@ -887,6 +997,7 @@ main() {
   check_weekly_helpers
   check_info_scripts
   check_phone_target
+  check_ios_target
   check_run_budget
   check_override_pins
   check_nvcc_release

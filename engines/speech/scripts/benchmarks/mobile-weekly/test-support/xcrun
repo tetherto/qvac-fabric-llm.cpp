@@ -11,8 +11,17 @@ readonly PROGRAMS_DIR_NAME="Frameworks"
 readonly PROGRAM_EXTENSION="bundle"
 readonly BUILD_ID_FILE="build-id"
 readonly FAKE_PEAK_RSS_KIB=2048
-readonly FAKE_PHYSICAL_MEMORY_KIB=8388608
-readonly FAKE_THERMAL_STATE=0
+readonly PHYSICAL_MEMORY_KIB="${FAKE_IOS_MEMORY_KIB:-8388608}"
+readonly THERMAL_STATE="${FAKE_IOS_THERMAL_STATE:-0}"
+readonly FAKE_PROCESSOR_COUNT=6
+readonly FAKE_SYSTEM_VERSION="26.5"
+readonly FAKE_DEVICE_MODEL="iPhone17,1"
+readonly FAKE_DEVICE_NAME="Test iPhone"
+readonly FAKE_CPU_BRAND="Apple A18 Pro"
+readonly FAKE_KERNEL_RELEASE="25.5.0"
+readonly FAKE_GPU_NAME="Apple A18 Pro GPU"
+readonly FAKE_XCODE_VERSION="Xcode 99.0"
+readonly OUTPUT_OPTION="-o"
 readonly MILLISECONDS_PER_SECOND=1000
 readonly PROGRAM_UNAVAILABLE_EXIT_CODE=127
 readonly VALUE_OPTIONS="--device --domain-type --domain-identifier --bundle-id"
@@ -74,8 +83,14 @@ run_program() {
 record_start() { printf 'run_id %s\n' "$1" > "$RESULT_NAME/measurements"; }
 
 record_outcome() {
-  printf 'exit_code %s\nwall_ms %s\npeak_rss_kib %s\nphysical_memory_kib %s\nthermal_state %s\n' \
-    "$1" "$2" "$FAKE_PEAK_RSS_KIB" "$FAKE_PHYSICAL_MEMORY_KIB" "$FAKE_THERMAL_STATE" >> "$RESULT_NAME/measurements"
+  printf 'exit_code %s\nwall_ms %s\npeak_rss_kib %s\n' "$1" "$2" "$FAKE_PEAK_RSS_KIB" >> "$RESULT_NAME/measurements"
+}
+
+record_device() {
+  printf 'physical_memory_kib %s\nthermal_state %s\nprocessor_count %s\nsystem_version %s\ndevice_model %s\n' \
+    "$PHYSICAL_MEMORY_KIB" "$THERMAL_STATE" "$FAKE_PROCESSOR_COUNT" "$FAKE_SYSTEM_VERSION" "$FAKE_DEVICE_MODEL" >> "$RESULT_NAME/measurements"
+  printf 'device_name %s\ncpu_brand %s\nkernel_release %s\ngpu_name %s\n' \
+    "$FAKE_DEVICE_NAME" "$FAKE_CPU_BRAND" "$FAKE_KERNEL_RELEASE" "$FAKE_GPU_NAME" >> "$RESULT_NAME/measurements"
 }
 
 run_app() {
@@ -94,6 +109,7 @@ run_app() {
   if [ "${#FIELDS[@]}" -gt 0 ]; then run_program || code=$?; fi
   if [ -n "${FAKE_IOS_PROGRAM_CRASHES:-}" ]; then exit 1; fi
   record_outcome "$code" "$(( ($(date +%s) - started) * MILLISECONDS_PER_SECOND ))"
+  if [ "${#FIELDS[@]}" -eq 0 ]; then record_device; fi
 }
 
 copy_item() {
@@ -149,6 +165,20 @@ devicectl() {
   esac
 }
 
+compiler_output() {
+  while [ $# -gt 1 ]; do
+    if [ "$1" = "$OUTPUT_OPTION" ]; then echo "$2"; return 0; fi
+    shift
+  done
+}
+
+compile() {
+  local output
+  output="$(compiler_output "$@")"
+  [ -n "$output" ] || { echo "fake xcrun: a compile without an output" >&2; return 2; }
+  echo "compiled" > "$output"
+}
+
 main() {
   record_call "$@"
   local tool="$1"
@@ -156,6 +186,9 @@ main() {
   case "$tool" in
     simctl) simctl "$@" ;;
     devicectl) devicectl "$@" ;;
+    --sdk) compile "$@" ;;
+    codesign) ;;
+    xcodebuild) echo "$FAKE_XCODE_VERSION" ;;
     *) echo "fake xcrun: unsupported tool $tool" >&2; return 2 ;;
   esac
 }

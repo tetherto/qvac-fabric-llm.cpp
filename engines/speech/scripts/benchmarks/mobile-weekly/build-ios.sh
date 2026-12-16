@@ -28,35 +28,49 @@ readonly FILE_API_QUERY=".cmake/api/v1/query/codemodel-v2"
 readonly FILE_API_REPLY=".cmake/api/v1/reply"
 readonly PLIST_BUDDY="/usr/libexec/PlistBuddy"
 readonly XCRUN_TOOL="${XCRUN:-xcrun}"
+readonly HOST_ONLY_FLAG="--host-only"
 
 usage() {
   echo "usage: $0 --ggml-source <ggml dir> --engine-source <engines/speech dir> --out <build root> --targets \"<cmake targets>\" --platform <simulator|device> [--backend <metal|cpu>] [--jobs N] [--bundle-id <id>] [--sign-identity <codesign identity> --provisioning-profile <.mobileprovision>]" >&2
+  echo "       $0 $HOST_ONLY_FLAG --out <app parent dir> --platform <simulator|device> [--bundle-id <id>] [signing arguments]" >&2
   exit 2
 }
 
-GGML_SOURCE_DIR="" ENGINE_SOURCE_DIR="" OUT_DIR="" TARGETS="" PLATFORM="" BACKEND="$BACKEND_METAL" JOBS=""
+GGML_SOURCE_DIR="" ENGINE_SOURCE_DIR="" OUT_DIR="" TARGETS="" PLATFORM="" BACKEND="$BACKEND_METAL" JOBS="" HOST_ONLY=0
 BUNDLE_ID="${IOS_BENCH_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
 SIGN_IDENTITY="${IOS_SIGN_IDENTITY:-}" PROVISIONING_PROFILE="${IOS_PROVISIONING_PROFILE:-}"
 
+set_option() {
+  case "$1" in
+    --ggml-source) GGML_SOURCE_DIR="$2" ;;
+    --engine-source) ENGINE_SOURCE_DIR="$2" ;;
+    --out) OUT_DIR="$2" ;;
+    --targets) TARGETS="$2" ;;
+    --platform) PLATFORM="$2" ;;
+    --backend) BACKEND="$2" ;;
+    --jobs) JOBS="$2" ;;
+    --bundle-id) BUNDLE_ID="$2" ;;
+    --sign-identity) SIGN_IDENTITY="$2" ;;
+    --provisioning-profile) PROVISIONING_PROFILE="$2" ;;
+    *) usage ;;
+  esac
+}
+
 parse_arguments() {
   while [ $# -gt 0 ]; do
+    if [ "$1" = "$HOST_ONLY_FLAG" ]; then HOST_ONLY=1; shift; continue; fi
     [ $# -ge 2 ] || usage
-    case "$1" in
-      --ggml-source) GGML_SOURCE_DIR="$2" ;;
-      --engine-source) ENGINE_SOURCE_DIR="$2" ;;
-      --out) OUT_DIR="$2" ;;
-      --targets) TARGETS="$2" ;;
-      --platform) PLATFORM="$2" ;;
-      --backend) BACKEND="$2" ;;
-      --jobs) JOBS="$2" ;;
-      --bundle-id) BUNDLE_ID="$2" ;;
-      --sign-identity) SIGN_IDENTITY="$2" ;;
-      --provisioning-profile) PROVISIONING_PROFILE="$2" ;;
-      *) usage ;;
-    esac
+    set_option "$1" "$2"
     shift 2
   done
-  [ -n "$GGML_SOURCE_DIR" ] && [ -n "$ENGINE_SOURCE_DIR" ] && [ -n "$OUT_DIR" ] && [ -n "$TARGETS" ] && [ -n "$PLATFORM" ] || usage
+}
+
+is_host_only() { [ "$HOST_ONLY" = 1 ]; }
+
+require_arguments() {
+  [ -n "$OUT_DIR" ] && [ -n "$PLATFORM" ] || usage
+  if is_host_only; then return 0; fi
+  [ -n "$GGML_SOURCE_DIR" ] && [ -n "$ENGINE_SOURCE_DIR" ] && [ -n "$TARGETS" ] || usage
 }
 
 require_listed() {
@@ -84,7 +98,7 @@ compiler_target() {
   if is_device_build; then echo "$target"; else echo "$target-simulator"; fi
 }
 
-build_root() { echo "$OUT_DIR/$BACKEND"; }
+build_root() { if is_host_only; then echo "$OUT_DIR"; else echo "$OUT_DIR/$BACKEND"; fi; }
 
 ggml_build_dir() { echo "$(build_root)/ggml"; }
 
@@ -198,7 +212,7 @@ embed_programs() {
 }
 
 build_host_executable() {
-  compile_for_ios -fobjc-arc -framework UIKit -framework Foundation "$APP_SOURCE_DIR/$APP_NAME.m" -o "$(app_dir)/$APP_NAME"
+  compile_for_ios -fobjc-arc -framework UIKit -framework Foundation -framework Metal "$APP_SOURCE_DIR/$APP_NAME.m" -o "$(app_dir)/$APP_NAME"
 }
 
 write_app_description() {
@@ -215,14 +229,16 @@ package_app() {
   mkdir -p "$(app_dir)"
   build_host_executable
   write_app_description
-  embed_programs
+  if ! is_host_only; then embed_programs; fi
 }
 
-sign_code() { codesign --force --timestamp=none --sign "${SIGN_IDENTITY:-$AD_HOC_IDENTITY}" "$@"; }
+sign_code() { "$XCRUN_TOOL" codesign --force --timestamp=none --sign "${SIGN_IDENTITY:-$AD_HOC_IDENTITY}" "$@"; }
 
 sign_programs() {
   local program
-  for program in "$(app_dir)/$PROGRAMS_DIR_NAME"/*; do sign_code "$program"; done
+  for program in "$(app_dir)/$PROGRAMS_DIR_NAME"/*; do
+    if [ -e "$program" ]; then sign_code "$program"; fi
+  done
 }
 
 write_profile_entitlements() {
@@ -243,11 +259,7 @@ sign_app() {
   if [ -n "$SIGN_IDENTITY" ]; then sign_app_with_profile; else sign_code "$(app_dir)"; fi
 }
 
-main() {
-  parse_arguments "$@"
-  require_listed "platform" "$PLATFORM" "$SUPPORTED_PLATFORMS"
-  require_listed "backend" "$BACKEND" "$SUPPORTED_BACKENDS"
-  require_complete_signing_material
+build_programs() {
   JOBS="${JOBS:-$(default_jobs)}"
   discard_builds_of_another_platform
   set_toolchain_arguments
@@ -255,6 +267,15 @@ main() {
   build_exit_capture
   build_ggml
   build_engine
+}
+
+main() {
+  parse_arguments "$@"
+  require_arguments
+  require_listed "platform" "$PLATFORM" "$SUPPORTED_PLATFORMS"
+  require_listed "backend" "$BACKEND" "$SUPPORTED_BACKENDS"
+  require_complete_signing_material
+  if ! is_host_only; then build_programs; fi
   package_app
   sign_app
 }

@@ -1,7 +1,10 @@
+#import <Metal/Metal.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <fcntl.h>
 #import <sys/resource.h>
+#import <sys/sysctl.h>
+#import <sys/utsname.h>
 #import <time.h>
 #import <unistd.h>
 
@@ -19,9 +22,16 @@ static NSString *const StandardOutputFileName = @"stdout";
 static NSString *const StandardErrorFileName = @"stderr";
 static NSString *const MeasurementsFileName = @"measurements";
 static NSString *const RunRecordFormat = @"run_id %@\n";
-static NSString *const OutcomeRecordFormat =
-    @"exit_code %d\nwall_ms %llu\npeak_rss_kib %ld\nphysical_memory_kib %llu\nthermal_state %ld\n";
+static NSString *const OutcomeRecordFormat = @"exit_code %d\nwall_ms %llu\npeak_rss_kib %ld\n";
+static NSString *const DeviceRecordFormat =
+    @"physical_memory_kib %llu\nthermal_state %ld\nprocessor_count %lu\nsystem_version %@\ndevice_model %@\n"
+    @"device_name %@\ncpu_brand %@\nkernel_release %@\ngpu_name %@\n";
 static NSString *const NoOutcomeRecord = @"";
+static NSString *const NoDeviceRecord = @"";
+static NSString *const UnknownDeviceFact = @"";
+static NSString *const SimulatorModelVariable = @"SIMULATOR_MODEL_IDENTIFIER";
+static const char *const MachineControlName = "hw.machine";
+static const char *const ProcessorBrandControlName = "machdep.cpu.brand_string";
 static NSString *const ProgramsDirectoryName = @"Frameworks";
 static NSString *const ProgramFileExtension = @"bundle";
 static NSString *const EntryTableName = @"programs";
@@ -41,6 +51,7 @@ static const uint64_t NanosecondsPerMillisecond = 1000000;
 static const uint64_t BytesPerKibibyte = 1024;
 
 static uint64_t programStartNanoseconds = ProgramNotStarted;
+static BOOL requestIsDeviceProbe = NO;
 static NSString *runIdentifier = nil;
 
 static NSURL *WorkDirectoryURL(void) {
@@ -136,11 +147,47 @@ static void RecordStart(void) {
     WriteMeasurements(NoOutcomeRecord);
 }
 
+static NSString *SystemControlString(const char *name) {
+    size_t size = 0;
+    if (sysctlbyname(name, NULL, &size, NULL, 0) != 0 || size == 0) {
+        return UnknownDeviceFact;
+    }
+    NSMutableData *value = [NSMutableData dataWithLength:size];
+    if (sysctlbyname(name, value.mutableBytes, &size, NULL, 0) != 0) {
+        return UnknownDeviceFact;
+    }
+    return [NSString stringWithUTF8String:value.bytes] ?: UnknownDeviceFact;
+}
+
+static NSString *DeviceModelIdentifier(void) {
+    return NSProcessInfo.processInfo.environment[SimulatorModelVariable] ?: SystemControlString(MachineControlName);
+}
+
+static NSString *KernelRelease(void) {
+    struct utsname description;
+    if (uname(&description) != 0) {
+        return UnknownDeviceFact;
+    }
+    return [NSString stringWithUTF8String:description.release] ?: UnknownDeviceFact;
+}
+
+static NSString *GraphicsDeviceName(void) {
+    return MTLCreateSystemDefaultDevice().name ?: UnknownDeviceFact;
+}
+
+static NSString *DeviceRecord(void) {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    UIDevice *device = UIDevice.currentDevice;
+    return [NSString stringWithFormat:DeviceRecordFormat, process.physicalMemory / BytesPerKibibyte, (long)process.thermalState,
+                                      (unsigned long)process.activeProcessorCount, device.systemVersion, DeviceModelIdentifier(),
+                                      device.name, SystemControlString(ProcessorBrandControlName), KernelRelease(),
+                                      GraphicsDeviceName()];
+}
+
 static void RecordOutcome(int exitCode) {
     uint64_t wallMilliseconds = ElapsedMilliseconds(MonotonicNanoseconds());
-    NSProcessInfo *process = NSProcessInfo.processInfo;
-    WriteMeasurements([NSString stringWithFormat:OutcomeRecordFormat, exitCode, wallMilliseconds, PeakResidentKibibytes(),
-                                                 process.physicalMemory / BytesPerKibibyte, (long)process.thermalState]);
+    NSString *outcome = [NSString stringWithFormat:OutcomeRecordFormat, exitCode, wallMilliseconds, PeakResidentKibibytes()];
+    WriteMeasurements([outcome stringByAppendingString:requestIsDeviceProbe ? DeviceRecord() : NoDeviceRecord]);
 }
 
 static NSString *ProgramPath(NSString *name) {
@@ -207,12 +254,13 @@ static void ServeRequest(void) {
     NSArray<NSString *> *directories = RequestFields(request, DirectoriesFileName);
     NSArray<NSString *> *arguments = RequestFields(request, ArgumentsFileName);
     runIdentifier = request.lastPathComponent;
+    requestIsDeviceProbe = arguments.count == 0;
     RemovePaths([removals arrayByAddingObject:RequestDirectoryName]);
     CreateDirectories([directories arrayByAddingObject:ResultDirectoryName]);
     RecordStart();
     RedirectStream(STDOUT_FILENO, StandardOutputFileName);
     RedirectStream(STDERR_FILENO, StandardErrorFileName);
-    int exitCode = arguments.count == 0 ? SuccessExitCode : RunProgram(arguments);
+    int exitCode = requestIsDeviceProbe ? SuccessExitCode : RunProgram(arguments);
     RecordOutcome(exitCode);
     exit(exitCode);
 }

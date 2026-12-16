@@ -5,6 +5,7 @@ set -uo pipefail
 readonly BYTES_PER_GIB=1073741824
 readonly KIB_PER_GIB=1048576
 readonly VULKAN_FIELDS_PER_DEVICE=4
+readonly IOS_ARCHITECTURE="arm64"
 
 load_config
 setup_path
@@ -123,8 +124,39 @@ host_machine_json() {
       memory_gib:$memory, gpu:$gpu, tools:$tools, collected:$collected}'
 }
 
+ios_memory_gib() {
+  ios_known_value physical_memory_kib | awk -v kib="$KIB_PER_GIB" '{ printf "%.0f", $1 / kib }'
+}
+
+xcode_version() { first_line "${XCRUN:-xcrun}" xcodebuild -version; }
+
+ios_tools_json() {
+  tools_json | jq --arg xcode "$(xcode_version)" '. + {xcode: $xcode, compiler: ($xcode + " clang")}'
+}
+
+ios_device_json() {
+  jq -n --arg model "$(ios_known_value device_model)" --arg name "$(ios_known_value device_name)" \
+    --arg soc "$(ios_known_value cpu_brand)" --arg platform "$IOS_PLATFORM" \
+    '{manufacturer:"Apple", model:$model, name:$name, soc:$soc, platform:$platform}'
+}
+
+ios_cpu_name() {
+  local brand
+  brand="$(ios_known_value cpu_brand)"
+  echo "${brand:-$(ios_known_value device_model)}"
+}
+
+ios_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os_version "$IOS_PLATFORM_NAME $(ios_known_value system_version)" \
+    --arg kernel "$(ios_known_value kernel_release)" --arg arch "$IOS_ARCHITECTURE" --arg cpu "$(ios_cpu_name)" \
+    --argjson cpus "$(online_cpus)" --argjson memory "$(ios_memory_gib)" --arg gpu "$(ios_known_value gpu_name)" \
+    --argjson device "$(ios_device_json)" --argjson tools "$(ios_tools_json)" --arg collected "$(utc_now)" --arg os "$IOS_PLATFORM_NAME" \
+    '{hostname:$hostname, os:$os, os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
+      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:$tools, collected:$collected}'
+}
+
 main() {
-  if target_is_android; then android_machine_json; else host_machine_json; fi
+  if target_is_phone; then on_phone machine_json; else host_machine_json; fi
 }
 
 main "$@"

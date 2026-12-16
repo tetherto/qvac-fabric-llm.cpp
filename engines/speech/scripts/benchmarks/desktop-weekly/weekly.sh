@@ -14,7 +14,8 @@ usage() {
 usage: weekly.sh [--quick] [--families a,b] [--backends a,b] [--no-update] [--no-mail] [--label NAME]
   --quick       run the QUICK_FAMILIES subset with one timed iteration per family
   --families    comma-separated family names from families.json (default: all)
-  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS; cpu,opencl with TARGET=android)
+  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS; cpu,opencl with TARGET=android;
+                cpu,metal with TARGET=ios)
   --no-update   keep the current source checkouts
   --no-mail     write the report but do not e-mail it
   --label NAME  suffix for the run directory (runs/<date>-NAME)
@@ -59,7 +60,11 @@ family_skipped() {
 
 family_platform() { family_field "$1" platform; }
 
-target_platform() { if target_is_android; then echo "$ANDROID_PLATFORM_NAME"; else echo "$OS_NAME"; fi; }
+android_platform_name() { echo "$ANDROID_PLATFORM_NAME"; }
+
+ios_platform_name() { echo "$IOS_PLATFORM_NAME"; }
+
+target_platform() { if target_is_phone; then on_phone platform_name; else echo "$OS_NAME"; fi; }
 
 host_platform() { echo "${BENCH_TEST_PLATFORM:-$(target_platform)}"; }
 
@@ -106,6 +111,10 @@ fail() {
   printf '%s\n\nlog: %s\n' "$1" "$RUN_DIR/weekly.log" > "$RUN_DIR/failure.txt"
   mail_report "[speech-bench] $(machine_name) $(run_name): FAILED" "$RUN_DIR/failure.txt"
   exit 1
+}
+
+require_reachable_target() {
+  target_is_reachable || fail "$(unreachable_target_message)"
 }
 
 run_under_gpu_lease() {
@@ -161,7 +170,7 @@ main() {
   prepare_run_dir
   STARTED="$(utc_now)"
   log "start $(run_name) backends=$(resolve_backends)"
-  target_is_reachable || fail "the phone does not answer on adb (ANDROID_SERIAL=${ANDROID_SERIAL:-unset})"
+  require_reachable_target
   take_run_lock || fail "another weekly.sh run holds $(run_lock_dir) ($(run_lock_holder))"
   keep_awake
   if [ "$UPDATE" = 1 ]; then update_sources || fail "source update failed"; fi
@@ -170,6 +179,7 @@ main() {
   if [ "$UPDATE" = 0 ] && ! ggml_is_overridden; then
     in_tree_ggml_present || fail "missing in-tree ggml at $(ggml_cmake_source). Set GGML_PIN or GGML_BRANCH to use another checkout."
   fi
+  if target_answers_through_host_app; then require_reachable_target; fi
   FAMILIES="$(selected_families)"
   export SELECTED_FAMILIES="$FAMILIES"
   apply_quick_iterations

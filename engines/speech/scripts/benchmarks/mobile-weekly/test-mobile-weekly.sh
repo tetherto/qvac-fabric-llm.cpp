@@ -325,9 +325,19 @@ check_ios_wrapper_reports_interrupted_program() {
 check_ios_wrapper_maintenance() {
   run_through_ios_wrapper --release "$TMP/models" || fail "ios-exec.sh --release failed"
   [ ! -e "$(ios_work_dir)/host$TMP/models" ] || fail "released model files are still in the app's container"
-  [ "$(run_through_ios_wrapper --probe | sed -n 's/^physical_memory_kib //p')" -gt 0 ] || fail "--probe reports no device memory"
-  run_through_ios_wrapper --probe | grep -q '^thermal_state [0-9]' || fail "--probe reports no thermal state"
-  ok "the iOS wrapper releases mirrored files and reports the phone's memory and thermal state"
+  ok "the iOS wrapper releases mirrored files from the app's container"
+}
+
+check_ios_wrapper_probes_device() {
+  run_through_ios_wrapper --probe > "$TMP/ios-probe.txt" || fail "ios-exec.sh --probe failed"
+  [ "$(grep -cE '^(physical_memory_kib|thermal_state|processor_count) [0-9]+$' "$TMP/ios-probe.txt")" = 3 ] ||
+    fail "--probe lacks memory, thermal state or processor count: $(cat "$TMP/ios-probe.txt")"
+  grep -q "^device_model iPhone17,1$" "$TMP/ios-probe.txt" || fail "--probe reports no device model"
+  grep -q "^device_name Test iPhone$" "$TMP/ios-probe.txt" || fail "--probe cut a value with a space: $(cat "$TMP/ios-probe.txt")"
+  grep -q "^system_version 26.5$" "$TMP/ios-probe.txt" || fail "--probe reports no system version"
+  run_fake_tool_on_ios > /dev/null
+  if grep -q "physical_memory_kib" "$TMP/ios.err"; then fail "device facts leaked into a program run"; fi
+  ok "the iOS probe reports memory, thermal state, processors, system version and the device model, and only when asked"
 }
 
 check_ios_wrapper_version() {
@@ -365,6 +375,20 @@ check_ios_build_rejects_bad_requests() {
   ok "the iOS build rejects an unknown platform or backend and incomplete signing material"
 }
 
+check_ios_build_packs_host_only_app() {
+  local app="$TMP/ios-probe/SpeechBenchHost.app"
+  XCRUN="$SUPPORT/xcrun" FAKE_IOS_ROOT="$TMP/ios-simulator" bash "$HERE/build-ios.sh" --host-only --out "$TMP/ios-probe" --platform device \
+    --bundle-id com.example.bench > "$TMP/build.log" 2>&1 || fail "build-ios.sh --host-only failed: $(cat "$TMP/build.log")"
+  [ -s "$app/SpeechBenchHost" ] && [ -s "$app/build-id" ] || fail "the host-only app lacks its executable or build id"
+  grep -q "<string>com.example.bench</string>" "$app/Info.plist" || fail "the bundle id is not in Info.plist"
+  grep -q "<string>iPhoneOS</string>" "$app/Info.plist" || fail "the platform is not in Info.plist"
+  grep -q "<string>$(cat "$app/build-id")</string>" "$app/Info.plist" || fail "the build id is not the bundle version"
+  if grep -q "@[A-Z_]*@" "$app/Info.plist"; then fail "Info.plist keeps a placeholder"; fi
+  [ ! -e "$app/Frameworks" ] || fail "a host-only app embeds programs"
+  if bash "$HERE/build-ios.sh" --host-only --platform simulator 2> /dev/null; then fail "a host-only build without --out was accepted"; fi
+  ok "a host-only build packs the app without sources or programs and describes it in Info.plist"
+}
+
 check_ios_build_discards_another_platform() {
   local build="$TMP/ios-out/metal"
   mkdir -p "$build/speech"
@@ -396,9 +420,11 @@ main() {
   check_ios_wrapper_reports_missing_result
   check_ios_wrapper_reports_interrupted_program
   check_ios_wrapper_maintenance
+  check_ios_wrapper_probes_device
   check_ios_wrapper_version
   check_ios_device_transport
   check_ios_build_rejects_bad_requests
+  check_ios_build_packs_host_only_app
   check_ios_build_discards_another_platform
   echo "all $PASS checks passed"
 }
