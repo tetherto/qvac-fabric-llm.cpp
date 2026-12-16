@@ -31,6 +31,7 @@
       "audio8-clone-enc-f16": 18,
       "audio8-clone-enc-q8_0": 19,
       "chatterbox-mtl-clone": 19,
+      "cosyvoice3-clone": 24,
       "acestep-turbo-q8_0": 12,
       "acestep-turbo-q4_k_m": 16,
       "acestep-sft-q8_0": 45,
