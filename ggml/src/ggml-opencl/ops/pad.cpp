@@ -117,12 +117,7 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
     size_t global_work_size[] = { gws0, (size_t)d_ne1, (size_t)d_ne2*d_ne3 };
     size_t local_work_size[]  = { lws0, 1, 1 };
 
-    size_t * local_work_size_ptr = local_work_size;
-    if (d_ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
-        local_work_size_ptr = nullptr;
-    }
-
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
 void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -190,10 +185,5 @@ void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * src0, gg
     size_t global_work_size[] = { gws0, (size_t)ne1, (size_t)ne2*ne3 };
     size_t local_work_size[]  = { lws0, 1, 1 };
 
-    size_t * local_work_size_ptr = local_work_size;
-    if (ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
-        local_work_size_ptr = nullptr;
-    }
-
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }

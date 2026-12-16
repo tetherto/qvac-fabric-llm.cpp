@@ -1711,6 +1711,20 @@ static bool ggml_cl_q6_K_uses_noshuffle(const ggml_backend_opencl_context * back
 #endif
 }
 
+static void ggml_cl_ensure_kernels_loaded(ggml_backend_opencl_context * backend_ctx) {
+    if (!backend_ctx->program_cache_initialized) {
+        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
+        backend_ctx->program_cache_initialized = true;
+    }
+    load_cl_kernels(backend_ctx);
+}
+
+// A kernel whose source was missing stays null, and the op must fall back to the CPU
+static bool ggml_cl_kernel_loaded(ggml_backend_opencl_context * backend_ctx, const cl_kernel & kernel) {
+    ggml_cl_ensure_kernels_loaded(backend_ctx);
+    return kernel != nullptr;
+}
+
 // The optimized gemm and gemv kernels are used for large matrices without batch.
 // tensor is the quantized weights matrix.
 static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
@@ -1924,9 +1938,11 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (ggml_get_op_params_i32(op, 8) != 0) {
                 return false;
             }
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_cl_kernel_loaded(backend_ctx, backend_ctx->pad.kernel_pad);
         case GGML_OP_PAD_REFLECT_1D:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_cl_kernel_loaded(backend_ctx, backend_ctx->pad.kernel_pad_reflect_1d);
         case GGML_OP_UPSCALE: {
             ggml_scale_mode mode = (ggml_scale_mode)(ggml_get_op_params_i32(op, 0) & 0xFF);
             const bool antialias = (ggml_get_op_params_i32(op, 0) & GGML_SCALE_FLAG_ANTIALIAS) != 0;
@@ -2550,11 +2566,7 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
 
-    if (!backend_ctx->program_cache_initialized) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialized = true;
-    }
-    load_cl_kernels(backend_ctx);
+    ggml_cl_ensure_kernels_loaded(backend_ctx);
 
     // clCreateBuffer returns -61 for size 0
     size = std::max(size, (size_t)1);
