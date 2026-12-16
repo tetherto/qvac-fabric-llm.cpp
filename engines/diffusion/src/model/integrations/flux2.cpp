@@ -33,7 +33,7 @@ static bool build_flux2(const sd::model_builders::Context& ctx, const TokenizerC
     const auto& tensor_storage_map = ctx.tensor_storage_map;
     const auto version             = ctx.version;
     const auto& weight_manager     = ctx.weight_manager;
-    const bool load_on_demand      = flux2_coreml_load_on_demand(*sd_ctx_params);
+    const bool load_on_demand      = !ctx.flux2_ggml_fallback && flux2_coreml_load_on_demand(*sd_ctx_params);
     bool is_chroma                 = false;
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
@@ -44,7 +44,13 @@ static bool build_flux2(const sd::model_builders::Context& ctx, const TokenizerC
                                                                    tokenizers,
                                                                    sd_ctx_params->coreml_te_path,
                                                                    load_on_demand);
-    result.diffusion               = std::make_shared<FluxCoreMLRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
+    const auto backend             = ctx.backends.runtime_backend(SDBackendModule::DIFFUSION);
+    if (ctx.flux2_ggml_fallback) {
+        result.diffusion = std::make_shared<Flux::FluxRunner>(
+            backend, tensor_storage_map, "model.diffusion_model", version, weight_manager, sd_ctx_params->model_args);
+        return true;
+    }
+    result.diffusion               = std::make_shared<FluxCoreMLRunner>(backend,
                                                                         tensor_storage_map,
                                                                         "model.diffusion_model",
                                                                         version,

@@ -166,14 +166,13 @@ namespace flux_coreml_detail {
                                  : "?";
     }
 
-#if TARGET_OS_OSX
     struct FluxInputShapes {
         NSArray<NSNumber*>* __strong latent    = nil;
         NSArray<NSNumber*>* __strong reference = nil;
     };
 
     static FluxInputShapes single_function_input_shapes(const std::vector<NSURL*>& urls) {
-        if (@available(macOS 15.0, *)) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
             std::vector<MLModelDescription*> stages;
             stages.reserve(urls.size());
             for (NSURL* url : urls) {
@@ -196,6 +195,7 @@ namespace flux_coreml_detail {
         return {};
     }
 
+#if TARGET_OS_OSX
     static bool has_at_least_tokens(NSArray<NSNumber*>* shape, int tokens) {
         return shape.count == 4 && shape[2].doubleValue * shape[3].doubleValue >= tokens;
     }
@@ -255,7 +255,7 @@ namespace flux_coreml_detail {
 
 }  // namespace flux_coreml_detail
 
-FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
+FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool shapes_only) {
     @autoreleasepool {
         if (!path || !path[0]) {
             *error = "Core ML model path is empty";
@@ -315,7 +315,13 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
         }
         if (result->functions.empty()) {
             result->functions.emplace_back();
-            if (!flux_coreml_detail::load_function(result.get(), result->functions[0], error))
+            auto& f = result->functions.front();
+            if (shapes_only) {
+                const auto shapes = flux_coreml_detail::single_function_input_shapes(result->urls);
+                f.latent = shapes.latent;
+                f.reference = shapes.reference;
+            }
+            if (!f.latent && !flux_coreml_detail::load_function(result.get(), f, error))
                 return nullptr;
         }
         std::string sizes;
@@ -329,6 +335,24 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
 
 void flux_coreml_close(FluxCoreMLModel* model) {
     delete model;
+}
+
+static FluxCoreMLShape flux_shape(NSArray<NSNumber*>* shape) {
+    return {shape[3].longLongValue, shape[2].longLongValue, shape[1].longLongValue, shape[0].longLongValue};
+}
+
+std::vector<FluxCoreMLInputs> flux_coreml_input_shapes(FluxCoreMLModel* model) {
+    std::lock_guard<std::mutex> lock(model->prediction_mutex);
+    std::vector<FluxCoreMLInputs> inputs;
+    for (const auto& function : model->functions) {
+        if (function.latent.count != 4 || (function.reference && function.reference.count != 4))
+            continue;
+        FluxCoreMLInputs shape{flux_shape(function.latent), std::nullopt};
+        if (function.reference)
+            shape.reference = flux_shape(function.reference);
+        inputs.push_back(shape);
+    }
+    return inputs;
 }
 
 bool flux_coreml_predict(FluxCoreMLModel* model,

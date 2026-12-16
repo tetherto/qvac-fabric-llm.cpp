@@ -62,6 +62,9 @@ struct CoreMLTinyImageAutoEncoder : public TinyImageAutoEncoder {
             const int64_t n                = x.dim() == 4 ? s[3] : 1;
             const int64_t f                = coreml->scale();
             const int64_t latent_shape[4]  = {n, s[2], s[1], s[0]};
+            if (version == VERSION_FLUX2_KLEIN && !coreml->supports_latent_shape(latent_shape)) {
+                return TinyImageAutoEncoder::decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent);
+            }
             const int64_t image_shape[4]   = {n, 3, s[1] * f, s[0] * f};
             std::vector<int64_t> out_shape = {s[0] * f, s[1] * f, 3};
             if (x.dim() == 4) {
