@@ -6158,6 +6158,51 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// Materializing the second gate prevents fusion. Compare on the same backend so that
+// both paths use the same Q8_1 activation quantization and dot product order.
+struct test_hc_up_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int64_t rank;
+    ggml_tensor * mixed = nullptr;
+    ggml_tensor * reference = nullptr;
+
+    test_hc_up_mix(int64_t n_embd, int64_t n_tokens, int64_t rank = 256) :
+        n_embd(n_embd), n_tokens(n_tokens), rank(rank) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DSV4_HC_UP_MIX"; }
+    std::string vars() override { return VARS_TO_STR3(n_embd, n_tokens, rank); }
+    bool run_whole_graph() override { return true; }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return { mixed, reference };
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        return memcmp(a, b, count * sizeof(float)) != 0 ? 1.0 : 0.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = test_dsv4_hc::hc;
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_tokens);
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, rank, n_embd * hc);
+        auto mix = [&](bool materialize) {
+            ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+            if (materialize) {
+                ggml_set_output(gate);
+            }
+            // Use a non-default scale to catch a hard-coded mean.
+            return ggml_dsv4_hc_pre_gated(ctx, x, ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 0.5f);
+        };
+        mixed     = mix(false);
+        reference = mix(true);
+        ggml_set_output(mixed);
+        ggml_set_output(reference);
+        return ggml_add(ctx, mixed, reference);
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -18993,6 +19038,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
+
+    // Qwen4 prefill, the edges of the 64-token tile, decode and unsupported layouts.
+    test_cases.emplace_back(new test_hc_up_mix(2048, 512));
+    for (int nt : { 1, 63, 64, 65 }) {
+        test_cases.emplace_back(new test_hc_up_mix(128, nt));
+    }
+    test_cases.emplace_back(new test_hc_up_mix(127, 65));
+    test_cases.emplace_back(new test_hc_up_mix(128, 65, 128));
 
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));

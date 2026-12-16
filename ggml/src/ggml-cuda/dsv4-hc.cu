@@ -1,5 +1,8 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "quantize.cuh"
+#endif
 
 
 static constexpr int DSV4_HC = 4;
@@ -143,6 +146,125 @@ static __global__ void dsv4_hc_pre_f32(
     }
 
     dst[i0*sd0 + it*sd1] = scale * sum;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One complete Qwen4 up projection along K. Each pair of 16x8 MMA fragments holds
+// the same eight features of all four streams, so the mix needs no warp reduction.
+static constexpr int HC_RANK     = 2 * QK8_1_MMQ;
+static constexpr int HC_TOKENS   = 64;
+static constexpr int HC_ROWS     = 128;
+static constexpr int HC_FEATURES = HC_ROWS / DSV4_HC;
+static constexpr int HC_WARPS    = 8;
+
+static __global__ void hc_up_mix_q8_0(const block_q8_0 * __restrict__ up,
+                                      const int * __restrict__ lo,
+                                      const float * __restrict__ x,
+                                      float * __restrict__ dst,
+                                      int   n_embd,
+                                      int   nt,
+                                      float scale) {
+#    ifdef BLACKWELL_MMA_AVAILABLE
+    using frag            = ggml_cuda_mma::tile<16, 8, int>;
+    constexpr int  R      = frag::I / 2;
+    constexpr int  blocks = HC_RANK / QK8_0;
+    constexpr auto config = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, HC_TOKENS, false, GGML_PREC_Q8);
+    static_assert(config.sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0 && config.I == HC_ROWS &&
+                      config.nthreads == HC_WARPS * WARP_SIZE && config.rows_per_warp() == R * DSV4_HC &&
+                      config.K_vram == HC_RANK,
+                  "Unexpected Q8_0 MMA tile");
+    constexpr int stride = ggml_cuda_mmq_get_sram_stride(config.sram_layout);
+    __shared__ __align__(16) int weights[HC_ROWS * stride];
+    __shared__ __align__(16) int activations[HC_TOKENS * MMQ_TILE_Y_K];
+    const int                    feature = blockIdx.x * HC_FEATURES;
+    const int                    token   = blockIdx.y * HC_TOKENS;
+    const int                    lane    = threadIdx.x;
+    const int                    warp    = threadIdx.y;
+
+    // Load the normal Q8_0 MMQ tile with stream-major rows interleaved in groups of R.
+#        pragma unroll
+    for (int i = warp; i < HC_ROWS; i += HC_WARPS) {
+        const int          row = feature + i / (DSV4_HC * R) * R + i % R + (i / R % DSV4_HC) * n_embd;
+        const block_q8_0 * w   = up + row * blocks;
+#        pragma unroll
+        for (int k = 0; k < blocks; k += WARP_SIZE / QI8_0) {
+            weights[i * stride + k * QI8_0 + lane] = get_int_b2(w[k + lane / QI8_0].qs, lane % QI8_0);
+        }
+        if (lane < blocks) {
+            ((float *) weights)[i * stride + blocks * QI8_0 + lane] = w[lane].d;
+        }
+    }
+
+    float gates[HC_TOKENS * HC_ROWS / (HC_WARPS * WARP_SIZE)] = {};
+#        pragma unroll
+    for (int half_k = 0; half_k < HC_RANK / QK8_1_MMQ; ++half_k) {
+#        pragma unroll
+        for (int j = warp * WARP_SIZE + lane; j < HC_TOKENS * MMQ_TILE_Y_K; j += HC_WARPS * WARP_SIZE) {
+            activations[j] = token + j / MMQ_TILE_Y_K < nt ? lo[(half_k * nt + token) * MMQ_TILE_Y_K + j] : 0;
+        }
+        __syncthreads();
+        ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<GGML_TYPE_Q8_0, HC_TOKENS, false, MMQ_Q8_1_DS_LAYOUT_D4>(
+            weights, activations, gates, half_k * MMQ_TILE_NE_K);
+        __syncthreads();
+    }
+
+    const int f = feature + (warp / 2) * R + frag::get_i(0);
+#        pragma unroll
+    for (int j = 0; j < HC_TOKENS / (2 * frag::J); ++j) {
+#        pragma unroll
+        for (int l = 0; l < frag::ne / 2; ++l) {
+            const int t = token + (2 * j + warp % 2) * frag::J + frag::get_j(l);
+            if (t < nt) {
+                float sum = 0.0f;
+#        pragma unroll
+                for (int s = 0; s < DSV4_HC; ++s) {
+                    const float g = gates[(j * DSV4_HC + s) * (frag::ne / 2) + l];
+                    sum += x[(t * DSV4_HC + s) * n_embd + f] * (1.0f / (1.0f + expf(-g)));
+                }
+                dst[t * n_embd + f] = scale * sum;
+            }
+        }
+    }
+#    else
+    GGML_UNUSED_VARS(up, lo, x, dst, n_embd, nt, scale);
+    NO_DEVICE_CODE;
+#    endif
+}
+#endif
+
+bool ggml_cuda_try_hc_up_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto * w  = up->src[0];
+    const auto * lo = up->src[1];
+    const auto * x  = dst->src[0];
+    const int    cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!blackwell_mma_available(cc) || w->type != GGML_TYPE_Q8_0 || lo->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_matrix(w) ||
+        !ggml_is_matrix(lo) || w->ne[0] != HC_RANK || x->ne[1] != DSV4_HC || w->ne[1] != x->ne[0] * DSV4_HC ||
+        x->ne[0] % HC_FEATURES || lo->ne[1] != x->ne[2] || lo->ne[1] < HC_TOKENS ||
+        lo->ne[1] > 65535 * HC_TOKENS ||  // CUDA grid.y limit
+        ggml_nelements(x) > INT_MAX || !ggml_is_contiguous(w) || !ggml_is_contiguous(lo) || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(dst) || (uintptr_t) w->data % alignof(block_q8_0) ||
+        (uintptr_t) lo->data % alignof(float4) || !ggml_cuda_should_use_mmq(w->type, cc, lo->ne[1], 0)) {
+        return false;
+    }
+
+    const int                            nt     = lo->ne[1];
+    const int                            n_embd = x->ne[0];
+    ggml_cuda_pool_alloc<block_q8_1_mmq> q(ctx.pool(), nt * (HC_RANK / QK8_1_MMQ));
+    quantize_mmq_q8_1_cuda((const float *) lo->data, nullptr, q.get(), w->type, HC_RANK, HC_RANK, 0, 0, HC_RANK, nt, 1,
+                           1, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(n_embd / HC_FEATURES, (nt + HC_TOKENS - 1) / HC_TOKENS);
+    hc_up_mix_q8_0<<<grid, dim3(WARP_SIZE, HC_WARPS), 0, ctx.stream()>>>(
+        (const block_q8_0 *) w->data, (const int *) q.get(), (const float *) x->data, (float *) dst->data, n_embd, nt,
+        ggml_get_op_params_f32(dst, 0));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, up, dst);
+    return false;
+#endif
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp

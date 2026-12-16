@@ -6180,6 +6180,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // Qwen4 HC up projection. The gate and its reshape disappear, so neither may have another reader.
+    if (node->op == GGML_OP_MUL_MAT && node->ne[1] > 1 && i + 2 < cgraph->n_nodes &&
+        cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i + 2 })) {
+        const ggml_tensor * gate = cgraph->nodes[i + 1];
+        ggml_tensor *       mix  = cgraph->nodes[i + 2];
+        // The first kernel finishes quantizing src[1] to private storage before the second writes mix.
+        // Only the projection weights and normalized streams still have to be live during the write.
+        if (gate->src[0] == node && mix->src[1] == gate && mix->src[0] != gate && mix->src[0] != node &&
+            ggml_get_op_params_i32(mix, 1) && node->src[0]->buffer != nullptr &&
+            ggml_backend_buffer_get_type(node->src[0]->buffer) == ggml_backend_cuda_buffer_type(cuda_ctx->device) &&
+            !ggml_cuda_tensors_overlap(mix, node->src[0]) && !ggml_cuda_tensors_overlap(mix, mix->src[0]) &&
+            ggml_cuda_try_hc_up_mix(*cuda_ctx, node, mix)) {
+            return 2;
+        }
+    }
+
     // the conv of a concat that ran direct: its concat holds only the tail columns
     if (node->op == GGML_OP_SSM_CONV && cuda_ctx->ssm_conv_direct_concats.erase(node->src[0]) != 0) {
         ggml_cuda_op_ssm_conv_direct(*cuda_ctx, node, cgraph->nodes[i + 1]);
