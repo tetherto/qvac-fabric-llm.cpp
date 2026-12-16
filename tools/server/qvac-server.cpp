@@ -159,6 +159,10 @@ struct generation_parameter_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+struct generation_constraint_error : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 std::string expected_property_type(const std::string & key, const char * type) {
     return "Expected property " + key + " to be of type " + type;
 }
@@ -618,24 +622,6 @@ prepared_request chat_body(const json &                     input,
                 } catch (const std::invalid_argument & e) {
                     throw generation_parameter_error(e.what());
                 }
-            } else if (key == "tool_choice") {
-                const auto choice = value.get<std::string>();
-                if (choice == "auto" || choice == "none" || choice == "required") {
-                    body[key] = choice;
-                } else {
-                    json selected = json::array();
-                    for (const auto & tool : tools) {
-                        if (tool.at("function").at("name") == choice) {
-                            selected.push_back(tool);
-                        }
-                    }
-                    if (selected.empty()) {
-                        throw std::invalid_argument("generationParams.tool_choice names an undeclared function: " +
-                                                    choice);
-                    }
-                    body["tools"] = selected;
-                    body[key]     = "required";
-                }
             } else {
                 body[key] = value;
             }
@@ -644,8 +630,27 @@ prepared_request chat_body(const json &                     input,
             throw generation_parameter_error(
                 "generationParams.grammar and generationParams.json_schema are mutually exclusive");
         }
+        const auto choice = json_value(body, "tool_choice", std::string());
+        if (!choice.empty() && choice != "auto" && choice != "none" && choice != "required") {
+            json selected = json::array();
+            for (const auto & tool : tools) {
+                if (tool.at("function").at("name") == choice) {
+                    selected.push_back(tool);
+                }
+            }
+            if (selected.empty()) {
+                throw generation_constraint_error("generationParams.tool_choice names an undeclared function: " +
+                                                  choice);
+            }
+            body["tools"] = std::move(selected);
+            body["tool_choice"] = "required";
+        }
         if (body.contains("json_schema") && body.at("json_schema").is_string()) {
-            body["json_schema"] = json::parse(body.at("json_schema").get<std::string>());
+            try {
+                body["json_schema"] = json::parse(body.at("json_schema").get<std::string>());
+            } catch (const common_json_error & e) {
+                throw generation_constraint_error(std::string("invalid generationParams.json_schema: ") + e.what());
+            }
         }
     }
     if (json_value(*text, "prefill", false)) {
@@ -1861,11 +1866,8 @@ int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uin
         qvac_fabric_server::cooperative_job job;
         try {
             job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
-        } catch (const generation_parameter_error & e) {
-            if (server->params.n_parallel > 1) {
-                throw;
-            }
-            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
+        } catch (const generation_constraint_error & e) {
+            job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
         } catch (const server_image_preflight_error & e) {
             job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
         }
