@@ -428,6 +428,14 @@ llama_test(
     ARGS "${MODEL_DIR}/llama-dense.gguf"
 )
 set_tests_properties(test-fit-measured PROPERTIES FIXTURES_REQUIRED generate-models)
+# on qwen3, enabling layer inputs grows the compute buffers
+llama_test(
+    test-fit-measured
+    NAME test-fit-measured-qwen3
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen3-dense.gguf"
+)
+set_tests_properties(test-fit-measured-qwen3 PROPERTIES FIXTURES_REQUIRED generate-models)
 
 llama_build(test-fusion.cpp)
 
