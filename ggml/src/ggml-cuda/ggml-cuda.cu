@@ -5966,6 +5966,7 @@ static bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cud
 struct ggml_cuda_cutlass_activation_plan;
 static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
         ggml_cuda_cutlass_activation_plan & plan, ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
 // whether the bytes of a and b intersect; for a strided view the span from its first to its last element counts
 static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     if (a->data == nullptr || b->data == nullptr) {
@@ -6009,9 +6010,9 @@ static int ggml_cuda_match_hc_post_rms_norm(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * mul = cgraph->nodes[h + 2];
     // exactly one MUL operand is the norm, the other is a weight from outside the chain: the kernel never writes rms,
     // and it writes hc while it reads the weight
-    const bool rms_first  = mul->src[0] == rms;
-    const bool rms_second = mul->src[1] == rms;
-    const ggml_tensor * w = rms_first ? mul->src[1] : mul->src[0];
+    const bool          rms_first  = mul->src[0] == rms;
+    const bool          rms_second = mul->src[1] == rms;
+    const ggml_tensor * w          = rms_first ? mul->src[1] : mul->src[0];
     if (hc->src[3] != nullptr || rms->src[0] != hc || rms_first == rms_second || w == hc ||
         !ggml_cuda_hc_post_rms_norm_mul_supported(hc, rms, mul, gated ? node : nullptr)) {
         return 0;
