@@ -280,9 +280,9 @@ llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_
         require(state->ready && state->done && state->queue, "could not create Core ML FFN synchronization objects");
         MLModelConfiguration * configuration = [[MLModelConfiguration alloc] init];
         configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-        // every bundled template except the Qwen3.8-27B ones also has the small function. The Neural Engine keeps a
-        // copy of the weights per loaded function, so 4B and 9B load only the small one: both do not fit in 16 GB
-        // next to the model and a batched-decode KV cache.
+        // every bundled template except the Qwen3.8-27B ones also has the small function. 4B and 9B load only the small
+        // one: with both loaded, batched decode nearly ran out of memory on a 16 GB Mac (likely a Neural Engine weight
+        // copy per loaded function).
         const bool has_small = hidden != 5120 && state->packages == 1;
         const bool has_large = !q9b && !q4b;
         MLModelConfiguration * small_configuration = nil;
