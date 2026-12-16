@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 
@@ -380,6 +382,126 @@ bool mtmd_qwen3tts_speaker_encode(mtmd_qwen3tts_speaker & speaker, const mtmd_im
             }
         } @catch (NSException * e) {
             error = e.reason ? e.reason.UTF8String : "Core ML speaker prediction exception";
+        }
+        return false;
+    }
+}
+
+struct mtmd_qwen3tts_decoder {
+    MLModel * model = nil;
+    std::mutex mutex; // multiple streams may share this model
+    static constexpr size_t history_size = 128160;
+    static constexpr size_t samples_per_frame = 1920;
+
+    void predict(const std::vector<float> & features, std::vector<float> & history, std::vector<float> & pcm);
+};
+
+std::shared_ptr<mtmd_qwen3tts_decoder> mtmd_qwen3tts_decoder_load(const char * path, const std::string & mmproj_path,
+                                                                    std::string & error) {
+    @autoreleasepool {
+        @try {
+            try {
+                if (@available(macOS 15.0, iOS 18.0, *)) {
+                    require(contains_ane(MLModel.availableComputeDevices), "no Apple Neural Engine device available");
+                } else {
+                    throw std::runtime_error("Qwen3-TTS Core ML requires macOS 15 or iOS 18");
+                }
+                NSURL * url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+                require([url.pathExtension isEqualToString:@"mlmodelc"], "expected a compiled .mlmodelc decoder");
+                MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
+                config.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                NSError * failure = nil;
+                MLModel * model = [MLModel modelWithContentsOfURL:url configuration:config error:&failure];
+                require(model != nil, "cannot load Core ML decoder", failure);
+                verify_fingerprint(model, mmproj_path, @"qwen3tts_decoder_contract", @"1");
+
+                constexpr size_t history = mtmd_qwen3tts_decoder::history_size;
+                MLModelDescription * desc = model.modelDescription;
+                require(has_feature(desc.inputDescriptionsByName, @"features", @[@1, @1024, @1, @32]) &&
+                        has_feature(desc.inputDescriptionsByName, @"history", @[@(history)]) &&
+                        has_feature(desc.outputDescriptionsByName, @"pcm", @[@15360]) &&
+                        has_feature(desc.outputDescriptionsByName, @"updated", @[@(3 * history)]),
+                        "unexpected Qwen3-TTS decoder signature");
+                auto decoder = std::make_shared<mtmd_qwen3tts_decoder>();
+                decoder->model = model;
+                return decoder;
+            } catch (const std::exception & failure) {
+                error = failure.what();
+            }
+        } @catch (NSException * failure) {
+            const char * reason = failure.reason.UTF8String;
+            error = reason ? reason : "Core ML decoder load exception";
+        }
+        return nullptr;
+    }
+}
+
+void mtmd_qwen3tts_decoder::predict(const std::vector<float> & features, std::vector<float> & history,
+                                    std::vector<float> & pcm) {
+    constexpr size_t channels = 1024;
+    constexpr size_t span = 4;
+    const size_t frames = features.size() / (channels * span);
+    require(frames > 0 && frames <= 8 && frames * channels * span == features.size(), "invalid DAC input size");
+    if (history.empty()) {
+        history.resize(history_size, 0.0f);
+    }
+    require(history.size() == history_size, "invalid DAC history size");
+
+    NSError * error = nil;
+    MLMultiArray * input = [[MLMultiArray alloc] initWithShape:@[@1, @1024, @1, @32]
+                                                      dataType:MLMultiArrayDataTypeFloat32 error:&error];
+    MLMultiArray * past = [[MLMultiArray alloc] initWithShape:@[@(history_size)]
+                                                     dataType:MLMultiArrayDataTypeFloat32 error:&error];
+    require(input && past, "cannot allocate DAC inputs", error);
+    require(input.strides[3].intValue == 1 && input.strides[1].intValue == 32 && past.strides[0].intValue == 1,
+            "unexpected DAC input layout");
+    auto * dst = static_cast<float *>(input.dataPointer);
+    for (size_t ch = 0; ch < channels; ++ch) {
+        std::copy_n(features.data() + ch * frames * span, frames * span, dst + ch * 32);
+        std::fill(dst + ch * 32 + frames * span, dst + (ch + 1) * 32, 0.0f);
+    }
+    std::memcpy(past.dataPointer, history.data(), history_size * sizeof(float));
+    auto * inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+        @"features": [MLFeatureValue featureValueWithMultiArray:input],
+        @"history":  [MLFeatureValue featureValueWithMultiArray:past],
+    } error:&error];
+    require(inputs != nil, "cannot bind DAC inputs", error);
+    std::lock_guard<std::mutex> lock(mutex);
+    id<MLFeatureProvider> result = [model predictionFromFeatures:inputs error:&error];
+    require(result != nil, "Core ML decoder prediction failed", error);
+    MLMultiArray * audio = [result featureValueForName:@"pcm"].multiArrayValue;
+    MLMultiArray * next = [result featureValueForName:@"updated"].multiArrayValue;
+    require(has_shape(audio, @[@15360]) && has_shape(next, @[@(3 * history_size)]) &&
+            audio.strides[0].intValue == 1 && next.strides[0].intValue == 1, "unexpected DAC output layout");
+
+    const auto * samples = static_cast<const float *>(audio.dataPointer);
+    const size_t count = frames * samples_per_frame;
+    require(std::all_of(samples, samples + count, [](float x) { return std::isfinite(x) && std::abs(x) <= 1.0f; }),
+            "invalid Core ML decoder audio");
+    // Other lengths are final partial chunks. Only their valid PCM prefix is consumed.
+    if (frames == 2 || frames == 4 || frames == 8) {
+        const size_t slot = frames == 2 ? 0 : frames == 4 ? 1 : 2;
+        const auto * state = static_cast<const float *>(next.dataPointer) + slot * history_size;
+        require(std::all_of(state, state + history_size, [](float x) { return std::isfinite(x); }),
+                "non-finite Core ML decoder history");
+        history.assign(state, state + history_size);
+    }
+    pcm.assign(samples, samples + count);
+}
+
+bool mtmd_qwen3tts_decoder_predict(mtmd_qwen3tts_decoder & decoder, const std::vector<float> & features,
+                                    std::vector<float> & history, std::vector<float> & pcm, std::string & error) {
+    @autoreleasepool {
+        @try {
+            try {
+                decoder.predict(features, history, pcm);
+                return true;
+            } catch (const std::exception & failure) {
+                error = failure.what();
+            }
+        } @catch (NSException * failure) {
+            const char * reason = failure.reason.UTF8String;
+            error = reason ? reason : "Core ML decoder prediction exception";
         }
         return false;
     }

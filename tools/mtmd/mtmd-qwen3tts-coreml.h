@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,12 @@ mtmd_qwen3tts_speaker * mtmd_qwen3tts_speaker_load(const char * path, const std:
 void mtmd_qwen3tts_speaker_free(mtmd_qwen3tts_speaker * speaker);
 bool mtmd_qwen3tts_speaker_encode(mtmd_qwen3tts_speaker & speaker, const mtmd_image_f32 & mel,
                                   std::vector<float> & out, std::string & error);
+
+struct mtmd_qwen3tts_decoder;
+std::shared_ptr<mtmd_qwen3tts_decoder> mtmd_qwen3tts_decoder_load(const char * path, const std::string & mmproj_path,
+                                                                    std::string & error);
+bool mtmd_qwen3tts_decoder_predict(mtmd_qwen3tts_decoder & decoder, const std::vector<float> & features,
+                                    std::vector<float> & history, std::vector<float> & pcm, std::string & error);
 
 struct mtmd_qwen3tts_coreml;
 struct mtmd_subctx_encode_params;

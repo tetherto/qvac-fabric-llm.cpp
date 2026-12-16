@@ -3,7 +3,7 @@
 `tts_cpp::qwen3tts::Engine` uses Fabric's libllama talker and libmtmd speaker,
 code predictor, and waveform decoder. The engine owns the loaded models and
 supports repeat requests, one-shot synthesis, and native 24 kHz mono PCM
-streaming. It delivers the first four 80 ms codec frames as a chunk, then
+streaming. By default it delivers the first four 80 ms codec frames as a chunk, then
 decodes eight frames at a time and drains the final partial chunk.
 
 | Checkpoint | Controls |
@@ -145,17 +145,28 @@ is called. It has no effect while the engine is idle. File loading and decoding
 run to completion before cancellation takes effect. The engine can serve
 another request after either form of cancellation.
 
+When linking an installed Fabric package, use libmtmd with Qwen3-TTS ABI 3.
+Rebuild the engine and consumers together after updating the public options.
+
 On Apple builds, set `MTMD_QWEN3TTS_COREML=ON`. Use
 `tools/mtmd/export_qwen3tts_speaker.py` and set `EngineOptions::speaker_coreml_model_path`
 to the compiled speaker model. The speaker encoder falls back to GGML on failure.
 Check `speaker_used_coreml()` after encoding a voice reference.
 
+For streaming, export the waveform decoder with `tools/mtmd/export_qwen3tts_decoder.py`
+and set `EngineOptions::decoder_coreml_model_path` to its compiled directory.
+The decoder loads in the background. Streams started while it loads use GGML.
+Once ready, the first packet contains two frames (160 ms). Later packets overlap decoding
+with generation. One-shot requests and cloning with a reference transcript
+use the native decoder. Check `decoder_used_coreml()` after receiving a packet.
+Set `QWEN3_TTS_TEST_COREML_DECODER` to exercise this path in the engine test.
+
 To enable the code predictor independently, use
 `tools/mtmd/export_qwen3tts_coreml.py` to export a code predictor from the exact
 projector GGUF. Pass the compiled `.mlmodelc` in
 `EngineOptions::coreml_model_path`. Set `coreml_required` to make a sidecar
-failure stop synthesis. The talker and waveform decoder use the selected
-GGML backend. [Core ML export and verification](../../../../docs/coreml-qwen3-tts.md)
+failure stop synthesis. The talker uses the selected GGML backend.
+[Core ML export and verification](../../../../docs/coreml-qwen3-tts.md)
 
 ## Tests
 

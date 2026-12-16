@@ -162,6 +162,7 @@ struct Engine::Impl {
         codec_params.audio_code_predictor_coreml_model = options.coreml_model_path.c_str();
         codec_params.audio_code_predictor_coreml_required = options.coreml_required;
         codec_params.audio_speaker_coreml_model = options.speaker_coreml_model_path.c_str();
+        codec_params.audio_decoder_coreml_model = options.decoder_coreml_model_path.c_str();
         codec.reset(mtmd_init_from_file(options.codec_path.c_str(), model.get(), codec_params));
         if (!codec || mtmd_gen_audio_get_info(codec.get()).type != MTMD_GEN_AUDIO_TYPE_QWEN3TTS) {
             throw std::runtime_error("Failed to load a matching Qwen3-TTS codec");
@@ -377,6 +378,14 @@ CoreMLStatus Engine::coreml_status() const noexcept {
         case MTMD_AUDIO_CODE_PREDICTOR_COREML_FALLBACK: return CoreMLStatus::fallback;
         default:                                      return CoreMLStatus::off;
     }
+}
+
+bool Engine::wait_for_coreml_decoder() const {
+    return mtmd_audio_decoder_wait_for_coreml(impl_->codec.get());
+}
+
+bool Engine::decoder_used_coreml() const noexcept {
+    return mtmd_audio_decoder_used_coreml(impl_->codec.get());
 }
 
 bool Engine::speaker_used_coreml() const noexcept {

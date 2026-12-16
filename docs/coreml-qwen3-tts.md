@@ -1,8 +1,8 @@
 # Qwen3-TTS on Core ML
 
-On Apple Silicon, libmtmd can run the Qwen3-TTS code predictor through Core ML with `CPU_AND_NE` compute units. The code predictor generates the 15 acoustic codes following each talker code. The optional speaker encoder uses the CPU and GPU independently of the predictor. The talker and waveform decoder use their selected GGML backends.
+On Apple Silicon, libmtmd supports independent Core ML sidecars for the Qwen3-TTS speaker encoder, streaming waveform decoder and code predictor. The speaker encoder requests the CPU and GPU. The waveform decoder and predictor request the CPU and Neural Engine. These settings allow Core ML to place operations on the CPU. The talker always uses its selected GGML backend.
 
-Build with `-DMTMD_QWEN3TTS_COREML=ON`. An empty `MTMD_QWEN3TTS_COREML` follows `LLAMA_COREML` on each configure. Both sidecars require macOS 15 or iOS 18. The predictor also requires an available Apple Neural Engine.
+Build with `-DMTMD_QWEN3TTS_COREML=ON`. An empty `MTMD_QWEN3TTS_COREML` follows `LLAMA_COREML` on each configure. All three sidecars require macOS 15 or iOS 18. The streaming decoder and predictor also require an available Apple Neural Engine.
 
 ## Speaker encoder
 
@@ -22,6 +22,27 @@ Set `mtmd_context_params.audio_speaker_coreml_model` to a compiled path, an empt
 QWEN3_TTS_TEST_MODEL="$TALKER" QWEN3_TTS_TEST_MMPROJ="$MMPROJ" \
 QWEN3_TTS_TEST_COREML_SPEAKER="$PWD/speaker.mlmodelc" \
   ctest --test-dir build -R '^test-qwen3tts-speaker-coreml$' --output-on-failure
+```
+
+## Streaming waveform decoder
+
+Export the FP16 DAC from the same GGUF projector that the engine loads. Core ML may compile the model for the device at load time. The engine starts loading in the background. Streams that start before the decoder is ready stay on GGML, and later streams can use the sidecar. Reuse the engine across utterances. Destroying the engine waits for pending compilation. For benchmarks, call `Engine::wait_for_coreml_decoder()` or `mtmd_audio_decoder_wait_for_coreml()` before timing. Both return false if the decoder is unavailable.
+
+```sh
+python tools/mtmd/export_qwen3tts_decoder.py "$MMPROJ" decoder.mlpackage
+xcrun coremlcompiler compile decoder.mlpackage .
+```
+
+For tts-cpp, set `EngineOptions::decoder_coreml_model_path` to the compiled `.mlmodelc` directory and use `synthesize_stream`. For the libmtmd generation helper, enable streaming and set `mtmd_context_params.audio_decoder_coreml_model` to a compiled path, an empty string to disable, or NULL to read `MTMD_QWEN3TTS_COREML_DECODER`. Leave the predictor path empty to keep code generation on GGML.
+
+GGML decodes the codes through the upsampling layers. Core ML runs the final convolutional decoder. The first two frames (160 ms of audio) run synchronously. Subsequent groups of two, four and then eight frames run on a worker while the talker and predictor advance. Each stream owns its convolution history. Flush drains pending work and emits only valid samples from a partial packet. Callbacks run on the synthesis thread and may receive multiple ready packets together.
+
+One-shot synthesis, transcript-conditioned cloning and direct `mtmd_gen_audio_process` calls use the native decoder. A missing, incompatible or mismatched sidecar also uses the native decoder. On prediction failure the stream replays its saved codes to rebuild GGML history, discards previously delivered PCM and continues on GGML. Recovery can pause playback in long streams. Check `Engine::decoder_used_coreml()` or `mtmd_audio_decoder_used_coreml()` for the latest completed packet.
+
+```sh
+QWEN3_TTS_TEST_MODEL="$TALKER" QWEN3_TTS_TEST_MMPROJ="$MMPROJ" \
+QWEN3_TTS_TEST_COREML_DECODER="$PWD/decoder.mlmodelc" \
+  ctest --test-dir build -R '^test-qwen3tts-decoder-coreml$' --output-on-failure
 ```
 
 ## Code predictor

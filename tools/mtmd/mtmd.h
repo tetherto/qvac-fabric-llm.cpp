@@ -182,6 +182,8 @@ struct mtmd_context_params {
 
     // Optional compiled speaker encoder. NULL reads MTMD_QWEN3TTS_COREML_SPEAKER, "" disables it.
     const char * audio_speaker_coreml_model;
+    // Optional compiled streaming DAC. NULL reads MTMD_QWEN3TTS_COREML_DECODER, "" disables it.
+    const char * audio_decoder_coreml_model;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -558,6 +560,10 @@ enum mtmd_audio_code_predictor_coreml_status {
 
 // True if the most recent Qwen3-TTS speaker encoding used Core ML.
 MTMD_API bool mtmd_audio_speaker_used_coreml(const mtmd_context * ctx);
+// Wait for the optional decoder load. Returns false if unavailable. Normal synthesis never waits.
+MTMD_API bool mtmd_audio_decoder_wait_for_coreml(mtmd_context * ctx);
+// True if the latest completed streaming decoder chunk used Core ML.
+MTMD_API bool mtmd_audio_decoder_used_coreml(const mtmd_context * ctx);
 
 MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
 

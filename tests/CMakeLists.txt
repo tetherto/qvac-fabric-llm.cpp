@@ -886,6 +886,8 @@ if (LLAMA_MTMD)
         set_tests_properties(test-qwen3tts-coreml PROPERTIES SKIP_RETURN_CODE 77)
         llama_build_and_test(test-qwen3tts-speaker-coreml.cpp LABEL "model behavior" LINK mtmd llama)
         set_tests_properties(test-qwen3tts-speaker-coreml PROPERTIES SKIP_RETURN_CODE 77)
+        llama_build_and_test(test-qwen3tts-decoder-coreml.cpp LABEL "model behavior" LINK mtmd llama)
+        set_tests_properties(test-qwen3tts-decoder-coreml PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     # QVAC-21914: clip flash-attention AUTO budget arithmetic (pure CPU).
