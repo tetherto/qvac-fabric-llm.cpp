@@ -72,6 +72,32 @@ check_wrapper_mirrors_paths() {
   ok "the adb wrapper pushes inputs, pulls outputs back and keeps the exit code"
 }
 
+make_directory_tool() {
+  mkdir -p "$TMP/build/bin" "$TMP/store" "$TMP/model-dir/nested" "$TMP/out"
+  cat > "$TMP/build/bin/dir-tool" <<'TOOL'
+#!/bin/sh
+cat "$2/linked.gguf" "$2/nested/plain.txt" > "$4"
+TOOL
+  chmod +x "$TMP/build/bin/dir-tool"
+  echo "linked weights" > "$TMP/store/real.gguf"
+  ln -sf "$TMP/store/real.gguf" "$TMP/model-dir/linked.gguf"
+  echo "plain file" > "$TMP/model-dir/nested/plain.txt"
+}
+
+run_directory_tool() {
+  run_through_wrapper "$TMP/build/bin/dir-tool" --model-dir "$TMP/model-dir" --out "$TMP/out/directory.txt" 2> "$TMP/directory.err"
+}
+
+check_wrapper_pushes_directories() {
+  make_directory_tool
+  run_directory_tool || fail "a model directory with a linked file did not reach the device: $(cat "$TMP/directory.err")"
+  run_directory_tool || fail "the second push of a model directory failed: $(cat "$TMP/directory.err")"
+  [ "$(cat "$TMP/out/directory.txt")" = "linked weights"$'\n'"plain file" ] || fail "the directory's files did not reach the tool"
+  [ ! -e "$TMP/device/host$TMP/model-dir/model-dir" ] || fail "a repeated directory push nested a second copy on the device"
+  if grep -q 'symlink' "$TMP/directory.err"; then fail "adb's link complaints leaked into the cell log"; fi
+  ok "the adb wrapper pushes a directory's linked files and does not nest repeated pushes"
+}
+
 check_wrapper_version() {
   [ "$(run_through_wrapper --version)" = "android-exec" ] || fail "--version"
   if run_through_wrapper 2> /dev/null; then fail "android-exec.sh accepted an empty command"; fi
@@ -405,6 +431,7 @@ main() {
   check_scripts_parse
   check_device_runner_measures
   check_wrapper_mirrors_paths
+  check_wrapper_pushes_directories
   check_wrapper_version
   check_build_rejects_unknown_backend
   check_plan_packs_shards

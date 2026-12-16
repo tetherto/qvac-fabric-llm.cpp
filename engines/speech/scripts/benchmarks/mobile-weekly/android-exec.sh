@@ -28,11 +28,35 @@ is_output_path() {
   case "$1" in "$OUTPUT_ROOT"/*) return 0 ;; *) return 1 ;; esac
 }
 
-push_to_device() {
+push_file() {
   local host="$1" device
   device="$(device_path "$host")"
   device_shell "mkdir -p $(quote_for_device "$(dirname "$device")")"
   "$ADB_TOOL" push --sync "$host" "$device" > /dev/null
+}
+
+push_directory_files() {
+  local host="$1" device
+  device="$(device_path "$host")"
+  device_shell "mkdir -p $(quote_for_device "$device")"
+  "$ADB_TOOL" push --sync "$host/." "$device/" > /dev/null
+}
+
+linked_entries() { find "$1/" -type l; }
+
+push_linked_entries() {
+  local entry
+  while IFS= read -r entry; do push_to_device "$entry"; done < <(linked_entries "$1")
+}
+
+push_directory() {
+  if [ -z "$(linked_entries "$1")" ]; then push_directory_files "$1"; return; fi
+  push_directory_files "$1" 2> /dev/null || true
+  push_linked_entries "$1"
+}
+
+push_to_device() {
+  if [ -d "$1" ]; then push_directory "$1"; else push_file "$1"; fi
 }
 
 prepare_output_path() {

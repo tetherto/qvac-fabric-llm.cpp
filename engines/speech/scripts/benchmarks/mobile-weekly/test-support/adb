@@ -22,9 +22,29 @@ copy_tree() {
   cp -RL "$1" "$2"
 }
 
+has_links() { [ -n "$(find "$1" -type l)" ]; }
+
+copy_directory_without_links() {
+  mkdir -p "$2"
+  tar -cf - -C "$1" . | tar -xf - -C "$2"
+  find "$2" -type l -exec rm {} +
+}
+
+directory_destination() {
+  case "$1" in
+    */.) echo "${2%/}" ;;
+    *) if [ -d "$2" ]; then echo "${2%/}/$(basename "$1")"; else echo "$2"; fi ;;
+  esac
+}
+
+push_directory() {
+  copy_directory_without_links "$1" "$(directory_destination "$1" "$2")"
+  if has_links "$1"; then echo "fake adb: remote symlink failed: Permission denied" >&2; return 1; fi
+}
+
 push() {
   if [ "$1" = "$SYNC_FLAG" ]; then shift; fi
-  copy_tree "$1" "$2"
+  if [ -d "$1" ]; then push_directory "$1" "$2"; else copy_tree "$1" "$2"; fi
 }
 
 main() {
