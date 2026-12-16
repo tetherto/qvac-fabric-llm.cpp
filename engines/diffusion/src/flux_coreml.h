@@ -1,8 +1,11 @@
 #ifndef __SD_FLUX_COREML_H__
 #define __SD_FLUX_COREML_H__
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 // Core ML sidecars use float32 I/O with shapes in reverse ggml dimension
 // order: ggml [W,H,C,N] is Core ML [N,C,H,W]. All arrays are contiguous.
@@ -16,7 +19,19 @@ struct FluxCoreMLTensor {
 // loading it on first use and releasing the one used before.
 struct FluxCoreMLModel;
 
-FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error);
+using FluxCoreMLShape = std::array<int64_t, 4>;
+
+struct FluxCoreMLInputs {
+    FluxCoreMLShape latent;
+    std::optional<FluxCoreMLShape> reference;
+
+    bool operator==(const FluxCoreMLInputs& other) const {
+        return latent == other.latent && reference == other.reference;
+    }
+};
+
+FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error, bool shapes_only = false);
+std::vector<FluxCoreMLInputs> flux_coreml_input_shapes(FluxCoreMLModel* model);
 void flux_coreml_close(FluxCoreMLModel* model);
 bool flux_coreml_predict(FluxCoreMLModel* model,
                          const FluxCoreMLTensor& latent,
