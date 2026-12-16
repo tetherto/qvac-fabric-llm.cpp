@@ -5,6 +5,8 @@
 #include "model.h"
 
 #include <map>
+#include <string>
+#include <vector>
 
 namespace sd::fit_params {
     struct CoreMLMemory {
@@ -13,11 +15,15 @@ namespace sd::fit_params {
         size_t decoder  = 0;
         bool on_demand  = false;
         bool cpu_vae    = false;
+        bool cpu_only   = false;
 
         bool read(sd_ctx_params_t params);
-        bool read_flux_override(const sd_ctx_params_t& params);
+        bool resolve_flux(const sd_ctx_params_t& params);
         bool active() const;
         bool apply(SDVersion version, bool tiny_vae, std::map<SDBackendModule, ModuleMemory>& modules) const;
+
+    private:
+        std::vector<std::string> denoiser_chunks;
     };
 }
 

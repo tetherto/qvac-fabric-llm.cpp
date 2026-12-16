@@ -1287,7 +1287,8 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         LOG_WARN("fit-params: Core ML bundle metadata unavailable");
         return SD_FIT_FAILURE;
     }
-    cpu_vae = coreml.active() && coreml.cpu_vae;
+    // Defer vae=cpu validation until FLUX.2 can resolve the legacy environment path.
+    cpu_vae = coreml.cpu_vae;
 #endif
     const bool offload_params_to_cpu = strcmp(SAFE_STR(sd_ctx_params->params_backend), "*=cpu") == 0;
     if ((!cpu_vae && strlen(SAFE_STR(sd_ctx_params->backend)) > 0) ||
@@ -1330,8 +1331,9 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
     }
 
 #ifdef SD_USE_COREML
-    // The legacy environment override belongs to FLUX.2 only.
-    if (sd_ctx->sd->version == VERSION_FLUX2_KLEIN && !coreml.read_flux_override(*sd_ctx_params)) {
+    if ((sd_ctx->sd->version == VERSION_FLUX2_KLEIN && !coreml.resolve_flux(*sd_ctx_params)) ||
+        (cpu_vae && !coreml.active())) {
+        LOG_WARN("fit-params: unavailable Core ML metadata or unsupported backend placement");
         delete sd_ctx->sd;
         return SD_FIT_FAILURE;
     }
@@ -1566,8 +1568,9 @@ static enum sd_fit_status_t sd_fit_params_impl(const sd_ctx_params_t* sd_ctx_par
         modules.push_back(std::move(memory));
     }
     sd::fit_params::FitPlan plan;
-    const bool cpu_only = coreml_fit && (sd_ctx_params->preferred_gpu_backend == SD_BACKEND_PREF_CPU ||
-                                         std::all_of(modules.begin(), modules.end(), [](const auto& m) { return m.runtime_on_cpu; }));
+    const bool cpu_only = coreml_fit && std::all_of(modules.begin(), modules.end(), [](const auto& m) {
+        return m.runtime_on_cpu;
+    });
     bool planned        = sd::fit_params::plan_placement(modules,
                                                          sd_ctx->sd->max_vram_assignment,
                                                          &plan,
