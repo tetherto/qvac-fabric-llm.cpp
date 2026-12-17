@@ -7023,8 +7023,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 32, 1}, {64, 4, 0, 1, 1, 8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_state_f32, "ssm_conv_silu_state_f32", ssm_conv_silu_state_f32_len, ssm_conv_silu_state_f32_data, "main", 4, sizeof(vk_op_ssm_conv_silu_state_push_constants), {64, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv, "dflash2_conv", dflash2_conv_len,
-                            dflash2_conv_data, "main", 4, 4 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+    if (ggml_vk_is_gfx1151(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv, "dflash2_conv", dflash2_conv_len,
+                                dflash2_conv_data, "main", 4, 4 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_f32, "short_conv_f32", short_conv_f32_len, short_conv_f32_data, "main", 4, sizeof(vk_op_short_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_f32, "short_conv_state_f32", short_conv_state_f32_len, short_conv_state_f32_data, "main", 5, sizeof(vk_op_short_conv_state_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_dyn_f32, "short_conv_state_dyn_f32", short_conv_state_dyn_f32_len, short_conv_state_dyn_f32_data, "main", 6, sizeof(vk_op_short_conv_dyn_push_constants), {32, 16, 1}, {32, 16}, 1);
@@ -28052,6 +28054,11 @@ static bool ggml_vk_fuse_short_conv_dyn_enabled() {
     return on;
 }
 
+static bool ggml_vk_dflash2_conv_enabled(const vk_device & device) {
+    return ggml_vk_fuse_short_conv_dyn_enabled() && ggml_vk_is_gfx1151(device) && device->pipeline_dflash2_conv &&
+           !device->disable_fusion;
+}
+
 static constexpr int SHORT_CONV_DYN_TAPS = 4;
 // the nodes a dynamic-tap block dispatches before its SCALE: CONCAT, state CPY, SSM_CONV, per tap CONT, MUL and ADD,
 // and the residual ADD
@@ -29123,7 +29130,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     std::vector<vk_dflash2_conv_match> dflash2_conv;
     size_t dflash2_conv_pos = 0;
     ctx->skip_node.assign(cgraph->n_nodes, 0);
-    if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion) {
+    if (ggml_vk_dflash2_conv_enabled(ctx->device)) {
         for (int end = 0; end < cgraph->n_nodes; ++end) {
             vk_dflash2_conv_match m;
             if (ggml_vk_dflash2_conv_match(cgraph, end, m) && ggml_vk_dflash2_conv_safe(ctx, cgraph, m)) {
@@ -31758,7 +31765,7 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     if (ggml_vk_fa_bias_fold_enabled(ctx->device) && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_fa_bias_fold_add_alloc_deps(ctx, graph, params);
     }
-    if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
+    if (ggml_vk_dflash2_conv_enabled(ctx->device) && params && params->add_alloc_dep) {
         for (int i = 0; i < graph->n_nodes; ++i) {
             vk_dflash2_conv_match m;
             if (ggml_vk_dflash2_conv_match(graph, i, m)) {
@@ -34382,6 +34389,11 @@ static uint64_t ggml_backend_vk_merged_gates_fusion_count(ggml_backend_t backend
     return ctx->merged_gates_fusion_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_dflash2_conv_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_dflash2_conv_enabled(static_cast<ggml_backend_vk_context *>(backend->context)->device);
+}
+
 static uint64_t ggml_backend_vk_dflash2_conv_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -34949,6 +34961,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_merged_gates_fusion_count") == 0) {
         return (void *) ggml_backend_vk_merged_gates_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dflash2_conv_supported") == 0) {
+        return (void *) ggml_backend_vk_dflash2_conv_supported;
     }
     if (strcmp(name, "ggml_backend_vk_dflash2_conv_fusion_count") == 0 && ggml_vk_fuse_short_conv_dyn_enabled()) {
         return (void *) ggml_backend_vk_dflash2_conv_fusion_count;

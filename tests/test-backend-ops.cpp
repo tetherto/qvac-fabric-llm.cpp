@@ -6936,7 +6936,9 @@ struct test_dflash2_conv_vk : public test_case {
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_dflash2_conv_fusion_count");
-        counter_available = counter != nullptr && (side == 0 || 1024 % binding_alignment(backend) == 0);
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_dflash2_conv_supported");
+        counter_available = counter != nullptr && supported != nullptr && supported(backend) &&
+                            (side == 0 || 1024 % binding_alignment(backend) == 0);
         return counter ? counter(backend) : 0;
     }
 
