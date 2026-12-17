@@ -4478,7 +4478,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-ngram-rs-max"}, "N",
         string_format("cap n-gram rollback slots per sequence when a model drafter is configured (default: %d, 0 = model budget only); "
-                      "n-gram-only decoding allocates no rollback slots", params.speculative.ngram_rs_max),
+                      "each slot holds one recurrent and conv state per sequence; n-gram-only decoding allocates no rollback slots", params.speculative.ngram_rs_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("ngram rollback limit must be non-negative");

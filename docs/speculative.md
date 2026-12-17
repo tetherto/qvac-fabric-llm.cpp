@@ -388,6 +388,10 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
                                         (enables ngram-mod)
 ```
 
+`--spec-ngram-rs-max N` caps the rollback slots a hybrid target keeps for n-gram drafts next to a model drafter (default 15).
+Each slot holds one recurrent and one convolution state per sequence, so a mixed chain on qwen35 or qwen4exp can keep up to `N` slots beyond the draft length;
+`0` keeps the model drafter's budget only, and n-gram-only decoding allocates none.
+
 ### Draft Model Parameters
 
 ```
