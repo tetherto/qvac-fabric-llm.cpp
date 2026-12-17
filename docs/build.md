@@ -773,6 +773,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_MMQ_PACKSTORE` | 0: keep the per-element store in int8 MMQ instead of the packed vec4 store; default on |
 | `GGML_VK_MMVQ_WIDE` | 0: keep 9-16 column dense mat-muls off the mat-vec; default on |
 | `GGML_VK_MMVQ_WMMA` | 0: keep the wide mat-vecs on the integer-dot shader instead of WMMA; default on |
+| `GGML_VK_MMVQ_WMMA_WIDE` | 1: run Q8_0 mat-vecs of 9 to 48 columns on int8 WMMA on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
+| `GGML_VK_MMVQ_WMMA_WIDE_F16` | 1: run them on f16 WMMA with f32 accumulation on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
 | `GGML_VK_MM_PREFETCH` | 0: run the f16-B GEMMs on the generic quant coopmat matmul, which has no XL tile; default on |
 | `GGML_VK_MM_XL` | 0: keep the prefetch matmuls on their 128x128 L tile; default on |
 | `GGML_VK_MOE_HC_COMBINE` | 0: disable the MoE hyper-connection combine; default on |
@@ -785,6 +787,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
 | `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
+| `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
 | `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
 | `GGML_VK_SSMCONV_DIRECT` | 0: keep the CONCAT before SSM_CONV; default reads the state directly for ubatches of 8 or more tokens |
