@@ -707,6 +707,9 @@ if (GGML_VULKAN)
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
     llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
     set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
+    # BF16 weights with B past the f16 range and the f16 B route switched off: B stays F32, the result stays finite
+    llama_test(test-backend-ops NAME test-vk-bf16-b-f32 LABEL main ARGS -o MUL_MAT -p "b=beyond")
+    set_tests_properties(test-vk-bf16-b-f32 PROPERTIES ENVIRONMENT "GGML_VK_BF16_B_F16=0")
     # the register-prefetch MUL_MAT_ID cases and the Q4_K wide tile with the routed route off, which on RADV GFX11 takes their
     # widths from one row per expert; elsewhere this repeats the main cases
     llama_test(test-backend-ops NAME test-vk-mmid-routed-off LABEL vulkan-strix ARGS -o MUL_MAT_ID,MUL_MAT_ID_FUSION

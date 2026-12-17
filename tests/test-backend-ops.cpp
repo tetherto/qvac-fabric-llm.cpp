@@ -26475,13 +26475,14 @@ static std::string var_to_str(bf16_f16_values values) {
 }
 
 // F32 B values: uniform in [-1, 1], large but inside f16's range, or uniform with every magnitude in f16's normal range
-enum class bf16_f16_b { uniform, large, normal };
+enum class bf16_f16_b { uniform, large, normal, beyond };
 
 static std::string var_to_str(bf16_f16_b b) {
     switch (b) {
         case bf16_f16_b::uniform: return "uniform";
         case bf16_f16_b::large:   return "large";
         case bf16_f16_b::normal:  return "normal";
+        case bf16_f16_b::beyond:  return "beyond";
     }
     return "?";
 }
@@ -26508,6 +26509,7 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     static constexpr uint16_t bf16_exp_one = 0x80;  // one step of the BF16 exponent field
     static constexpr uint16_t bf16_exp_bits = 0x7F80;
     static constexpr float large_b_range = 6.0e4f;  // inside f16's 65504
+    static constexpr float beyond_b_range = 1.0e5f; // past f16's 65504: finite only while B stays F32
     static constexpr float f16_min_normal = 6.103515625e-05f;  // 2^-14
     static constexpr uint32_t rewrite_shift = 20;   // a scale from the first scan would push the rewritten weights past f16
     const bf16_f16_values values;
@@ -26548,7 +26550,13 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     // the value sets probe the range of Vulkan's scaled f16 route; a backend that reads BF16 as plain f16 overflows
     bool skip_backend(ggml_backend_t b) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(b)));
-        return strcmp(name, "Vulkan") != 0;
+        return strcmp(name, "Vulkan") != 0 || (b_values == bf16_f16_b::beyond && !b_f16_opted_out());
+    }
+
+    // GGML_VK_BF16_B_F16=0 keeps B as F32 for BF16 weights
+    static bool b_f16_opted_out() {
+        const char * e = getenv("GGML_VK_BF16_B_F16");
+        return e != nullptr && atoi(e) == 0;
     }
 
     static uint16_t scale_up(uint16_t v, uint32_t shift) {
@@ -26620,7 +26628,7 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     }
 
     void init_b(ggml_tensor * b) {
-        const float range = b_values == bf16_f16_b::large ? large_b_range : 1.0f;
+        const float range = b_values == bf16_f16_b::large ? large_b_range : b_values == bf16_f16_b::beyond ? beyond_b_range : 1.0f;
         init_tensor_uniform(b, -range, range);
         if (b_values == bf16_f16_b::normal) {
             raise_to_f16_normal(b);
@@ -26675,7 +26683,7 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     }
 
     bool takes_route() const {
-        return in_buffer && src1_prec != GGML_PREC_F32 && src1_prec != GGML_PREC_BF16;
+        return in_buffer && src1_prec != GGML_PREC_F32 && src1_prec != GGML_PREC_BF16 && !b_f16_opted_out();
     }
 
     bool expect_fusion() override { return has_counter && supported && takes_route(); }
@@ -29144,6 +29152,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // B close to f16's largest value
     test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, bf16_f16_values::uniform, true, bf16_f16_b::large));
     test_cases.emplace_back(new test_mul_mat_bf16_f16(67, 37, 200, bf16_f16_values::uniform, true, bf16_f16_b::large));
+    // B past the f16 range: runs only with GGML_VK_BF16_B_F16=0, where it must stay finite and match the reference
+    test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, bf16_f16_values::uniform, true, bf16_f16_b::beyond));
+    test_cases.emplace_back(new test_mul_mat_bf16_f16(67, 37, 200, bf16_f16_values::uniform, true, bf16_f16_b::beyond));
     test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, bf16_f16_values::uniform, false));
     for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_BF16}) {
         test_cases.emplace_back(new test_mul_mat_bf16_f16(67, 37, 200, bf16_f16_values::uniform, true, bf16_f16_b::uniform, prec));
