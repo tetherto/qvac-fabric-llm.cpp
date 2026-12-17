@@ -1308,7 +1308,17 @@ static bool check_target_hidden_reduction() {
     return ok;
 }
 
+static bool check_block_reserve_tokens() {
+    constexpr uint32_t n_tokens = 512, block = 8;
+    return llama_block_reserve_tokens(n_tokens, 4, block) == 32 && llama_block_reserve_tokens(n_tokens, 128, block) == n_tokens &&
+           llama_block_reserve_tokens(n_tokens, 2, 0x80000000u) == n_tokens;
+}
+
 int main() {
+    if (!check_block_reserve_tokens()) {
+        fprintf(stderr, "block drafter reserve size is wrong\n");
+        return 1;
+    }
     llama_backend_init();
     const struct {
         case_type kind;

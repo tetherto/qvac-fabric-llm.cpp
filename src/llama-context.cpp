@@ -3970,7 +3970,7 @@ uint32_t llama_context::n_tokens_reserve() const {
     // a block drafter decodes at most one noise block of dflash_block_size tokens per sequence;
     // context injections are reserved separately
     if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other && model.hparams.dflash_block_size > 0) {
-        return std::min(n_tokens, cparams.n_seq_max * model.hparams.dflash_block_size);
+        return llama_block_reserve_tokens(n_tokens, cparams.n_seq_max, model.hparams.dflash_block_size);
     }
     return n_tokens;
 }

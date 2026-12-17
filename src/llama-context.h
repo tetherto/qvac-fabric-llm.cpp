@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -47,6 +48,11 @@ struct llama_memory_buffer {
 };
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
+
+// the tokens a block drafter reserves: one noise block per sequence, without a wrap of the 32-bit product
+inline uint32_t llama_block_reserve_tokens(uint32_t n_tokens, uint32_t n_seq_max, uint32_t block_size) {
+    return (uint32_t) std::min<uint64_t>(n_tokens, (uint64_t) n_seq_max * block_size);
+}
 
 struct llama_compute_state {
     ggml_backend_sched_t sched = nullptr;
