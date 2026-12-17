@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 // the shared expert as an extra routed expert slot (TENSOR_PAD_EXPERT at load, the extra ids in the graph);
@@ -1041,8 +1042,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // per-token lists (decode-size ubatches) whose op selects the n_top_pool largest scores itself: no top_k pass and
-    // no sort of its picks (cparams.fused_top_k_sel). ties go to the lower pool, where top_k's order is arbitrary
-    if (inp_kpool->n_group == 1 && cparams.fused_top_k_sel) {
+    // no sort of its picks (cparams.fused_top_k_sel). ties go to the lower pool, where top_k's order is arbitrary.
+    // Only for one sequence of at most LLAMA_TOP_K_SEL_MAXT tokens (64): the op runs a threadgroup a row over all the
+    // ubatch's pools, so prompt ubatches and steps of several sequences (whose pools add up in a unified cache) lose to
+    // top_k (M5 Ultra, Qwen4-35B-A3B DFlash2, 8 slots of 67584: 16k prompt 2.95 -> 2.17 s, 64k at 8 users 174 -> 120
+    // ms/step with the select off)
+    // Only in graphs with a scheduler of their own shape (the graph cache), as the dense lists: the main scheduler plans
+    // one worst-case graph of each kind, and a select it planned for one sequence would be planned again for the top_k
+    // of several
+    static const int64_t sel_maxt = getenv("LLAMA_TOP_K_SEL_MAXT") ? atoll(getenv("LLAMA_TOP_K_SEL_MAXT")) : 64;
+    if (inp_kpool->n_group == 1 && cparams.fused_top_k_sel && sched_per_shape && ubatch.n_seqs_unq == 1 &&
+            n_tokens <= sel_maxt) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, 1);
