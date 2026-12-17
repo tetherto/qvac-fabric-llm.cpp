@@ -528,6 +528,58 @@ static void check_stage_retire_seam() {
     std::cout << "stage retire seam: failure retires and redoes on ggml, strict fails, legacy throws\n";
 }
 
+// The error a strict call raises when the sidecar cannot serve it.
+template <class F> static std::string strict_refusal(F && call) {
+    try {
+        call();
+    } catch (const std::runtime_error & e) {
+        return e.what();
+    }
+    return "";
+}
+
+// Under strict a call the sidecar cannot serve says why: a unit longer than
+// the sidecar holds is "too many" tokens or frames, and an input or output
+// whose shape the sidecar does not declare is a mismatch, not a length.
+static void check_strict_refusal_reasons() {
+    retire_probe probe;
+    const std::map<std::string, std::vector<int64_t>> fe_dims = {{"token_ids", {1, 6}}, {"token_mask", {1, 6, 1}},
+                                                                 {"speaker", {1, 192}}, {"mu", {1, 12, 80}},
+                                                                 {"spks", {1, 80}}};
+    auto fe = cosyvoice_coreml::fake(fe_dims, filling_predict(fe_dims, 0.5f), "coreml-ane", probe.binding(true));
+    std::vector<float> mu, spks;
+    const std::string speaker = strict_refusal(
+        [&] { cosyvoice_coreml_frontend(fe, {1, 2, 3}, std::vector<float>(256, 0.5f), mu, spks); });
+    require(speaker.find("cannot serve") != std::string::npos && speaker.find("too many") == std::string::npos &&
+                speaker.find("does not match") != std::string::npos,
+            "a speaker embedding of another size is refused as a mismatch: '" + speaker + "'");
+    const std::string tokens = strict_refusal(
+        [&] { cosyvoice_coreml_frontend(fe, {1, 2, 3, 4, 5, 6, 7}, std::vector<float>(192, 0.5f), mu, spks); });
+    require(tokens.find("too many tokens") != std::string::npos,
+            "more tokens than the front-end holds are refused as too many: '" + tokens + "'");
+
+    const std::map<std::string, std::vector<int64_t>> f0_dims = {{"mel", {1, 80, 8}}, {"f0", {1, 9}}};
+    auto f0 = cosyvoice_coreml::fake(f0_dims, filling_predict(f0_dims, 1.0f), "coreml-ane", probe.binding(true));
+    std::vector<float> f0_out;
+    const std::string f0_shape =
+        strict_refusal([&] { cosyvoice_coreml_f0(f0, std::vector<float>(80 * 4, 0.0f), 4, f0_out); });
+    require(f0_shape.find("too many") == std::string::npos && f0_shape.find("does not match") != std::string::npos,
+            "an F0 output of another length is refused as a mismatch: '" + f0_shape + "'");
+
+    const int capacity = 4, source = capacity * 120 + 1;
+    const std::map<std::string, std::vector<int64_t>> hift_dims = {
+        {"mel", {1, 80, capacity}}, {"source_stft", {1, 18, source}}, {"spec", {1, 9, source}}};
+    auto hift = cosyvoice_coreml::fake(hift_dims, filling_predict(hift_dims, 0.0f), "coreml-ane", probe.binding(true));
+    std::vector<float> spectrum;
+    const std::string spec = strict_refusal([&] {
+        cosyvoice_coreml_spectrum(hift, std::vector<float>(80 * 3, 0.0f), 3, std::vector<float>(18 * 361, 0.0f), 361,
+                                  spectrum);
+    });
+    require(spec.find("too many") == std::string::npos && spec.find("does not match") != std::string::npos,
+            "a HiFT spectrum of another channel count is refused as a mismatch: '" + spec + "'");
+    std::cout << "strict refusals: too long and mismatched inputs are told apart\n";
+}
+
 // The F0 unit redone on ggml after a failed prediction equals the unit run on
 // ggml alone, bit for bit (a GGUF with the HiFT F0 predictor's tensors, e.g.
 // a twin of the cosyvoice3-hift-f0-m512 template's reference manifest).
@@ -1581,6 +1633,7 @@ int main(int argc, char ** argv) {
         check_legacy_units();
         check_unavailable_stages();
         check_stage_retire_seam();
+        check_strict_refusal_reasons();
         check_wait_cancel_before_ready();
         check_stage_interface();
         check_unbuilt_policy();
