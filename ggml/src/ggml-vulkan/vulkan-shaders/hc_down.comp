@@ -1,0 +1,142 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "hc_down_layout.glsl"
+#include "hc_down_weight.glsl"
+
+#if HC_DOWN_BM == 32
+const uint BK = 8u, WN = 8u;
+#elif HC_DOWN_BM == 64
+const uint BK = 4u, WN = 4u;
+#else
+#error HC_DOWN_BM must be 32 or 64
+#endif
+const uint BM = HC_DOWN_BM, BN = 128u;
+const uint RT = BM / 16u, TT = BN / 16u, WT = TT / WN;
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 2) writeonly buffer Output4 { vec4 y4[]; };
+
+// One shared plane, with a register prefetch of the next BK K32 blocks.
+// Each K16 fragment is sixteen contiguous uvec4 rows (A) or columns (B).
+shared uvec4 s_w[BK * RT * 32u];
+shared uvec4 s_x[BK * TT * 32u];
+shared float s_dw[BK * BM];
+shared float s_dx[BK * BN];
+
+#define W_FRAG coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define X_FRAG coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define I_FRAG coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+HcWeight next_w;
+uvec4 next_x[BK];
+float next_dx[BK];
+
+void fetch_stage(uint kb0, uint row, uint tok, uint tid) {
+    next_w = hc_weight(row + tid / BK, kb0 + tid % BK);
+    const uint plane_token = (gl_SubgroupInvocationID / 16u) * 16u + tok % 16u;
+    [[unroll]] for (uint k = 0; k < BK; ++k) {
+        const uint tile = hc_tile(tok, kb0 + k);
+        next_x[k] = x[tile].qs[plane_token];
+        next_dx[k] = x[tile].d[tok % 16u];
+    }
+}
+
+void stage(uint tid) {
+    // BM * BK == 256: one weight block per lane; one 16-token tile per wave.
+    const uint r = tid / BK, k = tid % BK;
+    const uint rs = r / 16u, rl = r % 16u;
+    const uint a = (k * RT + rs) * 32u + rl;
+    s_w[a] = next_w.lo;
+    s_w[a + 16u] = next_w.hi;
+    // The eight row scales of each native RDNA3 accumulator half are contiguous.
+    s_dw[k * BM + rs * 16u + (rl % 2u) * 8u + rl / 2u] = next_w.d;
+    [[unroll]] for (uint b = 0; b < BK; ++b) {
+        s_x[b * TT * 32u + tid] = next_x[b];
+        if (gl_SubgroupInvocationID < 16u) {
+            s_dx[(b * TT + gl_SubgroupID) * 16u + gl_SubgroupInvocationID] = next_dx[b];
+        }
+    }
+}
+
+void main() {
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint tid = wave * 32u + lane;
+#if HC_DOWN_BM == 32
+    const uint row = gl_WorkGroupID.x * BM, tok = gl_WorkGroupID.y * BN;
+#else
+    const uint row = gl_WorkGroupID.y * BM, tok = gl_WorkGroupID.x * BN;
+#endif
+    const uint tiled = hc_tiled_tokens();
+    // Clamp *both* plane and lane. A ragged macro tile must never fetch past
+    // the allocation or read the unwritten lanes of its last 16-token tile.
+    const uint producer_tok = min(tok + wave * 16u + lane % 16u, tiled - 1u);
+    const uint rs0 = (wave / WN) * 2u, ts0 = (wave % WN) * WT;
+    float sums[2][WT][8];
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        [[unroll]] for (uint j = 0; j < WT; ++j) {
+            [[unroll]] for (uint e = 0; e < 8; ++e) { sums[i][j][e] = 0.0; }
+        }
+    }
+    fetch_stage(0u, row, producer_tok, tid);
+    for (uint kb0 = 0; kb0 < HC_K_BLOCKS; kb0 += BK) {
+        stage(tid);
+        barrier();
+        if (kb0 + BK < HC_K_BLOCKS) { fetch_stage(kb0 + BK, row, producer_tok, tid); }
+        [[unroll]] for (uint kb = 0; kb < BK; ++kb) {
+            W_FRAG w0[2], w1[2];
+            float dw[2][8];
+            [[unroll]] for (uint i = 0; i < 2; ++i) {
+                const uint a = (kb * RT + rs0 + i) * 32u;
+                coopMatLoad(w0[i], s_w, a, 1u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(w1[i], s_w, a + 16u, 1u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint e = 0; e < 8; ++e) {
+                    dw[i][e] = s_dw[kb * BM + (rs0 + i) * 16u + (lane / 16u) * 8u + e];
+                }
+            }
+            [[unroll]] for (uint j = 0; j < WT; ++j) {
+                const uint b = (kb * TT + ts0 + j) * 32u;
+                X_FRAG x0, x1;
+                coopMatLoad(x0, s_x, b, 1u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(x1, s_x, b + 16u, 1u, gl_CooperativeMatrixLayoutColumnMajor);
+                const float dx = s_dx[(kb * TT + ts0 + j) * 16u + lane % 16u];
+                [[unroll]] for (uint i = 0; i < 2; ++i) {
+                    I_FRAG c = coopMatMulAdd(w0[i], x0, I_FRAG(0));
+                    c = coopMatMulAdd(w1[i], x1, c);
+                    [[unroll]] for (uint e = 0; e < 8; ++e) {
+                        sums[i][j][e] = hc_accumulate(hc_scaled_dot(dx, c[e]), dw[i][e], sums[i][j][e]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < WT; ++j) {
+        const uint n = tok + (ts0 + j) * 16u + lane % 16u;
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            // RADV gfx11 wave32: half-waves hold even/odd rows of the same
+            // sixteen tokens. Pair them for contiguous stores of four F32s.
+            [[unroll]] for (uint g = 0; g < 8; g += 4) {
+                const vec4 v = vec4(sums[i][j][g], sums[i][j][g+1], sums[i][j][g+2], sums[i][j][g+3]);
+                const vec4 u = subgroupShuffle(v, lane ^ 16u);
+                const vec4 packed = lane < 16u ? vec4(v.x, u.x, v.y, u.y) : vec4(u.z, v.z, u.w, v.w);
+                if (n < tiled) {
+                    const uint addr = p.d_offset + n * HC_ROWS + row + (rs0 + i) * 16u + 2u * g + (lane / 16u) * 4u;
+                    if ((p.d_offset & 3u) == 0u) {
+                        y4[addr / 4u] = packed;
+                    } else {
+                        [[unroll]] for (uint z = 0; z < 4; ++z) { y[addr + z] = packed[z]; }
+                    }
+                }
+            }
+        }
+    }
+}

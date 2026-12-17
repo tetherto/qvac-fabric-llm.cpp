@@ -16,7 +16,23 @@
 
 #define BLOCK_SIZE 256
 
+#if RMS_NORM_ROPE_FUSION
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+layout (binding = 3) readonly buffer R_Y {int rope_data_pos[];};
+layout (binding = 4) readonly buffer R_Z {float rope_data_ff[];};
+layout (binding = 5) writeonly buffer R_D {ROPE_D_TYPE rope_data_d[];};
+layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];};
+
+// One short RMS row per subgroup; the host only selects subgroup sizes >= 32.
+shared FLOAT_TYPE rope_rows[BLOCK_SIZE / 32][BLOCK_SIZE];
+#define rope_data_a rope_rows[gl_SubgroupID]
+#define data_d rope_data_a
+#include "rope_funcs.glsl"
+#endif
+
 layout (constant_id = 1) const bool do_multiply = false;
+#if !RMS_NORM_ROPE_FUSION
 // RMS_NORM + MUL + MUL (the gated norm, normalised * gamma * gate): the second multiplier is
 // contiguous and the same shape as the destination, so it shares the destination index
 layout (constant_id = 2) const bool do_multiply2 = false;
@@ -25,6 +41,16 @@ layout (constant_id = 2) const bool do_multiply2 = false;
 layout (constant_id = 3) const bool do_post_scale = false;
 
 layout (binding = 3) readonly buffer C {float data_c[];};
+
+#if SIGMOID_GATE
+// the gated norm's gate is sigmoid(z): binding 3 holds z, read with its own element strides, and the op_sigmoid of
+// unary.comp is applied on the load, rounded to f32 as the separate SIGMOID stored it
+float sigmoid_gate(uint i) {
+    const float z = data_c[i];
+    return 1.0f / (1.0f + exp(-z));
+}
+#endif
+#endif
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -42,8 +68,15 @@ void main() {
 
         const uint a_offset = samp*p.nb03 + channel*p.nb02 + row*p.nb01 + get_aoffset();
         const uint b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+#if RMS_NORM_ROPE_FUSION
+        const uint d_offset = 0;
+#else
         const uint d_row    = ((samp*p.ne02 + channel)*p.ne01 + row)*ncols;
         const uint d_offset = d_row + get_doffset();
+#endif
+#if SIGMOID_GATE
+        const uint gate_row = samp*p.gate_nb3 + channel*p.gate_nb2 + row*p.gate_nb1;
+#endif
 
         FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
         for (uint col = lane; col < ncols; col += sgsize) {
@@ -55,13 +88,20 @@ void main() {
         const FLOAT_TYPE mean  = sum / FLOAT_TYPE(ncols);
         const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
 
+#if !RMS_NORM_ROPE_FUSION
         if (do_multiply2) {
             for (uint col = lane; col < ncols; col += sgsize) {
                 const FLOAT_TYPE g = FLOAT_TYPE(data_b[b_offset + (ncols > p.ne10 ? fastmod(col, p.ne10) : col)]);
                 const FLOAT_TYPE y = scale * FLOAT_TYPE(data_a[a_offset + col]) * g;
+#if SIGMOID_GATE
+                data_d[d_offset + col] = D_TYPE(y * FLOAT_TYPE(sigmoid_gate(gate_row + col)));
+#else
                 data_d[d_offset + col] = D_TYPE(y * FLOAT_TYPE(data_c[d_row + col]));
+#endif
             }
-        } else if (do_multiply) {
+        } else
+#endif
+        if (do_multiply) {
             if (ncols > p.ne10) {
                 for (uint col = lane; col < ncols; col += sgsize) {
                     data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]));
@@ -71,6 +111,7 @@ void main() {
                     data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]));
                 }
             }
+#if !RMS_NORM_ROPE_FUSION
         } else if (do_post_scale) {
             for (uint col = lane; col < ncols; col += sgsize) {
                 const float y = float(scale * FLOAT_TYPE(data_a[a_offset + col]));
@@ -80,6 +121,15 @@ void main() {
             for (uint col = lane; col < ncols; col += sgsize) {
                 data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
             }
+#endif
         }
+#if RMS_NORM_ROPE_FUSION
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint pair = 2 * lane; pair < ncols; pair += 2 * sgsize) {
+            rope_multi(pair, row, channel, samp, p.rope);
+        }
+        subgroupBarrier();
+#endif
     }
 }

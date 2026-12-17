@@ -1,0 +1,27 @@
+#version 450
+
+#ifdef DST_F16
+#extension GL_EXT_shader_16bit_storage : require
+#define WORD float16_t
+#else
+#define WORD float
+#endif
+
+layout(local_size_x = 8, local_size_y = 16) in;
+layout(binding = 0) readonly buffer Ids { int ids[]; };
+layout(binding = 1) writeonly buffer Dst { WORD dst[]; };
+layout(push_constant) uniform Params {
+    uint slots, tokens, slot_stride, token_stride, ids_offset;
+    uint width, dst_slot_stride, dst_token_stride;
+} p;
+
+void main() {
+    const uint slot = gl_GlobalInvocationID.x, token = gl_GlobalInvocationID.y;
+    if (slot >= p.slots || token >= p.tokens || ids[p.ids_offset + slot*p.slot_stride + token*p.token_stride] != -1) {
+        return;
+    }
+    const uint base = slot*p.dst_slot_stride + token*p.dst_token_stride;
+    for (uint i = 0; i < p.width; ++i) {
+        dst[base + i] = WORD(0.0);
+    }
+}

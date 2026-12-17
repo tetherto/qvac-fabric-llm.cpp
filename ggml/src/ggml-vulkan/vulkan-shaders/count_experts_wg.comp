@@ -1,0 +1,143 @@
+#version 450
+
+#ifndef HISTOGRAM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#ifdef DST_F16
+#extension GL_EXT_shader_16bit_storage : require
+#define DST_TYPE float16_t
+#else
+#define DST_TYPE float
+#endif
+
+#include "utils.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+    uint slots, tokens, slot_stride, token_stride, ids_offset, experts;
+    uint slots_mp, slots_L, bn, row_ids_offset, width, dst_slot_stride, dst_token_stride;
+} p;
+
+#ifdef SCAN
+layout(binding = 0) buffer Map { uint map[]; };
+#else
+layout(binding = 0) readonly buffer Ids { uint ids[]; };
+layout(binding = 1) buffer Map { uint map[]; };
+#endif
+
+#ifndef HISTOGRAM
+shared uint wave_totals[8];
+
+// A logical lane number in subgroup order gives the scan the same order on wave32 and wave64.
+uint lane() {
+    return gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+}
+uint inclusive_scan(uint value) {
+    uint prefix = subgroupInclusiveAdd(value);
+    if (gl_SubgroupInvocationID + 1 == gl_SubgroupSize) {
+        wave_totals[gl_SubgroupID] = prefix;
+    }
+    barrier();
+    for (uint s = 0; s < gl_SubgroupID; ++s) {
+        prefix += wave_totals[s];
+    }
+    return prefix;
+}
+#endif
+
+// Scratch follows the padded row IDs: [chunk][expert] and one final row of expert totals.
+uint scratch() {
+    return p.row_ids_offset + ((p.row_ids_offset - 1) / 2) * p.bn;
+}
+
+#ifndef SCAN
+uint get_id(uint index, out uint token, out uint slot) {
+    token = fastdiv(index, p.slots_mp, p.slots_L);
+    slot = index - token * p.slots;
+    return ids[p.ids_offset + token * p.token_stride + slot * p.slot_stride];
+}
+shared uint bins[256];
+#endif
+
+#ifdef HISTOGRAM
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    bins[tid] = 0;
+    barrier();
+    const uint index = gl_GlobalInvocationID.x;
+    if (index < p.slots * p.tokens) {
+        uint token, slot;
+        uint id = get_id(index, token, slot);
+        if (id < p.experts) {
+            atomicAdd(bins[id], 1);
+        }
+    }
+    barrier();
+    if (tid < p.experts) {
+        map[scratch() + gl_WorkGroupID.x * p.experts + tid] = bins[tid];
+    }
+}
+#elif defined(SCAN)
+void main() {
+    const uint expert = gl_WorkGroupID.x;
+    const uint chunks = (p.slots * p.tokens + 255) / 256;
+    const uint chunk = lane();
+    const uint pos = scratch() + chunk * p.experts + expert;
+    const uint count = chunk < chunks ? map[pos] : 0;
+    const uint end = inclusive_scan(count);
+    if (chunk < chunks) {
+        map[pos] = end - count;
+    }
+    if (chunk + 1 == chunks) {
+        map[scratch() + chunks * p.experts + expert] = end;
+    }
+}
+#else
+layout(binding = 2) writeonly buffer Dst { DST_TYPE dst[]; };
+shared uint skipped[256];
+shared uint n_skipped;
+
+void main() {
+    const uint tid = lane();
+    const uint chunk = gl_WorkGroupID.x, chunks = gl_NumWorkGroups.x;
+    const uint count = tid < p.experts ? map[scratch() + chunks * p.experts + tid] : 0;
+    const uint shift = findLSB(p.bn);
+    const uint tiles = (count + p.bn - 1) >> shift;
+    const uint end = inclusive_scan(tiles);
+    const uint begin = end - tiles;
+    if (tid < p.experts) {
+        bins[tid] = (begin << shift) + map[scratch() + chunk * p.experts + tid];
+        for (uint t = chunk; t < tiles; t += chunks) {
+            const uint descriptor = 1 + 2 * (begin + t);
+            map[descriptor] = tid;
+            map[descriptor + 1] = min(p.bn, count - (t << shift));
+        }
+    }
+    if (chunk == 0 && tid == 255) {
+        map[0] = end;
+    }
+    if (tid == 0) {
+        n_skipped = 0;
+    }
+    barrier();
+    const uint index = chunk * 256 + tid;
+    if (index < p.slots * p.tokens) {
+        uint token, slot;
+        uint id = get_id(index, token, slot);
+        if (id < p.experts) {
+            const uint row = atomicAdd(bins[id], 1);
+            map[p.row_ids_offset + row] = (token << 16) | slot;
+        } else if (id == 0xffffffffu) {
+            const uint s = atomicAdd(n_skipped, 1);
+            skipped[s] = token * p.dst_token_stride + slot * p.dst_slot_stride;
+        }
+    }
+    barrier();
+    for (uint s = 0; s < n_skipped; ++s) {
+        for (uint i = tid; i < p.width; i += 256) {
+            dst[skipped[s] + i] = DST_TYPE(0.0);
+        }
+    }
+}
+#endif

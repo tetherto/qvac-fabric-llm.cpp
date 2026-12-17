@@ -1,0 +1,131 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Whole key tiles, a ragged last token tile, four index heads, dim 128, eight wave32 subgroups.
+// The host guarantees vec4-aligned Q/K rows; weights, mask and output need no such alignment.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer QBuf   { vec4 q[]; };
+layout(binding = 1) readonly buffer KBuf   { vec4 k[]; };
+layout(binding = 2) readonly buffer WBuf   { float weights[]; };
+layout(binding = 3) readonly buffer MBuf   { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DBuf  { float dst[]; };
+
+// Same ABI as lightning_indexer.comp. K strides are bytes, all others elements.
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+const uint BT = 32, BK = 64, HEADS = 4;
+const uint PANEL4 = 16;          // 64 dimensions per panel, in vec4s
+const uint PITCH4 = PANEL4 + 2;  // 144-byte row: aligned to 16, rotates LDS banks
+const uint LOAD_ROWS = 256 / PANEL4;
+
+// 18,432 + 9,216 + 512 = 28,160 bytes. A K word holds two packed halves;
+// once the dots are complete the same array holds the 32 x 64 F32 score bits.
+shared f16vec4 qa[HEADS * BT * PITCH4];
+shared uint kb[BK * PITCH4 * 2];
+shared float wh[HEADS * BT];
+
+#define A_FRAG coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_FRAG coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C_FRAG coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint t0 = gl_WorkGroupID.y * BT, k0 = gl_WorkGroupID.x * BK, s = gl_WorkGroupID.z;
+    const uint rt = (sg / 4) * 16, ck = (sg % 4) * 16;
+
+    const uint r = tid / PANEL4, c4 = tid % PANEL4;
+    const uint qh = r % HEADS, qt = r / HEADS;
+    const uint qs = q_nb2 / 4, ks = k_nb2 / 16;
+    const uint q_base = s * (q_nb3 / 4) + (t0 + qt) * qs + qh * (q_nb1 / 4) + c4;
+    const uint k_base = s * (k_nb3 / 16) + (k0 + r) * ks + c4;
+    if (tid < HEADS * BT) {
+        const uint t = tid / HEADS, h = tid % HEADS;
+        wh[h * BT + t] = t0 + t < n_tokens ? weights[s * w_nb3 + (t0 + t) * w_nb1 + h] : 0.0;
+    }
+
+    C_FRAG dot_h[HEADS];
+    [[unroll]] for (uint h = 0; h < HEADS; ++h) {
+        dot_h[h] = C_FRAG(0.0);
+    }
+    [[unroll]] for (uint p = 0; p < 2; ++p) {
+        if (p != 0) {
+            barrier(); // no wave may replace a panel still in use by another
+        }
+        // Sixteen lanes fetch a contiguous 256 bytes of one row. Each global
+        // vec4 is fetched and narrowed exactly once per workgroup.
+        [[unroll]] for (uint i = 0; i < BK / LOAD_ROWS; ++i) {
+            const vec4 v = k[k_base + i * LOAD_ROWS * ks + p * PANEL4];
+            const uint off = 2 * ((r + i * LOAD_ROWS) * PITCH4 + c4);
+            kb[off]     = packHalf2x16(v.xy);
+            kb[off + 1] = packHalf2x16(v.zw);
+        }
+        [[unroll]] for (uint i = 0; i < BT / (LOAD_ROWS / HEADS); ++i) {
+            const uint dt = i * (LOAD_ROWS / HEADS);
+            qa[(qh * BT + qt + dt) * PITCH4 + c4] =
+                t0 + qt + dt < n_tokens ? f16vec4(q[q_base + dt * qs + p * PANEL4]) : f16vec4(0.0);
+        }
+        barrier();
+
+        // Wave (rt/16, ck/16) owns all four [16 tokens, 16 keys] dots.
+        // A[row,d] = Q[h,rt+row,d]; B[d,col] = K[ck+col,d] (column major).
+        // Load B once per 16 dimensions and use it for every head before advancing.
+        [[unroll]] for (uint d = 0; d < 64; d += 16) {
+            B_FRAG b;
+            coopMatLoad(b, kb, ck * (2 * PITCH4) + d / 2, 2 * PITCH4, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint h = 0; h < HEADS; ++h) {
+                A_FRAG a;
+                coopMatLoad(a, qa, (h * BT + rt) * PITCH4 + d / 4, PITCH4, gl_CooperativeMatrixLayoutRowMajor);
+                dot_h[h] = coopMatMulAdd(a, b, dot_h[h]);
+            }
+        }
+    }
+
+    C_FRAG score = C_FRAG(0.0);
+    [[unroll]] for (uint h = 0; h < HEADS; ++h) {
+        // Column stride zero broadcasts weights[h, rt+row] to every key column.
+        // Identical C fragment types have identical component-to-cell mappings.
+        C_FRAG w;
+        coopMatLoad(w, wh, h * BT + rt, 0, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint e = 0; e < score.length(); ++e) {
+            precise float next = score[e] + max(dot_h[h][e], 0.0) * w[e];
+            score[e] = next;
+        }
+    }
+
+    barrier(); // K words can now be overwritten with F32 score bits
+    coopMatStore(score, kb, rt * BK + ck, BK, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    const uint key = k0 + tid % BK, t = t0 + tid / BK;
+    const uint mi = (s % n_masks) * m_nb3 + t * m_nb1 + key;
+    const uint di = s * d_nb3 + t * d_nb1 + key;
+    [[unroll]] for (uint i = 0; i < BT * BK / 256; ++i) {
+        const uint dt = i * (256 / BK);
+        if (t + dt < n_tokens) {
+            dst[di + dt * d_nb1] = uintBitsToFloat(kb[tid + i * 256]) + float(mask[mi + dt * m_nb1]);
+        }
+    }
+}

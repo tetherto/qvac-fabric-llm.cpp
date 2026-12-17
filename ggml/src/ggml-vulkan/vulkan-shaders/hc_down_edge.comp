@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "integer_dot.glsl"
+#include "hc_down_layout.glsl"
+#include "hc_down_weight.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 3) readonly buffer Partials { vec4 partials[]; }; // [token][part]
+
+void rank_tail(uint tok, uint row, uint lane) {
+    // One wave per output. In each set of 32 K blocks a lane does the
+    // exact dot for one block; do not tree-sum their floating-point scales.
+    float acc = 0.0;
+    for (uint kb0 = 0; kb0 < HC_K_BLOCKS; kb0 += 32u) {
+        const uint kb = kb0 + lane;
+        const HcWeight w = hc_weight(row, kb);
+        const uint tile = hc_tile(tok, kb), tl = tok % 16u;
+        const uvec4 lo = x[tile].qs[tl], hi = x[tile].qs[16u + tl];
+        int c = 0;
+        [[unroll]] for (uint q = 0; q < 4; ++q) {
+            c = dotPacked4x8AccSatEXT(int(w.lo[q]), int(lo[q]), c);
+            c = dotPacked4x8AccSatEXT(int(w.hi[q]), int(hi[q]), c);
+        }
+        const float t = hc_scaled_dot(x[tile].d[tl], c);
+        [[unroll]] for (uint l = 0; l < 32; ++l) {
+            acc = hc_accumulate(subgroupShuffle(t, l), subgroupShuffle(w.d, l), acc);
+        }
+    }
+    if (lane == 0u) { y[p.d_offset + tok * HC_ROWS + row] = acc; }
+}
+
+void main() {
+    const uint gid = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    const uint inject_groups = (p.N + 255u) / 256u;
+    if (gid < inject_groups) {
+        const uint tok = gid * 256u + gl_LocalInvocationIndex;
+        if (tok < p.N) {
+            precise vec4 sum = vec4(0.0) + partials[tok * 2u];
+            sum += partials[tok * 2u + 1u];
+            [[unroll]] for (uint o = 0; o < 4; ++o) {
+                y[p.d_offset + tok * HC_ROWS + HC_RANK + o] = sum[o];
+            }
+        }
+    } else {
+        const uint i = (gid - inject_groups) * 8u + gl_SubgroupID;
+        rank_tail(hc_tiled_tokens() + i / HC_RANK, i % HC_RANK, lane);
+    }
+}

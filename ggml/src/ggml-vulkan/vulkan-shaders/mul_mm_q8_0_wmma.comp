@@ -1,0 +1,402 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#if defined(HC_PRE) && defined(WMMA_PW)
+#error HC_PRE requires the dense tile without producer waves
+#endif
+#if defined(DATA_A_BF16) && !defined(HC_PRE)
+#error BF16 weights take this tile only for the HC_PRE epilogue
+#endif
+
+#include "../ggml-vulkan-q8-wmma.h"
+
+#ifdef WMMA_PW_WIDE
+#define PW_COLS GGML_VK_Q8_0_WMMA_PW_WIDE_COLS
+layout(local_size_x = 384) in;
+#else
+#define PW_COLS GGML_VK_Q8_0_WMMA_PW_COLS
+layout(local_size_x = 256) in;
+#endif
+layout(binding = 0) readonly buffer A_U32 { uint data_a_u32[]; };
+layout(binding = 0) readonly buffer A_U16 { uint16_t data_a_u16[]; };
+#ifdef DATA_A_BF16
+layout(binding = 0) readonly buffer A_V4 { uvec4 data_a_v4[]; };
+#endif
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+#ifdef HC_PRE
+layout(binding = 3) readonly buffer HcX { float data_hx[]; };
+#endif
+#ifdef DATA_A_BF16
+#include "bf16_f16_exp.glsl"
+// the largest finite exponent of the weight, as in mul_mm.comp
+layout(binding = 4) readonly buffer ExpSlots { uint data_exp[]; };
+#endif
+
+// Prefix of the dense matmul ABI. N, not the scratch allocation's extent, bounds valid B rows.
+layout(push_constant) uniform parameter {
+    uint M, N, K;
+    uint stride_a, stride_b, stride_d;
+    uint batch_stride_a, batch_stride_b, batch_stride_d;
+    uint base_work_group_z, num_batches, k_split;
+    uint ne02, ne12, broadcast2, broadcast3;
+#ifdef HC_PRE
+    uint hc_channels, hx_stride, hx_offset, hd_offset;
+    float hc_scale;
+    uint a_exp_slot; // BF16 A read as f16: A's data_exp slot; A is scaled by 2^a_exp and the sums by 2^-a_exp, as in mul_mm.comp
+#endif
+} p;
+
+const uint BM = 128, BN = 128, BK = 64;
+const uint WM = 64, WN = 32, F = 16;
+const uint MF = WM / F, NF = WN / F, KF = BK / F;
+const uint QUANT_K = 32, B_VEC_K = 8;
+const uint BLOCK_BYTES = 2 + QUANT_K, Q_WORDS = QUANT_K / 4;
+const uint BLOCKS_PER_ROW = BK / QUANT_K, LDS_PACK = 4;
+const uint LDS_ROW = (BK + 8) / 2; // f16vec2 per row, including eight halves of padding
+#ifdef WMMA_PW
+const uint LDS_SLAB = BM * LDS_ROW / LDS_PACK;
+const uint WAVE_SIZE = 32, CONSUMER_WAVES = PW_COLS / WN * (BM / WM);
+const uint PRODUCER_LANES = gl_WorkGroupSize.x - CONSUMER_WAVES * WAVE_SIZE;
+const uint PRODUCER_BLOCKS = BM * BLOCKS_PER_ROW / PRODUCER_LANES;
+shared uvec4 buf_a[2 * LDS_SLAB];
+// Invocation-private: each wave addresses one LDS half until the next barrier.
+uint pw_block_lane, pw_lds_base;
+#define WEIGHT_LANE pw_block_lane
+#define LDS_INDEX(i) (pw_lds_base + (i))
+#else
+shared uvec4 buf_a[BM * LDS_ROW / LDS_PACK]; // four f16 pairs per 16-byte store
+#define WEIGHT_LANE gl_LocalInvocationIndex
+#define LDS_INDEX(i) (i)
+#endif
+
+#ifdef DATA_A_BF16
+const uint BF16_PER_VEC4 = 8, BF16_VEC4 = QUANT_K / BF16_PER_VEC4;
+struct WeightBlock {
+    uvec4 words[BF16_VEC4];
+};
+#else
+struct WeightBlock {
+    uint words[1 + Q_WORDS];
+    bool high_scale;
+};
+#endif
+
+#define ACT_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseA>
+#define W_FRAG   coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseB>
+#define ACC_FRAG coopmat<float, gl_ScopeSubgroup, F, F, gl_MatrixUseAccumulator>
+ACC_FRAG acc[NF][MF];
+
+void zero_acc() {
+    [[unroll]] for (uint t = 0; t < NF; ++t) {
+        [[unroll]] for (uint r = 0; r < MF; ++r) {
+            acc[t][r] = ACC_FRAG(0.0f);
+        }
+    }
+}
+
+#ifdef HC_PRE
+// fragment r of a wave holds stream r of the wave's 16 channels, so one lane sees every stream of its channel
+uint hc_channel(const uint m0, const uint wave_row) { return m0 / BM * (BM / MF) + wave_row / WM * F; }
+uint weight_row(const uint m0, const uint tile_row) {
+    return tile_row % WM / F * p.hc_channels + hc_channel(m0, tile_row) + tile_row % F;
+}
+#endif
+
+#ifdef DATA_A_BF16
+void fetch_weights(const uint block, const uint m0, out WeightBlock raw) {
+    const uint tid = WEIGHT_LANE;
+    const uint m = weight_row(m0, tid / BLOCKS_PER_ROW);
+    const uint first = (m * (p.stride_a / QUANT_K) + block + tid % BLOCKS_PER_ROW) * BF16_VEC4;
+    [[unroll]] for (uint i = 0; i < BF16_VEC4; ++i) {
+        raw.words[i] = data_a_v4[first + i];
+    }
+}
+
+// bf16_to_scaled_fp32 of mul_mm.comp, then the same f32 -> f16 conversion
+int a_exp;
+uint scaled_pair(const uint word) {
+    const vec2 v = vec2(uintBitsToFloat(word << 16), uintBitsToFloat(word & 0xFFFF0000u));
+    return packFloat2x16(f16vec2(ldexp(v, ivec2(a_exp))));
+}
+
+void stage_weights(const WeightBlock raw) {
+    const uint tid = WEIGHT_LANE;
+    const uint dst = (tid / BLOCKS_PER_ROW * LDS_ROW + tid % BLOCKS_PER_ROW * (QUANT_K / 2)) / LDS_PACK;
+    [[unroll]] for (uint i = 0; i < BF16_VEC4; ++i) {
+        const uvec4 w = raw.words[i];
+        buf_a[LDS_INDEX(dst + i)] = uvec4(scaled_pair(w.x), scaled_pair(w.y), scaled_pair(w.z), scaled_pair(w.w));
+    }
+}
+#else
+void fetch_weights(const uint block, const uint m0, out WeightBlock raw) {
+    const uint tid = WEIGHT_LANE;
+#ifdef HC_PRE
+    const uint m = weight_row(m0, tid / BLOCKS_PER_ROW);
+#else
+    // the rows of a ragged last tile past M read the last row again and are never stored
+    const uint m = min(m0 + tid / BLOCKS_PER_ROW, p.M - 1);
+#endif
+    const uint b = (m * (p.stride_a / QUANT_K) + block + tid % BLOCKS_PER_ROW) * BLOCK_BYTES;
+    // Eight aligned dwords inside this block; the remaining halfword is at its head or tail.
+    const uint first = (b + 2) >> 2;
+    raw.high_scale = (b & 2u) != 0;
+    [[unroll]] for (uint i = 0; i < Q_WORDS; ++i) {
+        raw.words[i] = data_a_u32[first + i];
+    }
+    const uint half_index = (b >> 1) + (raw.high_scale ? 0u : QUANT_K / 2);
+    raw.words[Q_WORDS] = uint(data_a_u16[half_index]);
+}
+
+uint payload_word(const WeightBlock raw, const uint i) {
+    return raw.high_scale ? raw.words[i] : (raw.words[i] >> 16) | (raw.words[i + 1] << 16);
+}
+
+f16vec2 signed_pair(const u8vec2 q) {
+    const uint8_t hi = uint8_t(0x64);
+    return unpackFloat2x16(pack32(u8vec4(q.x, hi, q.y, hi))) - float16_t(1152.0);
+}
+
+uvec2 dequant_word(const uint word, const uint16_t scale) {
+    const u8vec4 q = unpack8(word ^ 0x80808080u);
+    const float16_t d = uint16BitsToFloat16(scale);
+    return uvec2(packFloat2x16(signed_pair(q.xy) * d), packFloat2x16(signed_pair(q.zw) * d));
+}
+
+void stage_weights(const WeightBlock raw) {
+    const uint tid = WEIGHT_LANE;
+    const uint dst = (tid / BLOCKS_PER_ROW * LDS_ROW + tid % BLOCKS_PER_ROW * (QUANT_K / 2)) / LDS_PACK;
+    const uint16_t scale = uint16_t(raw.high_scale ? raw.words[Q_WORDS] : raw.words[0]);
+    [[unroll]] for (uint i = 0; i < Q_WORDS / 2; ++i) {
+        buf_a[LDS_INDEX(dst + i)] = uvec4(dequant_word(payload_word(raw, 2 * i), scale),
+                                         dequant_word(payload_word(raw, 2 * i + 1), scale));
+    }
+}
+#endif
+
+// RADV GFX11 wave32: each half-wave carries the same sixteen token rows, one row's K fragment per lane.
+ACT_FRAG load_act(const uint elem) {
+    ACT_FRAG a;
+    [[unroll]] for (uint h = 0; h < F / B_VEC_K; ++h) {
+        const uvec4 v = data_b[elem / B_VEC_K + h];
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const f16vec2 pair = unpackFloat2x16(v[i]);
+            a[B_VEC_K * h + 2 * i] = pair.x;
+            a[B_VEC_K * h + 2 * i + 1] = pair.y;
+        }
+    }
+    return a;
+}
+
+uint wave_m() { return gl_SubgroupID % (BM / WM) * WM; }
+
+void load_weight_frags(const uint j, out W_FRAG w[MF]) {
+    [[unroll]] for (uint r = 0; r < MF; ++r) {
+        coopMatLoad(w[r], buf_a, LDS_INDEX(((wave_m() + r * F) * LDS_ROW + j * (F / 2)) / LDS_PACK),
+                    LDS_ROW / LDS_PACK, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+}
+
+void accumulate_tile(const uint t, const ACT_FRAG a, const W_FRAG w[MF]) {
+    [[unroll]] for (uint r = 0; r < MF; ++r) {
+        acc[t][r] = coopMatMulAdd(a, w[r], acc[t][r]);
+    }
+}
+
+// Name each K16 operand once: one fragment pair looks ahead without rotating a carry array.
+void step_two(const uvec2 b) {
+    W_FRAG w[MF];
+    const ACT_FRAG x0 = load_act(b.x), y0 = load_act(b.y);
+    const ACT_FRAG x1 = load_act(b.x + F), y1 = load_act(b.y + F);
+    load_weight_frags(0, w);
+    accumulate_tile(0, x0, w);
+    accumulate_tile(1, y0, w);
+
+    const ACT_FRAG x2 = load_act(b.x + 2 * F), y2 = load_act(b.y + 2 * F);
+    load_weight_frags(1, w);
+    accumulate_tile(0, x1, w);
+    accumulate_tile(1, y1, w);
+
+    const ACT_FRAG x3 = load_act(b.x + 3 * F), y3 = load_act(b.y + 3 * F);
+    load_weight_frags(2, w);
+    accumulate_tile(0, x2, w);
+    accumulate_tile(1, y2, w);
+
+    load_weight_frags(3, w);
+    accumulate_tile(0, x3, w);
+    accumulate_tile(1, y3, w);
+}
+
+void step_one(const uint b) {
+    W_FRAG w[MF];
+    const ACT_FRAG x0 = load_act(b);
+    const ACT_FRAG x1 = load_act(b + F);
+    load_weight_frags(0, w);
+    accumulate_tile(0, x0, w);
+
+    const ACT_FRAG x2 = load_act(b + 2 * F);
+    load_weight_frags(1, w);
+    accumulate_tile(0, x1, w);
+
+    const ACT_FRAG x3 = load_act(b + 3 * F);
+    load_weight_frags(2, w);
+    accumulate_tile(0, x2, w);
+
+    load_weight_frags(3, w);
+    accumulate_tile(0, x3, w);
+}
+
+#ifdef WMMA_PW
+void consume_slab(const uvec2 b, const uint n0, const uint s) {
+    pw_lds_base = (s & 1u) * LDS_SLAB;
+    if (n0 + F < p.N) {
+        step_two(b);
+    } else if (n0 < p.N) {
+        step_one(b.x);
+    }
+}
+
+void produce_slab(const uint first_block, const uint m0, const uint s) {
+    const uint lane = (gl_SubgroupID - CONSUMER_WAVES) * WAVE_SIZE + gl_SubgroupInvocationID;
+    pw_lds_base = (s & 1u) * LDS_SLAB;
+    // Issue every block's loads before the first wait.
+    WeightBlock raw[PRODUCER_BLOCKS];
+    [[unroll]] for (uint i = 0; i < PRODUCER_BLOCKS; ++i) {
+        pw_block_lane = lane + i * PRODUCER_LANES;
+        fetch_weights(first_block + s * BLOCKS_PER_ROW, m0, raw[i]);
+    }
+    [[unroll]] for (uint i = 0; i < PRODUCER_BLOCKS; ++i) {
+        pw_block_lane = lane + i * PRODUCER_LANES;
+        stage_weights(raw[i]);
+    }
+}
+
+void run_slabs(const uint a_block, const uvec2 b, const uint m0, const uint n0, const uint slabs) {
+    const bool producer = gl_SubgroupID >= CONSUMER_WAVES;
+    if (producer) {
+        produce_slab(a_block, m0, 0);
+    }
+    barrier();
+    for (uint s = 0; s < slabs; ++s) {
+        if (producer) {
+            if (s + 1 < slabs) {
+                produce_slab(a_block, m0, s + 1);
+            }
+        } else {
+            consume_slab(b + s * BK, n0, s);
+        }
+        // Publish the next half and retire all readers of the current half before reuse.
+        barrier();
+    }
+}
+#else
+void run_slabs(const uint a_block, const uvec2 b, const uint m0, const uint n0, const uint slabs) {
+    WeightBlock raw;
+    fetch_weights(a_block, m0, raw);
+    stage_weights(raw);
+    barrier();
+    for (uint s = 0; s < slabs; ++s) {
+        // Fetch the next slab before this slab's WMMAs; clamp the last prefetch to valid data.
+        const uint next_block = a_block + min(s + 1, slabs - 1) * (BK / QUANT_K);
+        fetch_weights(next_block, m0, raw);
+        if (n0 + F < p.N) {
+            step_two(b + s * BK);
+        } else if (n0 < p.N) {
+            step_one(b.x + s * BK);
+        }
+        barrier();
+        if (s + 1 < slabs) {
+            stage_weights(raw);
+            barrier();
+        }
+    }
+}
+#endif
+
+#ifdef HC_PRE
+// the GEMM's stored value: BF16 sums are scaled back as mul_mm.comp does before its store
+float gate_value(const float sum) {
+#ifdef DATA_A_BF16
+    precise float g = sum * ldexp(1.0, -a_exp);
+    return g;
+#else
+    return sum;
+#endif
+}
+
+// The gated stream mean of dsv4_hc_pre.comp on the accumulators, in its operation order.
+void store_tile(const uint d_base, const uint m0, const uint n0) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint c = hc_channel(m0, wave_m()) + lane % F;
+    [[unroll]] for (uint t = 0; t < NF; ++t) {
+        [[unroll]] for (uint e = 0; e < F / 2; ++e) {
+            const uint n = n0 + t * F + 2 * e + lane / F;
+            if (n < p.N) {
+                const uint xb = p.hx_offset + n * p.hx_stride + c;
+                float result = 0.0f;
+                [[unroll]] for (uint r = 0; r < MF; ++r) {
+                    const float wv = 1.0f / (1.0f + exp(-gate_value(acc[t][r][e])));
+                    result = fma(data_hx[xb + r * p.hc_channels], wv, result);
+                }
+                data_d[p.hd_offset + n * p.stride_d + c] = p.hc_scale * result;
+            }
+        }
+    }
+}
+#else
+// Accumulator element e of lane l is token row 2e + l / F and weight row l % F.
+void store_tile(const uint d_base, const uint m0, const uint n0) {
+    const uint lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint t = 0; t < NF; ++t) {
+        [[unroll]] for (uint r = 0; r < MF; ++r) {
+            const uint m = m0 + wave_m() + r * F + lane % F;
+            [[unroll]] for (uint e = 0; e < F / 2; ++e) {
+                const uint n = n0 + t * F + 2 * e + lane / F;
+                if (n < p.N && m < p.M) { data_d[d_base + n * p.stride_d + m] = acc[t][r][e]; }
+            }
+        }
+    }
+}
+#endif
+
+// gfx1151: column-first wins from 8192 x 2048 weights at 512 columns, loses at 2048 x 4096 (512) and 3072 x 2304 (2048)
+const uint COLUMNS_FIRST_MIN_WEIGHTS = 16u * 1024u * 1024u;
+
+void main() {
+#ifdef DATA_A_BF16
+    a_exp = weight_scale_exp(data_exp[p.a_exp_slot]);
+#endif
+    const uint m_tiles = (p.M + BM - 1) / BM;
+    uvec2 wg = gl_WorkGroupID.xy;
+    // a large weight runs the column tiles of each weight tile back to back
+    if (p.M * p.K >= COLUMNS_FIRST_MIN_WEIGHTS) {
+        const uint lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        wg = uvec2(lin / gl_NumWorkGroups.y, lin % gl_NumWorkGroups.y);
+    }
+    const uint split = wg.x / m_tiles;
+    const uint m0 = wg.x % m_tiles * BM;
+    const uint n0 = wg.y * BN + gl_SubgroupID / (BM / WM) * WN;
+    const uint batch = p.base_work_group_z + gl_WorkGroupID.z;
+    const uint k0 = split * p.k_split;
+    const uint slabs = min(p.k_split, p.K - min(k0, p.K)) / BK;
+    zero_acc();
+    if (slabs != 0) {
+        const uint a_batch = (batch / p.ne12 / p.broadcast3) * p.ne02 + (batch % p.ne12) / p.broadcast2;
+        const uint a_block = a_batch * (p.batch_stride_a / QUANT_K) + k0 / QUANT_K;
+        // Out-of-range lanes of a partially live B tile duplicate its last valid row and never store it.
+        const uint lane_n = n0 + gl_SubgroupInvocationID % F;
+        const uvec2 b_rows = min(uvec2(lane_n, lane_n + F), p.N - 1);
+        run_slabs(a_block, batch * p.batch_stride_b + b_rows * p.stride_b + k0, m0, n0, slabs);
+    }
+#ifdef WMMA_PW
+    if (gl_SubgroupID >= CONSUMER_WAVES) { return; }
+#endif
+    store_tile((split * p.num_batches + batch) * p.batch_stride_d, m0, n0);
+}

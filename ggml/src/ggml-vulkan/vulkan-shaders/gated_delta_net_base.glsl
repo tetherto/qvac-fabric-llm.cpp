@@ -17,11 +17,20 @@ layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
 const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
 const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
 
+#if GDN_TOKEN_AHEAD
+// writable so the compiler keeps each load at its program position; the writes in the shader never execute
+layout(binding = 0) buffer QBuf     { FLOAT_TYPE data_q[];     };
+layout(binding = 1) buffer KBuf     { FLOAT_TYPE data_k[];     };
+layout(binding = 2) buffer VBuf     { FLOAT_TYPE data_v[];     };
+layout(binding = 3) buffer GBuf     { FLOAT_TYPE data_g[];     };
+layout(binding = 4) buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+#else
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
 layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+#endif
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
