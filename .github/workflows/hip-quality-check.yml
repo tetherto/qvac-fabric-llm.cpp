@@ -104,7 +104,8 @@ jobs:
             -DCMAKE_HIP_FLAGS="" \
             -DCMAKE_BUILD_TYPE=Release
           cd build
-          make -j $(nproc) 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|^$'
+          # one block of remarks per compile: the parser pairs each VGPR line with the last kernel at the same file:line
+          make -j $(nproc) --output-sync=target 2>&1 | tee metrics.log | grep -v 'Rpass-analysis=kernel-resource-usage\|remark:\|^$'
           python3 ../scripts/hip/gcn-cdna-vgpr-check.py metrics.log
 
       - name: ccache-buckets-save
