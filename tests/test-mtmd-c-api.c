@@ -52,9 +52,26 @@ static const unsigned char mtmd_v4_image_chunk[610] = {
     0x00, 0x00,
 };
 
+static void test_cohere_coreml_request(void) {
+    const struct mtmd_cohere_file_params request = {0};
+    char * output = NULL;
+    assert(mtmd_cohere_run_file_with_coreml(&request, "cache", &output) != 0);
+    assert(output && strstr(output, "requires Metal"));
+    mtmd_cohere_free_string(output);
+
+    char * normal_error = NULL;
+    char * coreml_error = NULL;
+    assert(mtmd_cohere_run_file(&request, &normal_error) != 0);
+    assert(mtmd_cohere_run_file_with_coreml(&request, NULL, &coreml_error) != 0);
+    assert(normal_error && coreml_error && strcmp(normal_error, coreml_error) == 0);
+    mtmd_cohere_free_string(normal_error);
+    mtmd_cohere_free_string(coreml_error);
+}
+
 int main(void) {
     printf("\n\nTesting libmtmd C API...\n");
     printf("--------\n\n");
+    test_cohere_coreml_request();
 
     struct mtmd_context_params params = mtmd_context_params_default();
     printf("Default image marker: %s\n", params.image_marker);
