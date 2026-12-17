@@ -24887,6 +24887,21 @@ static bool ggml_vk_routed_pair_shape(const ggml_cgraph * g, int i) {
            ggml_can_fuse_subgraph(g, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID }, { i+3 });
 }
 
+// A route switch: unset or nonzero keeps the route on. It is read on every call because test-backend-ops
+// toggles these switches in-process to replay a fusion against its unfused graph.
+static bool ggml_vk_route_switch_on(const char * name) {
+    const char * value = getenv(name);
+    return value == nullptr || atoi(value) != 0;
+}
+
+static bool ggml_vk_mmvq_id_swiglu_switch_on() {
+    return ggml_vk_route_switch_on("GGML_VK_MMVQ_ID_SWIGLU");
+}
+
+static bool ggml_vk_routed_pair_switch_on() {
+    return ggml_vk_route_switch_on("GGML_VK_MMID_ROUTED_PAIR");
+}
+
 // Both projections use the ordinary Q8_1 activation vector. The shader
 // consumes the selected IDs directly and always materializes the F32 GLU.
 static bool ggml_vk_can_fuse_mmvq_id_swiglu(ggml_backend_vk_context * ctx, const ggml_tensor * glu) {
@@ -24903,8 +24918,7 @@ static bool ggml_vk_can_fuse_mmvq_id_swiglu(ggml_backend_vk_context * ctx, const
         !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(glu)) {
         return false;
     }
-    const char * sw = getenv("GGML_VK_MMVQ_ID_SWIGLU");
-    if ((sw && atoi(sw) == 0) || !ggml_vk_use_mul_mat_vec_id(ctx, gate) || !ggml_vk_use_mul_mat_vec_id(ctx, up) ||
+    if (!ggml_vk_mmvq_id_swiglu_switch_on() || !ggml_vk_use_mul_mat_vec_id(ctx, gate) || !ggml_vk_use_mul_mat_vec_id(ctx, up) ||
         !ggml_vk_src1_prec_allows_q8(gate) || !ggml_vk_src1_prec_allows_q8(up) ||
         !ggml_vk_should_use_mmvq(device, 512, x->ne[2], 2048, w->type, true) ||
         !ggml_vk_get_dequantize_mul_mat_vec_id(ctx, w->type, GGML_TYPE_Q8_1, 512, 2048) ||
@@ -29129,8 +29143,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 #ifdef GGML_VULKAN_CHECK_RESULTS
     constexpr bool routed_pair_enabled = false; // per-node checks require materialized projections
 #else
-    const char * pair_env = getenv("GGML_VK_MMID_ROUTED_PAIR");
-    const bool routed_pair_enabled = !pair_env || strcmp(pair_env, "0") != 0;
+    const bool routed_pair_enabled = ggml_vk_routed_pair_switch_on();
 #endif
 
     int last_node = cgraph->n_nodes - 1;
@@ -34273,9 +34286,8 @@ static uint64_t ggml_backend_vk_ssm_gates_count(ggml_backend_t backend) {
 static bool ggml_backend_vk_mmvq_id_swiglu_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto & dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
-    const char * sw = getenv("GGML_VK_MMID_ROUTED_PAIR");
     return dev->pipeline_mmvq_id_swiglu[0] && dev->pipeline_mmvq_id_swiglu[1] && dev->mmvq_mode != -1 &&
-           !dev->disable_fusion && (!sw || strcmp(sw, "0") != 0);
+           !dev->disable_fusion && ggml_vk_routed_pair_switch_on() && ggml_vk_mmvq_id_swiglu_switch_on();
 }
 
 static uint64_t ggml_backend_vk_mmvq_id_swiglu_count(ggml_backend_t backend) {

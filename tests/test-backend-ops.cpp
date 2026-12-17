@@ -18191,6 +18191,12 @@ struct test_mmvq_id_swiglu : test_vk_glue_fusion {
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_id_swiglu_supported");
         supported = has && has(backend);
+        // the probe must follow the fusion's own switch as well as the routed-pair switch it sits behind
+        const char * own = getenv("GGML_VK_MMVQ_ID_SWIGLU");
+        const char * pair = getenv("GGML_VK_MMID_ROUTED_PAIR");
+        if (supported && ((own && atoi(own) == 0) || (pair && atoi(pair) == 0))) {
+            GGML_ABORT("ggml_backend_vk_mmvq_id_swiglu_supported ignores a switch that is off");
+        }
         counter.sample(backend);
         return counter.before;
     }
