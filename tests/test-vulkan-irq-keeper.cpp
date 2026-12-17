@@ -245,7 +245,7 @@ int pinned_cpu_of_thread(const char * name) {
 }
 
 constexpr const char * KEEPER_THREAD_NAME = "vk-irq-keeper";
-constexpr int          KEEPER_TEARDOWN_ROUNDS = 2;
+constexpr int          KEEPER_BACKEND_ROUNDS = 2;
 
 int count_threads_named(const char * name) {
     DIR * dir = opendir("/proc/self/task");
@@ -277,7 +277,8 @@ void compute_once(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
-// A short graph must complete with the keeper pinned, but need not wake it before the wait ends.
+// A short graph must complete with the keeper pinned, but need not wake it before the wait ends. The device owns the
+// keeper until the device is destroyed (unload or exit), so backends on it reuse the one thread.
 void check_keeper_thread() {
     setenv("GGML_VK_IRQ_KEEPER", "1", 1);
     ggml_backend_load_all();
@@ -299,17 +300,17 @@ void check_keeper_thread() {
     const int cpu = pinned_cpu_of_thread(KEEPER_THREAD_NAME);
     compute_once(backend);
     ggml_backend_free(backend);
-    check(count_threads_named(KEEPER_THREAD_NAME) == 0, "the keeper thread outlived its backend");
     check(cpu != -1, "no keeper thread with GGML_VK_IRQ_KEEPER=1");
     check(cpu == irq_cpu, "the keeper thread is not pinned to the interrupt CPU");
     std::printf("keeper thread pinned to CPU %d\n", cpu);
-    for (int round = 0; round < KEEPER_TEARDOWN_ROUNDS; ++round) {
+    for (int round = 0; round < KEEPER_BACKEND_ROUNDS; ++round) {
         ggml_backend_t again = ggml_backend_dev_init(dev, nullptr);
         check(again != nullptr, "cannot init Vulkan device 0 again");
         compute_once(again);
-        check(count_threads_named(KEEPER_THREAD_NAME) == 1, "expected one keeper thread while the backend lives");
+        check(count_threads_named(KEEPER_THREAD_NAME) == 1, "a new backend started a second keeper thread");
+        check(pinned_cpu_of_thread(KEEPER_THREAD_NAME) == irq_cpu, "the device keeper moved off the interrupt CPU");
         ggml_backend_free(again);
-        check(count_threads_named(KEEPER_THREAD_NAME) == 0, "the keeper thread outlived its backend");
+        check(count_threads_named(KEEPER_THREAD_NAME) == 1, "freeing a backend stopped the device's keeper");
     }
 }
 #else
