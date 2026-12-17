@@ -694,9 +694,7 @@ void quantize_mmq_q8_1_cuda(
 // sum: d times the sum of the quantized values of the sub-block, only for the layouts with sums. fp8: see quantize_mmq_few_q8_1.
 template <mmq_q8_1_ds_layout ds_layout, bool fp8 = false>
 static __device__ __forceinline__ char4 quantize_mmq_few_values(const float4 xi, float & d, float & sum) {
-    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-    amax = warp_reduce_max<8>(amax);
-
+    const float amax = mmq_q8_1_amax(xi);
     char4 q = make_char4(0, 0, 0, 0);
     d = 1.0f;
     if constexpr (fp8) {
@@ -710,13 +708,7 @@ static __device__ __forceinline__ char4 quantize_mmq_few_values(const float4 xi,
         NO_DEVICE_CODE;
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     } else {
-        // an all-zero sub-block (the zeros past a row or past the entries of a pair) has d = 0 and q = 0, see ggml-org/llama.cpp#32566
-        const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
-        q.x = roundf(xi.x*d_inv);
-        q.y = roundf(xi.y*d_inv);
-        q.z = roundf(xi.z*d_inv);
-        q.w = roundf(xi.w*d_inv);
-        d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+        q = quantize_mmq_q8_1_values(xi, amax, d);
     }
 
     // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+

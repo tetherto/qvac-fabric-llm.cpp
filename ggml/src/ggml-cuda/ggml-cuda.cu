@@ -6168,6 +6168,45 @@ static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_
                                        int                                 i,
                                        ggml_cuda_cutlass_activation_plan & activation_plan);
 
+static bool ggml_cuda_mmq_src1_shareable(const ggml_backend_cuda_context & ctx, const ggml_tensor * node, size_t & nbytes);
+static const ggml_cuda_mmq_shared_src1 * ggml_cuda_plan_q8_1_src1(
+        ggml_cuda_cutlass_activation_plan & plan, const ggml_tensor * node);
+
+// Qwen4 flattens four normalized streams into one unpadded MMQ row per token.
+// HC_PRE visits its FP32 input before the gate, so its reshape back to 3D can
+// appear between the flat view and the projection. Both views remain live.
+static int ggml_cuda_match_hc_down(const ggml_cgraph * graph, int next) {
+    // Match the 512-thread float4 norm and the HC up prefill threshold.
+    constexpr int min_tokens = 64;
+    const ggml_tensor * mul = graph->nodes[next - 1];
+    if (next + 1 >= graph->n_nodes || mul->ne[0] != 2048 || mul->ne[1] != 4 || mul->ne[2] < min_tokens) {
+        return -1;
+    }
+
+    const ggml_tensor * flat = graph->nodes[next];
+    if (flat->op != GGML_OP_RESHAPE || flat->src[0] != mul || flat->data != mul->data ||
+        !ggml_is_matrix(flat) || flat->ne[0] != mul->ne[0]*mul->ne[1] || flat->ne[1] != mul->ne[2]) {
+        return -1;
+    }
+
+    int idx = next + 1;
+    const ggml_tensor * view = graph->nodes[idx];
+    if (view->op == GGML_OP_RESHAPE && view->src[0] == flat && view->data == flat->data &&
+        ggml_are_same_shape(view, mul)) {
+        ++idx;
+        if (idx >= graph->n_nodes) {
+            return -1;
+        }
+    }
+
+    const ggml_tensor * down = graph->nodes[idx];
+    if (down->op != GGML_OP_MUL_MAT || down->src[1] != flat || down->src[0]->type != GGML_TYPE_Q8_0 ||
+        ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE) {
+        return -1;
+    }
+    return idx;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                               ggml_cgraph *                       cgraph,
@@ -6209,10 +6248,36 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
             // n is 3 plus the post weight chain in front: 0, 2 (SIGMOID, SCALE) or 3 (SCALE, SIGMOID, SCALE)
             const int     lead = n - 3;
             ggml_tensor * hc   = cgraph->nodes[i + lead];
+            const int down_idx = lead > 0 ? ggml_cuda_match_hc_down(cgraph, i + n) : -1;
+            ggml_tensor * down = down_idx >= 0 ? cgraph->nodes[down_idx] : nullptr;
+            ggml_cuda_pool_alloc<char> private_src1;
+            bool prepared = false;
+            ggml_cuda_mmq_shared_src1 local;
+            const ggml_cuda_mmq_shared_src1 * packed = nullptr;
+            size_t nbytes = 0;
+            if (down && blackwell_mma_available(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                cuda_ctx->stream_context().concurrent_events.empty() &&
+                ggml_cuda_mmq_src1_shareable(*cuda_ctx, down, nbytes) &&
+                ggml_backend_buffer_get_type(down->src[0]->buffer) == ggml_backend_cuda_buffer_type(cuda_ctx->device)) {
+                // Only reshapes intervene before the first MMQ. Write its planned slot
+                // so later projections of the same flat tensor can reuse the result.
+                packed = activation_plan ? ggml_cuda_plan_q8_1_src1(*activation_plan, down) : nullptr;
+                if (!packed) {
+                    local = { private_src1.alloc(cuda_ctx->pool(), nbytes), nbytes, &prepared };
+                    packed = &local;
+                }
+                GGML_ASSERT(packed->nbytes >= nbytes);
+            }
             ggml_cuda_op_hc_post_rms_norm_mul(*cuda_ctx, hc, cgraph->nodes[i + n - 2], cgraph->nodes[i + n - 1],
                                               lead > 0 ? cgraph->nodes[i + lead - 2] : nullptr,
                                               lead == 3 ? node : nullptr,
-                                              lead > 0 ? cgraph->nodes[i + lead - 1] : nullptr);
+                                              lead > 0 ? cgraph->nodes[i + lead - 1] : nullptr,
+                                              packed ? packed->q8_1 : nullptr);
+            if (packed) {
+                *packed->quantized = true;
+                ggml_cuda_mul_mat_canonical(*cuda_ctx, down->src[0], down->src[1], down, packed);
+                return down_idx - i;
+            }
             return n - 1;
         }
     }
@@ -7493,6 +7558,11 @@ static bool ggml_cuda_preflight_mlp_bf16(ggml_backend_cuda_context &           c
 static const ggml_cuda_cutlass_activation * ggml_cuda_activation_plan_prepare(
         ggml_cuda_cutlass_activation_plan & plan, ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     return plan.prepare(ctx, node);
+}
+
+static const ggml_cuda_mmq_shared_src1 * ggml_cuda_plan_q8_1_src1(
+        ggml_cuda_cutlass_activation_plan & plan, const ggml_tensor * node) {
+    return plan.q8_1_src1(node);
 }
 
 static bool ggml_cuda_mmq_src1_sharing_enabled() {

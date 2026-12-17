@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "convert.cuh"
+#include "quantize.cuh"
 #include <cstdint>
 
 // a*b + c as two rounded operations, never one FMA, so the fused layer norm gives the same bits as separate MUL
@@ -1066,7 +1067,7 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 // its other readers, the next combine's residual), and normalizes it. Saves the norm's re-read of the combine and two
 // to four launches. The arithmetic, block size and reduction order are those of dsv4_hc_post_f32 followed by the
 // float4 path of rms_norm_f32, so the outputs are bit-identical to the unfused nodes.
-template <int block_size, int vpt, bool gated>
+template <int block_size, int vpt, bool gated, bool pack = false>
 static __global__ void hc_post_rms_norm_mul_f32(const float * __restrict__ x,
                                                 const float * __restrict__ residual,
                                                 const float * __restrict__ post,
@@ -1088,7 +1089,8 @@ static __global__ void hc_post_rms_norm_mul_f32(const float * __restrict__ x,
                                                 const int     w_ne2,
                                                 const float   gate_scale_in,
                                                 const float   gate_scale_out,
-                                                const float   eps) {
+                                                const float   eps,
+                                                block_q8_1_mmq * __restrict__ packed) {
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x; // hc stream
@@ -1147,6 +1149,17 @@ static __global__ void hc_post_rms_norm_mul_f32(const float * __restrict__ x,
                 r.z *= m.z;
                 r.w *= m.w;
                 d4[i] = r;
+                if constexpr (pack) {
+                    // One warp writes a D4 block. MMQ stores the tokens of each block together.
+                    const int k   = row*ncols + 4*i;
+                    const int iqs = k % QK8_1_MMQ;
+                    block_q8_1_mmq & b = packed[(int64_t) (k / QK8_1_MMQ)*n_tokens + it];
+                    float d;
+                    ((char4 *) b.qs)[iqs/4] = quantize_mmq_q8_1_values(r, mmq_q8_1_amax(r), d);
+                    if (iqs % QK8_1 == 0) {
+                        b.d4[iqs/QK8_1] = d;
+                    }
+                }
             }
         }
 
@@ -1203,7 +1216,8 @@ void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               mul,
                                        const ggml_tensor *         sigmoid,
                                        const ggml_tensor *         gate_scale_in,
-                                       const ggml_tensor *         gate_scale_out) {
+                                       const ggml_tensor *         gate_scale_out,
+                                       char *                      packed) {
     const ggml_tensor * x        = hc->src[0];
     const ggml_tensor * residual = hc->src[1];
     const ggml_tensor * post     = gate_scale_in ? gate_scale_in->src[0] : sigmoid ? sigmoid->src[0] : hc->src[2];
@@ -1230,12 +1244,16 @@ void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, smem, stream };                    \
         auto                                 kernel = sigmoid ? hc_post_rms_norm_mul_f32<BLOCK_SIZE, VPT, true> :      \
                                                                 hc_post_rms_norm_mul_f32<BLOCK_SIZE, VPT, false>;      \
+        if (packed != nullptr) {                                                                                       \
+            GGML_ASSERT(sigmoid && ncols == 2048 && nrows == 4);                                                       \
+            kernel = hc_post_rms_norm_mul_f32<512, 1, true, true>;                                                     \
+        }                                                                                                              \
         ggml_cuda_kernel_launch(kernel, launch_params, (const float *) x->data, (const float *) residual->data,        \
                                 (const float *) post->data, (const float *) w->data, (float *) hc->data,               \
                                 (float *) mul->data, ncols, n_tokens, x->nb[1] / fs, residual->nb[1] / fs,             \
                                 residual->nb[2] / fs, post->nb[0] / fs, post->nb[1] / fs, hc->nb[1] / fs,              \
                                 hc->nb[2] / fs, w->nb[1] / fs, w->nb[2] / fs, (int) w->ne[1], (int) w->ne[2], gate_in, \
-                                gate_out, eps);                                                                        \
+                                gate_out, eps, (block_q8_1_mmq *) packed);                                             \
     } while (0)
 
     // the block sizes of the float4 branch of rms_norm_f32_dispatch, so the reduction order matches

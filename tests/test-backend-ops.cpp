@@ -6318,6 +6318,63 @@ struct test_dsv4_hc_post_rms_norm : public test_dsv4_hc {
     }
 };
 
+// Compare projections that can consume Q8_1 directly from HC post against
+// a projection that quantizes an explicit copy of the same FP32 output.
+struct test_hc_post_mmq : public test_case {
+    // Qwen4-35B-A3B HC dimensions and the prefill cutoff used by HC up.
+    static constexpr int64_t embd = 2048;
+    static constexpr int64_t hc   = test_dsv4_hc::hc;
+    static constexpr int64_t rank = 256;
+    static constexpr int min_tokens = 64;
+
+    const int64_t n_tokens;
+    const bool restore;
+    const int64_t width;
+    ggml_tensor * projected = nullptr;
+    ggml_tensor * reference = nullptr;
+
+    const bool shared;
+
+    test_hc_post_mmq(int64_t n_tokens, bool restore = true, int64_t width = embd*hc, bool shared = false) :
+        n_tokens(n_tokens), restore(restore), width(width), shared(shared) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DSV4_HC_POST_MMQ"; }
+    std::string vars() override { return VARS_TO_STR4(n_tokens, restore, width, shared); }
+    bool run_whole_graph() override { return true; }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return { projected, reference };
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        return memcmp(a, b, count * sizeof(float)) != 0 ? 1.0 : 0.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        test_dsv4_hc_post_rms_norm post(embd, n_tokens, true, 1e-6f, true);
+        ggml_tensor * norm = post.build_graph(ctx);
+        ggml_set_output(post.combine);
+        const int64_t rows = ggml_nelements(norm) / width;
+        ggml_tensor * flat = ggml_reshape_2d(ctx, norm, width, rows);
+        ggml_tensor * streams = restore ? ggml_reshape_3d(ctx, flat, embd, hc, n_tokens) : flat;
+        if (gf && restore) {
+            // HC_PRE visits its stream input before the down projection in the gate branch.
+            ggml_build_forward_expand(gf, streams);
+        }
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, rank + hc);
+        projected = ggml_mul_mat(ctx, w, flat);
+        reference = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, ggml_dup(ctx, streams), width, rows));
+        if (shared) {
+            // Qwen4 reuses the flattened input in a later projection.
+            projected = ggml_add(ctx, projected, ggml_mul_mat(ctx, w, flat));
+            reference = ggml_add(ctx, reference, reference);
+        }
+        ggml_set_output(projected);
+        ggml_set_output(reference);
+        return ggml_add(ctx, projected, reference);
+    }
+};
+
 // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb) on the gate and up halves of one gate_up
 // tensor, built like build_moe_ffn so backends can fuse the chain
 struct test_situ : public test_case {
@@ -19074,6 +19131,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(4096, 5, true));
     // a row the float4 path cannot take: stays unfused
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2047, 5, true));
+
+    {
+        constexpr int limit = test_hc_post_mmq::min_tokens;
+        for (int nt : { limit - 1, limit, limit + 1, 512 }) {
+            test_cases.emplace_back(new test_hc_post_mmq(nt));
+        }
+        test_cases.emplace_back(new test_hc_post_mmq(limit, false));
+        test_cases.emplace_back(new test_hc_post_mmq(512, true, test_hc_post_mmq::embd * test_hc_post_mmq::hc, true));
+        // Same number of values, but only half the streams per MMQ row.
+        test_cases.emplace_back(new test_hc_post_mmq(limit + 1, true, test_hc_post_mmq::embd * test_hc_post_mmq::hc / 2));
+    }
     test_cases.emplace_back(new test_situ({67, 3, 1}));
     test_cases.emplace_back(new test_situ({1152, 8, 4}));
     test_cases.emplace_back(new test_situ({1152, 8, 64}));

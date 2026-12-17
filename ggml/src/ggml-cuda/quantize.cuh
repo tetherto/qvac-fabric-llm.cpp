@@ -11,6 +11,24 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
+// Each lane owns four adjacent values. Eight lanes share a Q8_1 scale.
+static __device__ __forceinline__ float mmq_q8_1_amax(const float4 xi) {
+    const float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+    return warp_reduce_max<QK8_1 / 4>(amax);
+}
+
+static __device__ __forceinline__ char4 quantize_mmq_q8_1_values(const float4 xi, const float amax, float & d) {
+    // A zero sub-block must have a zero scale and bytes, including MMQ padding.
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+    return q;
+}
+
 // layout: see ggml_cuda_q8_1_layout_for() in common.cuh. The caller must pass the same layout the
 // consuming mat-vec kernel expects for (type_src0, ncols_dst, ids).
 void quantize_row_q8_1_cuda(

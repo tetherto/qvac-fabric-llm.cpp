@@ -39,4 +39,5 @@ void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               mul,
                                        const ggml_tensor *         sigmoid,
                                        const ggml_tensor *         gate_scale_in,
-                                       const ggml_tensor *         gate_scale_out);
+                                       const ggml_tensor *         gate_scale_out,
+                                       char *                      packed);
