@@ -5,6 +5,7 @@
 #include "ggml-vulkan-cover-check.h"
 #include "ggml-vulkan-host-memory.h"
 #include "ggml-vulkan-irq-keeper.h"
+#include "ggml-vulkan-route-switches.h"
 
 #ifdef __APPLE__
 #include <pthread.h>
@@ -2717,13 +2718,14 @@ static constexpr uint32_t radv_rdna3_mmvq_wide_rows = 2;
 // whose cost stays flat up to 16 columns while the mat-vec's grows with each column.
 static constexpr uint32_t radv_rdna3_mmvq_wmma_min_cols = 10;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_min_cols = 9;
-// Bounds of the wide route from the sweep: columns up to N_max, and per type the rows from M_min and K from K_min.
-// Q6_K stays off the route until its sweep sets bounds.
+// Bounds of the wide routes (int8 and f16) from the sweep: columns up to N_max, and for Q8_0 the rows from M_min and K from K_min.
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_max_cols = mul_mat_vecq_wmma_wide_max_cols;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_rows = 512;
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_k = 256;
 // the shape rule was fitted on K <= 4096; Qwen3.8 Q8_0 (K 5120 and above) loses in-model
 static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_max_k = 4096;
+// one unit of the shader is two Q8_0 blocks
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_k_multiple = 64;
 static constexpr uint32_t mmvq_wmma_rows = 16;
 static constexpr uint32_t mmvq_wmma_wg_size = 128; // four wave32 waves split K
 static constexpr uint32_t mmvq_wmma_subgroup_size = 32;
@@ -2750,7 +2752,6 @@ static bool ggml_vk_relaxed_numerics_route_switch(const char * route_switch) {
     return e != nullptr ? atoi(e) != 0 : relaxed;
 }
 
-// The shader builds its operands in RADV's GFX11 WMMA register layout and needs full wave32 subgroups.
 // RADV RDNA3 runs Q8_0 at 9 to 48 columns on this WMMA mat-vec, where 16 columns share one weight fragment per tile;
 // GGML_VK_MMVQ_WMMA_WIDE=1 or GGML_VK_RELAXED_NUMERICS=1 turns the route on; unset or 0 keeps them on the previous routes.
 // With the f16 route on as well, it takes the shapes it covers and this route the rest.
@@ -2769,11 +2770,7 @@ static bool ggml_vk_mmvq_wmma_wide_rows_k(ggml_type type, uint32_t m, uint32_t k
     }
 }
 
-// One unit of the shader is 64 K for Q8_0 and 256 K for Q6_K.
-static uint32_t ggml_vk_mmvq_wmma_wide_k_multiple(ggml_type type) {
-    return type == GGML_TYPE_Q8_0 ? 64 : 256;
-}
-
+// The shader builds its operands in RADV's GFX11 WMMA register layout and needs full wave32 subgroups.
 static bool ggml_vk_mmvq_wmma_device(const vk_device & device) {
     return ggml_vk_mmvq_wmma_enabled() && ggml_vk_is_radv_gfx11(device) && device->coopmat_int_support &&
            device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16 &&
@@ -2783,12 +2780,12 @@ static bool ggml_vk_mmvq_wmma_device(const vk_device & device) {
 
 static bool ggml_vk_mmvq_wmma_wide_shape(ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
     return n >= radv_rdna3_mmvq_wmma_wide_min_cols && n <= radv_rdna3_mmvq_wmma_wide_max_cols &&
-           ggml_vk_mmvq_wmma_wide_rows_k(type, m, k) && k % ggml_vk_mmvq_wmma_wide_k_multiple(type) == 0;
+           ggml_vk_mmvq_wmma_wide_rows_k(type, m, k) && k % radv_rdna3_mmvq_wmma_wide_q8_0_k_multiple == 0;
 }
 
 static bool ggml_vk_mmvq_wmma_wide(const vk_device & device, ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
-    return ggml_vk_mmvq_wmma_wide_enabled() && ggml_vk_is_radv_rdna3(device) && ggml_vk_mmvq_wmma_device(device) &&
-           ggml_vk_mmvq_wmma_wide_shape(type, m, n, k);
+    return ggml_vk_mmvq_wmma_wide_shape(type, m, n, k) && ggml_vk_mmvq_wmma_wide_enabled() && ggml_vk_is_radv_rdna3(device) &&
+           ggml_vk_mmvq_wmma_device(device);
 }
 
 // RADV RDNA3 runs some dense q4_K / q5_K / q6_K / iq4_xs prefill GEMMs faster as f16-B KHR coopmat matmuls than as int8 MMQ
@@ -3110,30 +3107,27 @@ static bool ggml_vk_dense_q8_0_wmma_device(const vk_device & device) {
 // RADV RDNA3 runs Q8_0 mat-vecs of 9 to 48 columns on f16 16x16x16 WMMA (mul_mat_vecq_wmma_wide_f16.comp): src1 stays F32 and is rounded to f16
 // in the shader as the dense Q8_0 tile does, sixteen columns share each weight fragment. GGML_VK_MMVQ_WMMA_WIDE_F16=1 or GGML_VK_RELAXED_NUMERICS=1 turns the route on; unset or 0 keeps these mat-vecs on the
 // q8_1 mat-vec and the dense tile.
-static constexpr uint32_t mmvq_wmma_wide_f16_min_cols = 9;
-static constexpr uint32_t mmvq_wmma_wide_f16_min_rows = 512;
-static constexpr uint32_t mmvq_wmma_wide_f16_max_rows_excl = 4096;
-static constexpr uint32_t mmvq_wmma_wide_f16_min_k = 256;
-static constexpr uint32_t mmvq_wmma_wide_f16_max_k = 4096; // the rule was fitted on K <= 4096
-static constexpr uint32_t mmvq_wmma_wide_f16_keep_k_rows = 2048; // from these rows K above 4096 stays routed: the ship lease measured WIN or TIE here
-static constexpr uint32_t mmvq_wmma_wide_f16_k_multiple = 64; // one unit of the shader is two Q8_0 blocks
+// It shares the column, K and K-multiple bounds of the int8 route and adds its own row limits.
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_f16_max_rows_excl = 4096;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_f16_keep_k_rows = 2048; // from these rows K above 4096 stays routed: the ship lease measured WIN or TIE here
 // the one shape from 4096 rows the route takes: the decode hc_up projection
-static constexpr uint32_t mmvq_wmma_wide_f16_hc_up_rows = 8192;
-static constexpr uint32_t mmvq_wmma_wide_f16_hc_up_k = 256;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_f16_hc_up_rows = 8192;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_f16_hc_up_k = 256;
 static bool ggml_vk_mmvq_wmma_wide_f16_enabled() {
     static const bool on = ggml_vk_relaxed_numerics_route_switch("GGML_VK_MMVQ_WMMA_WIDE_F16");
     return on;
 }
 
 static bool ggml_vk_mmvq_wmma_wide_f16_rows(uint32_t m, uint32_t k) {
-    const bool under_bound = m >= mmvq_wmma_wide_f16_min_rows && m < mmvq_wmma_wide_f16_max_rows_excl;
-    return under_bound || (m == mmvq_wmma_wide_f16_hc_up_rows && k == mmvq_wmma_wide_f16_hc_up_k);
+    const bool under_bound = m >= radv_rdna3_mmvq_wmma_wide_q8_0_min_rows && m < radv_rdna3_mmvq_wmma_wide_f16_max_rows_excl;
+    return under_bound || (m == radv_rdna3_mmvq_wmma_wide_f16_hc_up_rows && k == radv_rdna3_mmvq_wmma_wide_f16_hc_up_k);
 }
 
 static bool ggml_vk_mmvq_wmma_wide_f16_shape(ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
-    return type == GGML_TYPE_Q8_0 && n >= mmvq_wmma_wide_f16_min_cols && n <= mul_mat_vecq_wmma_wide_max_cols &&
-           ggml_vk_mmvq_wmma_wide_f16_rows(m, k) && k >= mmvq_wmma_wide_f16_min_k &&
-           (k <= mmvq_wmma_wide_f16_max_k || m >= mmvq_wmma_wide_f16_keep_k_rows) && k % mmvq_wmma_wide_f16_k_multiple == 0;
+    return type == GGML_TYPE_Q8_0 && n >= radv_rdna3_mmvq_wmma_wide_min_cols && n <= radv_rdna3_mmvq_wmma_wide_max_cols &&
+           ggml_vk_mmvq_wmma_wide_f16_rows(m, k) && k >= radv_rdna3_mmvq_wmma_wide_q8_0_min_k &&
+           (k <= radv_rdna3_mmvq_wmma_wide_q8_0_max_k || m >= radv_rdna3_mmvq_wmma_wide_f16_keep_k_rows) &&
+           k % radv_rdna3_mmvq_wmma_wide_q8_0_k_multiple == 0;
 }
 
 static bool ggml_vk_mmvq_wmma_wide_f16_device(const vk_device & device) {
@@ -3141,8 +3135,8 @@ static bool ggml_vk_mmvq_wmma_wide_f16_device(const vk_device & device) {
 }
 
 static bool ggml_vk_mmvq_wmma_wide_f16(const vk_device & device, ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
-    return ggml_vk_mmvq_wmma_wide_f16_enabled() && ggml_vk_mmvq_wmma_wide_f16_device(device) &&
-           ggml_vk_mmvq_wmma_wide_f16_shape(type, m, n, k);
+    return ggml_vk_mmvq_wmma_wide_f16_shape(type, m, n, k) && ggml_vk_mmvq_wmma_wide_f16_enabled() &&
+           ggml_vk_mmvq_wmma_wide_f16_device(device);
 }
 
 // GGML_VK_Q8_0_WMMA_PW=0 keeps narrow dense Q8_0 GEMMs on the dense tile without producer waves.
@@ -5619,7 +5613,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
         if (w == DMMV_WG_SIZE_SUBGROUP && ggml_vk_mmvq_wmma_wide_f16_enabled() && ggml_vk_mmvq_wmma_wide_f16_device(device)) {
-            for (uint32_t n = mmvq_wmma_wide_f16_min_cols; n <= mul_mat_vecq_wmma_wide_max_cols; ++n) {
+            for (uint32_t n = radv_rdna3_mmvq_wmma_wide_min_cols; n <= radv_rdna3_mmvq_wmma_wide_max_cols; ++n) {
                 ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide_f16[n - 1], ("mul_mat_vec_q8_0_f32_f32_wmma_f16_n" + std::to_string(n)).c_str(),
                                         mul_mat_vec_q8_0_f32_f32_wmma_f16_cm1_len, mul_mat_vec_q8_0_f32_f32_wmma_f16_cm1_data, "main",
                                         mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
@@ -5632,10 +5626,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (uint32_t n = radv_rdna3_mmvq_wmma_wide_min_cols; n <= radv_rdna3_mmvq_wmma_wide_max_cols; ++n) {
                 ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide[GGML_TYPE_Q8_0][n - 1], ("mul_mat_vec_q8_0_q8_1_f32_wmma_wide_n" + std::to_string(n)).c_str(),
                                         mul_mat_vec_q8_0_q8_1_f32_wmma_cm1_len, mul_mat_vec_q8_0_q8_1_f32_wmma_cm1_data, "main",
-                                        mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
-                                        {mmvq_wmma_wg_size, mmvq_wmma_rows, n}, 1, true, true, mmvq_wmma_subgroup_size);
-                ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide[GGML_TYPE_Q6_K][n - 1], ("mul_mat_vec_q6_k_q8_1_f32_wmma_wide_n" + std::to_string(n)).c_str(),
-                                        mul_mat_vec_q6_k_q8_1_f32_wmma_cm1_len, mul_mat_vec_q6_k_q8_1_f32_wmma_cm1_data, "main",
                                         mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
                                         {mmvq_wmma_wg_size, mmvq_wmma_rows, n}, 1, true, true, mmvq_wmma_subgroup_size);
             }
@@ -11334,7 +11324,6 @@ static bool ggml_vk_mmvq_wmma_wide_cols(ggml_backend_vk_context * ctx, const ggm
            ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, n, m, k) != nullptr;
 }
 
-// Must match the quantize_y choice in ggml_vk_mul_mat_vec_q_f16 for every column count it allows.
 // Whether the mat-vec of this node runs on the f16 wide pipeline, which reads src1 as F32.
 static bool ggml_vk_mmvq_wmma_wide_f16_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     return ggml_vk_mmvq_wmma_wide_f16(ctx->device, src0->type, src0->ne[1], dst->ne[1], src0->ne[0]) && src1->type == GGML_TYPE_F32 &&
@@ -23212,9 +23201,10 @@ static std::string ggml_vk_mmvq_wmma_wide_cols_summary(const ggml_backend_vk_con
     return summary;
 }
 
-// one line per context on a device that can run the route: the switch, the dispatches on the wide pipelines, and their column counts
+// one line per context whose route is on or has dispatched: the switch, the dispatches on the wide pipelines, and their column counts
 static void ggml_vk_log_mmvq_wmma_wide(const ggml_backend_vk_context * ctx) {
-    if (!ggml_vk_is_radv_rdna3(ctx->device) || !ggml_vk_mmvq_wmma_device(ctx->device)) {
+    const bool dispatched = ctx->mmvq_wmma_wide_count.load(std::memory_order_relaxed) != 0;
+    if (!ggml_vk_is_radv_rdna3(ctx->device) || !ggml_vk_mmvq_wmma_device(ctx->device) || !(ggml_vk_mmvq_wmma_wide_enabled() || dispatched)) {
         return;
     }
     GGML_LOG_INFO("ggml_vulkan: mmvq_wmma_wide switch=%d dispatches=%llu cols:%s\n", int(ggml_vk_mmvq_wmma_wide_enabled()),
@@ -32062,7 +32052,7 @@ static uint64_t ggml_backend_vk_mmvq_wmma_wide_count(ggml_backend_t backend) {
 // bit 0: the f16 route's switch resolves on, bit 1: the int8 route's; the device is not part of it
 static uint32_t ggml_backend_vk_mmvq_wmma_wide_switches(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
-    return (ggml_vk_mmvq_wmma_wide_f16_enabled() ? 1u : 0u) | (ggml_vk_mmvq_wmma_wide_enabled() ? 2u : 0u);
+    return (ggml_vk_mmvq_wmma_wide_f16_enabled() ? VK_MMVQ_WMMA_WIDE_F16_BIT : 0u) | (ggml_vk_mmvq_wmma_wide_enabled() ? VK_MMVQ_WMMA_WIDE_INT8_BIT : 0u);
 }
 
 // whether the device can run the wide WMMA mat-vec (the GGML_VK_MMVQ_WMMA_WIDE switch aside)
