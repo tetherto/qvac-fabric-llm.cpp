@@ -378,6 +378,30 @@ TEST(WorldGround3DHead, SelectsByScoreThresholdAndTopK) {
   EXPECT_EQ(decoded.detections[0].queryIndex, 1U);
 }
 
+TEST(WorldGround3DHead, RejectsNonFiniteInputsBeforeSigmoidAndClamping) {
+  const auto config = headConfig();
+  for (const float bad : {INFINITY, -INFINITY, NAN}) {
+    auto output = syntheticOutput({bad, 3, 3, 3, 3});
+    output.references[1 * 2] = bad;
+    output.boxLogits[2 * 4 + 2] = bad;
+    for (size_t i = 0; i < 12; ++i) {
+      SCOPED_TRACE(i);
+      auto query = output;
+      query.reg3d[3 * 12 + i] = bad;
+      const auto category = wg3d::decode(
+          query, identityTransform(), CANVAS_K, false, {0, 100}, config);
+      ASSERT_EQ(category.detections.size(), 1U);
+      EXPECT_EQ(category.detections[0].queryIndex, 4U);
+      const auto visual = wg3d::decode(
+          query, identityTransform(), CANVAS_K, true, {0, 100}, config);
+      ASSERT_EQ(visual.detections.size(), 2U);
+      EXPECT_EQ(visual.detections[0].queryIndex, 3U);
+      EXPECT_FALSE(visual.detections[0].hasBox3d);
+      EXPECT_TRUE(visual.detections[1].hasBox3d);
+    }
+  }
+}
+
 TEST(WorldGround3DHead, KeepsEveryVisualPromptInOrder) {
   const auto config = headConfig();
   auto output = syntheticOutput({-5, 2, NAN, 1});

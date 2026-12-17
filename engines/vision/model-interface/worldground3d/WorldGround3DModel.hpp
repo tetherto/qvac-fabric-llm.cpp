@@ -106,7 +106,9 @@ public:
   // it checks its input.
   std::any process(const std::any& input, uint64_t id);
   // Marks `id` as the running job; the scheduler calls it under its
-  // admission lock before process(input, id).
+  // admission lock before process(input, id). Use a nonzero ID for each
+  // job and never reuse an ID on this instance, even after cancellation.
+  // Finish one job before admitting the next.
   void jobStarting(uint64_t id);
   [[nodiscard]] RuntimeStats runtimeStats() const;
   // Stops the process() call running now with "Job cancelled", at the next
@@ -127,12 +129,12 @@ private:
   void claim(Mode mode);
   std::any run(const std::any& input, uint64_t id);
   std::atomic<Mode> mode_{Mode::Unset};
-  // running_ holds the id of the job admitted or in process(), 0 when none,
-  // and a cancel pins it in cancelled_. process(input) numbers its jobs
-  // from 1, as the scheduler does; the two never run on one instance.
   std::atomic<uint64_t> directJobs_{0};
-  std::atomic<uint64_t> running_{0};
-  mutable std::atomic<uint64_t> cancelled_{0};
+  // An admitted job may already be cancelled when process() starts.
+  std::atomic<uint64_t> admitted_{0};
+  // Only the active job's ID can be cleared by cancelById(). Zero means
+  // there is no cancellable job (idle, finished, or already cancelled).
+  mutable std::atomic<uint64_t> cancellable_{0};
 };
 
 } // namespace classification_ggml::worldground3d

@@ -300,24 +300,32 @@ std::any WorldGround3DModel::process(const std::any& input) {
 
 void WorldGround3DModel::jobStarting(uint64_t id) {
   claim(Mode::Scheduled);
-  running_.store(id);
+  if (id == 0)
+    invalid("requires a nonzero job ID");
+  cancellable_.store(id);
+  admitted_.store(id);
 }
 
 std::any WorldGround3DModel::process(const std::any& input, uint64_t id) {
   claim(Mode::Scheduled);
+  if (id == 0)
+    invalid("requires a nonzero job ID");
   return run(input, id);
 }
 
 std::any WorldGround3DModel::run(const std::any& input, uint64_t id) {
   std::scoped_lock lock(mutex_);
-  // jobStarting(id) already stored it for a scheduler job; process(input)
-  // stores it here. Cleared on every exit, before the lock is released.
-  running_.store(id);
+  // Publishing an admitted ID again would undo a cancellation that
+  // arrived between jobStarting() and process().
+  if (admitted_.exchange(0) != id)
+    cancellable_.store(id);
   struct Finished {
-    std::atomic<uint64_t>& running;
-    ~Finished() { running.store(0); }
-  } finished{running_};
-  const CancelCheck cancelled = [this, id] { return cancelled_.load() == id; };
+    std::atomic<uint64_t>& cancellable;
+    ~Finished() { cancellable.store(0); }
+  } finished{cancellable_};
+  const CancelCheck cancelled = [this, id] {
+    return cancellable_.load() != id;
+  };
   // Cancelled after jobStarting(id), before this call started.
   if (cancelled())
     throwCancelled();
@@ -336,16 +344,12 @@ std::any WorldGround3DModel::run(const std::any& input, uint64_t id) {
   return std::any(std::move(output));
 }
 
-void WorldGround3DModel::cancel() const {
-  // Pinned to the job running now: if it ends before the store, the next
-  // job has another id and is not cancelled.
-  if (const uint64_t id = running_.load(); id != 0)
-    cancelled_.store(id);
-}
+void WorldGround3DModel::cancel() const { cancelById(cancellable_.load()); }
 
 void WorldGround3DModel::cancelById(uint64_t id) const {
-  if (id != 0 && running_.load() == id)
-    cancelled_.store(id);
+  // A delayed cancel must never update another job's state.
+  if (id != 0)
+    cancellable_.compare_exchange_strong(id, 0);
 }
 
 RuntimeStats WorldGround3DModel::runtimeStats() const {

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <any>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <mtmd.h>
 
 #include "model-interface/GgmlBackend.hpp"
 #include "model-interface/ModelFit.hpp"
@@ -314,6 +316,9 @@ TEST(WorldGround3DCancel, ReachesAJobAdmittedButNotYetProcessing) {
     return text.find("not loaded") != std::string::npos;
   };
 
+  EXPECT_THROW(model.jobStarting(0), classification_ggml::StatusError);
+  EXPECT_THROW(
+      (void)model.process(std::any{}, 0), classification_ggml::StatusError);
   model.jobStarting(1);
   model.cancelById(1);
   model.cancelById(1); // the scheduler may deliver a cancel twice
@@ -345,6 +350,8 @@ TEST(WorldGround3DCancel, ReachesAJobAdmittedButNotYetProcessing) {
         << e.what();
   }
   model.cancelById(7);
+  // A late cancel from the previous job must leave this one cancelled.
+  model.cancelById(5);
   EXPECT_EQ(outcome(7), "Job cancelled");
 }
 
@@ -401,6 +408,30 @@ TEST(WorldGround3DReference, RejectsInvalidJobs) {
   auto intrinsics = detectInput(cases.front(), c);
   intrinsics.intrinsics = std::array<double, 9>{0, 0, 0, 0, 0, 0, 0, 0, 1};
   expectInvalid(intrinsics, "focal lengths");
+}
+
+TEST(WorldGround3DMemory, ConcurrentProbesPreserveTheLogger) {
+  // An empty marker fails before loading any files. Each probe must restore
+  // logging before reporting its error, even while another probe runs.
+  auto params = mtmd_context_params_default();
+  params.media_marker = "";
+  std::atomic<int> errors{0};
+  mtmd_log_set(
+      [](ggml_log_level level, const char*, void* data) {
+        if (level == GGML_LOG_LEVEL_ERROR)
+          ++*static_cast<std::atomic<int>*>(data);
+      },
+      &errors);
+  constexpr int probes = 32;
+  const auto probe = [&] {
+    for (int i = 0; i < probes; ++i)
+      (void)mtmd_get_memory_usage("", params);
+  };
+  std::thread worker(probe);
+  probe();
+  worker.join();
+  mtmd_log_set(nullptr, nullptr);
+  EXPECT_EQ(errors.load(), 2 * probes);
 }
 
 // The fit's measurement against the loaded bundle after a prompt: the text

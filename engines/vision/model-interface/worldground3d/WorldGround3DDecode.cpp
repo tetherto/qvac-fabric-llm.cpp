@@ -210,6 +210,12 @@ CanvasBoxes decodeBoxes(
     const float* reference = output.references.data() + q * 2;
     const float* logits = output.boxLogits.data() + q * 4;
     const float* reg = output.reg3d.data() + q * 12;
+    // Sigmoid and clamping would turn infinities into plausible detections.
+    if (!std::isfinite(output.logits[q]) || !allFinite({reference, 2}) ||
+        !allFinite({logits, 4})) {
+      boxes.scores[q] = std::numeric_limits<float>::quiet_NaN();
+      continue;
+    }
     boxes.scores[q] = sigmoid(output.logits[q]);
 
     float* box = boxes.box2d.data() + q * 4;
@@ -224,6 +230,10 @@ CanvasBoxes decodeBoxes(
       xyxy[2 + i] = std::clamp(box[i] + half, 0.0F, 1.0F) * size[i];
     }
 
+    // Keep the valid 2D box for visual prompts. Zero dimensions mark the
+    // 3D box invalid, so decode() drops it for category/referring queries.
+    if (!allFinite({reg, 12}))
+      continue;
     std::array<float, 2> projected{};
     for (int i = 0; i < 2; ++i) {
       const float anchor = std::clamp(reference[i], 0.0F, 1.0F) * scale[i];
