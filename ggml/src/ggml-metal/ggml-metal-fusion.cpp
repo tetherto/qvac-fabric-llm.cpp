@@ -158,6 +158,19 @@ static int ggml_metal_fusion_raw_span(
 
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
 // width, be contiguous rows, and the fused outputs must stay F32
+// true if t is one of the first n nodes of the pattern. ggml_can_fuse_subgraph accepts an intermediate whose uses are
+// all inside the pattern, but a fused kernel that keeps the chain in registers never writes the intermediates, so an
+// operand that reads one of them (e.g. AdaLN's norm(x)*scale + norm(x)) would read stale memory
+static bool ggml_metal_fusion_is_pattern_node(const ggml_tensor * const * nodes, int n, const ggml_tensor * t) {
+    for (int i = 0; i < n; i++) {
+        if (nodes[i] == t) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static bool ggml_metal_fusion_check_norm(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -187,6 +200,11 @@ static bool ggml_metal_fusion_check_norm(
     for (int j = 1; j < (int) fusion->ops.size(); j++) {
         // the fused MUL/ADD must read the previous node as src0
         if (nodes[j]->src[0] != nodes[j - 1]) {
+            return false;
+        }
+
+        // the weight/bias is read from memory, so it must not be an elided node of this pattern
+        if (ggml_metal_fusion_is_pattern_node(nodes, j, nodes[j]->src[1])) {
             return false;
         }
 
@@ -642,6 +660,11 @@ static bool ggml_metal_fusion_check_add_chain(
 
     for (int j = 1; j < (int) fusion->ops.size(); j++) {
         if (nodes[j]->src[0] != nodes[j - 1]) {
+            return false;
+        }
+
+        // the fused kernel reads every src1 from memory, so none may be an elided node of this pattern
+        if (ggml_metal_fusion_is_pattern_node(nodes, j, nodes[j]->src[1])) {
             return false;
         }
 

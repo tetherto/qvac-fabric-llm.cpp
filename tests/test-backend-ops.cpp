@@ -4745,6 +4745,46 @@ struct test_layer_norm : public test_case {
     }
 };
 
+// AdaLN as built by the GR00T DiT: norm(x)*(1 + scale) + shift computed as norm(x)*scale + norm(x) + shift, with a
+// (ne[0],) scale and shift broadcast over the rows. The first ADD reads the norm output as its src1, so a fused
+// NORM + MUL + ADD that never writes the norm output must not take it.
+struct test_ada_layer_norm : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const bool rms;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADA_LAYER_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, eps, rms);
+    }
+
+    test_ada_layer_norm(std::array<int64_t, 4> ne = {64, 5, 4, 3}, float eps = 1e-5f, bool rms = false)
+        : ne(ne), eps(eps), rms(rms) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a     = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * shift = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(a, "a"); ggml_set_name(scale, "scale"); ggml_set_name(shift, "shift");
+
+        // an op in front, so that the norm input is a compute tensor
+        ggml_tensor * x = ggml_scale(ctx, a, 2.0f);
+
+        ggml_tensor * n   = rms ? ggml_rms_norm(ctx, x, eps) : ggml_norm(ctx, x, eps);
+        ggml_tensor * out = ggml_mul(ctx, n, scale);
+        out = ggml_add(ctx, out, n);
+        out = ggml_add(ctx, out, shift);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Group norm as a row norm: GGML_OP_NORM over one row per group, then GGML_OP_MUL and GGML_OP_ADD with one value
 // per channel and an optional SiLU
 struct test_group_norm_rows : public test_case {
@@ -20373,6 +20413,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_layer_norm({ 128, 1, 90, 62 }, 1e-6f)); // tokens of an image, [C, 1, W, H]
+    for (bool rms : { false, true }) {
+        for (uint32_t n : { 64, 1025 }) {
+            test_cases.emplace_back(new test_ada_layer_norm({ n, 5, 4, 3 }, 1e-5f, rms));
+        }
+        // a wide row and an odd row count, closer to a DiT block than the small cases
+        test_cases.emplace_back(new test_ada_layer_norm({ 1536, 41, 1, 1 }, 1e-6f, rms));
+    }
     for (bool bias : { false, true }) {
         for (bool silu : { false, true }) {
             test_cases.emplace_back(new test_group_norm_rows({ 8, 8, 64, 2 }, 32, bias, silu));
