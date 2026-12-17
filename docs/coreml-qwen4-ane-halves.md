@@ -15,8 +15,14 @@ python scripts/coreml-lin-export.py $G lin --tag out   --tensor ssm_out       --
 python scripts/coreml-lin-export.py $G lin --tag shexp --tensor shexp         --rows 1024 --programs 1 --layers "$(jot -s, 38 1)"
 ```
 
-Then run any tool with `LLAMA_COREML_LIN_DIR=lin` and `-ub 2048`. The programs hold int8 weights, about 1.1 GB for this
-model, and load in a few seconds (longer on the first run, while Core ML compiles them for the ANE).
+Use a fresh output directory for each GGUF. Re-export all three groups if your manifest predates weight digests.
+Each entry contains a SHA-256 digest of the source tensors with their types and shapes. The runtime checks all entries
+against the loaded tensors before opening any programs. A missing digest or mismatch selects the normal graph.
+Keep the manifest and programs together. This check assumes a trusted export directory and does not authenticate the compiled files.
+
+Then run any tool with `LLAMA_COREML_LIN_DIR=lin` and `-ub 2048`. The context reads the manifest header at startup.
+The first eligible prompt batch triggers weight verification and program loading. Short prompts skip both.
+The programs hold about 1.1 GB of int8 weights for this model. The initial ANE compilation adds to first-use latency.
 
 The process can keep about 128 ANE programs loaded. Beyond that, Core ML logs "ANE model load has failed ... re-compile"
 and reloads programs during inference, which costs more than the ANE saves (160 programs: 1582 ms instead of 900). The
@@ -50,9 +56,9 @@ Other exports use equal halves of at least 256 tokens that fit the exported rows
 
 ## M3 Ultra results on the Metal stack
 
-Base: Qwen4 Metal part 21 (#763, `2a50806d9c`). Model: Unsloth Qwen4-35B-A3B-UD-Q4_K_M. Pass the first shard to the exporter for this model because it contains all the requested tensors. Use a separate directory for each GGUF. The manifest checks tensor dimensions but does not verify model identity.
+Base: Qwen4 Metal part 21 (#763, `2a50806d9c`). Model: Unsloth Qwen4-35B-A3B-UD-Q4_K_M. Pass the first shard to the exporter for this model because it contains all the requested tensors.
 
-One Release binary ran all three configurations. The one-queue control routed all programs through the same worker.
+The following timing comparison predates the weight check and deferred loading. One Release binary ran all three configurations. The one-queue control routed all programs through the same worker.
 The benchmark used a fixed tokenized prompt from the repository documentation, full GPU offload, flash attention,
 one sequence, FP16 KV and `-b 2048 -ub 2048`. Each process warmed up once per length. The first pass ran Metal,
 one queue and two queues. The second reversed the order. Throughputs are means of six timed samples in tokens/s.
@@ -67,6 +73,11 @@ These are warm prefill measurements. Reuse the context to amortize program loadi
 The initial 2048-token comparison averaged four timed runs per variant. GDN alone reached 2326 tokens/s with one output program per layer and 2361 with two. GDN with one output program plus shared experts reached 2405 tokens/s. The model uses two QKVZ programs per GDN layer in all three cases.
 
 The one-queue and two-queue runs produced byte-identical final-token logits for 1793, 2048 and 8192 tokens in the warmup and one repeat. A separate four-chunk check of the 128-program configuration before the runtime lifetime and error-handling changes gave mean KL divergence 0.0483 and 94.23% top-token agreement against the Metal stack. The paired perplexities were 2.7534 with Core ML and 2.7633 with Metal. This small sample does not establish quality parity.
+
+A later check with weight verification ran one continuous 16384-token documentation prompt in two contexts on the same
+model. It scored the last 1024 targets in each 2048-token batch, 8192 positions total. Mean KL divergence from Metal
+to Core ML was 0.03332, top-token agreement was 95.21%, and perplexity was 2.8001 on Metal and 2.7858 with Core ML.
+This comparison does not cover other tasks or quants.
 
 ## Limits
 

@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml-metal.h"
 
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreML/CoreML.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
@@ -204,15 +205,88 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
     return true;
 }
 
-// manifest.txt: "rows R", then one line per projection: tag layer K N n_programs {program first_channel end_channel}...
-std::unique_ptr<lin_runtime> load(const std::string & root) {
+// Hash the same GGUF tensor bytes, types and shapes as coreml-lin-export.py.
+std::string weight_digest(const llama_model & model, const std::string & tag, int il) {
+    require(il >= 0 && size_t(il) < model.layers.size(), "bad projection layer");
+    const auto & layer = model.layers[il];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    auto add = [&](const ggml_tensor * w) {
+        require(w && ggml_is_contiguous(w) && w->data && w->buffer &&
+                (ggml_backend_metal_tensor_is_shared(w) || ggml_backend_buffer_is_host(w->buffer)), "projection weights unavailable");
+        const std::string shape = std::to_string(int(w->type)) + ":" + std::to_string(w->ne[0]) + ":" + std::to_string(ggml_nrows(w)) + ":";
+        CC_SHA256_Update(&ctx, shape.data(), (CC_LONG) shape.size());
+        const auto * data = static_cast<const uint8_t *>(w->data);
+        for (size_t left = ggml_nbytes(w); left; ) {
+            const CC_LONG n = (CC_LONG) std::min<size_t>(left, UINT32_MAX);
+            CC_SHA256_Update(&ctx, data, n);
+            data += n;
+            left -= n;
+        }
+    };
+    if (tag == "qkvz") {
+        add(layer.wqkv_z);
+    } else if (tag == "out") {
+        add(layer.ssm_out);
+    } else if (tag == "shexp") {
+        add(layer.ffn_down_shexp);
+        add(layer.ffn_gate_shexp);
+        add(layer.ffn_up_shexp);
+        add(layer.ffn_gate_inp_shexp);
+    } else {
+        throw std::runtime_error("unknown projection: " + tag);
+    }
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(hash, &ctx);
+    const char * hex = "0123456789abcdef";
+    std::string result;
+    for (auto byte : hash) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+
+// manifest.txt: "rows R", then tag layer K N n_programs sha256 {program first_channel end_channel}...
+std::unique_ptr<lin_runtime> load(const std::string & root, const llama_model & model, int rows) {
     auto rt = std::make_unique<lin_runtime>();
     std::ifstream manifest(root + "/manifest.txt");
     require(bool(manifest), "no manifest.txt in " + root);
     std::string line, word;
     std::getline(manifest, line);
     std::istringstream(line) >> word >> rt->rows;
-    require(word == "rows" && rt->rows > 0, "bad manifest header");
+    require(word == "rows" && rt->rows == rows, "bad manifest header");
+    // Verify every projection before loading any program.
+    struct projection {
+        std::string tag, digest, packages;
+        int il, k, n, count;
+        bool verified = false;
+    };
+    std::vector<projection> projections;
+    while (std::getline(manifest, line)) {
+        if (line.empty()) { continue; }
+        std::istringstream in(line);
+        projection p;
+        require(bool(in >> p.tag >> p.il >> p.k >> p.n >> p.count >> p.digest) && p.digest.size() == 64,
+                "missing weight digest, re-export Core ML programs");
+        require(p.k > 0 && p.n > 0 && p.count > 0, "bad projection shape");
+        std::getline(in, p.packages);
+        projections.push_back(std::move(p));
+    }
+    require(manifest.eof() && !projections.empty(), "invalid manifest");
+    auto * data = projections.data();
+    const auto * source = &model;
+    dispatch_apply(projections.size(), DISPATCH_APPLY_AUTO, ^(size_t i) {
+        auto & p = data[i];
+        try {
+            p.verified = p.digest == weight_digest(*source, p.tag, p.il);
+        } catch (const std::exception & ex) {
+            LLAMA_LOG_ERROR("Core ML linear: %s\n", ex.what());
+        }
+    });
+    for (const auto & p : projections) {
+        require(p.verified, "weight mismatch for " + p.tag + " layer " + std::to_string(p.il));
+    }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     rt->ready = [device newSharedEvent];
     require(rt->ready, "Metal shared event creation failed");
@@ -220,24 +294,22 @@ std::unique_ptr<lin_runtime> load(const std::string & root) {
     rt->other.init(device, "llama-coreml-lin");
     MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
     cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-    while (std::getline(manifest, line)) {
-        std::istringstream in(line);
-        std::string tag;
-        int il = 0, npkg = 0;
+    for (const auto & proj : projections) {
+        std::istringstream in(proj.packages);
         auto e = std::make_unique<lin_entry>();
-        if (!(in >> tag >> il >> e->K >> e->N >> npkg)) { continue; }
-        require(e->K > 0 && e->N > 0 && npkg > 0, "bad projection shape");
+        e->K = proj.k;
+        e->N = proj.n;
         e->owner = rt.get();
-        e->worker = tag == "qkvz" ? &rt->qkvz : &rt->other;
+        e->worker = proj.tag == "qkvz" ? &rt->qkvz : &rt->other;
         e->in = e->worker->surface(rt->rows, e->K, -1);
         NSError * failure = nil;
         e->features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": e->in->array} error:&failure];
         require(e->features, "feature provider failed");
         int next = 0;
-        for (int p = 0; p < npkg; ++p) {
+        for (int p = 0; p < proj.count; ++p) {
             std::string path;
             lin_package pk;
-            require(bool(in >> path >> pk.a >> pk.b) && pk.a == next && pk.b > pk.a && pk.b <= e->N, "bad manifest line: " + line);
+            require(bool(in >> path >> pk.a >> pk.b) && pk.a == next && pk.b > pk.a && pk.b <= e->N, "bad manifest line: " + proj.packages);
             next = pk.b;
             NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(root + "/" + path).c_str()]];
             pk.model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&failure];
@@ -248,8 +320,8 @@ std::unique_ptr<lin_runtime> load(const std::string & root) {
             e->pkgs.push_back(pk);
             predict(*e, e->pkgs.back()); // the first call compiles for the ANE
         }
-        require(next == e->N, "programs do not cover the projection: " + line);
-        rt->entries[{tag, il}] = std::move(e);
+        require(next == e->N, "programs do not cover the projection: " + proj.packages);
+        require(rt->entries.emplace(std::make_pair(proj.tag, proj.il), std::move(e)).second, "duplicate projection");
     }
     return rt;
 }
@@ -259,15 +331,24 @@ size_t registered_contexts = 0;
 } // namespace
 
 struct llama_coreml_lin {
+    const llama_model & model;
     std::string dir;
     std::unique_ptr<lin_runtime> runtime;
+    int rows;
 };
 
 llama_coreml_lin * llama_coreml_lin_init(const llama_model & model, ggml_backend_dev_t dev, const char * dir) {
     for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
         if (model.dev_layer(il) != dev) { return nullptr; }
     }
-    return new llama_coreml_lin{dir, nullptr};
+    std::ifstream manifest(std::string(dir) + "/manifest.txt");
+    std::string word;
+    int rows;
+    if (!(manifest >> word >> rows) || word != "rows" || rows <= 0) {
+        LLAMA_LOG_ERROR("Core ML linear: missing or invalid manifest in %s\n", dir);
+        return nullptr;
+    }
+    return new llama_coreml_lin{model, dir, nullptr, rows};
 }
 
 void llama_coreml_lin_free(llama_coreml_lin * lin) {
@@ -295,11 +376,15 @@ bool llama_coreml_lin_check(llama_coreml_lin * lin) {
 }
 
 int llama_coreml_lin_rows(llama_coreml_lin * lin) {
+    return lin->rows;
+}
+
+bool llama_coreml_lin_load(llama_coreml_lin * lin) {
     if (!lin->runtime && !lin->dir.empty()) {
         try {
             @autoreleasepool {
                 const auto t0 = std::chrono::steady_clock::now();
-                auto rt = load(lin->dir);
+                auto rt = load(lin->dir, lin->model, lin->rows);
                 LLAMA_LOG_INFO("Core ML linear: %zu projections, %d rows, loaded in %.1f s\n", rt->entries.size(), rt->rows,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 std::lock_guard<std::mutex> lock(registry_mutex);
@@ -312,7 +397,7 @@ int llama_coreml_lin_rows(llama_coreml_lin * lin) {
             lin->dir.clear();
         }
     }
-    return lin->runtime ? lin->runtime->rows : 0;
+    return lin->runtime != nullptr;
 }
 
 static lin_entry * find(llama_coreml_lin * lin, const char * tag, int il) {

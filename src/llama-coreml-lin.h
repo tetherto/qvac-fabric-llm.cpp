@@ -24,8 +24,9 @@ struct llama_coreml_lin_pending {
     void *        entry = nullptr;
 };
 
-// rows (tokens) of the loaded programs, 0 when LLAMA_COREML_LIN_DIR is unset or the programs failed to load
+// Read the manifest header before loading any programs.
 int llama_coreml_lin_rows(llama_coreml_lin * lin);
+bool llama_coreml_lin_load(llama_coreml_lin * lin);
 
 // whether projection tag of layer il has a program for weight [n_in, n_out]
 bool llama_coreml_lin_has(llama_coreml_lin * lin, const char * tag, int il, int64_t n_in, int64_t n_out);

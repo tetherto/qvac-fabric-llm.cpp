@@ -11,6 +11,7 @@
 # rows is the number of tokens per call (half of the ubatch). Each projection is split into --programs programs by
 # output channels; the runtime runs them concurrently, which uses both Neural Engines of an Ultra.
 import argparse
+import hashlib
 import os
 import shutil
 import sys
@@ -47,6 +48,14 @@ def build(path, rows, cin, body):
         mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=4096))
     m = ct.optimize.coreml.linear_quantize_weights(m, cfg)
     m.save(path)
+
+
+def weight_digest(weights):
+    digest = hashlib.sha256()
+    for t in weights:
+        digest.update(f"{int(t.tensor_type)}:{int(t.shape[0])}:{int(np.prod(t.shape[1:]))}:".encode("ascii"))
+        digest.update(t.data)
+    return digest.hexdigest()
 
 
 def main():
@@ -93,7 +102,9 @@ def main():
         step = n_out // a.programs
         if step * a.programs != n_out:
             sys.exit(f"layer {il}: {n_out} output channels do not split into {a.programs} programs")
-        entry = [a.tag, str(il), str(n_in), str(n_out), str(a.programs)]
+        names = ["ffn_down_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_gate_inp_shexp"] if shexp else [a.tensor]
+        digest = weight_digest(tensors[f"blk.{il}.{name}.weight"] for name in names)
+        entry = [a.tag, str(il), str(n_in), str(n_out), str(a.programs), digest]
         for p in range(a.programs):
             c0, c1 = p * step, (p + 1) * step
             name = f"{a.tag}-L{il}-p{p}"
