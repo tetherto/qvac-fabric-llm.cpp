@@ -20,6 +20,7 @@ set(MTMD_CORE_SOURCES
     mtmd-internal.h
     mtmd-helper.cpp
     mtmd-helper-gen.cpp
+    mtmd-qwen3tts-stream.h
     mtmd-helper-common.h
     mtmd-helper.h
     mtmd-model.cpp
@@ -116,6 +117,9 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+set_property(TARGET mtmd PROPERTY LLAMA_MTMD_QWEN3TTS_ABI 3)
+set_property(TARGET mtmd APPEND PROPERTY EXPORT_PROPERTIES LLAMA_MTMD_QWEN3TTS_ABI)
+
 target_include_directories(
   mtmd
   PUBLIC
@@ -129,6 +133,27 @@ target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
 if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
+endif()
+
+# Core ML sidecar for the vision encoder FFN, built with the text FFN sidecar (LLAMA_COREML_FFN).
+# src/CMakeLists.txt rejects builds without a linked Metal backend and adds GGML_METAL_CUSTOM_OPS to ggml-metal;
+# the exporter header and the template come from src/.
+if (LLAMA_COREML_FFN)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/mtmd-coreml-ffn-templates.cmake)
+    target_sources(mtmd PRIVATE mtmd-coreml-ffn.mm)
+    target_compile_definitions(mtmd PRIVATE MTMD_USE_COREML_FFN GGML_METAL_CUSTOM_OPS)
+    target_include_directories(mtmd PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+    target_link_libraries(mtmd PRIVATE ggml-metal "-framework CoreML" "-framework Foundation" "-framework Metal")
+    set_source_files_properties(mtmd-coreml-ffn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_UNITY_BUILD_INCLUSION ON)
+    set_target_properties(mtmd PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+if (MTMD_QWEN3TTS_COREML)
+    target_sources(mtmd PRIVATE mtmd-qwen3tts-coreml.mm)
+    target_compile_definitions(mtmd PRIVATE MTMD_USE_QWEN3TTS_COREML)
+    target_link_libraries(mtmd PRIVATE "-framework CoreML" "-framework Foundation")
+    set_source_files_properties(mtmd-qwen3tts-coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_UNITY_BUILD_INCLUSION ON)
+    set_target_properties(mtmd PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
 endif()
 
 if (BUILD_SHARED_LIBS)

@@ -310,10 +310,19 @@ ggml_backend_dev_t selectNth(
 }
 } // namespace
 
+bool nmtDefaultAllowOpenCl() {
+#ifdef QVAC_NMTCPP_USE_OPENCL
+  return true;
+#else
+  return false;
+#endif
+}
+
 ggml_backend_dev_t
 nmtSelectGpuDevice( // NOLINT(readability-function-cognitive-complexity)
     bool useGpu, const std::string& gpuBackend, int gpuDevice,
-    const char* logPrefix, const NmtMainGpu& mainGpu, bool legacyGpuSelection) {
+    const char* logPrefix, const NmtMainGpu& mainGpu, bool legacyGpuSelection,
+    bool allowDefaultOpenCl) {
   const NmtBackendInterface backend{
       .deviceCount = ggml_backend_dev_count,
       .deviceGet = ggml_backend_dev_get,
@@ -322,11 +331,6 @@ nmtSelectGpuDevice( // NOLINT(readability-function-cognitive-complexity)
       .deviceRegistry = ggml_backend_dev_backend_reg,
       .registryName = ggml_backend_reg_name,
       .deviceBufferType = ggml_backend_dev_buffer_type};
-#ifdef QVAC_NMTCPP_USE_OPENCL
-  constexpr bool allowDefaultOpenCl = true;
-#else
-  constexpr bool allowDefaultOpenCl = false;
-#endif
   return nmtSelectGpuDevice(
       backend,
       useGpu,
@@ -422,16 +426,15 @@ nmtSelectGpuDevice( // NOLINT(readability-function-cognitive-complexity)
              "skipping";
       nmt_log(GGML_LOG_LEVEL_WARN, oss.str());
     }
-#ifndef QVAC_NMTCPP_USE_OPENCL
     // Keep OpenCL opt-in because Q4_0 transposes can fail on Adreno 830.
-    if (dev != nullptr && deviceFamily(backend, dev) == NmtGpuFamily::OpenCl) {
+    if (!allowDefaultOpenCl && dev != nullptr &&
+        deviceFamily(backend, dev) == NmtGpuFamily::OpenCl) {
       std::ostringstream oss;
       oss << "[" << logPrefix << "] Explicit gpu_backend='" << gpuBackend
           << "' selected OpenCL with automatic OpenCL selection disabled. "
              "Q4_0 transposes can fail on Adreno 830.";
       nmt_log(GGML_LOG_LEVEL_WARN, oss.str());
     }
-#endif
     if (dev == nullptr) {
       std::ostringstream oss;
       if (deviceFoundButBuftNull) {

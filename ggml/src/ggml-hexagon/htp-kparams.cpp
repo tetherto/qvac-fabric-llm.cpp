@@ -25,11 +25,13 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DIV:             return HTP_OP_DIV;
         case GGML_OP_DUP:
         case GGML_OP_CPY:
-        case GGML_OP_CONT:            return HTP_OP_CPY;
+        case GGML_OP_CONT:
+        case GGML_OP_SET:             return HTP_OP_CPY;
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
-        case GGML_OP_SUM_ROWS:        return HTP_OP_SUM_ROWS;
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:            return HTP_OP_SUM_ROWS;
         case GGML_OP_POOL_2D:         return HTP_OP_POOL_2D;
         case GGML_OP_POOL_1D:         return HTP_OP_POOL_1D;
         case GGML_OP_ARGSORT:         return HTP_OP_ARGSORT;
@@ -59,7 +61,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
         case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
         case GGML_OP_TRI:             return HTP_OP_TRI;
-        case GGML_OP_PAD:             return HTP_OP_PAD;
+        case GGML_OP_PAD:
+        case GGML_OP_PAD_REFLECT_1D:  return HTP_OP_PAD;
         case GGML_OP_IM2COL:          return HTP_OP_IM2COL;
         case GGML_OP_IM2COL_3D:       return HTP_OP_IM2COL_3D;
         case GGML_OP_CONV_2D:         return HTP_OP_CONV_2D;
@@ -128,6 +131,55 @@ bool htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_
            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] * src1->ne[3] > 1 &&
            src1->nb[0] == ggml_type_size(src1->type) && htp_rows_stride(src1->ne, src1->nb, &s1) &&
            dst->nb[0] == ggml_type_size(dst->type) && htp_rows_stride(dst->ne, dst->nb, &sd);
+}
+
+// In-place SET as a copy from src1 into the strided region of dst it overwrites
+static ggml_tensor htp_set_region(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src1 = op->src[1];
+    const size_t offset = (size_t) ggml_get_op_params_i32(op, 3);
+
+    ggml_tensor region = *op;
+    region.op = GGML_OP_CPY;
+    std::fill(std::begin(region.src), std::end(region.src), nullptr);
+    region.src[0] = op->src[1];
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        region.ne[i] = src1->ne[i];
+    }
+    region.nb[0] = ggml_type_size(op->type);
+    region.nb[1] = (size_t) ggml_get_op_params_i32(op, 0);
+    region.nb[2] = (size_t) ggml_get_op_params_i32(op, 1);
+    region.nb[3] = (size_t) ggml_get_op_params_i32(op, 2);
+    region.view_offs += offset;
+    if (region.data) {
+        region.data = (char *) region.data + offset;
+    }
+    return region;
+}
+
+static bool htp_set_is_inplace(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
+}
+
+static bool htp_span_extend(uint64_t * end, int64_t ne, uint64_t nb) {
+    uint64_t span = 0;
+    return ne > 0 && !__builtin_mul_overflow((uint64_t) (ne - 1), nb, &span) && !__builtin_add_overflow(*end, span, end);
+}
+
+static bool htp_region_span_extend(const ggml_tensor & region, uint64_t * end) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (!htp_span_extend(end, region.ne[i], region.nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// every byte SET writes, from its offset to the end of its last element, lies inside dst
+static bool htp_set_fits(const struct ggml_tensor * op) {
+    const ggml_tensor region = htp_set_region(op);
+    uint64_t end = (uint64_t) (uint32_t) ggml_get_op_params_i32(op, 3);
+    return ggml_get_op_params_i32(op, 3) >= 0 && !__builtin_add_overflow(end, (uint64_t) region.nb[0], &end) &&
+           htp_region_span_extend(region, &end) && end <= ggml_nbytes(op);
 }
 
 ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
@@ -2077,6 +2129,20 @@ static bool htp_kparams_solve_rope(
     return true;
 }
 
+static void htp_kparams_solve_sum_rows_dma(
+    const struct ggml_hexagon_session * sess,
+    uint32_t ne00,
+    struct htp_sum_rows_kernel_params * kparams
+) {
+    const uint32_t row_size_aligned = (uint32_t) hex_round_up(ne00 * sizeof(float), 128);
+    const uint32_t rows_per_block   = (std::max)(1u, (uint32_t) (HTP_SUM_ROWS_DMA_BLOCK_BYTES / row_size_aligned));
+    const size_t   vtcm_bytes       = kparams->n_hvx * htp_sum_rows_vtcm_bytes_per_hvx(row_size_aligned, rows_per_block);
+
+    kparams->use_dma          = vtcm_bytes <= htp_session_vtcm_size(sess) ? 1 : 0;
+    kparams->rows_per_block   = rows_per_block;
+    kparams->row_size_aligned = row_size_aligned;
+}
+
 static bool htp_kparams_solve_sum_rows(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -2105,6 +2171,8 @@ static bool htp_kparams_solve_sum_rows(
     const uint32_t src0_nrows       = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t max_hvx_sess     = htp_session_n_hvx(sess);
 
+    kparams->row_scale = op->op == GGML_OP_MEAN ? 1.0f / (float) ne00 : 1.0f;
+
     if (op->op == GGML_OP_SUM) {
         const uint32_t total_elems = (uint32_t) ggml_nelements(src0);
         const uint32_t n_hvx       = (total_elems >= 1024) ? max_hvx_sess : 1;
@@ -2123,6 +2191,10 @@ static bool htp_kparams_solve_sum_rows(
         const uint32_t max_hvx     = (std::max)(1u, src0_nrows / min_rpt);
 
         kparams->n_hvx = (std::min)(max_hvx_sess, max_hvx);
+
+        if (op->op != GGML_OP_ARGMAX) {
+            htp_kparams_solve_sum_rows_dma(sess, ne00, kparams);
+        }
     }
 
     return true;
@@ -3596,12 +3668,50 @@ static bool htp_kparams_solve_im2col_3d(
     return false;
 }
 
+static bool htp_kparams_solve_pad_reflect_1d(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_pad_kernel_params * kparams
+) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * dst  = op;
+
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+
+    const uint32_t type_size      = (uint32_t) ggml_type_size(src0->type);
+    const uint32_t total_dst_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+    const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, total_dst_rows));
+
+    struct htp_pad_vtcm_layout layout;
+    htp_pad_vtcm_layout_build(&layout, (uint32_t) src0->ne[0] * type_size, (uint32_t) dst->ne[0] * type_size, n_hvx);
+    if (htp_session_vtcm_size(sess) < layout.total_bytes) {
+        return false;
+    }
+
+    kparams->n_hvx       = n_hvx;
+    kparams->total_rows  = total_dst_rows;
+    kparams->use_dma     = 1;
+    kparams->elem_size   = type_size;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    kparams->kernel_type = HTP_PAD_KERNEL_REFLECT_1D_DMA;
+    kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
+    kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
+
+    return true;
+}
+
 static bool htp_kparams_solve_pad(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
     struct htp_pad_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (op->op == GGML_OP_PAD_REFLECT_1D) {
+        return htp_kparams_solve_pad_reflect_1d(sess, op, kparams);
+    }
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * dst  = op;
@@ -5721,6 +5831,14 @@ static void htp_opnode_merge_binary_plane_rows(const struct ggml_hexagon_session
 void htp_opnode_collapse(const struct ggml_hexagon_session * sess, htp_opnode & node) {
     const uint32_t n_hvx = htp_session_n_hvx(sess);
 
+    if (node.node && node.node->op == GGML_OP_SET) {
+        const ggml_tensor * region = node.add_dummy(htp_set_region(node.node));
+        node.inputs.clear();
+        node.inputs.push_back(region->src[0]);
+        node.outputs[0] = region;
+        return;
+    }
+
     if (htp_opnode_is_plain_binary(node)) {
         htp_opnode_merge_binary_plane_rows(sess, node);
         return;
@@ -6005,6 +6123,13 @@ bool htp_kparams_solve(
 
         case HTP_OP_CPY:
         case HTP_OP_CPY_FENCE:
+            if (op->op == GGML_OP_SET) {
+                if (!htp_set_is_inplace(op) || !htp_set_fits(op)) {
+                    return false;
+                }
+                const ggml_tensor region = htp_set_region(op);
+                return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, &region, kparams);
+            }
             return htp_kparams_invoke<htp_kparams_solve_cpy>(sess, op, kparams);
 
         case HTP_OP_IM2COL:

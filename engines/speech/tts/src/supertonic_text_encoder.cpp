@@ -542,7 +542,8 @@ void build_relpos_cache(text_relpos_graph_cache & cache,
                         const supertonic_model & m,
                         int idx,
                         int L,
-                        int C) {
+                        int C,
+                        size_t * measure) {
     free_relpos_cache(cache);
     cache.model = &m;
     cache.generation_id = m.generation_id;
@@ -616,6 +617,10 @@ void build_relpos_cache(text_relpos_graph_cache & cache,
     ggml_set_name(out_lc_t, "relpos_out"); ggml_set_output(out_lc_t);
     ggml_build_forward_expand(cache.gf, out_lc_t);
 
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(m, cache.gf);
+        return;
+    }
     cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
     if (!cache.allocr) throw std::runtime_error("ggml_gallocr_new text relpos failed");
     if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
@@ -644,7 +649,7 @@ void relpos_attention_ggml(const supertonic_model & m, int idx,
     text_relpos_graph_cache & cache = caches[idx];
     if (cache.model != &m || cache.generation_id != m.generation_id ||
         cache.idx != idx || cache.L != L || cache.C != C) {
-        build_relpos_cache(cache, m, idx, L, C);
+        build_relpos_cache(cache, m, idx, L, C, /*measure=*/nullptr);
     }
     std::vector<float> x_raw = pack_time_channel_for_ggml(x_lc, L, C);
     ggml_backend_tensor_set(cache.x_in, x_raw.data(), 0, x_raw.size()*sizeof(float));
@@ -701,7 +706,8 @@ void build_ffn_cache(text_ffn_graph_cache & cache,
                      const supertonic_model & m,
                      int idx,
                      int L,
-                     int C) {
+                     int C,
+                     size_t * measure) {
     free_ffn_cache(cache);
     cache.model = &m;
     cache.generation_id = m.generation_id;
@@ -721,6 +727,10 @@ void build_ffn_cache(text_ffn_graph_cache & cache,
     ggml_set_name(y, "text_ffn_out"); ggml_set_output(y);
     ggml_build_forward_expand(cache.gf, y);
 
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(m, cache.gf);
+        return;
+    }
     cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
     if (!cache.allocr) throw std::runtime_error("ggml_gallocr_new text ffn failed");
     if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
@@ -736,7 +746,7 @@ void ffn_block_ggml(const supertonic_model & m, int idx, std::vector<float> & x,
     text_ffn_graph_cache & cache = caches[idx];
     if (cache.model != &m || cache.generation_id != m.generation_id ||
         cache.idx != idx || cache.L != L || cache.C != C) {
-        build_ffn_cache(cache, m, idx, L, C);
+        build_ffn_cache(cache, m, idx, L, C, /*measure=*/nullptr);
     }
     std::vector<float> raw = pack_time_channel_for_ggml(x, L, C);
     ggml_backend_tensor_set(cache.x_in, raw.data(), 0, raw.size()*sizeof(float));
@@ -846,7 +856,8 @@ inline void build_speech_attention_cache(speech_attention_cache & cache,
                                          int L,
                                          int Lctx,
                                          const std::string & out_w_source,
-                                         const std::string & out_b_source) {
+                                         const std::string & out_b_source,
+                                         size_t * measure) {
     free_speech_attention_cache(cache);
     cache.model = &m;
     cache.generation_id = m.generation_id;
@@ -874,6 +885,10 @@ inline void build_speech_attention_cache(speech_attention_cache & cache,
         require_source_tensor(m, out_w_source),
         require_source_tensor(m, out_b_source));
     ggml_set_name(out, "speech_attn_out"); ggml_set_output(out); ggml_build_forward_expand(cache.gf, out);
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(m, cache.gf);
+        return;
+    }
     cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
     if (!cache.allocr) throw std::runtime_error("ggml_gallocr_new speech attention cache failed");
     if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
@@ -1171,6 +1186,66 @@ inline void free_speech_qkv_cache(speech_qkv_graph_cache & cache) {
     cache = {};
 }
 
+std::string speech_prompted_prefix(int idx) {
+    return "text_encoder:tts.ttl.speech_prompted_text_encoder.attention" + std::to_string(idx + 1);
+}
+
+void build_speech_qkv_cache(speech_qkv_graph_cache & cache,
+                            const supertonic_model & m,
+                            int idx,
+                            int L,
+                            size_t * measure) {
+    const int C = 256;
+    const int Lctx = 50;
+    const std::string p = speech_prompted_prefix(idx);
+    free_speech_qkv_cache(cache);
+    cache.model = &m;
+    cache.generation_id = m.generation_id;
+    cache.idx = idx;
+    cache.L = L;
+
+    constexpr int MAX_NODES = 256;
+    const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
+                            ggml_graph_overhead_custom(MAX_NODES, false);
+    cache.buf.assign(buf_size, 0);
+    ggml_init_params gp = { buf_size, cache.buf.data(), true };
+    cache.ctx = ggml_init(gp);
+    cache.gf = ggml_new_graph_custom(cache.ctx, MAX_NODES, false);
+
+    cache.x_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, L, C);
+    ggml_set_name(cache.x_in, "speech_attn_x"); ggml_set_input(cache.x_in);
+    cache.style_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, Lctx, C);
+    ggml_set_name(cache.style_in, "speech_attn_style"); ggml_set_input(cache.style_in);
+    ggml_tensor * q = dense_matmul_time_ggml(cache.ctx, cache.x_in,
+        require_source_tensor(m, p + ".W_query.linear.weight"),
+        require_source_tensor(m, p + ".W_query.linear.bias"));
+    ggml_set_name(q, "speech_attn_q"); ggml_set_output(q);
+    ggml_build_forward_expand(cache.gf, q);
+    ggml_tensor * v_t = dense_matmul_time_ggml(cache.ctx, cache.style_in,
+        require_source_tensor(m, p + ".W_value.linear.weight"),
+        require_source_tensor(m, p + ".W_value.linear.bias"));
+    ggml_set_name(v_t, "speech_attn_v"); ggml_set_output(v_t);
+    ggml_build_forward_expand(cache.gf, v_t);
+
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(m, cache.gf);
+        return;
+    }
+    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+    if (!cache.allocr) {
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_new speech text attention failed");
+    }
+    if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
+        ggml_gallocr_free(cache.allocr);
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_reserve speech text attention failed");
+    }
+    ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
+}
+
 void speech_prompted_attention_ggml(const supertonic_model & m, int idx,
                                     const std::vector<float> & x_lc, int L,
                                     const float * style_ttl,
@@ -1180,7 +1255,7 @@ void speech_prompted_attention_ggml(const supertonic_model & m, int idx,
     const int Lctx = 50;
     if (idx < 0 || idx >= 2) throw std::runtime_error("invalid speech attention idx");
     const int attn_num = idx + 1;
-    const std::string p = "text_encoder:tts.ttl.speech_prompted_text_encoder.attention" + std::to_string(attn_num);
+    const std::string p = speech_prompted_prefix(idx);
     const std::string q_w = p + ".W_query.linear.weight";
     const std::string v_w = p + ".W_value.linear.weight";
     const std::string o_w = p + ".out_fc.linear.weight";
@@ -1231,48 +1306,7 @@ void speech_prompted_attention_ggml(const supertonic_model & m, int idx,
     speech_qkv_graph_cache & qkv_cache = qkv_caches[idx];
     if (qkv_cache.model != &m || qkv_cache.generation_id != m.generation_id ||
         qkv_cache.idx != idx || qkv_cache.L != L) {
-        free_speech_qkv_cache(qkv_cache);
-        qkv_cache.model = &m;
-        qkv_cache.generation_id = m.generation_id;
-        qkv_cache.idx = idx;
-        qkv_cache.L = L;
-
-        constexpr int MAX_NODES = 256;
-        const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
-                                ggml_graph_overhead_custom(MAX_NODES, false);
-        qkv_cache.buf.assign(buf_size, 0);
-        ggml_init_params gp = { buf_size, qkv_cache.buf.data(), true };
-        qkv_cache.ctx = ggml_init(gp);
-        qkv_cache.gf = ggml_new_graph_custom(qkv_cache.ctx, MAX_NODES, false);
-
-        qkv_cache.x_in = ggml_new_tensor_2d(qkv_cache.ctx, GGML_TYPE_F32, L, C);
-        ggml_set_name(qkv_cache.x_in, "speech_attn_x"); ggml_set_input(qkv_cache.x_in);
-        qkv_cache.style_in = ggml_new_tensor_2d(qkv_cache.ctx, GGML_TYPE_F32, Lctx, C);
-        ggml_set_name(qkv_cache.style_in, "speech_attn_style"); ggml_set_input(qkv_cache.style_in);
-        ggml_tensor * q = dense_matmul_time_ggml(qkv_cache.ctx, qkv_cache.x_in,
-            require_source_tensor(m, q_w),
-            require_source_tensor(m, p + ".W_query.linear.bias"));
-        ggml_set_name(q, "speech_attn_q"); ggml_set_output(q);
-        ggml_build_forward_expand(qkv_cache.gf, q);
-        ggml_tensor * v_t = dense_matmul_time_ggml(qkv_cache.ctx, qkv_cache.style_in,
-            require_source_tensor(m, v_w),
-            require_source_tensor(m, p + ".W_value.linear.bias"));
-        ggml_set_name(v_t, "speech_attn_v"); ggml_set_output(v_t);
-        ggml_build_forward_expand(qkv_cache.gf, v_t);
-
-        qkv_cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
-        if (!qkv_cache.allocr) {
-            ggml_free(qkv_cache.ctx);
-            qkv_cache = {};
-            throw std::runtime_error("ggml_gallocr_new speech text attention failed");
-        }
-        if (!ggml_gallocr_reserve(qkv_cache.allocr, qkv_cache.gf)) {
-            ggml_gallocr_free(qkv_cache.allocr);
-            ggml_free(qkv_cache.ctx);
-            qkv_cache = {};
-            throw std::runtime_error("ggml_gallocr_reserve speech text attention failed");
-        }
-        ggml_gallocr_alloc_graph(qkv_cache.allocr, qkv_cache.gf);
+        build_speech_qkv_cache(qkv_cache, m, idx, L, /*measure=*/nullptr);
     }
 
     std::vector<float> x_raw = pack_time_channel_for_ggml(x_lc, L, C);
@@ -1316,7 +1350,7 @@ void speech_prompted_attention_ggml(const supertonic_model & m, int idx,
         cache.idx != idx || cache.L != L || cache.Lctx != Lctx ||
         cache.out_w_source != o_w) {
         build_speech_attention_cache(cache, m, idx, L, Lctx, o_w,
-                                      p + ".out_fc.linear.bias");
+                                      p + ".out_fc.linear.bias", /*measure=*/nullptr);
     }
     ggml_backend_tensor_set(cache.q, q_pack.data(), 0, q_pack.size()*sizeof(float));
     ggml_backend_tensor_set(cache.k, k_pack.data(), 0, k_pack.size()*sizeof(float));
@@ -1604,6 +1638,85 @@ bool supertonic_text_encoder_forward_ggml(const supertonic_model & model,
     return supertonic_text_encoder_forward_islands_ggml(model, text_ids, text_len, style_ttl, text_emb_out, error);
 }
 
+namespace {
+
+// F18 — text-encoder convnext-front graph cache.  Same pattern as
+// F8 / F11 / F14: build once per (model, L), survive across synths;
+// the per-synth path becomes `tensor_set(ids) → compute → tensor_get(output)`.
+struct text_convnext_front_cache {
+    const supertonic_model * model = nullptr;
+    uint64_t generation_id = 0;
+    int L = 0;
+    std::vector<uint8_t> buf;
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_gallocr_t allocr = nullptr;
+    ggml_tensor * ids_in = nullptr;
+};
+
+void free_text_convnext_front_cache(text_convnext_front_cache & cache) {
+    supertonic_safe_gallocr_free(cache.allocr, cache.generation_id);
+    if (cache.ctx) ggml_free(cache.ctx);
+    cache = {};
+}
+
+void build_text_convnext_front_cache(text_convnext_front_cache & cache,
+                                     const supertonic_model & model,
+                                     int L,
+                                     size_t * measure) {
+    free_text_convnext_front_cache(cache);
+    cache.model = &model;
+    cache.generation_id = model.generation_id;
+    cache.L = L;
+
+    constexpr int MAX_NODES = 640;
+    const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
+                            ggml_graph_overhead_custom(MAX_NODES, false);
+    cache.buf.assign(buf_size, 0);
+    ggml_init_params gp = { buf_size, cache.buf.data(), true };
+    cache.ctx = ggml_init(gp);
+    cache.gf  = ggml_new_graph_custom(cache.ctx, MAX_NODES, false);
+
+    // F10: i32 token-id input, gather → permute → cont → convnext stack.
+    ggml_tensor * emb_table = require_source_tensor(model,
+        "text_encoder:tts.ttl.text_encoder.text_embedder.char_embedder.weight");
+    cache.ids_in = ggml_new_tensor_1d(cache.ctx, GGML_TYPE_I32, L);
+    ggml_set_name(cache.ids_in, "text_encoder_ids");
+    ggml_set_input(cache.ids_in);
+    ggml_tensor * gathered = ggml_get_rows(cache.ctx, emb_table, cache.ids_in);
+    ggml_tensor * in_t = ggml_cont(cache.ctx, ggml_transpose(cache.ctx, gathered));
+    ggml_set_name(in_t, "text_encoder_embed");
+    ggml_tensor * y_t = in_t;
+    for (int i = 0; i < 6; ++i) {
+        y_t = text_convnext_ggml(cache.ctx, model,
+            "text_encoder:tts.ttl.text_encoder.convnext.convnext." + std::to_string(i), y_t,
+            model.hparams.text_convnext_dilation((size_t) i));
+    }
+    ggml_set_name(y_t, "text_encoder_convnext5");
+    ggml_set_output(y_t);
+    ggml_build_forward_expand(cache.gf, y_t);
+
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(model, cache.gf);
+        return;
+    }
+    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
+    if (!cache.allocr) {
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_new text encoder failed");
+    }
+    if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
+        ggml_gallocr_free(cache.allocr);
+        ggml_free(cache.ctx);
+        cache = {};
+        throw std::runtime_error("ggml_gallocr_reserve text encoder failed");
+    }
+    ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
+}
+
+} // namespace
+
 bool supertonic_text_encoder_forward_islands_ggml(const supertonic_model & model,
                                                   const int64_t * text_ids,
                                                   int text_len,
@@ -1631,77 +1744,14 @@ bool supertonic_text_encoder_forward_islands_ggml(const supertonic_model & model
             "text_encoder:tts.ttl.text_encoder.text_embedder.char_embedder.weight");
         const std::vector<int32_t> ids = text_ids_as_i32(emb_table, text_ids, L);
 
-        // F18 — text-encoder convnext-front graph cache.  Same
-        // pattern as F8 / F11 / F14: build once per (model, L),
-        // survive across synths; the per-synth path becomes
-        // `tensor_set(ids) → compute → tensor_get(output)`.
-        struct text_convnext_front_cache {
-            const supertonic_model * model = nullptr;
-            uint64_t generation_id = 0;
-            int L = 0;
-            std::vector<uint8_t> buf;
-            ggml_context * ctx = nullptr;
-            ggml_cgraph * gf = nullptr;
-            ggml_gallocr_t allocr = nullptr;
-            ggml_tensor * ids_in = nullptr;
-        };
         thread_local text_convnext_front_cache convnext_cache;
         thread_local tl_register_once _tl_reg_convnext_cache([&]() {
-            supertonic_safe_gallocr_free(convnext_cache.allocr, convnext_cache.generation_id);
-            if (convnext_cache.ctx) ggml_free(convnext_cache.ctx);
-            convnext_cache = {};
+            free_text_convnext_front_cache(convnext_cache);
         });
         if (convnext_cache.model != &model ||
             convnext_cache.generation_id != model.generation_id ||
             convnext_cache.L != L) {
-            // Tear down stale state.
-            supertonic_safe_gallocr_free(convnext_cache.allocr, convnext_cache.generation_id);
-            if (convnext_cache.ctx) ggml_free(convnext_cache.ctx);
-            convnext_cache = {};
-            convnext_cache.model = &model;
-            convnext_cache.generation_id = model.generation_id;
-            convnext_cache.L = L;
-
-            constexpr int MAX_NODES = 640;
-            const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
-                                    ggml_graph_overhead_custom(MAX_NODES, false);
-            convnext_cache.buf.assign(buf_size, 0);
-            ggml_init_params gp = { buf_size, convnext_cache.buf.data(), true };
-            convnext_cache.ctx = ggml_init(gp);
-            convnext_cache.gf  = ggml_new_graph_custom(convnext_cache.ctx, MAX_NODES, false);
-
-            // F10: i32 token-id input, gather → permute → cont →
-            // convnext stack.  Same op sequence as pre-F18; only
-            // the lifetime around it changed.
-            convnext_cache.ids_in = ggml_new_tensor_1d(convnext_cache.ctx, GGML_TYPE_I32, L);
-            ggml_set_name(convnext_cache.ids_in, "text_encoder_ids");
-            ggml_set_input(convnext_cache.ids_in);
-            ggml_tensor * gathered = ggml_get_rows(convnext_cache.ctx, emb_table, convnext_cache.ids_in);
-            ggml_tensor * in_t = ggml_cont(convnext_cache.ctx, ggml_transpose(convnext_cache.ctx, gathered));
-            ggml_set_name(in_t, "text_encoder_embed");
-            ggml_tensor * y_t = in_t;
-            for (int i = 0; i < 6; ++i) {
-                y_t = text_convnext_ggml(convnext_cache.ctx, model,
-                    "text_encoder:tts.ttl.text_encoder.convnext.convnext." + std::to_string(i), y_t,
-                    model.hparams.text_convnext_dilation((size_t) i));
-            }
-            ggml_set_name(y_t, "text_encoder_convnext5");
-            ggml_set_output(y_t);
-            ggml_build_forward_expand(convnext_cache.gf, y_t);
-
-            convnext_cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
-            if (!convnext_cache.allocr) {
-                ggml_free(convnext_cache.ctx);
-                convnext_cache = {};
-                throw std::runtime_error("ggml_gallocr_new text encoder failed");
-            }
-            if (!ggml_gallocr_reserve(convnext_cache.allocr, convnext_cache.gf)) {
-                ggml_gallocr_free(convnext_cache.allocr);
-                ggml_free(convnext_cache.ctx);
-                convnext_cache = {};
-                throw std::runtime_error("ggml_gallocr_reserve text encoder failed");
-            }
-            ggml_gallocr_alloc_graph(convnext_cache.allocr, convnext_cache.gf);
+            build_text_convnext_front_cache(convnext_cache, model, L, /*measure=*/nullptr);
         }
         ggml_backend_tensor_set(convnext_cache.ids_in, ids.data(), 0, ids.size() * sizeof(int32_t));
         profile_text_compute(model, convnext_cache.gf, "convnext_front");
@@ -1906,34 +1956,78 @@ void release_text_encoder_thread_local_caches() {
 }
 
 // ---- memory-fit measure (supertonic_internal.h) -----------------------------
-// Sizes the text encoder's resident thread_local arena at text length L on the
-// non-CPU dispatch path -- the ONE-GRAPH encoder (embedding + convnext chain +
-// relpos attn/ffn stack + speech-prompted tail in a single graph compute),
-// through the exact builder the runtime uses
-// (supertonic_text_encoder_forward_one_graph_ggml), so the priced graph is the
-// executed graph by construction.  In measure mode (real_alloc=false, the fit
-// path) nothing is allocated and nothing runs; the parity probe
-// (real_alloc=true, test-only) builds + allocates the same graph for real to
-// anchor the size.  The per-island fallback (one-graph disabled by env) is not
-// modelled; the caller must refuse it rather than misprice it.
+// Sizes the text encoder's resident thread_local arenas at text length L on the
+// route supertonic_text_encoder_forward_ggml takes: the one-graph encoder, or
+// on the CPU kernels the per-island set (convnext front, 4 relpos + 4 ffn
+// islands, and the two speech-prompted layers' QKV and attention graphs). The
+// islands off the CPU kernels (one-graph disabled by env) run the speech
+// layers on merged caches, which are not modelled. Each goes through the
+// builder the runtime uses, so the priced graphs are the executed graphs by
+// construction. In measure mode (real_alloc=false, the fit path) nothing is
+// allocated and nothing runs; the parity probe (real_alloc=true, test-only)
+// builds + allocates the same graphs for real to anchor the size.
+template <typename Cache, typename Build>
+static uint64_t text_encoder_arena_bytes(bool real_alloc, Build build,
+                                         void (*free_cache)(Cache &)) {
+    supertonic_measure_cache<Cache> scope(free_cache);
+    size_t sz = 0;
+    build(scope.cache, real_alloc ? nullptr : &sz);
+    if (real_alloc && scope.cache.allocr) sz = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
+    return sz;
+}
+
+static uint64_t text_encoder_islands_bytes(const supertonic_model & m, int L, bool real_alloc) {
+    const int C = 256;
+    uint64_t total = text_encoder_arena_bytes<text_convnext_front_cache>(real_alloc,
+        [&](text_convnext_front_cache & c, size_t * meas) { build_text_convnext_front_cache(c, m, L, meas); },
+        free_text_convnext_front_cache);
+    for (int idx = 0; idx < 4; ++idx) {
+        total += text_encoder_arena_bytes<text_relpos_graph_cache>(real_alloc,
+            [&](text_relpos_graph_cache & c, size_t * meas) { build_relpos_cache(c, m, idx, L, C, meas); },
+            free_relpos_cache);
+        total += text_encoder_arena_bytes<text_ffn_graph_cache>(real_alloc,
+            [&](text_ffn_graph_cache & c, size_t * meas) { build_ffn_cache(c, m, idx, L, C, meas); },
+            free_ffn_cache);
+    }
+    for (int idx = 0; idx < 2; ++idx) {
+        const std::string p = speech_prompted_prefix(idx);
+        total += text_encoder_arena_bytes<speech_qkv_graph_cache>(real_alloc,
+            [&](speech_qkv_graph_cache & c, size_t * meas) { build_speech_qkv_cache(c, m, idx, L, meas); },
+            free_speech_qkv_cache);
+        total += text_encoder_arena_bytes<speech_attention_cache>(real_alloc,
+            [&](speech_attention_cache & c, size_t * meas) {
+                build_speech_attention_cache(c, m, idx, L, /*Lctx=*/50,
+                                             p + ".out_fc.linear.weight",
+                                             p + ".out_fc.linear.bias", meas);
+            },
+            free_speech_attention_cache);
+    }
+    return total;
+}
+
 static bool text_encoder_fit_impl(const supertonic_model & m, int L,
                                   uint64_t & bytes, std::string * error,
                                   bool real_alloc) {
     bytes = 0;
-    if (std::getenv("SUPERTONIC_DISABLE_TEXT_ONE_GRAPH") != nullptr) {
+    const bool one_graph = use_text_encoder_one_graph(m);
+    if (!one_graph && !model_prefers_cpu_kernels(m)) {
         if (error) {
             *error = "text-encoder dispatch path not modelled "
-                     "(one-graph disabled by env)";
+                     "(one-graph disabled by env; merged speech-prompted caches)";
         }
         return false;
     }
     try {
         supertonic_op_dispatch_scope dispatch(m);
-        text_encoder_one_graph_cache cache;
+        if (!one_graph) {
+            bytes = text_encoder_islands_bytes(m, L, real_alloc);
+            return true;
+        }
+        supertonic_measure_cache<text_encoder_one_graph_cache> scope(
+            free_text_encoder_one_graph_cache);
         size_t sz = 0;
-        build_text_encoder_one_graph(cache, m, L, real_alloc ? nullptr : &sz);
-        if (real_alloc && cache.allocr) sz = ggml_gallocr_get_buffer_size(cache.allocr, 0);
-        free_text_encoder_one_graph_cache(cache);
+        build_text_encoder_one_graph(scope.cache, m, L, real_alloc ? nullptr : &sz);
+        if (real_alloc && scope.cache.allocr) sz = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
         bytes = sz;
         return true;
     } catch (const std::exception & e) {

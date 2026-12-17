@@ -1,12 +1,15 @@
 // common_fit_params_measured must report what common_get_device_memory_data
-// reports for the parameters the fit leaves in place, on every outcome.
+// reports for the parameters the fit leaves in place, on every outcome, and a
+// no-alloc context must report the memory an allocated one holds once it decodes.
 
 #include "../common/fit.h"
+#include "llama-cpp.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -59,6 +62,73 @@ static bool any_shares_host_memory(const std::vector<ggml_backend_dev_t> & devs)
         }
     }
     return false;
+}
+
+// the memory breakdown of a context that enables two layer inputs after it is created, as a caller of
+// llama_set_embeddings_layer_inp does, with their device copy when `dev` is set; an allocated context decodes
+// one full batch first, the first decode being where it reserves for the layer inputs
+static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char * path, bool no_alloc, bool dev) {
+    // both without mmap, as common_fit_measure loads a model it measures: a mapped model buffer is laid out
+    // over the file instead
+    auto mparams = llama_model_default_params();
+    mparams.no_alloc  = no_alloc;
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx    = 256;
+    cparams.n_batch  = 64;
+    cparams.n_ubatch = 64;
+    llama_model_ptr model(llama_model_load_from_file(path, mparams));
+    if (!model) {
+        return {};
+    }
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        return {};
+    }
+    // layer 0's input is the token embedding, which every architecture records; the last layer's is a second,
+    // distinct output. Enabling one at a time resizes the device copy between them
+    const uint32_t n_layer = llama_model_n_layer(model.get());
+    llama_set_embeddings_layer_inp_dev(ctx.get(), dev);
+    llama_set_embeddings_layer_inp(ctx.get(), 0, true);
+    if (n_layer > 1) {
+        llama_set_embeddings_layer_inp(ctx.get(), n_layer - 1, true);
+    }
+    if (!no_alloc) {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<llama_token> tokens(cparams.n_batch);
+        for (size_t i = 0; i < tokens.size(); i++) {
+            tokens[i] = (llama_token) (i % n_vocab);
+        }
+        if (llama_decode(ctx.get(), llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) != 0) {
+            return {};
+        }
+    }
+    return common_memory_breakdown_rows(ctx.get());
+}
+
+// ggml-vulkan's pinned host buffer allocation adds 32 bytes to the size asked for, which a no-alloc
+// measurement cannot see
+static const size_t VULKAN_PINNED_HOST_PADDING = 32;
+
+// a value of the Host row may hold the pinned padding more than measured, every other value must match exactly
+static bool same_bytes(common_memory_breakdown_row::kind_t kind, size_t measured, size_t held) {
+    const size_t slack = kind == common_memory_breakdown_row::HOST ? VULKAN_PINNED_HOST_PADDING : 0;
+    return held >= measured && held - measured <= slack;
+}
+
+static bool same_breakdown(const std::vector<common_memory_breakdown_row> & a,
+        const std::vector<common_memory_breakdown_row> & b) {
+    bool same = !a.empty() && a.size() == b.size();
+    for (size_t i = 0; same && i < a.size(); i++) {
+        const auto kind = a[i].kind;
+        same = kind == b[i].kind && a[i].name == b[i].name && same_bytes(kind, a[i].model, b[i].model) &&
+            same_bytes(kind, a[i].context, b[i].context) && same_bytes(kind, a[i].compute, b[i].compute);
+        if (!same) {
+            fprintf(stderr, "  %s: model %zu/%zu context %zu/%zu compute %zu/%zu (measured/decoded)\n",
+                a[i].name.c_str(), a[i].model, b[i].model, a[i].context, b[i].context, a[i].compute, b[i].compute);
+        }
+    }
+    return same;
 }
 
 static common_params_fit_status fit(const char * path, llama_model_params & mparams, llama_context_params & cparams,
@@ -145,6 +215,13 @@ int main(int argc, char ** argv) {
         expect("an unreadable model is an error", status == COMMON_PARAMS_FIT_STATUS_ERROR);
         expect("an error measures nothing", !measurement.measured && measurement.memory.empty());
     }
+
+    // what a measurement reports for a context must be what the context holds once it runs: the compute buffers
+    // of backends sharing a buffer type are counted once, and layer inputs enabled after creation are reserved for
+    expect("a no-alloc context with layer inputs measures what decoding holds",
+        same_breakdown(layer_inp_breakdown(path, true, false), layer_inp_breakdown(path, false, false)));
+    expect("a no-alloc context with device layer inputs measures what decoding holds",
+        same_breakdown(layer_inp_breakdown(path, true, true), layer_inp_breakdown(path, false, true)));
 
     llama_backend_free();
     return failures == 0 ? 0 : 1;

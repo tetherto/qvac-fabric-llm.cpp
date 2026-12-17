@@ -29,7 +29,7 @@
 # on the device is not possible. The C++ backend accumulates partial results
 # in host memory.
 #
-# Reference: kernels/ggml-xdna-gemm.py in the qvac-fabric-llm.cpp_a repo.
+# Reference: kernels/ggml-xdna-gemm.py (original XDNA kernel).
 # This file is a trimmed-down copy: bf16_f32 only, npu2 only, row-major A/B/C.
 
 from __future__ import annotations
