@@ -59,6 +59,19 @@ ggml_tensor * mtmd_qwen3tts_pack_qkv(
 // mtmd_model_loader
 //
 
+static void validate_cohere_attention(const mtmd_layer & layer, const mtmd_hparams & hp, int index) {
+    for (const auto * tensor : {layer.q_w, layer.k_w, layer.v_w, layer.o_w}) {
+        if (!tensor || !ggml_is_matrix(tensor) || tensor->ne[0] != hp.n_embd || tensor->ne[1] != hp.n_embd) {
+            throw std::runtime_error(mtmd_format("invalid Cohere attention projection at layer %d", index));
+        }
+    }
+    for (const auto * norm : {layer.q_norm, layer.k_norm}) {
+        if (norm && (!ggml_is_vector(norm) || norm->ne[0] != hp.n_embd / hp.n_head)) {
+            throw std::runtime_error(mtmd_format("invalid Cohere attention norm width at layer %d", index));
+        }
+    }
+}
+
 struct mtmd_model_loader {
     ggml_context_ptr ctx_meta;
     gguf_context_ptr ctx_gguf;
@@ -457,6 +470,14 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_COHERE_ASR_V2:
                     {
+                        if (hparams.n_head <= 0 || hparams.n_embd <= 0 || hparams.n_embd % hparams.n_head != 0) {
+                            throw std::runtime_error(mtmd_format("invalid Cohere attention geometry: %d channels, %d heads",
+                                                                 hparams.n_embd, hparams.n_head));
+                        }
+                        const int head_dim = hparams.n_embd / hparams.n_head;
+                        if (head_dim % 2 != 0) {
+                            throw std::runtime_error(mtmd_format("Cohere RoPE requires even head width, got %d", head_dim));
+                        }
                         get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.subsampling_factor);
                         get_u32(KEY_A_CONV_KERNEL_SIZE,   hparams.audio_conv_kernel_size);
                         if (hparams.subsampling_factor != 8) {
@@ -466,6 +487,19 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: conv kernel size must be odd, got %d\n", __func__, hparams.audio_conv_kernel_size));
                         }
                         hparams.audio_chunk_len   = mtmd_graph_cohere_asr_v2::max_chunk_seconds;
+                        get_u32("clip.audio.cohere.ctc_layer", hparams.cohere_ctc_layer, false);
+                        if (hparams.cohere_ctc_layer >= 0) {
+                            get_u32("clip.audio.cohere.boundary_layer", hparams.cohere_boundary_layer);
+                            get_arr_int("clip.audio.cohere.boundary_dilations", hparams.cohere_boundary_dilations);
+                            if (hparams.cohere_ctc_layer > hparams.cohere_boundary_layer ||
+                                    hparams.cohere_boundary_layer >= hparams.n_layer ||
+                                    hparams.cohere_boundary_dilations.empty() ||
+                                    std::any_of(hparams.cohere_boundary_dilations.begin(),
+                                                hparams.cohere_boundary_dilations.end(),
+                                                [](int d) { return d < 1 || d > 32; })) {
+                                throw std::runtime_error("Invalid Cohere audio alignment metadata");
+                            }
+                        }
                         hparams.audio_sample_rate = 16000;
                         hparams.audio_n_fft       = 512;
                         hparams.audio_window_len  = 400;
@@ -1769,6 +1803,9 @@ struct mtmd_model_loader {
             layer.v_w = get_tensor(v_name, false, views[2]);
             layer.k_norm = get_tensor(mtmd_format(TN_ATTN_K_NORM, prefix, il, "weight"), false);
             layer.q_norm = get_tensor(mtmd_format(TN_ATTN_Q_NORM, prefix, il, "weight"), false);
+            if (model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2) {
+                validate_cohere_attention(layer, hparams, il);
+            }
             layer.ln_1_w = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "weight"), false);
             layer.ln_2_w = get_tensor(mtmd_format(TN_LN_2,        prefix, il, "weight"), false);
             layer.ls_1_w        = get_tensor(mtmd_format(TN_LS_1,         prefix, il, "weight"), false); // no bias
@@ -3832,6 +3869,23 @@ struct mtmd_model_loader {
                 {
                     hparams.mel_filters = get_vector(TN_MEL_FILTERS);
                     hparams.window      = get_vector(TN_WINDOW);
+
+                    if (hparams.cohere_ctc_layer >= 0) {
+                        auto & head = model.cohere_alignment;
+                        const auto load_affine = [&](const std::string & name) -> mtmd_model::cohere_alignment_head::affine {
+                            return {get_tensor(name + ".weight"), get_tensor(name + ".bias")};
+                        };
+                        head.ctc = load_affine("aux_ctc.heads." + std::to_string(hparams.cohere_ctc_layer) + ".net.1");
+                        head.encoder_proj = load_affine("aux_ctc.boundary_head.enc_proj");
+                        head.mel_proj = load_affine("aux_ctc.boundary_head.mel_proj");
+                        head.classifier = load_affine("aux_ctc.boundary_head.out");
+                        head.subframes = get_tensor("aux_ctc.boundary_head.sub");
+                        for (size_t i = 0; i < hparams.cohere_boundary_dilations.size(); ++i) {
+                            const auto block = "aux_ctc.boundary_head.blocks." + std::to_string(i);
+                            head.blocks.push_back({load_affine(block + ".norm"), load_affine(block + ".conv"),
+                                                   load_affine(block + ".pw")});
+                        }
+                    }
 
                     for (int i : {0, 2, 3, 5, 6}) {
                         model.pre_encode_conv_X_w[i] = get_tensor(mtmd_format(TN_CONV1D, i, "weight"));

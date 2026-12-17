@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-cohere.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -138,6 +139,13 @@ int32_t mtmd_helper_decode_image_chunk(
         return 0;
     }
 
+    const bool cohere = mtmd_is_cohere_transcribe(model);
+    if (cohere && static_cast<uint32_t>(n_tokens) > llama_n_ubatch(lctx)) {
+        LOG_ERR("Cohere audio requires a microbatch of at least %d tokens (-ub %d), configured %u\n",
+                n_tokens, n_tokens, llama_n_ubatch(lctx));
+        return -1;
+    }
+
     int32_t i_batch = 0;
     int32_t n_img_batches = (n_tokens + n_batch - 1) / n_batch;
     decode_embd_batch batch_embd(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
@@ -175,8 +183,7 @@ int32_t mtmd_helper_decode_image_chunk(
         batch_embd.set_position_normal(n_past, seq_id);
     }
 
-    // encoder-decoder: the embeddings go to the cross attention, they take no position in the decoder
-    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
+    if (cohere) {
         LOG_INF("encoding %s for cross attention, n_tokens = %d\n", name, n_tokens);
         int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch_embd.render(lctx, 0, n_tokens));
         if (ret != 0) {

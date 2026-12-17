@@ -2,6 +2,43 @@
 
 #include <cmath>
 
+ggml_tensor * mtmd_graph_cohere_asr_v2::boundary_conv(
+        ggml_tensor * input, const mtmd_model::cohere_alignment_head::affine & layer, int dilation) const {
+    const int64_t kernel = layer.w->ne[0];
+    const auto * w = layer.w;
+    auto * weights = ggml_reshape_2d(ctx0, layer.w, kernel * w->ne[1], w->ne[2]);
+    if (kernel == 1) {
+        return ggml_add(ctx0, build_mm(weights, input), layer.b);
+    }
+    auto * time_major = ggml_cont(ctx0, ggml_transpose(ctx0, input));
+    const int padding = (kernel / 2) * dilation;
+    auto * patches = ggml_im2col(ctx0, layer.w, time_major, 1, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
+    patches = ggml_reshape_2d(ctx0, patches, patches->ne[0], patches->ne[1]);
+    return ggml_add(ctx0, build_mm(weights, patches), layer.b);
+}
+
+ggml_tensor * mtmd_graph_cohere_asr_v2::boundary_logits(ggml_tensor * mel, ggml_tensor * encoder) const {
+    const auto & head = model.cohere_alignment;
+    const int64_t width = head.encoder_proj.w->ne[1];
+    const int64_t frames = mel->ne[1];
+    const int64_t stride = hparams.subsampling_factor;
+    auto * x = ggml_add(ctx0, build_mm(head.encoder_proj.w, encoder), head.encoder_proj.b);
+    x = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, width, 1, encoder->ne[1]), width, stride, encoder->ne[1], 1);
+    x = ggml_add(ctx0, x, head.subframes);
+    x = ggml_view_2d(ctx0, x, width, frames, x->nb[1], 0);
+    x = ggml_add(ctx0, x, boundary_conv(mel, head.mel_proj, 1));
+    for (size_t i = 0; i < head.blocks.size(); ++i) {
+        const auto & block = head.blocks[i];
+        auto * normalized = ggml_norm(ctx0, ggml_reshape_1d(ctx0, x, width * frames), 1e-5f);
+        normalized = ggml_reshape_2d(ctx0, normalized, width, frames);
+        normalized = ggml_add(ctx0, ggml_mul(ctx0, normalized, block.norm.w), block.norm.b);
+        auto * y = boundary_conv(normalized, block.conv, hparams.cohere_boundary_dilations[i]);
+        y = boundary_conv(ggml_gelu(ctx0, y), block.pointwise, 1);
+        x = ggml_add(ctx0, x, y);
+    }
+    return boundary_conv(x, head.classifier, 1);
+}
+
 // conv subsampling + macaron conformer with rope and qk norm, then a linear bridge to the decoder width
 ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
     const int   n_layer = hparams.n_layer;
@@ -14,6 +51,7 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
     // [time, freq] -> [freq, time]
     ggml_tensor * inp = build_inp_raw(1);
     ggml_tensor * cur = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+    ggml_tensor * mel = cur;
 
     // [freq, time, chan]
     cur = ggml_conv_2d(ctx0, model.pre_encode_conv_X_w[0], cur, 2, 2, 1, 1, 1, 1);
@@ -85,6 +123,23 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
         x = build_ffn(x, layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_gate_1_w, layer.ff_gate_1_b, layer.ff_down_1_w, layer.ff_down_1_b, FFN_SILU, il);
         cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
         cb(cur, "layer_out", il);
+
+        if (align && il == hparams.cohere_ctc_layer) {
+            const auto & head = model.cohere_alignment.ctc;
+            auto * logits = ggml_add(ctx0, build_mm(head.w, cur), head.b);
+            ggml_set_name(logits, "alignment_ctc");
+            ggml_set_output(logits);
+            ggml_build_forward_expand(gf, logits);
+        }
+        if (align && il == hparams.cohere_boundary_layer) {
+            auto * logits = boundary_logits(mel, cur);
+            ggml_set_name(logits, "alignment_boundaries");
+            ggml_set_output(logits);
+            ggml_build_forward_expand(gf, logits);
+            if (!embeddings) {
+                return gf;
+            }
+        }
     }
 
     cur = build_norm(cur, model.post_ln_w, nullptr, NORM_TYPE_RMS, eps, -1);
