@@ -80,9 +80,10 @@ struct otf_layer {
     int64_t hidden = 0, inter = 0;
     std::vector<_Float16> gate, up; // [inter, hidden]
     std::vector<_Float16> down;     // [hidden, inter]
-    std::vector<_Float16> up_bias;  // [inter], non-gated only
+    std::vector<_Float16> up_bias, gate_bias; // [inter]
 
-    void read(const std::string & gguf_path, int layer, const std::string & prefix = "blk.", bool gated = true) {
+    void read(const std::string & gguf_path, int layer, const std::string & prefix = "blk.", bool gated = true,
+            bool gated_biases = false) {
         ggml_context * meta = nullptr;
         gguf_context * gguf = gguf_init_from_file(gguf_path.c_str(), {true, &meta});
         std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf_owner(gguf, gguf_free);
@@ -119,10 +120,16 @@ struct otf_layer {
         if (gated) {
             load("gate", gate, g0, g1);
             if (g0 != u0 || g1 != u1) { throw std::runtime_error("not a dense SwiGLU FFN"); }
-        } else {
+        }
+        if (!gated || gated_biases) {
             int64_t b0, b1;
             load("up", up_bias, b0, b1, "bias");
             if (b0 != u1) { throw std::runtime_error("up bias does not match the up projection"); }
+        }
+        if (gated_biases) {
+            int64_t b0, b1;
+            load("gate", gate_bias, b0, b1, "bias");
+            if (b0 != u1) { throw std::runtime_error("gate bias does not match the gate projection"); }
         }
         if (d0 != u1 || d1 != u0) { throw std::runtime_error(gated ? "not a dense SwiGLU FFN" : "not a dense FFN"); }
         hidden = u0;
@@ -217,17 +224,21 @@ static void otf_write_package(const otf_template & t, const otf_layer & w, int c
         if (b.kind == "zero") {
             const std::vector<char> zeros(b.size);
             out.write(zeros.data(), zeros.size());
-        } else if (b.role == "upb") {
+        } else if (b.role == "upb" || b.role == "gateb") {
+            const auto & bias = b.role == "upb" ? w.up_bias : w.gate_bias;
             const size_t n = size_t(b.end - b.start);
-            if (w.up_bias.size() != size_t(w.inter) || n * sizeof(_Float16) != b.size) { throw std::runtime_error("up bias differs from the template"); }
-            otf_require_finite(w.up_bias.data() + c0 + b.start, n);
-            out.write((const char *) (w.up_bias.data() + c0 + b.start), b.size);
-        } else if (b.kind == "data" && b.dtype == 1 && (b.role == "up" || b.role == "down")) {
+            if (bias.size() != size_t(w.inter) || n * sizeof(_Float16) != b.size) { throw std::runtime_error("FFN bias differs from the template"); }
+            const auto * values = bias.data() + c0 + b.start;
+            otf_require_finite(values, n);
+            out.write((const char *) values, b.size);
+        } else if (b.kind == "data" && b.dtype == 1 && (b.role == "up" || b.role == "gate" || b.role == "down")) {
             // FP16 weights, not quantized
             const size_t n = size_t(b.end - b.start);
             std::vector<_Float16> rows;
-            if (b.role == "up") {
-                rows.assign(w.up.begin() + (c0 + b.start) * w.hidden, w.up.begin() + (c0 + b.end) * w.hidden);
+            if (b.role != "down") {
+                const auto & weights = b.role == "gate" ? w.gate : w.up;
+                if (weights.size() != size_t(w.inter) * w.hidden) { throw std::runtime_error("missing FP16 projection"); }
+                rows.assign(weights.begin() + (c0 + b.start) * w.hidden, weights.begin() + (c0 + b.end) * w.hidden);
             } else {
                 rows.resize(size_t(w.hidden) * n);
                 for (int64_t r = 0; r < w.hidden; ++r) {

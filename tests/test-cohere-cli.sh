@@ -41,6 +41,13 @@ if [[ $status != 1 ]] || ! grep -q 'unknown device NoSuchDevice, available: ' "$
 fi
 
 status=0
+"$bin/cohere-cli" --coreml-ffn-cache "" >"$log" 2>&1 || status=$?
+if [[ $status != 1 ]] || ! grep -q -- '--coreml-ffn-cache requires a directory' "$log"; then
+    cat "$log" >&2
+    exit 1
+fi
+
+status=0
 "$bin/llama-mtmd-cli" "${args[@]}" -ub 256 >"$log" 2>&1 || status=$?
 if [[ $status != 1 ]] || ! grep -q 'requires a microbatch of at least 375 tokens (-ub 375), configured 256' "$log"; then
     cat "$log" >&2
