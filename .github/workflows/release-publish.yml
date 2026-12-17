@@ -19,8 +19,12 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  # the tag name must match the one release.yml created for this branch
-  BRANCH_NAME: ${{ github.event.workflow_run.head_branch }}
+
+# one publish at a time per commit, so reruns cannot race on the same tag and assets
+concurrency:
+  group: publish-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
@@ -38,37 +42,55 @@ jobs:
 
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
-      tag_name: ${{ steps.tag.outputs.name }}
+      tag_name: ${{ steps.check.outputs.tag }}
 
     steps:
-      - id: check
+      # nothing from the triggering branch is checked out or run: this job only verifies and uploads its artifacts
+      - name: Verify the triggering run
+        id: check
         env:
-          COMMIT_MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+          RUN_REPO: ${{ github.event.workflow_run.repository.full_name }}
+          RUN_PATH: ${{ github.event.workflow_run.path }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if echo "$COMMIT_MESSAGE" | grep -q '\[no release\]'; then
-            echo "should_release=false" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          skip() { echo "should_release=false" >> "$GITHUB_OUTPUT"; echo "::notice::Not publishing: $1"; exit 0; }
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$RUN_REPO" == "$GITHUB_REPOSITORY" ]] || fail "run comes from $RUN_REPO"
+          [[ "$RUN_PATH" == ".github/workflows/release.yml" ]] || fail "run comes from $RUN_PATH"
+          [[ "$RUN_EVENT" == "push" || "$RUN_EVENT" == "workflow_dispatch" ]] || skip "event $RUN_EVENT"
+          [[ "$HEAD_BRANCH" =~ ^(master|temp-[A-Za-z0-9._-]+)$ ]] || skip "branch is not master or temp-*"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected head sha"
+
+          # the Release run records whether it was meant to publish (push, or a dispatch with create_release)
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n release-decision -D decision || skip "the run recorded no release decision"
+          PUBLISH=$(jq -r '.publish' decision/release-decision.json)
+          TAG=$(jq -r '.tag' decision/release-decision.json)
+          SHA=$(jq -r '.sha' decision/release-decision.json)
+          [[ "$PUBLISH" == "true" ]] || skip "build-only run"
+          [[ "$SHA" == "$HEAD_SHA" ]] || fail "release decision is for another commit"
+
+          # the tag must be the one get-tag-name derives for this branch and commit
+          if [[ "$HEAD_BRANCH" == "master" ]]; then
+            [[ "$TAG" =~ ^b[0-9]+$ ]] || fail "unexpected tag for master"
           else
-            echo "should_release=true" >> $GITHUB_OUTPUT
+            BRANCH_RE="${HEAD_BRANCH//./\\.}"
+            [[ "$TAG" =~ ^${BRANCH_RE}-b[0-9]+-${HEAD_SHA:0:7}$ ]] || fail "unexpected tag for $HEAD_BRANCH"
           fi
+          TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" -q .sha) || fail "tag $TAG does not exist"
+          [[ "$TAG_SHA" == "$HEAD_SHA" ]] || fail "tag $TAG points at $TAG_SHA, not $HEAD_SHA"
 
-      - name: Clone
-        if: ${{ steps.check.outputs.should_release == 'true' }}
-        id: checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
-          ssh-key: ${{ secrets.DEPLOY_KEY_RELEASE }}
-
-      - name: Determine tag name
-        if: ${{ steps.check.outputs.should_release == 'true' }}
-        id: tag
-        uses: ./.github/actions/get-tag-name
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download artifacts
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: download-artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ./artifact
           run-id: ${{ github.event.workflow_run.id }}
@@ -108,20 +130,20 @@ jobs:
           echo "Renaming and moving zips to release..."
           for zip_file in artifact/llama-bin-win-*.zip; do
             base_name=$(basename "$zip_file" .zip)
-            zip_name="llama-${{ steps.tag.outputs.name }}-${base_name#llama-}.zip"
+            zip_name="llama-${{ steps.check.outputs.tag }}-${base_name#llama-}.zip"
             echo "Moving $zip_file to release/$zip_name"
             mv "$zip_file" "release/$zip_name"
           done
 
           echo "Moving other artifacts..."
-          rm -f artifact/llama-ui.zip
+          rm -f artifact/llama-ui.zip artifact/release-decision*
           mv -v artifact/*.zip release
           mv -v artifact/*.tar.gz release
 
       - name: Download UI build
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: download_ui
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: llama-ui.zip
           path: ./ui-dist
@@ -132,26 +154,21 @@ jobs:
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: package_ui
         run: |
-          tar -czvf release/llama-${{ steps.tag.outputs.name }}-ui.tar.gz --transform "s,^\.,llama-${{ steps.tag.outputs.name }}," -C ./ui-dist .
+          tar -czvf release/llama-${{ steps.check.outputs.tag }}-ui.tar.gz --transform "s,^\.,llama-${{ steps.check.outputs.tag }}," -C ./ui-dist .
 
       - name: Attest release artifacts
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: attest
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: 'release/*'
 
-      - name: Create release
+      - name: Create or update release
         if: ${{ steps.check.outputs.should_release == 'true' }}
         id: create_release
-        uses: ggml-org/action-create-release@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          commitish: ${{ github.event.workflow_run.head_sha }}
-          prerelease: true
-          body: |
+          TAG: ${{ steps.check.outputs.tag }}
+          NOTES: |
             <details open>
 
             ${{ github.event.workflow_run.head_commit.message }}
@@ -164,42 +181,28 @@ jobs:
             - <${{ steps.attest.outputs.attestation-url }}>
 
             **macOS:**
-            - [macOS Apple Silicon (arm64, Metal)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-macos-arm64.tar.gz)
+            - [macOS Apple Silicon (arm64, Metal)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-macos-arm64.tar.gz)
 
             **Linux:**
             Linux builds need glibc 2.38+ (Ubuntu 24.04, Debian 13 or newer).
-            - [Ubuntu x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-ubuntu-vulkan-x64.tar.gz)
-            - [Ubuntu arm64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-ubuntu-vulkan-arm64.tar.gz)
-            - [Ubuntu x64 (CUDA 13 + Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-13.0-x64.tar.gz) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/cudart-llama-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-13.0-x64.tar.gz)
-            - [Ubuntu arm64 (CUDA 13 + Vulkan, DGX Spark)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-13.0-arm64.tar.gz) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/cudart-llama-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-13.0-arm64.tar.gz)
+            - [Ubuntu x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-ubuntu-vulkan-x64.tar.gz)
+            - [Ubuntu arm64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-ubuntu-vulkan-arm64.tar.gz)
+            - [Ubuntu x64 (CUDA 13 + Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-ubuntu-cuda-13.0-x64.tar.gz) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/cudart-llama-${{ steps.check.outputs.tag }}-bin-ubuntu-cuda-13.0-x64.tar.gz)
+            - [Ubuntu arm64 (CUDA 13 + Vulkan, DGX Spark)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-ubuntu-cuda-13.0-arm64.tar.gz) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/cudart-llama-${{ steps.check.outputs.tag }}-bin-ubuntu-cuda-13.0-arm64.tar.gz)
 
             **Windows:**
-            - [Windows x64 (CPU)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-win-cpu-x64.zip)
-            - [Windows x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-win-vulkan-x64.zip)
-            - [Windows x64 (CUDA 13)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-bin-win-cuda-13.0-x64.zip) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/cudart-llama-bin-win-cuda-13.0-x64.zip)
+            - [Windows x64 (CPU)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-win-cpu-x64.zip)
+            - [Windows x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-win-vulkan-x64.zip)
+            - [Windows x64 (CUDA 13)](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-bin-win-cuda-13.0-x64.zip) - [CUDA 13.0 libraries](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/cudart-llama-bin-win-cuda-13.0-x64.zip)
 
             **UI:**
-            - [UI](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/llama-${{ steps.tag.outputs.name }}-ui.tar.gz)
-
-      - name: Upload release
-        if: ${{ steps.check.outputs.should_release == 'true' }}
-        id: upload_release
-        uses: actions/github-script@v8
-        with:
-          github-token: ${{secrets.GITHUB_TOKEN}}
-          script: |
-            const path = require('path');
-            const fs = require('fs');
-            const release_id = '${{ steps.create_release.outputs.id }}';
-            for (let file of await fs.readdirSync('./release')) {
-              if (path.extname(file) === '.zip' || file.endsWith('.tar.gz')) {
-                console.log('uploadReleaseAsset', file);
-                await github.rest.repos.uploadReleaseAsset({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  release_id: release_id,
-                  name: file,
-                  data: await fs.readFileSync(`./release/${file}`)
-                });
-              }
-            }
+            - [UI](https://github.com/${{ github.repository }}/releases/download/${{ steps.check.outputs.tag }}/llama-${{ steps.check.outputs.tag }}-ui.tar.gz)
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NOTES" > release-notes.md
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, uploading into it"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$TAG" --notes-file release-notes.md
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber release/*.zip release/*.tar.gz

@@ -1,11 +1,12 @@
 #!/bin/bash
 # Delete GitHub Actions caches matching a key prefix, oldest first.
 #
-# Usage: ccache-clear.sh --key KEY [--older DURATION] [--min N] [--dry-run]
+# Usage: ccache-clear.sh --key KEY [--older DURATION] [--min N] [--ref REF] [--dry-run]
 #   --key:       cache key prefix to match and delete (without the ccache- prefix)
 #   --older:     only delete caches created more than DURATION ago (e.g. 5m, 1h, 1d);
 #                by default all matching caches are deleted
 #   --min:       stop deleting if fewer than N caches would remain (default: 0)
+#   --ref:       only match caches of this git ref (e.g. refs/heads/master); by default all refs
 #   --dry-run:   only print the caches that would be deleted, without deleting them
 #
 # Env (when running in GitHub Actions):
@@ -16,12 +17,14 @@ set -euo pipefail
 KEY=""
 OLDER=""
 MIN=0
+REF=""
 DRY_RUN=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --key)     [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; KEY="$2"; shift 2 ;;
         --older)   [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; OLDER="$2"; shift 2 ;;
         --min)     [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; MIN="$2"; shift 2 ;;
+        --ref)     [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; REF="$2"; shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
@@ -62,7 +65,9 @@ to_epoch() {
   echo "$out"
 }
 
-CACHES=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "ccache-$KEY" --json id,key,createdAt --jq '.[] | [.createdAt, .id, .key] | @tsv' | LC_ALL=C sort)
+REF_ARGS=()
+[[ -n "$REF" ]] && REF_ARGS=(--ref "$REF")
+CACHES=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "ccache-$KEY" "${REF_ARGS[@]}" --json id,key,createdAt --jq '.[] | [.createdAt, .id, .key] | @tsv' | LC_ALL=C sort)
 if [[ -z "$CACHES" ]]; then
     echo "No caches found with key prefix: $KEY"
     exit 0
