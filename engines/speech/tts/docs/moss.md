@@ -101,8 +101,7 @@ The full-checkpoint harness checks both unconditioned and voice-conditioned
 batch/stream synthesis, 7/25-frame chunks, cancellation recovery, reuse and a
 longer prompt on the selected GPU and CPU. Every expected output must pass the
 same WER gate. There is no baseline-audio exemption for wrong text, and missing
-outputs or ASR errors remain blocking. This replaces the temporary exception
-tracked in [issue #328](https://github.com/tetherto/qvac-fabric-speech.cpp/issues/328).
+outputs or ASR errors remain blocking. This replaces the temporary exception.
 Manual full-checkpoint jobs publish `moss-quality/BACKEND/CASE` commit statuses
 so their pending/failed quality results also appear in the PR's checks.
 

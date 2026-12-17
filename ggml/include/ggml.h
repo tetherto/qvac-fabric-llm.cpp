@@ -55,7 +55,7 @@
 // 128 fits the ACE-Step DiT tensor names that exceed 64 chars. name[] is an inline
 // array in struct ggml_tensor, so every consumer must be rebuilt against this header.
 #ifndef GGML_MAX_NAME
-#   define GGML_MAX_NAME        128
+#   define GGML_MAX_NAME        160
 #endif
 
 #define GGML_DEFAULT_N_THREADS  4
@@ -606,6 +606,8 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX = 32, // ...starts a split with an independent prefix before a host weight copy
+        GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY = 64, // ...allows the copy callback to submit that prefix before copying
     };
 
     enum ggml_tri_type {

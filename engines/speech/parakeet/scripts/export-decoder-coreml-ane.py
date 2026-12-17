@@ -27,6 +27,11 @@ size before reporting success; unsupported or skipped compression fails.
 The graph geometry is also written to <out>.meta.json for
 reference; the engine does not read it.
 
+With --clean-mode, from a TranscribePsy2 GGUF that embeds the Clean Mode
+adapter, the package is dual-mode (coreml_clean_mode.py): the default function
+`main` decodes verbatim and the function `clean` carries the two Clean Mode
+biases over the same weights.
+
 I/O contract:
 
     embed      fp16 [LANES, H_pred,     1, 1]
@@ -337,43 +342,12 @@ def palettize_decoder_weights(mlmodel, v_out, nbits, nbits_out, preferred_group_
     return result, out_ops, group_size
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", type=Path, required=True)
-    ap.add_argument("--out", type=Path, required=True, help="output .mlpackage path")
-    ap.add_argument("--scripts", type=Path, default=Path(__file__).resolve().parent)
-    ap.add_argument("--lanes", type=int, default=DEFAULT_LANES,
-                    help=f"independent utterance slots per dispatch (default {DEFAULT_LANES})")
-    ap.add_argument("--width", type=int, default=DEFAULT_WIDTH,
-                    help=f"encoder frames scored per dispatch (default {DEFAULT_WIDTH})")
-    ap.add_argument("--nbits", type=int, default=6, choices=[0, 2, 3, 4, 6, 8],
-                    help="weight palettization bit width; 0 exports fp16 (default 6)")
-    ap.add_argument("--nbits-out", type=int, default=0, choices=[0, 2, 3, 4, 6, 8],
-                    help="separate bit width for the joint output projection; "
-                         "0 keeps it fp16 (default 0; independent of --nbits)")
-    ap.add_argument("--dump-embedding", type=Path, default=None,
-                    help="write the token embedding table as fp16 [vocab+1, H_pred] "
-                         "for inspection; the engine reads it from the GGUF")
-    ap.add_argument("--compile-dir", type=Path, default=None,
-                    help="if set, compile the .mlpackage to a .mlmodelc here and report op placement")
-    ap.add_argument("--check", action="store_true",
-                    help="verify the graph against a scalar reference before converting, "
-                         "and stop if it does not match")
-    args = ap.parse_args()
-
-    ane = _load_sibling(args.scripts, "export-encoder-coreml-ane.py", "parakeet_ane_encoder")
-    ref = _load_sibling(args.scripts, "ref-encoder-from-gguf.py", "parakeet_ref_encoder")
-    weights, meta = ref.load_gguf(args.gguf)
-
-    geom = TdtGeometry(weights, meta)
+def converted_decoder(weights, geom, args, preferred_group_size):
+    """The decoder over `weights` as a compressed Core ML model, or None when
+    --check finds the graph off its scalar reference."""
     model = AneTdtDecoder(weights, geom, args.lanes, args.width).eval()
-    print(f"[export] {geom}")
-    print(f"[export] lanes={args.lanes} width={args.width} "
-          f"(one dispatch scores {args.lanes * args.width} frame-slots)")
-
     if args.check and not check_parity(model, weights, geom):
-        return 1
+        return None
 
     L, W = args.lanes, args.width
     HL = geom.h_pred * geom.n_layers
@@ -405,18 +379,67 @@ def main():
         compute_precision=ct.precision.FLOAT16,
         minimum_deployment_target=ct.target.iOS18,
     )
+    if not (args.nbits or args.nbits_out):
+        return mlmodel
+    mlmodel, out_ops, out_group = palettize_decoder_weights(
+        mlmodel, geom.v_out, args.nbits, args.nbits_out, preferred_group_size)
+    output_precision = ("fp16" if args.nbits_out == 0 else
+                        f"{args.nbits_out}-bit/group_size={out_group}")
+    print(f"[export] weight palettization requested: {args.nbits}-bit "
+          f"(0 keeps fp16, preferred_group_size={preferred_group_size}); "
+          f"verified joint output projection ({', '.join(out_ops)}): {output_precision}")
+    return mlmodel
 
-    if args.nbits or args.nbits_out:
-        mlmodel, out_ops, out_group = palettize_decoder_weights(
-            mlmodel, geom.v_out, args.nbits, args.nbits_out, ane.PALETTIZE_GROUP_SIZE)
-        output_precision = ("fp16" if args.nbits_out == 0 else
-                            f"{args.nbits_out}-bit/group_size={out_group}")
-        print(f"[export] weight palettization requested: {args.nbits}-bit "
-              f"(0 keeps fp16, preferred_group_size={ane.PALETTIZE_GROUP_SIZE}); "
-              f"verified joint output projection ({', '.join(out_ops)}): {output_precision}")
 
-    mlmodel.save(str(args.out))
-    print(f"[export] saved {args.out}")
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--gguf", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True, help="output .mlpackage path")
+    ap.add_argument("--scripts", type=Path, default=Path(__file__).resolve().parent)
+    ap.add_argument("--lanes", type=int, default=DEFAULT_LANES,
+                    help=f"independent utterance slots per dispatch (default {DEFAULT_LANES})")
+    ap.add_argument("--width", type=int, default=DEFAULT_WIDTH,
+                    help=f"encoder frames scored per dispatch (default {DEFAULT_WIDTH})")
+    ap.add_argument("--nbits", type=int, default=6, choices=[0, 2, 3, 4, 6, 8],
+                    help="weight palettization bit width; 0 exports fp16 (default 6)")
+    ap.add_argument("--nbits-out", type=int, default=0, choices=[0, 2, 3, 4, 6, 8],
+                    help="separate bit width for the joint output projection; "
+                         "0 keeps it fp16 (default 0; independent of --nbits)")
+    ap.add_argument("--dump-embedding", type=Path, default=None,
+                    help="write the token embedding table as fp16 [vocab+1, H_pred] "
+                         "for inspection; the engine reads it from the GGUF")
+    ap.add_argument("--compile-dir", type=Path, default=None,
+                    help="if set, compile the .mlpackage to a .mlmodelc here and report op placement")
+    ap.add_argument("--check", action="store_true",
+                    help="verify the graph against a scalar reference before converting, "
+                         "and stop if it does not match")
+    ap.add_argument("--clean-mode", action="store_true",
+                    help="write a dual-mode package from a GGUF that embeds the Clean Mode adapter: "
+                         "function main decodes verbatim, function clean in Clean Mode")
+    args = ap.parse_args()
+
+    ane = _load_sibling(args.scripts, "export-encoder-coreml-ane.py", "parakeet_ane_encoder")
+    ref = _load_sibling(args.scripts, "ref-encoder-from-gguf.py", "parakeet_ref_encoder")
+    weights, meta = ref.load_gguf(args.gguf)
+    if args.clean_mode:
+        ane.CLEAN_MODE.require_adapter(weights)
+
+    geom = TdtGeometry(weights, meta)
+    print(f"[export] {geom}")
+    print(f"[export] lanes={args.lanes} width={args.width} "
+          f"(one dispatch scores {args.lanes * args.width} frame-slots)")
+
+    verbatim = converted_decoder(weights, geom, args, ane.PALETTIZE_GROUP_SIZE)
+    if verbatim is None:
+        return 1
+    clean = None
+    if args.clean_mode:
+        clean = converted_decoder(ane.CLEAN_MODE.clean_decoder_weights(weights), geom, args,
+                                  ane.PALETTIZE_GROUP_SIZE)
+        if clean is None:
+            return 1
+    ane.save_package(verbatim, clean, args.out, args.compile_dir)
 
     # Graph geometry for reference only; the engine does not read this file.
     sidecar = {
@@ -441,14 +464,6 @@ def main():
         table = weights["tdt.predict.embed.weight"].numpy().astype(np.float16)
         args.dump_embedding.write_bytes(np.ascontiguousarray(table).tobytes())
         print(f"[export] wrote embedding {table.shape} fp16 to {args.dump_embedding}")
-
-    if args.compile_dir is not None:
-        import subprocess
-        subprocess.run(["xcrun", "coremlc", "compile", str(args.out), str(args.compile_dir)],
-                       check=True)
-        compiled = Path(args.compile_dir) / (args.out.stem + ".mlmodelc")
-        print(f"[export] compiled .mlmodelc into {args.compile_dir}")
-        ane.report_compute_placement(compiled)
 
     return 0
 

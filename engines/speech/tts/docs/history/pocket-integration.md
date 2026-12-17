@@ -616,9 +616,7 @@ zero word errors, both long recordings share one assistance/assistants error,
 and nonzero-temperature accented-name output differs in a contraction. The
 zero-temperature follow-up above remains the controlled numerical comparison.
 
-The earlier Linux/Windows Supertonic fit-test regression from
-[PR #229](https://github.com/tetherto/qvac-fabric-speech.cpp/pull/229) was fixed
-independently in [PR #242](https://github.com/tetherto/qvac-fabric-speech.cpp/pull/242),
-now merged into this branch's base. The Pocket PR contains no Supertonic changes.
+The earlier Linux/Windows Supertonic fit-test regression was fixed independently
+in the base branch. The Pocket PR contains no Supertonic changes.
 Full Fabric inference compilation still has the unrelated errors noted above.
 No default-branch merge or package publication is claimed.
