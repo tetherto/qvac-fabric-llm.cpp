@@ -788,6 +788,7 @@ public:
         int64_t n_rows = 0;
         for (int64_t i = 0; i < n_tokens; ++i) {
             if (ubatch->output[i]) {
+                GGML_ASSERT(n_rows < attn_rows->ne[0]);
                 rows[n_rows++] = (int32_t) i;
             }
         }
