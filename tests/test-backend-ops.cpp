@@ -3992,9 +3992,10 @@ struct test_set : public test_case {
     const std::array<int64_t, 4> ne;
     const int dim;
     const bool inplace;
+    const bool at_end; // the region ends at the end of dst
 
     std::string vars() override {
-        return VARS_TO_STR5(type_src, type_dst, ne, dim, inplace);
+        return VARS_TO_STR6(type_src, type_dst, ne, dim, inplace, at_end);
     }
 
     size_t op_size(ggml_tensor * t) override {
@@ -4002,8 +4003,8 @@ struct test_set : public test_case {
     }
 
     test_set(ggml_type type_src = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {6, 5, 4, 3}, int dim = 1, bool inplace = false)
-        : type_src(type_src), type_dst(type_dst), ne(ne), dim(dim), inplace(inplace) {}
+            std::array<int64_t, 4> ne = {6, 5, 4, 3}, int dim = 1, bool inplace = false, bool at_end = false)
+        : type_src(type_src), type_dst(type_dst), ne(ne), dim(dim), inplace(inplace), at_end(at_end) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * src = ggml_new_tensor(ctx, type_src, 4, ne.data());
@@ -4020,7 +4021,7 @@ struct test_set : public test_case {
 
         size_t offset = 0;
         for (int i = 0; i < dim; ++i) {
-            offset += ((ne_dst[i] - ne[i])/2)*dst->nb[i];
+            offset += (at_end ? ne_dst[i] - ne[i] : (ne_dst[i] - ne[i])/2)*dst->nb[i];
         }
         ggml_tensor * out;
         if (inplace) {
@@ -9644,6 +9645,57 @@ struct test_mul_mat_nvfp4_metal : public test_case {
     }
 };
 
+// MUL_MAT with a part of a weight: a slice of a 3D weight, or a range of rows of a 2D weight
+struct test_mul_mat_weight_part : public test_case {
+    const ggml_type type_a;
+    const int64_t   m;
+    const int64_t   n;
+    const int64_t   k;
+    const int64_t   n_parts;
+    const int64_t   part;
+    const bool      rows; // the parts are row ranges of a 2D weight
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, m, n, k, n_parts, part, rows);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool use_weight_context() override { return true; }
+
+    test_mul_mat_weight_part(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t n_parts, int64_t part, bool rows)
+        : type_a(type_a), m(m), n(n), k(k), n_parts(n_parts), part(part), rows(rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = rows ? ggml_new_tensor_2d(ctx_weights, type_a, k, m*n_parts)
+                               : ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_parts);
+        ggml_set_name(w, "w");
+
+        const size_t offset = rows ? (size_t) (part*m)*w->nb[1] : (size_t) part*w->nb[2];
+        ggml_tensor * a = ggml_view_2d(ctx, w, k, m, w->nb[1], offset);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 static ggml_backend_buffer_type_t test_repacked_weight_buffer_type(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -14367,6 +14419,7 @@ enum mul_mat_add_mode {
     MUL_MAT_ADD_RES_INPLACE, // res += mm
     MUL_MAT_ADD_B_INPLACE,   // b += mm: the sum overwrites the mat-mul input (m == k)
     MUL_MAT_ADD_MM_MM,       // mm2 + mm: the residual is itself a mat-mul output, so both operands are MUL_MAT
+    MUL_MAT_ADD_COL,         // mm + a one-column res, as for a conv bias
 };
 
 static std::string var_to_str(mul_mat_add_mode mode) {
@@ -14377,6 +14430,7 @@ static std::string var_to_str(mul_mat_add_mode mode) {
         case MUL_MAT_ADD_RES_INPLACE: return "res+=mm";
         case MUL_MAT_ADD_B_INPLACE:   return "b+=mm";
         case MUL_MAT_ADD_MM_MM:       return "mm2+mm";
+        case MUL_MAT_ADD_COL:         return "mm+col";
     }
     return "unknown";
 }
@@ -14436,7 +14490,7 @@ struct test_mul_mat_add : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
         ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mode == MUL_MAT_ADD_COL ? 1 : m, mode == MUL_MAT_ADD_ROW ? 1 : n);
 
         if (mode == MUL_MAT_ADD_B_INPLACE) {
             // as in a model graph, the sum overwrites an activation, not a graph leaf
@@ -14447,7 +14501,8 @@ struct test_mul_mat_add : public test_case {
         ggml_tensor * out = nullptr;
         switch (mode) {
             case MUL_MAT_ADD_MM_RES:
-            case MUL_MAT_ADD_ROW:         out = ggml_add(ctx, mm, res);         break;
+            case MUL_MAT_ADD_ROW:
+            case MUL_MAT_ADD_COL:         out = ggml_add(ctx, mm, res);         break;
             case MUL_MAT_ADD_RES_MM:      out = ggml_add(ctx, res, mm);         break;
             case MUL_MAT_ADD_RES_INPLACE: out = ggml_add_inplace(ctx, res, mm); break;
             case MUL_MAT_ADD_B_INPLACE:   out = ggml_add_inplace(ctx, b, mm);   break;
@@ -15204,25 +15259,64 @@ struct test_sum_rows : public test_case {
     }
 };
 
+// GGML_OP_SUM and GGML_OP_SUM_ROWS of a contiguous view that starts one element into its buffer,
+// so its rows are F32 aligned but not float4 aligned
+struct test_sum_view_offset : public test_case {
+    const ggml_op op;
+    const int64_t ne0;
+    const int64_t ne1;
+
+    std::string vars() override {
+        return std::string("op=") + ggml_op_name(op) + "," + VARS_TO_STR2(ne0, ne1);
+    }
+
+    test_sum_view_offset(ggml_op op = GGML_OP_SUM, int64_t ne0 = 64, int64_t ne1 = 3)
+        : op(op), ne0(ne0), ne1(ne1) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * buf = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0*ne1 + 1);
+        ggml_set_name(buf, "buf");
+
+        ggml_tensor * a = ggml_view_2d(ctx, buf, ne0, ne1, ne0*buf->nb[0], buf->nb[0]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = op == GGML_OP_SUM ? ggml_sum(ctx, a) : ggml_sum_rows(ctx, a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_MEAN
 struct test_mean : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const bool permute;
     const bool slice;
+    const bool weights;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, permute, slice);
+        return VARS_TO_STR4(type, ne, permute, slice) + (weights ? ",weights=1" : "");
     }
 
     test_mean(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 5, 4, 3},
-            bool permute = false, bool slice = false)
-        : type(type), ne(ne), permute(permute), slice(slice) {}
+            bool permute = false, bool slice = false, bool weights = false)
+        : type(type), ne(ne), permute(permute), slice(slice), weights(weights) {}
+
+    bool use_weight_context() override {
+        return weights;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor(weights ? ctx_weights : ctx, type, 4, ne.data());
+        if (!weights) {
+            ggml_set_param(a);
+        }
         ggml_set_name(a, "a");
 
         if (slice) {
@@ -15661,19 +15755,30 @@ struct test_pad_reflect_1d : public test_case {
     const int pad_0;
     const int pad_1;
     const bool view;
+    const bool weights;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, pad_0, pad_1, view);
+        return VARS_TO_STR5(type, ne_a, pad_0, pad_1, view) + (weights ? ",weights=1" : "");
     }
 
     test_pad_reflect_1d(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {512, 34, 2, 1},
-            int pad_0 = 10, int pad_1 = 9, bool view = false)
-        : type(type), ne_a(ne_a), pad_0(pad_0), pad_1(pad_1), view(view) {}
+            int pad_0 = 10, int pad_1 = 9, bool view = false, bool weights = false)
+        : type(type), ne_a(ne_a), pad_0(pad_0), pad_1(pad_1), view(view), weights(weights) {}
+
+    bool use_weight_context() override {
+        return weights;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * a;
-        if (view) {
+        if (weights) {
+            a = ggml_new_tensor(ctx_weights, type, 4, ne_a.data());
+        } else if (view) {
             const size_t nb1 = ggml_row_size(type, ne_a[0]);
             const size_t nb2 = nb1 * ne_a[1];
             const size_t nb3 = nb2 * ne_a[2];
@@ -15685,6 +15790,42 @@ struct test_pad_reflect_1d : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * out = ggml_pad_reflect_1d(ctx, a, pad_0, pad_1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// GGML_OP_PAD_REFLECT_1D of a tensor before and after an in-place op overwrites it in the same graph,
+// so the second pad must not see values left in a cache by the first
+struct test_pad_reflect_1d_rewrite : public test_case {
+    const std::array<int64_t, 4> ne_a;
+    const int pad;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne_a, pad);
+    }
+
+    test_pad_reflect_1d_rewrite(std::array<int64_t, 4> ne_a = {3000, 64, 1, 1}, int pad = 4)
+        : ne_a(ne_a), pad(pad) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_PAD_REFLECT_1D);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * x = ggml_scale(ctx, a, 1.0f);
+        ggml_tensor * first = ggml_pad_reflect_1d(ctx, x, pad, pad);
+        ggml_tensor * rewritten = ggml_scale_inplace(ctx, x, 2.0f);
+        ggml_tensor * second = ggml_pad_reflect_1d(ctx, rewritten, pad, pad);
+
+        ggml_tensor * out = ggml_add(ctx, first, ggml_scale(ctx, second, 3.0f));
         ggml_set_name(out, "out");
 
         return out;
@@ -19735,6 +19876,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
         test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, false));
         test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, true));
+        test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, true, true));
     }
 
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
@@ -21053,7 +21195,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // one src1 row: the Q4_0 and MXFP4 mat-vec stores add the residual (Q8_0 has no such kernel and keeps the ADD)
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) {
-        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_COL, MUL_MAT_ADD_RES_INPLACE}) {
             test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 1, 1024, mode));
         }
         test_cases.emplace_back(new test_mul_mat_add(type_a, 2560, 1, 9728));
@@ -21104,7 +21246,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL,
                                  GGML_TYPE_IQ4_XS, GGML_TYPE_F16, GGML_TYPE_BF16}) {
-            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_COL, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
                 test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, n, 1024, mode));
             }
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
@@ -21356,6 +21498,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a 147456-byte row is 9 pages, so rows 5..7 of the last 4-row tile lie past the weight buffer
     test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_F32, 5, 1, 262144));
+
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 2, 32}) {
+            for (int64_t part : {0, 2}) {
+                // 500 rows end in a partial row group
+                for (int64_t m : {512, 500}) {
+                    test_cases.emplace_back(new test_mul_mat_weight_part(type_a, m, n, 1024, 3, part, false));
+                    test_cases.emplace_back(new test_mul_mat_weight_part(type_a, m, n, 1024, 3, part, true));
+                }
+            }
+        }
+    }
     // padded rows: n = 1 takes the mat-vec kernel, n = 4 the few-row MMA, n = 32 the mat-mat kernel. 30+ rows keep
     // the nmse against the Q8_0-rounded CPU reference stable
     for (int64_t n : {1, 4, 32}) {
@@ -21752,6 +21906,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
+
+    // Two single-token expert projections with shared activations and routes.
+    for (bool skip : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 8, true, 512, 1, 2048, 2, false, skip));
+    }
 
     for (int bs : {1, 4, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
@@ -22273,6 +22432,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 17, 65537, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 512, 1, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 281, 1536, 1, 1 }));
+    test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 281, 1536, 1, 1 }, false, false, true));
+    test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 33, 256, 1, 1 }, false, false, true));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 1, 1, 1 }));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 1024, 1, 1 }));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 256, 1, 1 }));
@@ -22284,6 +22445,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sum_rows());
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, false));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, false, true));
+    for (ggml_op op : {GGML_OP_SUM, GGML_OP_SUM_ROWS}) {
+        test_cases.emplace_back(new test_sum_view_offset(op, 64, 3));
+        test_cases.emplace_back(new test_sum_view_offset(op, 4096, 1));
+    }
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 11, 5, 6, 3 }, true, true));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 16, 5, 6, 3 }, true, false));
     test_cases.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 16, 5, 6, 3 }, false, true));
@@ -22336,6 +22501,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {257, 7, 1, 1}, 0, 256));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {2, 16777217, 1, 1}, 1, 1));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 384, 4, 1}));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 64, 1, 1}, 4, 4, false, true));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {281, 128, 1, 1}, 2, 2, false, true));
+    test_cases.emplace_back(new test_pad_reflect_1d_rewrite());
+    test_cases.emplace_back(new test_pad_reflect_1d_rewrite({3000, 128, 1, 1}, 2));
     test_cases.emplace_back(new test_roll());
     test_cases.emplace_back(new test_roll(3, -2, 1, -1, true));
     test_cases.emplace_back(new test_arange());

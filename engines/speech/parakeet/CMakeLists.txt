@@ -828,6 +828,11 @@ if (PARAKEET_BUILD_TESTS)
     set(_qvp_tdt_coreml     "${PARAKEET_TEST_MODEL_DIR}/parakeet-tdt-0.6b-v3-encoder.mlmodelc")
     set(_qvp_transcribepsy_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub.gguf")
     set(_qvp_transcribepsy_eu_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu.gguf")
+    set(_qvp_transcribepsy2_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b.f16.gguf")
+    set(_qvp_transcribepsy2_clean_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode.f16.gguf")
+    # strip-encoder-gguf.py over the Clean Mode GGUF.
+    set(_qvp_transcribepsy2_clean_coreml_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-coreml.gguf")
+    set(_qvp_transcribepsy2_folded_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-clean-folded.f16.gguf")
     set(_qvp_transcribepsy_coreml_gguf "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml.gguf")
     set(_qvp_transcribepsy_coreml_encoder "${PARAKEET_TEST_MODEL_DIR}/transcribepsy-250m-eu-sub-coreml-encoder.mlmodelc")
     set(_qvp_eou_q8_gguf   "${PARAKEET_TEST_MODEL_DIR}/parakeet_realtime_eou_120m-v1.q8_0.gguf")
@@ -1004,6 +1009,12 @@ if (PARAKEET_BUILD_TESTS)
         EXE      test-parakeet-streaming
         ARGS     "--model" "${_qvp_rnnt_q8_gguf}" "--wav" "${_qvp_jfk_wav}"
         REQUIRES "${_qvp_rnnt_q8_gguf}" "${_qvp_jfk_wav}")
+    # TranscribePsy2 streams from 2 s push chunks; other offline TDT models keep the 30 s guard.
+    parakeet_register_test(test-streaming-transcribepsy2
+        LABEL    "fixture"
+        EXE      test-parakeet-streaming
+        ARGS     "--model" "${_qvp_transcribepsy2_gguf}" "--wav" "${_qvp_jfk_wav}"
+        REQUIRES "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}")
     if (PARAKEET_COREML)
         parakeet_register_test(test-streaming-tdt-coreml-owner
             LABEL    "fixture;coreml"
@@ -1441,6 +1452,39 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_apply_ccache(test-gguf-encoder-weights)
     parakeet_register_test(test-gguf-encoder-weights LABEL "cpu")
 
+    add_executable(test-clean-mode
+        test/test_clean_mode.cpp
+        src/parakeet_coreml_path.cpp
+        src/parakeet_ctc.cpp
+        src/parakeet_engine.cpp
+        src/parakeet_fit.cpp
+        src/parakeet_nemotron.cpp
+        src/parakeet_unified.cpp
+        src/parakeet_log.cpp
+        src/parakeet_tdt.cpp
+        src/parakeet_eou.cpp
+        src/parakeet_sortformer.cpp
+        src/parakeet_diarization_v3.cpp
+        src/mel_preprocess.cpp
+        src/sentencepiece_bpe.cpp
+        src/energy_vad.cpp)
+    target_link_libraries(test-clean-mode PRIVATE ggml parakeet-backend-defs)
+    target_include_directories(test-clean-mode PRIVATE src include ggml/include)
+    parakeet_apply_backend_defs(test-clean-mode)
+    parakeet_apply_ccache(test-clean-mode)
+    parakeet_register_test(test-clean-mode LABEL "cpu")
+
+    # TranscribePsy2-0.6B converted three ways at f16: --clean-mode embed, fold and omit.
+    add_executable(test-clean-mode-parity test/test_clean_mode_parity.cpp)
+    target_link_libraries(test-clean-mode-parity PRIVATE qvac-parakeet)
+    parakeet_apply_ccache(test-clean-mode-parity)
+    parakeet_register_test(test-clean-mode-parity
+        LABEL    "fixture"
+        ARGS     "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_folded_gguf}"
+                 "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}"
+        REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_folded_gguf}"
+                 "${_qvp_transcribepsy2_gguf}" "${_qvp_jfk_wav}")
+
     add_executable(bench-nemotron-quantization test/bench_nemotron_quantization.cpp)
     target_link_libraries(bench-nemotron-quantization PRIVATE qvac-parakeet)
     parakeet_apply_ccache(bench-nemotron-quantization)
@@ -1841,7 +1885,7 @@ if (PARAKEET_BUILD_TESTS)
                                 test_dump_unified_reference test_inspect_nemotron_checkpoint
                                 test_fixture_coverage test_verify_gguf_roundtrip
                                 test_transcribepsy_eu_skip_guard test_strip_encoder_gguf
-                                test_eu_shared_coreml)
+                                test_eu_shared_coreml test_clean_mode)
             add_test(NAME ${script}
                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test/${script}.py")
             set_tests_properties(${script} PROPERTIES LABELS "unit"
@@ -2629,8 +2673,7 @@ if (PARAKEET_BUILD_TESTS)
             # fit_params charges the diarizer sidecars a workload loads. Skips
             # (77) when no `<model>-diarizer-<frames>.mlmodelc` sits beside the GGUF.
             # Built from sources, since it calls helpers the shared library hides.
-            add_executable(test-fit-coreml-diarizers
-                test/test_fit_coreml_diarizers.cpp
+            set(_qvp_fit_coreml_sources
                 src/fit_main.cpp
                 src/parakeet_ctc.cpp
                 src/parakeet_fit.cpp
@@ -2648,13 +2691,17 @@ if (PARAKEET_BUILD_TESTS)
                 ${PARAKEET_COREML_OBJC_SOURCES})
             set_source_files_properties(${PARAKEET_COREML_OBJC_SOURCES}
                 PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-            target_compile_definitions(test-fit-coreml-diarizers PRIVATE PARAKEET_USE_COREML)
-            parakeet_test_use_coreml_runtime(test-fit-coreml-diarizers)
-            target_link_libraries(test-fit-coreml-diarizers PRIVATE ggml parakeet-backend-defs
-                ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
-            target_include_directories(test-fit-coreml-diarizers PRIVATE include src ggml/include)
-            parakeet_apply_backend_defs(test-fit-coreml-diarizers)
-            parakeet_apply_ccache(test-fit-coreml-diarizers)
+            function(parakeet_add_fit_coreml_test target source)
+                add_executable(${target} ${source} ${_qvp_fit_coreml_sources})
+                target_compile_definitions(${target} PRIVATE PARAKEET_USE_COREML)
+                parakeet_test_use_coreml_runtime(${target})
+                target_link_libraries(${target} PRIVATE ggml parakeet-backend-defs
+                    ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
+                target_include_directories(${target} PRIVATE include src ggml/include)
+                parakeet_apply_backend_defs(${target})
+                parakeet_apply_ccache(${target})
+            endfunction()
+            parakeet_add_fit_coreml_test(test-fit-coreml-diarizers test/test_fit_coreml_diarizers.cpp)
             parakeet_register_test(test-fit-coreml-diarizers
                 LABEL    "fixture;coreml"
                 ARGS     "${PARAKEET_TEST_NEMOTRON_DIARIZATION_GGUF}"
@@ -2666,6 +2713,16 @@ if (PARAKEET_BUILD_TESTS)
                 ARGS     "${_qvp_sfsv21_f16_gguf}"
                 REQUIRES "${_qvp_sfsv21_f16_gguf}")
             set_property(TEST test-fit-coreml-diarizers-sortformer PROPERTY SKIP_RETURN_CODE 77)
+
+            # fit_params on an OS without named Core ML functions (no dual-mode
+            # sidecar is charged in Clean Mode) and for the encoder-less GGUF
+            # (projected when its sidecar would own the encoder). Built from
+            # sources for the test-only switch that hides named functions.
+            parakeet_add_fit_coreml_test(test-fit-coreml-clean-mode test/test_fit_coreml_clean_mode.cpp)
+            parakeet_register_test(test-fit-coreml-clean-mode
+                LABEL    "fixture;coreml"
+                ARGS     "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_clean_coreml_gguf}"
+                REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_transcribepsy2_clean_coreml_gguf}")
 
             # DiarizationResult::encoder_used_coreml through the public Engine:
             # true only when every pass of a call ran on a diarizer sidecar.
@@ -3505,6 +3562,14 @@ if (PARAKEET_BUILD_TESTS)
         # parakeet_register_test keeps one label; this test has two.
         set_tests_properties(test-coreml-encoder-owner-stub-tdt PROPERTIES
             LABELS "unit;coreml-runtime")
+        # Hermetic too: whether a sidecar serves Clean Mode is read from its
+        # metadata before anything is loaded.
+        parakeet_register_test(test-coreml-encoder-owner-stub-clean-mode
+            LABEL    "unit"
+            EXE      test-coreml-encoder-owner
+            ARGS     "--stub-clean-mode")
+        set_tests_properties(test-coreml-encoder-owner-stub-clean-mode PROPERTIES
+            LABELS "unit;coreml-runtime")
     endif()
 
     # Background Core ML sidecars on the device: a call whose
@@ -3547,6 +3612,20 @@ if (PARAKEET_BUILD_TESTS)
             ARGS     "--case" "fit-layouts" "--eu-gguf" "${_qvp_transcribepsy_eu_gguf}"
                      "--sortformer-gguf" "${_qvp_sfsv21_q8_gguf}"
             REQUIRES "${_qvp_transcribepsy_eu_gguf}" "${_qvp_sfsv21_q8_gguf}")
+        parakeet_register_test(test-parakeet-coreml-runtime-fit-clean-mode
+            LABEL    "fixture;coreml"
+            EXE      test-parakeet-coreml-runtime
+            ARGS     "--case" "fit-clean-mode" "--clean-gguf" "${_qvp_transcribepsy2_clean_gguf}"
+            REQUIRES "${_qvp_transcribepsy2_clean_gguf}")
+        # Needs the dual-mode sidecars export-encoder-coreml-ane.py and
+        # export-decoder-coreml-ane.py write with --clean-mode.
+        parakeet_register_test(test-parakeet-coreml-runtime-clean-mode
+            LABEL    "fixture;coreml"
+            EXE      test-parakeet-coreml-runtime
+            ARGS     "--case" "clean-mode" "--clean-gguf" "${_qvp_transcribepsy2_clean_gguf}" "--wav" "${_qvp_jfk_wav}"
+            REQUIRES "${_qvp_transcribepsy2_clean_gguf}" "${_qvp_jfk_wav}"
+                     "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-encoder.mlmodelc"
+                     "${PARAKEET_TEST_MODEL_DIR}/transcribepsy2-0.6b-cleanmode-decoder.mlmodelc")
         parakeet_register_test(test-parakeet-coreml-runtime-sortformer
             LABEL    "fixture;coreml"
             EXE      test-parakeet-coreml-runtime

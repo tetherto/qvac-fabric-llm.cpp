@@ -1,13 +1,13 @@
 ---
 name: speech-bench
-description: Run, collect and publish the weekly desktop benchmark of the qvac-fabric-speech.cpp engines (Parakeet, TranscribePsy, Nemotron, Supertonic, Audio8, MOSS-TTS, ACE-Step) on the team's shared Tailscale machines, the RTX 5090 Linux box and the Mac Studio M3 Ultra, and keep the weekly results artifact current. Use when asked to benchmark the speech engines, check this week's speech numbers, rerun a disturbed cell, deploy the bench on a machine, or update the speech benchmark page.
+description: Run, collect and publish the weekly desktop benchmark of the speech engines in QVAC Fabric (Parakeet, TranscribePsy, Nemotron, Supertonic, Audio8, MOSS-TTS, ACE-Step) on the team's shared Tailscale machines, the RTX 5090 Linux box and the Mac Studio M3 Ultra, and keep the weekly results artifact current. Use when asked to benchmark the speech engines, check this week's speech numbers, rerun a disturbed cell, deploy the bench on a machine, or update the speech benchmark page.
 argument-hint: collect | publish | run <linux|mac> [quick] | deploy <linux|mac>
 ---
 
 # Speech weekly benchmark on the shared Tailscale machines
 
 Every Sunday from 11:00 CET, cron on each shared machine runs `scripts/benchmarks/desktop-weekly/weekly.sh`
-under the installing user's own account: it updates its checkout of qvac-fabric-llm.cpp to the branch head (`ENGINE_BRANCH`, the current `temp-<build>` branch) and builds the speech engines of `engines/speech` with the `ggml/` of that same commit, provisions the
+under the installing user's own account: it updates its checkout of qvac-fabric to the branch head (`ENGINE_BRANCH`, the current `temp-<build>` branch) and builds the speech engines of `engines/speech` with the `ggml/` of that same commit, provisions the
 pinned models, builds every backend the machine has, drives `scripts/benchmarks/run-family.sh` over the matrix
 in `families.json`, and writes `~/speech-bench/runs/<date>/summary.json` plus `report.md`. No developer
 machine is involved in the measurement. The Speech Bench hub and its per-machine dashboards, linked from the team channel's canvas,
@@ -37,14 +37,14 @@ disturbing each other on the same hardware.
 | RTX 5090 box (2x 32 GB, GPU 0 used) | `qvac-dev-linux-x64` | cpu, cuda, vulkan | UTC | `MODELS_DIR=/home/shared/models/qvac-speech/bench` | 22-account `dev` group can write the shared model folder |
 | Strix Halo (Radeon 8060S, 128 GB) | `qvac-dev-strix-1` | cpu, vulkan | UTC | `BACKENDS=cpu,vulkan` | no cron: `install.sh` starts `scheduler.sh`, which does not survive a reboot; no ninja (the bench falls back to make) |
 | Jetson Orin (8 GB) | `qvac-dev-linux-arm64` | cpu, cuda, vulkan | UTC | `BACKENDS=cpu,cuda,vulkan`, `CUDA_ARCH=87-real`, `MEMORY_SAMPLER=meminfo`, `EVICT_PAGE_CACHE=1`, `SKIP_FAMILIES` of the MOSS families and of every ACE-Step family but `acestep-turbo-q8_0`, `CMAKE_PREFIX_PATH=$HOME/speech-bench/deps` | no Vulkan SDK and no root: SPIRV-Headers and Vulkan-Headers are installed under `deps` by hand; no weekly schedule installed yet |
-| Mac Studio M3 Ultra (96 GB) | `qvac-dev-mac-arm64` | cpu, metal | CET | `MODELS_DIR=/Users/Shared/models/qvac-speech/bench`, `COREML_PYTHON=~/speech-bench/coreml-venv/bin/python` | shares Saturday with the fabric-llm bench; the only host of the MLX families, through the venv at `~/speech-bench/mlx/venv` (README, Install) |
+| Mac Studio M3 Ultra (96 GB) | `qvac-dev-mac-arm64` | cpu, metal | CET | `MODELS_DIR=/Users/Shared/models/qvac-speech/bench`, `COREML_PYTHON=~/speech-bench/coreml-venv/bin/python` | shares Saturday with the language engine benchmark; the only host of the MLX families, through the venv at `~/speech-bench/mlx/venv` (README, Install) |
 | Mac mini M4 (16 GB) | `mac-mini-m4-gpu` | cpu, metal | CET | `SKIP_FAMILIES=moss-tts-f16,moss-tts-q8_0,moss-tts-clone-f16` | macOS 15: `/bin/date` has no %N, the bench routes `run-family.sh` through `nsdate` |
 
 `qvac-dev-strix-0` has the same hardware as `qvac-dev-strix-1` and ran the bench until 2026-11-04 (`build-dashboard-data.py` lists it in `RETIRED_HOSTS` and skips its summaries); the results show one
 Strix Halo, so it is not part of the weekly set.
 
 Every machine runs the speech bench on Sunday from 11:00 CET (10:00 on the UTC clocks: `install.sh --hour 10`
-there, `--hour 11` on the Macs, `--hour 15 --minute 30` on the Jetson's India time), about 6 to 7 hours. The fabric-llm bench (Aman's `engine-bench`) owns Saturday
+there, `--hour 11` on the Macs, `--hour 15 --minute 30` on the Jetson's India time), about 6 to 7 hours. The language engine benchmark (Aman's `engine-bench`) owns Saturday
 from 18:00 CET on the Mac Studio, the Strix Halo and the DGX Spark. The bench folder is `~/speech-bench` everywhere,
 with runs in `runs/<date>` and models in `models/` unless `MODELS_DIR` says otherwise.
 

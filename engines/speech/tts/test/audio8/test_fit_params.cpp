@@ -257,8 +257,16 @@ void run_synthetic_lm_gates() {
         }
 
         // Backend-selector policy: aliases, exact device names, "cpu" by
-        // type, "opencl" by registry, and the "auto"/"" bypass.
+        // type, "vulkan"/"opencl" by registry, and the "auto"/"" bypass.
         using tts_cpp::audio8::detail::backend_selection_matches;
+        expect(backend_selection_matches("vulkan", "Vulkan", "Vulkan0", GGML_BACKEND_DEVICE_TYPE_GPU),
+               "'vulkan' did not match the Vulkan registry");
+        expect(!backend_selection_matches("vulkan", "CPU", "CPU", GGML_BACKEND_DEVICE_TYPE_CPU),
+               "'vulkan' matched the CPU registry");
+        expect(!backend_selection_matches("vulkan", "OpenCL", "GPU0", GGML_BACKEND_DEVICE_TYPE_GPU),
+               "'vulkan' matched the OpenCL registry");
+        expect(!backend_selection_matches("vulkan", nullptr, nullptr, GGML_BACKEND_DEVICE_TYPE_GPU),
+               "'vulkan' matched an unnamed registry");
         expect(backend_selection_matches("hexagon", "HTP", "HTP0",
                                          GGML_BACKEND_DEVICE_TYPE_ACCEL),
                "'hexagon' alias did not match HTP/HTP0");

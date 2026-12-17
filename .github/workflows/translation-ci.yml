@@ -30,6 +30,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install SentencePiece
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsentencepiece-dev
+
+      - name: Provision Bergamot checkpoint
+        run: |
+          base=https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models
+          model="$RUNNER_TEMP/model.enit.intgemm.alphas.bin"
+          vocab="$RUNNER_TEMP/vocab.enit.spm"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            "$base/29ae0d70-5e37-49e8-8da6-3e2c58da61d1.bin" --output "$model"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            "$base/d9d5ffa9-b919-4491-9ab6-3dec34459768.spm" --output "$vocab"
+          printf '%s  %s\n' \
+            248f47568788ecc351da7e5e07064d4153b4f71e011364ae2c931ffeec4d1cc2 "$model" \
+            3ef0211d4ae6db21440892f180f2019fe2bfc110a330ffa9d2eca9665e4f2bc5 "$vocab" | sha256sum --check
+
       - name: Configure
         run: |
           cmake -S . -B build-translation -G Ninja \
@@ -38,15 +56,17 @@ jobs:
             -DLLAMA_BUILD_COMMON=OFF \
             -DLLAMA_BUILD_TESTS=ON \
             -DFABRIC_BUILD_TRANSLATION=ON \
+            -DBERGAMOT_TEST_MODEL="$RUNNER_TEMP/model.enit.intgemm.alphas.bin" \
+            -DBERGAMOT_TEST_VOCAB="$RUNNER_TEMP/vocab.enit.spm" \
             -DGGML_CPU=ON \
             -DGGML_NATIVE=OFF \
             -DGGML_CCACHE=OFF
 
       - name: Build
-        run: cmake --build build-translation --target test-marian-graph --parallel
+        run: cmake --build build-translation --target test-marian-graph test-bergamot test-bergamot-parity --parallel
 
       - name: Test
-        run: ctest --test-dir build-translation --no-tests=error --output-on-failure -R '^test-marian-graph$'
+        run: ctest --test-dir build-translation --no-tests=error --output-on-failure -R '^test-(marian-graph|bergamot(-checkpoint|-parity)?)$'
 
   indictrans-cpu:
     name: IndicTrans (Linux CPU parity)

@@ -203,6 +203,23 @@ bool bundle_present(const std::string & bundle) {
     return std::filesystem::is_directory(bundle, ec);
 }
 
+bool bundle_serves_mode(const std::string & bundle, bool clean_mode) {
+    return !clean_mode || parakeet_coreml_bundle_serves_function(bundle.c_str(), kCleanModeCoremlFunction);
+}
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+constexpr bool kEuDecoderDefaultsToCpu = false;
+#else
+constexpr bool kEuDecoderDefaultsToCpu = true;
+#endif
+
+// The decoder loader's placement: the resolved units, else the Neural Engine
+// (the CPU for the TranscribePsy EU decoder on macOS).
+CoremlFitUnits decoder_fit_units(const ParakeetCtcModel & model, const pcm::Resolved & resolved) {
+    const bool on_cpu = kEuDecoderDefaultsToCpu && model.model_variant == kTranscribePsyEuVariant;
+    return fit_units(resolved.units_or(on_cpu ? pcm::ComputeUnits::cpu_only : pcm::ComputeUnits::cpu_and_ane));
+}
+
 #endif
 
 // Today's diarizer charge (FitResult::coreml_bytes, part of the top-level
@@ -300,6 +317,31 @@ uint64_t gguf_encoder_parameters(const ParakeetCtcModel & model) {
 }
 
 
+constexpr uint64_t kFeedForwardProjections = 4;
+constexpr uint64_t kSquareProjections = 8;
+
+// The projection weights of one encoder block from its geometry: the two
+// feed-forward modules' two linears, the five attention projections, the
+// convolution module's two pointwise convs (one of them double width) and
+// its depthwise conv. Biases, norms and the subsampling stack are left out,
+// so the count stays just under the encoder's real one (a full GGUF's tensor
+// count is above it: it also holds a stacked copy of three projections).
+uint64_t encoder_block_parameters(const EncoderConfig & encoder) {
+    const uint64_t width = (uint64_t) std::max(encoder.d_model, 0);
+    const uint64_t feed_forward = sat_mul(kFeedForwardProjections, sat_mul(width, (uint64_t) std::max(encoder.ff_dim, 0)));
+    const uint64_t square = sat_mul(kSquareProjections, sat_mul(width, width));
+    const uint64_t depthwise = sat_mul(width, (uint64_t) std::max(encoder.conv_kernel, 0));
+    return sat_add(sat_add(feed_forward, square), depthwise);
+}
+
+// The encoder's parameter count: its tensors in the GGUF, or, for an
+// encoder-less GGUF, the block stack's count from the encoder geometry.
+uint64_t encoder_parameters(const ParakeetCtcModel & model) {
+    const uint64_t stored = gguf_encoder_parameters(model);
+    if (stored > 0) return stored;
+    return sat_mul(encoder_block_parameters(model.encoder_cfg), (uint64_t) std::max(model.encoder_cfg.n_layers, 0));
+}
+
 // The Core ML encoder programs a load of this model keeps resident, found
 // with the loader's own sidecar discovery and compute-unit placement: the
 // adjacent encoder sidecar (and Sortformer v2.1's bypass encoder); for
@@ -320,7 +362,7 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
         model.model_type == ParakeetModelType::NEMOTRON || sortformer_v21;
     if (!supported) return programs;
     const auto resolved = resolve_parakeet_coreml(opts.coreml);
-    const uint64_t floor = sat_mul(gguf_encoder_parameters(model), (uint64_t) 2);
+    const uint64_t floor = sat_mul(encoder_parameters(model), (uint64_t) 2);
     const uint64_t io = f32_bytes(sat_add(sat_mul((uint64_t) std::max<long long>(window_mel, 0),
                                                   (uint64_t) model.mel_cfg.n_mels),
                                           sat_mul((uint64_t) std::max(window_enc, 0),
@@ -345,7 +387,7 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
                                                : pcm::ComputeUnits::all));
     };
     const std::string & gguf = opts.model_gguf_path;
-    if (model.model_variant == "transcribepsy-250m-eu") {
+    if (model.model_variant == kTranscribePsyEuVariant) {
         // The fixed programs load at construction: on the Neural Engine, or on
         // the CPU when the units exclude it (then only the English one). An
         // owner load (no ggml encoder weights, or PARAKEET_COREML_ONLY) loads
@@ -404,7 +446,7 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
         return programs;
     }
     const std::string encoder = coreml_encoder_sidecar_path(gguf);
-    add(encoder, floor, 1, slot_units(encoder));
+    if (bundle_serves_mode(encoder, opts.clean_mode)) add(encoder, floor, 1, slot_units(encoder));
     if (sortformer_v21) {
         // The bypass bundle holds only the block stack, beside the encoder slot.
         const std::string bypass = coreml_bypass_encoder_sidecar_path(gguf);
@@ -418,6 +460,33 @@ std::vector<CoremlFitProgram> coreml_encoder_fit_programs(const ParakeetCtcModel
     (void) window_enc;
 #endif
     return programs;
+}
+
+// The TDT decoder sidecar a load keeps resident whether or not an encoder
+// sidecar serves the call: present next to the GGUF and, in Clean Mode,
+// holding the Clean Mode function. Empty otherwise.
+std::vector<CoremlFitProgram> coreml_decoder_fit_programs(const ParakeetCtcModel & model,
+                                                          const FitOptions & opts, bool enabled) {
+    std::vector<CoremlFitProgram> programs;
+#ifdef PARAKEET_USE_COREML
+    if (!enabled || model.model_type != ParakeetModelType::TDT) return programs;
+    const std::string decoder = coreml_decoder_sidecar_path(opts.model_gguf_path);
+    if (!bundle_present(decoder) || !bundle_serves_mode(decoder, opts.clean_mode)) return programs;
+    CoremlFitProgram program;
+    program.weight_file_bytes = bundle_weight_bytes(decoder);
+    program.io_bytes = parakeet_coreml_declared_io_bytes(decoder.c_str());
+    program.units = decoder_fit_units(model, resolve_parakeet_coreml(opts.coreml));
+    programs.push_back(program);
+#else
+    (void) model;
+    (void) opts;
+    (void) enabled;
+#endif
+    return programs;
+}
+
+CoremlCharge coreml_decoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts, bool enabled) {
+    return coreml_programs_charge(coreml_decoder_fit_programs(model, opts, enabled));
 }
 
 // The encoder sidecars' charge for the worst window (zero with no route).
@@ -439,6 +508,9 @@ CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model,
 #ifdef PARAKEET_USE_COREML
     // The engine probes the encoder templates for EOU only (encoder_template_family).
     if (!enabled || model.model_type != ParakeetModelType::EOU) return {};
+    // Clean Mode loads the Clean Mode function, which a generated bundle
+    // lacks, so the engine never generates for it.
+    if (opts.clean_mode) return {};
     const std::string path = coreml_encoder_sidecar_path(opts.model_gguf_path);
     if (bundle_present(path)) return {};
     CoremlSidecars sidecars(opts.coreml);
@@ -454,14 +526,43 @@ CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model,
 #endif
 }
 
+const char * ggml_only_verdict(const FitResult & r) {
+    if (r.coreml.required) return "cannot run (encoder-less GGUF)";
+    return r.ggml_only_fits ? "fits" : "does not fit";
+}
+
 std::string coreml_fit_report(const FitResult & r) {
     char line[kReportLineBytes];
     std::snprintf(line, sizeof(line),
                   "coreml:   %s; encoder route %s; envelope %s; with Core ML %s, ggml only %s\n",
                   r.coreml.disabled_reason.empty() ? "enabled" : r.coreml.disabled_reason.c_str(),
                   r.coreml.encoder_route.c_str(), fmt_mib(r.coreml.bytes).c_str(),
-                  r.coreml.fits ? "fits" : "does not fit", r.ggml_only_fits ? "fits" : "does not fit");
+                  r.coreml.fits ? "fits" : "does not fit", ggml_only_verdict(r));
     return line;
+}
+
+// An encoder-less GGUF runs only with its encoder sidecar: there is no ggml
+// route to fall back to, so the ggml-only verdict is a refusal.
+void require_coreml_route(FitResult & r) {
+    r.coreml.required = true;
+    r.ggml_only_fits = false;
+}
+
+uint64_t measured_encoder_graphs(ParakeetCtcModel & model, const std::vector<long long> & resident_mel,
+                                 int n_mels, bool & measured) {
+    uint64_t total = 0;
+    long long memo_mel = -1;
+    size_t memo_bytes = 0;
+    measured = true;
+    for (long long len : resident_mel) {
+        if (len != memo_mel && measure_encoder_compute(model, (int) len, n_mels, memo_bytes) != 0) {
+            measured = false;
+            return 0;
+        }
+        memo_mel = len;
+        total = sat_add(total, memo_bytes);
+    }
+    return total;
 }
 
 struct DiarizationGraphShape {
@@ -599,10 +700,14 @@ void project_nemotron_diarization(const ParakeetCtcModel & model, const GgufLoad
 
 }  // namespace
 
+static bool has_invalid_arguments(const FitOptions & opts) {
+    return opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f) ||
+           clean_mode_conflicts_with_coreml(opts.clean_mode, opts.coreml, opts.model_gguf_path);
+}
+
 FitResult fit_params(const FitOptions & opts) {
     FitResult r;
-
-    if (opts.model_gguf_path.empty() || !(opts.audio_seconds > 0.0f)) {
+    if (has_invalid_arguments(opts)) {
         r.reason = "invalid-arguments";
         return r;
     }
@@ -617,7 +722,7 @@ FitResult fit_params(const FitOptions & opts) {
     {
         const int rc = load_from_gguf_metadata_only(
             opts.model_gguf_path, model, opts.n_threads, opts.n_gpu_layers,
-            opts.verbose, lm, opts.backend);
+            opts.verbose, lm, opts.backend, opts.clean_mode, opts.coreml);
         // 10: no CPU backend registered at all; 11: the explicit backend is
         // unavailable or failed to initialize.
         if (rc == 10 || rc == 11) {
@@ -767,23 +872,18 @@ FitResult fit_params(const FitOptions & opts) {
     const int window_enc      = encoder_out_frames(model.encoder_cfg, window_mel);
     const int total_enc       = encoder_out_frames(model.encoder_cfg, total_mel);
 
-    // ── Encoder compute: build + size every graph the cache will hold ──────
+    // ── Encoder compute: build + size every graph the cache will hold, each
+    //    length once (the resident set repeats the first-window length). An
+    //    encoder its Core ML sidecar owns has no ggml graphs. ────────────────
+    const bool encoder_on_coreml = model_encoder_owned_by_coreml(model);
+    const size_t encoder_graphs = encoder_on_coreml ? 0 : resident_mel.size();
     uint64_t enc_compute = 0;
-    {
-        // Memoize by length: the resident set repeats the first-window length.
-        long long memo_mel   = -1;
-        size_t    memo_bytes = 0;
-        for (long long len : resident_mel) {
-            if (len != memo_mel) {
-                size_t bytes = 0;
-                if (measure_encoder_compute(model, (int) len, mel.n_mels, bytes) != 0) {
-                    r.reason = "measurement-failed";
-                    return r;
-                }
-                memo_mel   = len;
-                memo_bytes = bytes;
-            }
-            enc_compute = sat_add(enc_compute, memo_bytes);
+    if (!encoder_on_coreml) {
+        bool measured = false;
+        enc_compute = measured_encoder_graphs(model, resident_mel, mel.n_mels, measured);
+        if (!measured) {
+            r.reason = "measurement-failed";
+            return r;
         }
     }
 
@@ -895,7 +995,7 @@ FitResult fit_params(const FitOptions & opts) {
                               sat_mul(sat_mul((uint64_t) window_enc, (uint64_t) window_enc),
                                       sizeof(float)));
         }
-        host = sat_add(host, sat_mul(mirrors, resident_mel.size()));
+        host = sat_add(host, sat_mul(mirrors, encoder_graphs));
         host = sat_add(host, dm.host_bytes);           // CPU decode path: dequantised f32 weights
         host = sat_add(host, lm.sortformer_cpu_bytes); // Mali-Vulkan CPU head copy (host RAM)
         host = sat_add(host, lm.tdt_cpu_bytes);        // OpenCL: CPU-resident decoder weights (host RAM)
@@ -959,10 +1059,11 @@ FitResult fit_params(const FitOptions & opts) {
         generated.transient = std::max(generated.transient, generated_encoder.transient);
         apply_coreml_verdicts(r, required, enabled, disabled_reason,
                               diarizers.prebuilt ? diarizers.charge : CoremlCharge{}, encoder_prebuilt, encoder,
-                              generated);
+                              generated, coreml_decoder_fit_charge(model, opts, enabled));
         if (enabled && (generated_encoder.resident > 0 || generated_encoder.transient > 0)) {
             r.coreml.encoder_route = "generate";
         }
+        if (encoder_on_coreml) require_coreml_route(r);
     }
 
     // ── Report ─────────────────────────────────────────────────────────────

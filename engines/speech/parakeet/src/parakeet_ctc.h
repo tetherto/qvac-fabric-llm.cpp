@@ -4,12 +4,14 @@
 //
 // Holds shared configuration and tensor handles for CTC, RNN-T, TDT, EOU, and Sortformer GGUFs.
 
+#include "clean_mode.h"
 #include "encoder_route.h"
 #include "ggml.h"
 #include "mel_preprocess.h"
 #include "parakeet/coreml_options.h"
 #include "parakeet_model_type.h"
 #include "sentencepiece_bpe.h"
+#include "streaming_defaults.h"
 
 #include <atomic>
 #include <cstdint>
@@ -194,6 +196,8 @@ struct BlockWeights {
 
     ggml_tensor * norm_out_w = nullptr;
     ggml_tensor * norm_out_b = nullptr;
+
+    CleanModeBlock clean;
 };
 
 struct CtcHeadWeights {
@@ -492,6 +496,8 @@ struct ParakeetCtcModel {
     std::vector<TranscribePsyEuAdapter> eu_adapters;
     TranscribePsyEuGate       eu_gate;
     bool                      eu_use_adapters = false;
+    bool                      clean_mode = false;
+    int                       tdt_minimum_push_chunk_ms = kTdtMinimumPushChunkMs;
     // CPU-resident copies of the TDT / RNN-T decoder weights, built when the
     // encoder runs on OpenCL: ggml-opencl cannot run the decoder graphs, so
     // they run on the CPU backend from these copies. Empty on every other
@@ -549,6 +555,20 @@ void set_opencl_cache_dir(const std::string & dir);
 // without PARAKEET_COREML, PARAKEET_COREML_DISABLE, or a missing sidecar).
 constexpr int kGgufLoadNoEncoderWeights = 17;
 
+// load_from_gguf result for a Clean Mode request the GGUF cannot serve: it
+// holds no Clean Mode adapter, or it is not a TDT model with encoder weights.
+constexpr int kGgufLoadNoCleanMode = 18;
+
+// load_from_gguf result for a Clean Mode request that also requires Core ML
+// where no encoder sidecar next to the GGUF carries the Clean Mode function.
+constexpr int kGgufLoadCleanModeNeedsGgml = 19;
+
+// True for that request: Clean Mode with coreml.use = require runs only from
+// a dual-mode encoder sidecar (scripts/export-encoder-coreml-ane.py
+// --clean-mode), which no build without Core ML can load.
+bool clean_mode_conflicts_with_coreml(bool clean_mode, const CoremlOptions & coreml,
+                                      const std::string & gguf_path);
+
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel  & out_model,
                    int                 n_threads,
@@ -564,12 +584,16 @@ int load_from_gguf(const std::string & gguf_path,
 // default options: every field unset, resolved from the PARAKEET_COREML_*
 // environment. `memory_degraded` resolves use = off with the reason "memory"
 // (the Core ML-inclusive fit failed where the ggml-only one passed).
+// `clean_mode` loads the model with its Clean Mode adapter applied
+// (EngineOptions::clean_mode); a Core ML sidecar then serves only through its
+// Clean Mode function, and one without it counts as absent.
 int load_from_gguf(const std::string & gguf_path,
                    ParakeetCtcModel & out_model,
                    int n_threads, int n_gpu_layers, bool verbose,
                    const std::string & backend,
                    const CoremlOptions & coreml,
-                   bool memory_degraded = false);
+                   bool memory_degraded = false,
+                   bool clean_mode = false);
 
 // ── Memory-fit measurement (see include/parakeet/fit.h) ───────────────────
 
@@ -585,7 +609,10 @@ struct GgufLoadMeasure {
 // parsing, and tensor wiring, but every allocation a real load makes is
 // *sized* into `out_measure` instead of performed, and no tensor data is ever
 // read (weight upload, mel filterbank/window, Core ML sidecar, and the
-// Sortformer CPU head copy are all skipped). On success every weight tensor
+// Sortformer CPU head copy are all skipped). An encoder-less GGUF loads when
+// `coreml` and the metadata of its encoder sidecar say the real load's
+// sidecar would own the encoder (model_encoder_owned_by_coreml then holds,
+// and the ggml encoder cannot be measured). On success every weight tensor
 // is marked externally-allocated (dummy non-NULL `data`), so the model can
 // build and measure compute graphs -- ggml_gallocr then excludes the weights
 // from the measured compute buffers -- but it must NEVER be used for
@@ -596,7 +623,9 @@ int load_from_gguf_metadata_only(const std::string & gguf_path,
                                  int                 n_gpu_layers,
                                  bool                verbose,
                                  GgufLoadMeasure   & out_measure,
-                                 const std::string & backend = "auto");
+                                 const std::string & backend = "auto",
+                                 bool                clean_mode = false,
+                                 const CoremlOptions & coreml = {});
 
 // Measure the compute buffer the offline encoder graph at `n_mel_frames`
 // would allocate on the model's active backend, without allocating or
@@ -981,7 +1010,8 @@ int run_nemotron_stream_step(
     int n_mels,
     bool finalize,
     NemotronStreamState & state,
-    NemotronStreamStepResult & result);
+    NemotronStreamStepResult & result,
+    bool encoder_only = false);
 
 void cancel_nemotron_stream(NemotronStreamState & state);
 void reset_nemotron_stream(NemotronStreamState & state);

@@ -31,7 +31,7 @@ the optional Python packages used by scripts/.
 
 * ggml (MIT License), Copyright (c) 2023-2026 The ggml authors.
   Consumed as a system package through the qvac-fabric vcpkg port (the ggml
-  tree of tetherto/qvac-fabric-llm.cpp); no ggml sources are vendored here.
+  tree of tetherto/qvac-fabric); no ggml sources are vendored here.
   Source: https://github.com/ggml-org/ggml
 
 * acestep.cpp (MIT License), Copyright (c) 2023-2026 The acestep.cpp authors.

@@ -43,6 +43,7 @@ struct mtmd_gen_ref {
 struct mtmd_gen_voice {
     std::vector<float> rows;
     mtmd_gen_ref       ref;
+    std::string        language;
 };
 
 enum ffn_op_type {
@@ -223,6 +224,7 @@ struct mtmd_hparams {
 
     // name of the weight variant, some pipelines tune themselves on it
     std::string gen_model_variant;
+    bool gen_supports_instructions = false;
     std::string gen_default_voice;
 
     // sampling defaults of the generated audio: greedy, no top-k, no repetition penalty
@@ -233,6 +235,8 @@ struct mtmd_hparams {
 
     // pocket-tts
     static constexpr int32_t pockettts_max_spk_seconds = 30;
+    // qwen3tts: the reference encoder mask is dense, so cost is quadratic in the clip
+    static constexpr int32_t qwen3tts_max_ref_seconds = 30;
     int32_t seanet_n_stage    = 0;
     std::vector<int32_t> seanet_ratios; // encoder order (reversed compared to the config)
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
@@ -1235,6 +1239,17 @@ struct mtmd_model {
     ggml_tensor * gen_code_head_norm_w = nullptr; // per-codebook norm before the tied head, merged 2D
     ggml_tensor * gen_code_mask_embd   = nullptr;
 
+    // qwen3tts reference encoder: reference clip -> RVQ codes, uses seanet and downsample_w too
+    std::vector<mtmd_layer> ref_enc_layers;
+    ggml_tensor * ref_quant_first_in_w = nullptr;
+    ggml_tensor * ref_quant_first_cb   = nullptr;
+    ggml_tensor * ref_quant_rest_in_w  = nullptr;
+    ggml_tensor * ref_quant_rest_cb    = nullptr; // acoustic codebooks, merged 3D
+
+    bool has_ref_encoder() const {
+        return ref_quant_rest_cb != nullptr;
+    }
+
     // qwen3tts code2wav: RVQ codes -> raw PCM
     mtmd_code2wav c2w;
     std::vector<mtmd_drama3_layer> drama3_layers;
@@ -1439,6 +1454,24 @@ struct mtmd_models {
 struct mtmd_backend_alloc_error : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+struct mtmd_qwen3tts_packed_alloc_error : public mtmd_backend_alloc_error {
+    using mtmd_backend_alloc_error::mtmd_backend_alloc_error;
+};
+
+// Create one packed weight and replace the Q, K, V metadata pointers with its row views.
+MTMD_API ggml_tensor * mtmd_qwen3tts_pack_qkv(
+        ggml_context * ctx, std::array<ggml_tensor *, 3> & projections, bool convert_bf16_to_f16);
+
+template <typename LoadModel, typename ReportRetry>
+auto mtmd_load_with_optional_qkv_packing(LoadModel load_model, ReportRetry report_retry) {
+    try {
+        return load_model(true);
+    } catch (const mtmd_qwen3tts_packed_alloc_error & error) {
+        report_retry(error);
+        return load_model(false);
+    }
+}
 
 // the weights are allocated in buft, throws on error
 // (mtmd_backend_alloc_error when buft cannot hold them)

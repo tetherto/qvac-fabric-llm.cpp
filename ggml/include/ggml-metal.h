@@ -62,6 +62,10 @@ typedef bool (*ggml_metal_custom_execute)(ggml_backend_t backend, struct ggml_te
 // Metal encoding. NULL execute removes this tag.
 GGML_BACKEND_API void ggml_backend_metal_set_custom_serial(ggml_custom_op_t tag, ggml_metal_custom_execute execute);
 GGML_BACKEND_API bool ggml_backend_metal_tensor_is_shared(const struct ggml_tensor * tensor);
+// true when buffers allocated from this Metal buffer type use shared storage (CPU-visible data pointers).
+// Buffers that wrap host memory are shared even when this returns false for their type; for an existing tensor use
+// ggml_backend_metal_tensor_is_shared.
+GGML_BACKEND_API bool ggml_backend_metal_buft_is_shared(ggml_backend_buffer_type_t buft);
 // commit a command buffer that signals (or waits for) `value` on an MTLSharedEvent of the backend's device
 GGML_BACKEND_API void ggml_backend_metal_shared_event(ggml_backend_t backend, void * event, uint64_t value, bool wait);
 #endif

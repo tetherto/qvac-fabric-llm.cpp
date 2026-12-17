@@ -76,6 +76,8 @@ static inline bool htp_needs_canonical_tail(enum ggml_type type) {
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_F16:
             return false;
         default:
@@ -84,8 +86,10 @@ static inline bool htp_needs_canonical_tail(enum ggml_type type) {
 }
 
 static inline bool htp_can_store_tiled(const struct ggml_tensor * tensor) {
+    const auto type = tensor->type;
     return htp_is_tiled_weight_tensor(tensor) &&
-           (tensor->op == GGML_OP_NONE || !htp_needs_canonical_tail(tensor->type));
+           (tensor->op == GGML_OP_NONE ||
+            (type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ2_XXS && !htp_needs_canonical_tail(type)));
 }
 
 static inline uint32_t htp_owned_flags(const struct ggml_tensor * tensor) {
