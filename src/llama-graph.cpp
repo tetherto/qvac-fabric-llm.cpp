@@ -4594,13 +4594,14 @@ ggml_tensor * llm_graph_context::build_tree_plane(int plane) const {
     GGML_ASSERT(ubatch.tree_dev && tree_dev != nullptr && tree_last != nullptr);
     GGML_ASSERT(tree_dev->ne[0] == n_tokens && "the tree on the device has another size than the ubatch");
     if (!tree_planes) {
-        // the verify's own copy: the host and the next steps of a draft context read it, while the drafter that queues
-        // behind this verify writes the next tree into tree_dev
+        // the verify's own copy, for the host and the next steps of a draft context: the drafter that queues behind this
+        // verify writes the next tree into tree_dev. The verify itself reads tree_dev, so that the copy is no barrier
+        // level in front of the inputs (the command buffers of a queue run in order, the drafter's after the verify's)
         tree_planes = ggml_cpy(ctx0, tree_dev, tree_last);
         cb(tree_planes, "tree_planes", -1);
         ggml_build_forward_expand(gf, tree_planes);
     }
-    return ggml_view_1d(ctx0, tree_planes, n_tokens, plane*tree_planes->nb[1]);
+    return ggml_view_1d(ctx0, tree_dev, n_tokens, plane*tree_dev->nb[1]);
 }
 
 ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const {

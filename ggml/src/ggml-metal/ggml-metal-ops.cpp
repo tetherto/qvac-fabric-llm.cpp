@@ -12254,9 +12254,10 @@ int ggml_metal_op_ngram_hash(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
 
-    // a token a thread
-    const int nth = 64;
-    ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((args.n_tokens + nth - 1)/nth), 1, 1, nth, 1, 1);
+    // a (token, head) a thread
+    const int64_t n_thr = args.n_tokens*args.n_heads;
+    const int nth = 128;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((n_thr + nth - 1)/nth), 1, 1, nth, 1, 1);
 
     return 1;
 }

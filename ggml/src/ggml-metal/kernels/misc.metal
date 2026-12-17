@@ -1753,35 +1753,28 @@ kernel void kernel_ngram_hash(
         uint tgpig[[threadgroup_position_in_grid]],
         uint tiitg[[thread_index_in_threadgroup]],
         uint   ntg[[threads_per_threadgroup]]) {
-    const int64_t i = (int64_t) tgpig*ntg + tiitg;
-    if (i >= args.n_tokens) {
+    // a (token, head) a thread: one 64-bit modulo each, which the GPU emulates
+    const int64_t x = (int64_t) tgpig*ntg + tiitg;
+    if (x >= args.n_tokens*args.n_heads) {
         return;
     }
-    const int32_t n_gram = args.n_gram;
-    device const int32_t * w = win + i*n_gram;
-    device const int32_t * vocab = hp + 2*n_gram;
+    const int64_t i  = x / args.n_heads;
+    const int32_t hi = (int32_t) (x % args.n_heads);
+    const int32_t n  = hi / args.per_gram + 2; // the n-gram of this head
+
+    device const int32_t * w = win + i*args.n_gram;
+    device const int32_t * vocab = hp + 2*args.n_gram;
     device const int32_t * offs  = vocab + args.n_heads;
 
-    int64_t c[16];
-    c[0] = w[0];
+    ulong mixed = (ulong) (int64_t) w[0] * ((ulong) (uint) hp[0] | ((ulong) (uint) hp[1] << 32));
     bool cut = false;
-    for (int32_t s = 1; s < n_gram; ++s) {
-        const int32_t t = cut ? -1 : w[s];
+    for (int32_t j = 1; j < n; ++j) {
+        const int32_t t = cut ? -1 : w[j];
         cut = cut || t < 0 || t == args.eos;
-        c[s] = cut ? args.eos : t;
+        const int64_t c = cut ? args.eos : t;
+        mixed ^= (ulong) c * ((ulong) (uint) hp[2*j] | ((ulong) (uint) hp[2*j + 1] << 32));
     }
-    for (int32_t n = 2; n <= n_gram; ++n) {
-        ulong mixed = 0;
-        for (int32_t j = 0; j < n; ++j) {
-            const ulong mult = (ulong) (uint) hp[2*j] | ((ulong) (uint) hp[2*j + 1] << 32);
-            const ulong v = (ulong) c[j] * mult;
-            mixed = j == 0 ? v : mixed ^ v;
-        }
-        for (int32_t g = 0; g < args.per_gram; ++g) {
-            const int32_t hi = (n - 2)*args.per_gram + g;
-            dst[i*args.n_heads + hi] = (int32_t) (mixed % (ulong) (uint) vocab[hi] + (ulong) (uint) offs[hi]);
-        }
-    }
+    dst[i*args.n_heads + hi] = (int32_t) (mixed % (ulong) (uint) vocab[hi] + (ulong) (uint) offs[hi]);
 }
 
 // GGML_OP_TREE_WALK: one threadgroup; the copy of base, then a thread a (row, step)
