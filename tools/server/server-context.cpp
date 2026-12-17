@@ -1091,10 +1091,6 @@ public:
         return mtmd_cap.chat;
     }
 
-    bool qvac_is_browser() const {
-        return qvac_browser_load;
-    }
-
     server_decision_context decision;
 
     server_queue    queue_tasks;
@@ -6269,7 +6265,8 @@ json server_routes::qvac_prepare(const server_http_req &   req,
         throw std::invalid_argument("media input requires a multimodal projector");
     }
     json body = json::parse(req.body);
-    if (ctx_server.qvac_is_browser() && body.contains("reasoning_effort")) {
+    // The addon refuses an effort the selected template cannot express, on every route.
+    if (body.contains("reasoning_effort")) {
         const auto effort = body.at("reasoning_effort").get<std::string>();
         if (json_value(body, "reasoning_budget_tokens", params.reasoning_budget) == 0) {
             throw server_reasoning_effort_error("generationParams.reasoning_effort requires reasoning_budget != 0");
