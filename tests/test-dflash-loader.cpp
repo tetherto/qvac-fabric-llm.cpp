@@ -526,6 +526,30 @@ static bool run_on_dflash2_context(case_type kind, Run run) {
     return ok;
 }
 
+static bool graph_has_shortlist_hint(const ggml_cgraph * graph) {
+    for (int i = 0; i < ggml_graph_n_nodes(const_cast<ggml_cgraph *>(graph)); ++i) {
+        const ggml_tensor * node = ggml_graph_node(const_cast<ggml_cgraph *>(graph), i);
+        if (node->op == GGML_OP_MUL_MAT && reinterpret_cast<const int32_t *>(node->op_params)[1] == GGML_HINT_DRAFT_SHORTLIST) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool reserves_without_shortlist(llama_context * ctx) {
+    const auto mctx = llama_get_memory(ctx)->init_full();
+    auto * graph = ctx->graph_reserve(N_BLOCK, 1, N_BLOCK, mctx.get(), true);
+    return graph && ggml_graph_get_tensor(graph, "dflash2_lattice") && !graph_has_shortlist_hint(graph);
+}
+
+// a drafter that does not fit the shortlist kernel keeps the full head even when the switch is set
+static bool check_shortlist_falls_back() {
+    setenv("LLAMA_DFLASH2_SHORTLIST", "32", 1);
+    const bool ok = run_on_dflash2_context(case_type::valid_selector, reserves_without_shortlist);
+    unsetenv("LLAMA_DFLASH2_SHORTLIST");
+    return ok;
+}
+
 // a DFlash2 drafter with a draft vocabulary proposes only ids in the ranges and still returns full-width logits
 static bool check_draft_vocab_graph() {
     return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_decodes);
@@ -1475,6 +1499,10 @@ int main(int argc, char ** argv) {
     if (!check_draft_vocab_tiers_graph_cache()) {
         fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers with the graph cache: a wider graph planned its entry again, "
                 "or a graph kept the other vocabulary\n");
+        ++failures;
+    }
+    if (!check_shortlist_falls_back()) {
+        fprintf(stderr, "FAIL: DFlash2 shortlist switch set for a drafter that does not fit the kernel: the graph used the shortlist\n");
         ++failures;
     }
     if (!check_quantized_head_draft_vocab()) {
