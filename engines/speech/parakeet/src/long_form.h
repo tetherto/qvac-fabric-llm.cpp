@@ -471,13 +471,15 @@ inline CoremlShapeKind coreml_shape_kind_for(ParakeetModelType type) {
 
 // The families whose encoder this library can generate from an embedded
 // template: EOU, at its stream window, and TDT (the 0.6B v3 encoder at 15 s;
-// another TDT GGUF matches no template and reports no_template). Every other
-// family's encoder slot stays prebuilt-only and its GGUF is never probed. The
-// engine (maybe_init_coreml_encoder) and the fit
-// (coreml_generated_encoder_fit_charge) both decide with this, so the fit
-// charges exactly the encoders the engine generates.
-inline bool coreml_encoder_template_family(ParakeetModelType type) {
-    return type == ParakeetModelType::EOU || type == ParakeetModelType::TDT;
+// another TDT GGUF matches no template and reports no_template), but not
+// TranscribePsy EU, whose own programs get no slot. Every other family's
+// encoder slot stays prebuilt-only and its GGUF is never probed. The engine
+// (maybe_init_coreml_encoder) and the fit (coreml_generated_encoder_fit_charge)
+// both decide with this, so the fit charges exactly the encoders the engine
+// generates.
+inline bool coreml_encoder_template_family(ParakeetModelType type, const std::string & model_variant) {
+    return (type == ParakeetModelType::EOU || type == ParakeetModelType::TDT) &&
+           model_variant != kTranscribePsyEuVariant;
 }
 
 // Route-aware long-form choice. `normal` is the ggml

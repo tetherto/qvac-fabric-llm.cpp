@@ -506,8 +506,7 @@ CoremlCharge coreml_encoder_fit_charge(const ParakeetCtcModel & model, const Fit
 CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts,
                                                  bool enabled) {
 #ifdef PARAKEET_USE_COREML
-    if (!enabled || !coreml_encoder_template_family(model.model_type)) return {};
-    if (model.model_variant == "transcribepsy-250m-eu") return {};
+    if (!enabled || !coreml_encoder_template_family(model.model_type, model.model_variant)) return {};
     // Clean Mode loads the Clean Mode function, which a generated bundle
     // lacks, so the engine never generates for it.
     if (opts.clean_mode) return {};

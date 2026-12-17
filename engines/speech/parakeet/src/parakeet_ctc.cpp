@@ -2366,7 +2366,7 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
     // lacks, so it never generates.
     const std::string & function = model.impl->coreml_function;
     std::vector<pcm::generation::Candidate> probed;
-    if (coreml_encoder_template_family(model.model_type) && is_default_function(function) &&
+    if (coreml_encoder_template_family(model.model_type, model.model_variant) && is_default_function(function) &&
         !path_is_directory(path)) {
         probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
     }
