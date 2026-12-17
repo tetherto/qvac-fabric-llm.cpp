@@ -55,6 +55,10 @@ void main() {
     const uint batch = packed_rows ? 0u : is;
     const uint off = packed_rows ? uint(data_idx[idx + 3]) : 0u;
     const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    // A token outside every sequence range writes nothing: the whole workgroup agrees.
+    if (t < off || t - off >= count || off + (t - off) >= n_tokens) {
+        return;
+    }
     t -= off;
     const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
     const uint h_in    = uint(data_idx[idx + 1]) * s_hist;

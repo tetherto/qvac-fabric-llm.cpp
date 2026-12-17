@@ -6,6 +6,9 @@
 // the block reaches it and recording the last R rows. the base may be written in place: each column is read by the
 // lanes that own it before they write it.
 
+const uint FLAG_GATES = 1u;
+const uint FLAG_PACKED = 2u;
+
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
@@ -20,7 +23,7 @@ layout(push_constant) uniform Parameters {
     uint ss1, ss2, ss3;
     uint s_rec, rec_v, rec_g, rec_b;
     uint base_off;
-    uint gates;
+    uint flags; // bit 0: raw gates, bit 1: per-sequence offsets and lengths in rec_idx
     float scale;
     uint q_off, k_off, v_off, g_off, b_off, s_off;
 };
@@ -98,6 +101,16 @@ FLOAT_TYPE step_prefix(PrefixToken row, FLOAT_TYPE dt, FLOAT_TYPE a) {
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id  = gl_WorkGroupID.y;
+
+    const bool packed_rows = (flags & FLAG_PACKED) != 0;
+    const uint idx = (packed_rows ? 5u : 3u) * seq_id;
+    const uint xoff = packed_rows ? uint(data_idx[idx + 3]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    // A sequence outside the token range is skipped: the whole workgroup agrees.
+    if (xoff > n_tokens || count > n_tokens - xoff) {
+        return;
+    }
+
     const uint lane    = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col     = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
@@ -109,12 +122,7 @@ void main() {
         s_shard[r] = FLOAT_TYPE(data_state[s_base + r * LANES_PER_COLUMN + lane]);
     }
 
-    // A zero width selects per-sequence offsets and lengths in rec_idx.
-    const bool packed_rows = n_tokens == 0;
-    const uint idx = (packed_rows ? 5u : 3u) * seq_id;
     const uint xseq = packed_rows ? 0u : seq_id;
-    const uint xoff = packed_rows ? uint(data_idx[idx + 3]) : 0u;
-    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
     const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
     const uint rin     = uint(data_idx[idx + 1]) * s_rec;
     const uint rout    = uint(data_idx[idx + 2]) * s_rec;
@@ -147,8 +155,8 @@ void main() {
     const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
     uint attn_off = ((xseq * n_tokens + xoff) * H + head_id) * S_V;
 
-    const FLOAT_TYPE dt_h = gates != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
-    const FLOAT_TYPE a_h  = gates != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
+    const FLOAT_TYPE dt_h = (flags & FLAG_GATES) != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
+    const FLOAT_TYPE a_h  = (flags & FLAG_GATES) != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
 
     uint first = 0;
 #if GDN_DEFERRED_PREFIX
@@ -187,10 +195,10 @@ void main() {
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[vo + col]);
 
-        // raw gates (gates != 0): g = softplus(g + dt) * a, beta = sigmoid(beta)
+        // raw gates (FLAG_GATES): g = softplus(g + dt) * a, beta = sigmoid(beta)
         FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off + xseq * sb3 + (t + xoff) * sb2 + head_id * sb1]);
         FLOAT_TYPE g_val    = FLOAT_TYPE(data_g[go]);
-        if (gates != 0) {
+        if ((flags & FLAG_GATES) != 0) {
             const FLOAT_TYPE x = g_val + dt_h;
             g_val    = ((x > 20.0) ? x : log(1.0 + exp(x))) * a_h;
             beta_val = 1.0 / (1.0 + exp(-beta_val));

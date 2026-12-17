@@ -10794,6 +10794,109 @@ struct test_gdn_conv_deferred : public test_case {
     }
 };
 
+// Packed rec_idx rows that do not tile the tokens (a leading gap, a hole, a range past the end) must leave the rows
+// outside every valid range untouched: the output is filled with 0xff bytes, which no valid float result equals.
+static std::vector<int32_t> malformed_packed_rec_idx(const std::vector<std::array<int32_t, 2>> & ranges) {
+    std::vector<int32_t> idx;
+    int32_t slot = 0;
+    for (const auto & r : ranges) {
+        idx.insert(idx.end(), { 0, slot, slot + 1, r[0], r[1] });
+        slot += 2;
+    }
+    return idx;
+}
+
+static ggml_tensor * find_graph_op(ggml_cgraph * gf, ggml_op op) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        if (ggml_graph_node(gf, i)->op == op) {
+            return ggml_graph_node(gf, i);
+        }
+    }
+    GGML_ABORT("op not in the graph");
+}
+
+static std::string check_untouched_rows(ggml_tensor * out, size_t row_bytes, const std::vector<bool> & expect_written) {
+    std::vector<uint8_t> bytes(ggml_nbytes(out));
+    ggml_backend_tensor_get(out, bytes.data(), 0, bytes.size());
+    for (size_t row = 0; row < expect_written.size(); ++row) {
+        const uint8_t * p = bytes.data() + row * row_bytes;
+        const bool untouched = std::all_of(p, p + row_bytes, [](uint8_t b) { return b == 0xff; });
+        if (untouched == expect_written[row]) {
+            return std::string(expect_written[row] ? "valid row not written: " : "row outside every range written: ") +
+                   std::to_string(row);
+        }
+    }
+    return {};
+}
+
+struct test_gated_delta_net_deferred_bounds : public test_gated_delta_net_deferred {
+    static constexpr int64_t seq_tokens = 4;
+
+    test_gated_delta_net_deferred_bounds() :
+        test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 32, 0, 2, 1, false, 4, false, false, GDN_STATE_SEPARATE, false, { seq_tokens, seq_tokens }) {}
+
+    std::string vars() override { return test_gated_delta_net_deferred::vars() + ",bounds=1"; }
+    bool use_host_reference() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0;
+    }
+
+    ggml_tensor * out() const { return find_graph_op(gf, GGML_OP_GATED_DELTA_NET_DEFERRED); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_gated_delta_net_deferred::initialize_tensors(ctx);
+        // tokens 0-2 valid, 3-4 a hole, 5-7 a range that runs past the end
+        const auto idx = malformed_packed_rec_idx({ { 0, 3 }, { 5, 9 } });
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rec_idx") == 0) {
+                ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    ggml_status compute_test_graph(ggml_backend_t backend) override {
+        ggml_backend_tensor_memset(out(), 0xff, 0, ggml_nbytes(out()));
+        return ggml_backend_graph_compute(backend, gf);
+    }
+
+    std::string check_outputs(ggml_backend_t) override {
+        const size_t row_bytes = head_size * head_count * v_repeat * sizeof(float);
+        return check_untouched_rows(out(), row_bytes, { true, true, true, false, false, false, false, false });
+    }
+};
+
+struct test_gdn_conv_deferred_bounds : public test_gdn_conv_deferred {
+    test_gdn_conv_deferred_bounds() : test_gdn_conv_deferred(8192, 128, 32, 0, 2, 4, false, { 4, 4 }) {}
+
+    std::string vars() override { return test_gdn_conv_deferred::vars() + ",bounds=1"; }
+    bool use_host_reference() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0;
+    }
+
+    ggml_tensor * out() const { return find_graph_op(gf, GGML_OP_GDN_CONV_DEFERRED); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_gdn_conv_deferred::initialize_tensors(ctx);
+        // tokens 0-1 precede the first range, 4-5 are a hole
+        const auto idx = malformed_packed_rec_idx({ { 2, 2 }, { 6, 2 } });
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rec_idx") == 0) {
+                ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    ggml_status compute_test_graph(ggml_backend_t backend) override {
+        ggml_backend_tensor_memset(out(), 0xff, 0, ggml_nbytes(out()));
+        return ggml_backend_graph_compute(backend, gf);
+    }
+
+    std::string check_outputs(ggml_backend_t) override {
+        return check_untouched_rows(out(), C * sizeof(float), { false, false, true, true, false, false, true, true });
+    }
+};
+
 // the gates of a gated delta net layer, g = softplus(alpha + dt)*a and beta = sigmoid(beta), feeding the gdn whose
 // new state is copied into the cache, as the qwen35 graphs build them (Metal activates the gates in the gdn kernel).
 // with inplace the state is the cache row the copy writes; extra_reader gives the sigmoid another consumer. merged reads
@@ -33741,6 +33844,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 8, 1, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 1, 4, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 2, 8, 8));
+    test_cases.emplace_back(new test_gated_delta_net_deferred_bounds());
+    test_cases.emplace_back(new test_gdn_conv_deferred_bounds());
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1, 4));

@@ -19123,7 +19123,7 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
     const uint32_t rec_b = rec_g + K * G * H;
 
     const vk_op_gated_delta_net_deferred_push_constants pc = {
-        H, H_k, packed ? 0 : n_tokens, K,
+        H, H_k, n_tokens, K,
         fs(q->nb[1]), fs(q->nb[2]), fs(q->nb[3]),
         fs(v->nb[1]), fs(v->nb[2]), fs(v->nb[3]),
         fs(g->nb[1]), fs(g->nb[2]), fs(g->nb[3]),
@@ -19131,7 +19131,7 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
         fs(state->nb[1]), fs(state->nb[2]), fs(state->nb[3]),
         fs(rec->nb[1]), rec_v, rec_g, rec_b,
         base_off,
-        dt ? 1u : 0u,
+        (dt ? 1u : 0u) | (packed ? 2u : 0u),
         1.0f / sqrtf((float) S_v),
         off(q), off(k), off(v), off(g), off(beta), off(state),
     };
