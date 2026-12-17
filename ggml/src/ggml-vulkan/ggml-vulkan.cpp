@@ -413,13 +413,9 @@ static void ggml_vk_irq_keeper_pin(pthread_t thread, int cpu) {
     pthread_setname_np(thread, "vk-irq-keeper");
 }
 
-static bool ggml_vk_irq_keeper_default_on(const vk_device & device) {
-    return device->vendor_id == VK_VENDOR_ID_AMD && strstr(device->properties.deviceName.data(), "GFX1151") != nullptr;
-}
-
 static void ggml_vk_start_irq_keeper(vk_device & device) {
     const char * env = getenv("GGML_VK_IRQ_KEEPER");
-    if (!ggml_vk_irq_keeper_wanted(env, ggml_vk_irq_keeper_default_on(device))) {
+    if (!ggml_vk_irq_keeper_wanted(env, ggml_vk_irq_keeper_measured_part(device->vendor_id == VK_VENDOR_ID_AMD, device->properties.deviceName.data()))) {
         return;
     }
     const int cpu = ggml_vk_irq_cpu("/sys", "/proc", ggml_backend_vk_get_device_pci_id((int) device->idx));

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -19,6 +20,11 @@
 // paid the deep idle exit of the CPU that takes its interrupts
 static inline bool ggml_vk_irq_keeper_wanted(const char * env, bool default_on) {
     return env ? atoi(env) != 0 : default_on;
+}
+
+// the part the default-on setting was measured on
+static inline bool ggml_vk_irq_keeper_measured_part(bool amd, const char * device_name) {
+    return amd && strstr(device_name, "GFX1151") != nullptr;
 }
 
 // the first CPU of a kernel CPU list such as "12", "12-13" or "0-3,8"; -1 when the list names none
