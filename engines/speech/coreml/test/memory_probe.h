@@ -117,11 +117,15 @@ inline bool retry_once(Query && query, uint64_t & out, std::string * why, std::c
     return false;
 }
 
+// How long ane_compiler_rss() waits before it retries a failed query.
+constexpr std::chrono::milliseconds ANE_COMPILER_RETRY_PAUSE{10};
+
 // The summed resident size of every ANECompilerService process in bytes:
 // true with 0 when none runs; false when the process list could not be read
-// twice in a row, 10 ms apart (or off macOS). `why`: see retry_once().
+// twice in a row, ANE_COMPILER_RETRY_PAUSE apart (or off macOS). `why`: see
+// retry_once().
 inline bool ane_compiler_rss(uint64_t & out, std::string * why = nullptr) {
-    return retry_once(ane_compiler_rss_once, out, why, std::chrono::milliseconds(10));
+    return retry_once(ane_compiler_rss_once, out, why, ANE_COMPILER_RETRY_PAUSE);
 }
 
 // The summed size, 0 when the query failed.

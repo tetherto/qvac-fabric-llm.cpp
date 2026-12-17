@@ -108,6 +108,10 @@ namespace {
 
 constexpr int kHangMs = 20000;
 
+// By default, at most one run in this many may outlast the exit wait (at
+// least 1 per sweep).
+constexpr int kOutlastedShare = 10;
+
 struct ExitTestOptions {
     std::string model;
     std::string units = "all";
@@ -119,7 +123,7 @@ struct ExitTestOptions {
     bool arm = false;
     int drain_ms = -1;
     int exit_wait_ms = -1;
-    int max_outlasted = -1;  // < 0: one run in ten, at least 1
+    int max_outlasted = -1;  // < 0: one run in kOutlastedShare, at least 1
     bool report_only = false;
 };
 
@@ -287,7 +291,7 @@ int64_t exit_bound_ms(const ExitTestOptions & o) {
 
 // How many runs may outlast the exit wait before the sweep fails.
 int allowed_outlasted(const ExitTestOptions & o) {
-    return o.max_outlasted >= 0 ? o.max_outlasted : std::max(1, o.runs / 10);
+    return o.max_outlasted >= 0 ? o.max_outlasted : std::max(1, o.runs / kOutlastedShare);
 }
 
 // What one run showed.
@@ -576,9 +580,9 @@ int self_test() {
     check(exit_bound_ms(o) == 500, "--exit-wait-ms sets the bound");
     o.drain_ms = 3000;
     check(exit_bound_ms(o) == 3000, "a drain's bound ends both waits");
-    o.runs = 60;
+    o.runs = 6 * kOutlastedShare;
     check(allowed_outlasted(o) == 6, "one run in ten may outlast the wait");
-    o.runs = 5;
+    o.runs = kOutlastedShare / 2;
     check(allowed_outlasted(o) == 1, "a short sweep allows one");
     o.max_outlasted = 0;
     check(allowed_outlasted(o) == 0, "--max-outlasted sets the limit");
