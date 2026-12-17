@@ -196,6 +196,42 @@ struct moe_cache_lru {
         return res;
     }
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    // A full layer occupies consecutive slots. Repair both maps before decode resumes.
+    bool place_layer(int32_t il, int32_t base) {
+        int32_t * slots = slot_map[il];
+        int32_t e = 0;
+        while (e < n_expert && slots[e] == base + e) {
+            ++e;
+        }
+        if (e == n_expert) {
+            return false;
+        }
+        for (e = 0; e < n_expert; ++e) {
+            if (slots[e] < n_slots) {
+                const int32_t old = slots[e];
+                key_of[old] = -1;
+                --n_filled;
+                move(old, 0);
+                slots[e] = empty;
+            }
+        }
+        for (e = 0; e < n_expert; ++e) {
+            const int32_t s = base + e;
+            const int32_t key = key_of[s];
+            if (key >= 0) {
+                slot_map[key_layer(key)][key_expert(key)] = empty;
+            } else {
+                ++n_filled;
+            }
+            key_of[s] = make_key(il, e);
+            slots[e] = s;
+            move(s, 0);
+        }
+        return true;
+    }
+#endif
+
     struct fill {
         int32_t expert;
         int32_t slot;
@@ -376,6 +412,14 @@ struct llama_moe_cache::impl {
     };
 
     struct layer {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        struct source {
+            int fd;
+            size_t offset;
+        };
+        std::vector<source> sources;
+        int32_t base = -1;
+#endif
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
@@ -389,6 +433,9 @@ struct llama_moe_cache::impl {
         int32_t il;
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        ggml_tensor * full = nullptr;
+#endif
     };
 
     struct stats {
@@ -447,6 +494,83 @@ struct llama_moe_cache::impl {
             dispatch_group_wait(prefetch_group, DISPATCH_TIME_FOREVER);
             prefetch_active = false;
         }
+    }
+
+    // For long prompts, keep whole layers in the existing banks and alternate the last two
+    // regions for the remaining layers. Each Metal matmul then sees only one layer of experts.
+    static constexpr int64_t stream_min_tokens = 256;
+    static constexpr size_t read_chunk = 2u << 20;
+    bool stream_layers = false;
+    std::vector<int32_t> identity;
+    int32_t reading_layer = -1;
+
+    bool can_stream(int32_t il) const {
+        return stream_layers && size_t(il) < layers.size() && layers[il].base >= 0;
+    }
+
+    void read_layer(int32_t il) {
+        const auto & l = layers[il];
+        const auto & g = groups[l.ig];
+        struct piece {
+            int fd;
+            size_t offset;
+            size_t size;
+            uint8_t * dst;
+        };
+        std::vector<piece> pieces;
+        for (size_t p = 0; p < g.banks.size(); ++p) {
+            const auto * bank = g.banks[p];
+            auto * dst = (uint8_t *) bank->data + l.base*bank->nb[2];
+            const auto & src = l.sources[p];
+            const size_t n = ggml_nbytes(l.experts[p]);
+            for (size_t i = 0; i < n; i += read_chunk) {
+                pieces.push_back({ src.fd, src.offset + i, std::min(read_chunk, n - i), dst + i });
+            }
+        }
+        std::sort(pieces.begin(), pieces.end(), [](const piece & a, const piece & b) {
+            return a.fd != b.fd ? a.fd < b.fd : a.offset < b.offset;
+        });
+        dispatch_apply_f(pieces.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), pieces.data(),
+                [](void * data, size_t i) {
+                    const auto & p = static_cast<piece *>(data)[i];
+                    read_all(p.fd, p.dst, p.size, p.offset);
+                });
+    }
+
+    void stream_layer(ggml_backend_t backend, ggml_tensor * dst, int32_t il) {
+        const auto & l = layers[il];
+        // Earlier graphs can still read the slots that we are about to reuse.
+        ggml_backend_synchronize(backend);
+        if (groups[l.ig].lru.place_layer(il, l.base)) {
+            read_layer(il);
+        }
+        ggml_backend_tensor_set(dst, identity.data(), 0, ggml_nbytes(dst));
+
+        if (!can_stream(il + 1)) {
+            return;
+        }
+        const auto & next = layers[il + 1];
+        if ((l.ig != next.ig || l.base != next.base) && groups[next.ig].lru.place_layer(il + 1, next.base)) {
+            reading_layer = il + 1;
+            prefetch_active = true;
+            dispatch_group_async_f(prefetch_group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this,
+                    [](void * data) {
+                        auto * self = static_cast<impl *>(data);
+                        self->read_layer(self->reading_layer);
+                    });
+        }
+    }
+
+    void read_misses(const layer & l, const group & g) {
+        auto read = [&](size_t i) {
+            const size_t p = i % g.banks.size();
+            const auto & f = fills[i / g.banks.size()];
+            auto * b = g.banks[p];
+            const auto & src = l.sources[p];
+            read_all(src.fd, (uint8_t *) b->data + f.slot*b->nb[2], b->nb[2], src.offset + f.expert*b->nb[2]);
+        };
+        dispatch_apply_f(fills.size()*g.banks.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &read,
+                         [](void * p, size_t i) { (*static_cast<decltype(read) *>(p))(i); });
     }
 
     struct accuracy_bin {
@@ -685,6 +809,12 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
             return;
         }
+#if defined(LLAMA_QWEN_APPLE_STREAMING) && TARGET_OS_OSX
+        const char * stream = getenv("QWEN_LAYER_STREAM");
+        stream_layers = !no_alloc && !bank_io && cpu_share == 0.0f && devices.size() == 1 &&
+                        model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_expert == 256 &&
+                        stream && strcmp(stream, "1") == 0 && ggml_backend_metal_buft_is_shared(devices[0].buft);
+#endif
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
@@ -753,6 +883,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+            if (stream_layers && g.n_slots >= n_expert) {
+                n_tensors[g.id] += g.ref.size()*g.layers.size();
+            }
+#endif
             n_tensors[g.id] += g.ref.size() * (g.tiled_experts ? 1 : 1 + g.layers.size());
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
@@ -801,10 +936,30 @@ struct llama_moe_cache::impl {
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
             }
-            for (int32_t il : g.layers) {
+            for (size_t i = 0; i < g.layers.size(); ++i) {
+                const int32_t il = g.layers[i];
                 layer & l = layers[il];
                 l.ig      = (int32_t) ig;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+                const int32_t n = g.lru.n_expert;
+                if (stream_layers && g.n_slots >= n && n == 256) {
+                    for (const auto * w : l.experts) {
+                        size_t offset = 0;
+                        const int fd = model.mapped_expert_file(w, offset);
+                        if (fd < 0 || !ggml_is_contiguous(w) || w->ne[2] != n || w->ne[3] != 1) {
+                            break;
+                        }
+                        l.sources.push_back({ fd, offset });
+                    }
+                    if (l.sources.size() == l.experts.size()) {
+                        const int32_t capacity = g.n_slots/n;
+                        const int32_t keep = std::max(0, capacity - 2);
+                        const int32_t idx = int32_t(i);
+                        l.base = n*(idx < keep ? idx : keep + (idx - keep) % (capacity - keep));
+                    }
+                }
+#endif
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = bank;
@@ -813,6 +968,13 @@ struct llama_moe_cache::impl {
                         ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+                    if (can_stream(il)) {
+                        auto * full = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], l.base*bank->nb[2]);
+                        ggml_format_name(full, "moe_layer.%s", l.experts[ip]->name);
+                        bindings[l.experts[ip]].full = full;
+                    }
+#endif
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -858,6 +1020,24 @@ struct llama_moe_cache::impl {
             }
         }
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers) {
+            for (const auto & g : groups) {
+                for (const auto * bank : g.banks) {
+                    stream_layers &= ggml_backend_metal_tensor_is_shared(bank);
+                }
+            }
+            const auto count = std::count_if(layers.begin(), layers.end(), [](const layer & l) { return l.base >= 0; });
+            stream_layers = stream_layers && count > 0;
+            if (stream_layers) {
+                for (int32_t e = 0; e < 256; ++e) {
+                    identity.push_back(e);
+                }
+                prefetch_group = dispatch_group_create();
+                LLAMA_LOG_INFO("%s: streaming %zu MoE layers directly from GGUF into shared Metal buffers\n", __func__, size_t(count));
+            }
+        }
+#endif
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
             if (d.buf) {
@@ -948,6 +1128,11 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (n_tokens >= stream_min_tokens && can_stream(il)) {
+            return l.slot_map;
+        }
+#endif
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }
@@ -977,8 +1162,15 @@ struct llama_moe_cache::impl {
         return layers[il].cpu_map;
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w) const {
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens) const {
         const auto it = bindings.find(w);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (n_tokens >= stream_min_tokens && it != bindings.end() && can_stream(it->second.il)) {
+            return it->second.full;
+        }
+#else
+        GGML_UNUSED(n_tokens);
+#endif
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
@@ -997,7 +1189,12 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
-        // large batches only read the cache, so the experts used in generation stay in it
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers && reading_layer == b.il) {
+            finish_prefetch();
+        }
+#endif
+        // The fallback path only reads the cache.
         const int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
@@ -1064,10 +1261,19 @@ struct llama_moe_cache::impl {
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers) {
+            finish_prefetch();
+            if (sel->src[0]->ne[1] >= stream_min_tokens && can_stream(il)) {
+                stream_layer(backend, dst, il);
+                return true;
+            }
+        }
+#endif
         ids.resize(ggml_nelements(sel));
         const int64_t route_start = timing ? ggml_time_us() : 0;
 #ifdef LLAMA_QWEN_APPLE_STREAMING
-        const bool shared_maps = bank_io && getenv("QWEN_SHARED_MAPS") && ggml_backend_metal_tensor_is_shared(sel) &&
+        const bool shared_maps = (can_stream(il) || (bank_io && getenv("QWEN_SHARED_MAPS"))) && ggml_backend_metal_tensor_is_shared(sel) &&
                                  ggml_backend_metal_tensor_is_shared(dst);
         std::vector<int> early_hints;
         const int * shared_hints = nullptr;
@@ -1138,6 +1344,9 @@ struct llama_moe_cache::impl {
         if (!defer) {
             finish_prefetch();
         }
+        if (can_stream(il) && !fills.empty()) {
+            read_misses(l, g);
+        }
         if (bank_io && !fills.empty()) {
             size_t record = 0;
             for (auto bank : g.banks) {
@@ -1202,7 +1411,7 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
 #ifdef LLAMA_QWEN_APPLE_STREAMING
-            if (bank_io) {
+            if (bank_io || can_stream(il)) {
                 bytes += bank->nb[2] * fills.size();
                 continue;
             }
@@ -1390,8 +1599,8 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
-    return pimpl->get_experts(w);
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int64_t n_tokens) const {
+    return pimpl->get_experts(w, n_tokens);
 }
 
 #ifdef LLAMA_QWEN_APPLE_STREAMING
@@ -1430,7 +1639,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (w == nullptr) {
             continue;
         }
-        ggml_tensor * experts = pimpl->get_experts(w);
+        ggml_tensor * experts = pimpl->get_experts(w, selected_experts->ne[1]);
         if (experts == nullptr) {
             return {};
         }

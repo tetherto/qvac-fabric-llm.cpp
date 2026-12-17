@@ -821,6 +821,10 @@ struct llama_model {
     uint64_t source_size = 0;
     int64_t source_mtime = 0;
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    int mapped_expert_file(const ggml_tensor * w, size_t & offset) const;
+#endif
+
     llama_hparams hparams = {};
     llama_vocab   vocab;
 

@@ -41,7 +41,7 @@ public:
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
-    ggml_tensor * get_experts(const ggml_tensor * w) const;
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens = 0) const;
     bool can_overlap(int32_t il) const;
 #ifdef LLAMA_QWEN_APPLE_STREAMING
     struct llama_coreml_lin * shared_expert() const;
