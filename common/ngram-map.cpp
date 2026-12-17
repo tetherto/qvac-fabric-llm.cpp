@@ -38,6 +38,9 @@ static std::string common_tokens_to_str(const llama_tokens & inp, size_t start, 
 // n-gram simple
 //
 
+// an overlapping match shorter than this (n plus the distance) is not taken as a period
+constexpr size_t min_period_evidence = 6;
+
 /**
  * Perform speculative generation using the model's own token history.
  * Searches for a matching pattern in the token history and returns draft tokens.
@@ -71,7 +74,7 @@ llama_tokens common_ngram_simple_draft(
         }
         if (distance <= n) {
             // Avoid extrapolating long runs from just one or two matching tokens.
-            if (n + distance < 6) {
+            if (n + distance < min_period_evidence) {
                 continue;
             }
             llama_tokens draft;

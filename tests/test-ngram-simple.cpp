@@ -57,20 +57,25 @@ int main() {
 
     // Compare every prefix of a periodic sequence with its known continuation,
     // including the exact minimum history, the sampled boundary, and a partial last period.
-    for (uint16_t period = 1; period <= 12; ++period) {
-        llama_tokens history;
-        for (size_t k = 0; k < 40; ++k) {
-            const llama_token sampled = k % period;
-            const auto draft = common_ngram_simple_draft({12, 15}, history, sampled);
-            if (k + 1 < 12u + period) {
-                assert(draft.empty());
-            } else {
-                assert(draft.size() == 15);
-                for (size_t j = 0; j < draft.size(); ++j) {
-                    assert(draft[j] == llama_token((k + 1 + j) % period));
+    // The second configuration is the server default.
+    const common_params_speculative defaults;
+    for (const common_ngram_simple_config config : { common_ngram_simple_config{12, 15},
+            common_ngram_simple_config{defaults.ngram_simple.size_n, defaults.ngram_simple.size_m} }) {
+        for (uint16_t period = 1; period <= config.size_ngram; ++period) {
+            llama_tokens history;
+            for (size_t k = 0; k < 4 * (size_t) config.size_ngram; ++k) {
+                const llama_token sampled = k % period;
+                const auto draft = common_ngram_simple_draft(config, history, sampled);
+                if (k + 1 < (size_t) config.size_ngram + period) {
+                    assert(draft.empty());
+                } else {
+                    assert(draft.size() == config.size_mgram);
+                    for (size_t j = 0; j < draft.size(); ++j) {
+                        assert(draft[j] == llama_token((k + 1 + j) % period));
+                    }
                 }
+                history.push_back(sampled);
             }
-            history.push_back(sampled);
         }
     }
 
