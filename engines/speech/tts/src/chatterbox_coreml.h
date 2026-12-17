@@ -60,6 +60,9 @@ constexpr const char * MIXED_STAGE_BACKEND = "mixed";
 constexpr int HIFT_CONTEXT_FRAMES = 15;
 constexpr int HIFT_STFT_PER_FRAME = 120;
 constexpr int HIFT_STFT_BINS = 18;
+// Output PCM samples per mel frame: HiFT's upsampling (8 * 5 * 3) times its
+// STFT hop (4).
+constexpr int S3GEN_SAMPLES_PER_MEL_FRAME = 480;
 
 // At most this many encoder and this many CFM functions are live at once
 // outside prewarm = all (the resident cap). The least recently used one that

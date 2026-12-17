@@ -204,7 +204,7 @@ FitResult fit_params(const FitOptions & opts) {
         host = sat_add(host, tok_bytes);
         // The Engine accumulates the utterance PCM on top of the S3Gen-side
         // wav/pcm_out copies already counted in host_slab_bytes.
-        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * 480, sizeof(float)));
+        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * detail::S3GEN_SAMPLES_PER_MEL_FRAME, sizeof(float)));
         r.host_bytes = host;
     }
 
@@ -350,7 +350,8 @@ coreml_memory_projection project_coreml_memory(const FitOptions & fit, int speec
     uint64_t required = sat_add(sat_add(sm.weights_bytes, sm.device_compute_bytes), fit.margin_bytes);
     if (sm.shares_host_memory) {
         uint64_t host = sat_add(sat_add(sm.host_compute_bytes, sm.host_arena_bytes), sm.host_slab_bytes);
-        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * 480, sizeof(float)));  // the output PCM
+        // The output PCM.
+        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * S3GEN_SAMPLES_PER_MEL_FRAME, sizeof(float)));
         required = sat_add(required, host);
     }
     p.ggml_bytes = required;

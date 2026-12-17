@@ -1887,7 +1887,8 @@ std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_
                 pcm::generation::resident_bytes(m) + (copies > 1 ? (copies - 1) * m.runtime_weight_bytes : 0);
             if ((s3gen_stage) s == s3gen_stage::cfm) c.resident_bytes += coreml_cfm_rollback_bytes(sp.candidate->functions);
             c.ane_reserve_bytes = pcm::generation::ane_compile_reserve_bytes(m, units);
-            c.margin = m.margin > 0 ? m.margin : 1.25;
+            // A template without a margin takes the runtime's default.
+            c.margin = m.margin > 0 ? m.margin : pcm::generation::TemplateMemory{}.margin;
             c.validated =
                 std::find(m.validated_units.begin(), m.validated_units.end(), units) != m.validated_units.end();
         }
