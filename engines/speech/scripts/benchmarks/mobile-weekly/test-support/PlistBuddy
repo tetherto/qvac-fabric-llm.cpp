@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly COMMAND_OPTION="-c"
+readonly XML_OPTION="-x"
+readonly FIELD_SEPARATOR="	"
+
+add_entry() {
+  local key="${2#:}"
+  printf '%s%s%s\n' "$key" "$FIELD_SEPARATOR" "$4" >> "$FILE"
+}
+
+print_entry() {
+  local key="${2#:}" value
+  value="$(awk -F "$FIELD_SEPARATOR" -v key="$key" '$1 == key { print $2 }' "$FILE" 2> /dev/null)"
+  [ -n "$value" ] || { echo "Print: Entry, \"$2\", Does Not Exist" >&2; return 1; }
+  echo "$value"
+}
+
+main() {
+  if [ "$1" = "$XML_OPTION" ]; then shift; fi
+  [ "$1" = "$COMMAND_OPTION" ] || { echo "fake PlistBuddy: unsupported option $1" >&2; return 2; }
+  FILE="$3"
+  local words=()
+  read -r -a words <<< "$2"
+  case "${words[0]}" in
+    Add) add_entry "${words[@]}" ;;
+    Print) print_entry "${words[@]}" ;;
+    *) echo "fake PlistBuddy: unsupported command ${words[0]}" >&2; return 2 ;;
+  esac
+}
+
+main "$@"

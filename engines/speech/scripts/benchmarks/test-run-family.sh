@@ -850,6 +850,15 @@ if [[ "$WHISPER_TEST_MODE" != missing-footprint ]] || [[ "$(cat "$WHISPER_TEST_S
 fi
 STUB
 
+cat > "$STUBBIN/remote-time" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" != --version ]] || exit 0
+shift
+"$@" || exit $?
+printf 'Maximum resident set size (kbytes): 2048\n' >&2
+printf 'Remote wall clock (ms): 4321\n' >&2
+STUB
+
 cat > "$STUBBIN/sw_vers" <<'STUB'
 #!/usr/bin/env bash
 echo 'ProductVersion: 26.0'
@@ -1045,6 +1054,12 @@ run_driver tw-marker "$OUT/tw-marker.json" "$OUT/tw-marker.err" BENCH_FAMILIES_J
 jq -e '.status == "ok" and .backend == "Metal" and .rtf_median != null' \
   "$OUT/tw-marker.json" > /dev/null || fail "tw-marker: $(cat "$OUT/tw-marker.json")"
 ok "time-wrapped run scrapes 'backend:' markers from stdout"
+
+run_driver tw-marker "$OUT/tw-remote.json" "$OUT/tw-remote.err" BENCH_FAMILIES_JSON="$SPEC" \
+  BENCH_TIME_COMMAND="$STUBBIN/remote-time"
+jq -e '.status == "ok" and .wall_ms_median == 4321 and .wall_ms_min == 4321 and .peak_rss_mib == 2' \
+  "$OUT/tw-remote.json" > /dev/null || fail "tw-remote: $(cat "$OUT/tw-remote.json")"
+ok "a remote time command supplies the wall clock and peak memory it measured"
 
 run_driver tw-memory "$OUT/tw-memory.json" "$OUT/tw-memory.err" BENCH_FAMILIES_JSON="$SPEC"
 jq -e '.status == "ok" and .peak_rss_mib == 64 and .peak_phys_footprint_mib == 85' \

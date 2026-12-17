@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly FAKE_RUN_ID=4242
+readonly NEWER_RUN_WITH_LONGER_REQUEST=9999
+readonly RUN_ON_ANOTHER_REF=7777
+readonly RUN_TITLE_PREFIX="speech-benchmark-mobile"
+readonly DISPATCH_RECORD="$FAKE_GH_LOG.dispatch"
+
+argument_after() {
+  local flag="$1"
+  shift
+  while [ $# -gt 1 ]; do
+    if [ "$1" = "$flag" ]; then echo "$2"; return 0; fi
+    shift
+  done
+}
+
+request_of() {
+  local argument
+  for argument in "$@"; do
+    case "$argument" in request_id=*) echo "${argument#request_id=}" ;; esac
+  done
+}
+
+remember_dispatch() {
+  jq -n --arg request "$(request_of "$@")" --arg ref "$(argument_after --ref "$@")" '{request: $request, ref: $ref}' > "$DISPATCH_RECORD"
+}
+
+list_runs() {
+  jq --arg prefix "$RUN_TITLE_PREFIX" --argjson run "$FAKE_RUN_ID" --argjson longer "$NEWER_RUN_WITH_LONGER_REQUEST" \
+    --argjson elsewhere "$RUN_ON_ANOTHER_REF" \
+    '[{databaseId: $longer, displayTitle: ($prefix + " " + .request + "7"), headBranch: .ref},
+      {databaseId: $elsewhere, displayTitle: ($prefix + " " + .request), headBranch: "another-branch"},
+      {databaseId: $run, displayTitle: ($prefix + " " + .request), headBranch: .ref}]' "$DISPATCH_RECORD"
+}
+
+download() { cp -R "$FAKE_GH_RESULTS/." "$(argument_after --dir "$@")/"; }
+
+main() {
+  echo "$*" >> "$FAKE_GH_LOG"
+  case "$1 $2" in
+    "workflow run") remember_dispatch "$@" ;;
+    "run list") list_runs ;;
+    "run watch") return 0 ;;
+    "run download") download "$@" ;;
+    *) echo "fake gh: unsupported $1 $2" >&2; return 2 ;;
+  esac
+}
+
+main "$@"

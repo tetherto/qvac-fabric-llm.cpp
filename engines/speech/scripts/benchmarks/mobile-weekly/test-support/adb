@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly DEVICE_COMMANDS_DIR="${FAKE_DEVICE_BIN:-}"
+readonly DEVICE_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/device-bin"
+readonly DEVICE_PROC="${FAKE_DEVICE_PROC:-}"
+readonly SYNC_FLAG="--sync"
+
+record_call() {
+  if [ -n "${FAKE_ADB_LOG:-}" ]; then echo "$*" >> "$FAKE_ADB_LOG"; fi
+}
+
+device_command() {
+  if [ -n "$DEVICE_PROC" ]; then echo "${1//\/proc\//$DEVICE_PROC/}"; else echo "$1"; fi
+}
+
+run_shell() {
+  PATH="${DEVICE_COMMANDS_DIR:+$DEVICE_COMMANDS_DIR:}$DEVICE_TOOLS_DIR:$PATH" sh -c "$(device_command "$*")"
+}
+
+copy_tree() {
+  mkdir -p "$(dirname "$2")"
+  cp -RL "$1" "$2"
+}
+
+has_links() { [ -n "$(find "$1" -type l)" ]; }
+
+copy_directory_without_links() {
+  mkdir -p "$2"
+  tar -cf - -C "$1" . | tar -xf - -C "$2"
+  find "$2" -type l -exec rm {} +
+}
+
+directory_destination() {
+  case "$1" in
+    */.) echo "${2%/}" ;;
+    *) if [ -d "$2" ]; then echo "${2%/}/$(basename "$1")"; else echo "$2"; fi ;;
+  esac
+}
+
+push_directory() {
+  copy_directory_without_links "$1" "$(directory_destination "$1" "$2")"
+  if has_links "$1"; then echo "fake adb: remote symlink failed: Permission denied" >&2; return 1; fi
+}
+
+push() {
+  if [ "$1" = "$SYNC_FLAG" ]; then shift; fi
+  if [ -d "$1" ]; then push_directory "$1" "$2"; else copy_tree "$1" "$2"; fi
+}
+
+main() {
+  record_call "$@"
+  local action="$1"
+  shift
+  case "$action" in
+    shell) run_shell "$@" ;;
+    push) push "$@" ;;
+    pull) copy_tree "$1" "$2" ;;
+    *) echo "fake adb: unsupported action $action" >&2; return 2 ;;
+  esac
+}
+
+main "$@"

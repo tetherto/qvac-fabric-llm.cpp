@@ -3,14 +3,20 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 readonly REGISTRY_CLIENT_PACKAGE="@qvac/registry-client"
-readonly REGISTRY_PREFIX="qvac_models_compiled/ggml"
 readonly HF_BASE="https://huggingface.co"
-readonly CURL_RETRIES=20
+readonly DOWNLOAD_ATTEMPTS=20
+readonly DOWNLOAD_BACKOFF_CAP_SECONDS=600
+readonly DOWNLOAD_FIRST_BACKOFF_SECONDS="${DOWNLOAD_FIRST_BACKOFF_SECONDS:-1}"
+readonly DOWNLOAD_TOOL="${DOWNLOAD_CURL:-curl}"
+readonly CURL_HTTP_ERROR_EXIT_CODE=22
+readonly TRANSIENT_HTTP_STATUSES="408 429 500 502 503 504"
+readonly TRANSIENT_CURL_EXIT_CODES="5 6 7 18 28 35 52 55 56 92"
 readonly VENV_PACKAGES="gguf==0.18.0 numpy>=2.0,<3"
 
 load_config
 setup_path
 REGISTRY_CLIENT_VERSION="${REGISTRY_CLIENT_VERSION:-0.7.0}"
+REGISTRY_URLS_FILE="${REGISTRY_URLS_FILE:-}"
 STORE="$MODELS_DIR/store"
 FAMILIES_ROOT="$MODELS_DIR/families"
 VENV="$MODELS_VENV"
@@ -71,8 +77,75 @@ ensure_venv() {
     touch "$VENV/READY"
 }
 
+listed() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+download_seconds_left() { echo $(( RUN_DEADLINE_EPOCH - $(epoch_now) )); }
+
+download_out_of_time() { has_run_deadline && [ "$(download_seconds_left)" -le 0 ]; }
+
+download_time_limit() {
+  if has_run_deadline; then echo "--max-time $(download_seconds_left)"; fi
+}
+
+download_once() {
+  "$DOWNLOAD_TOOL" -fsSL $(download_time_limit) -w '%{http_code}' -o "$1" "$2"
+}
+
+download_may_succeed_later() {
+  local exit_code="$1" http_status="$2"
+  if [ "$exit_code" -eq "$CURL_HTTP_ERROR_EXIT_CODE" ]; then listed "$http_status" "$TRANSIENT_HTTP_STATUSES"; return; fi
+  listed "$exit_code" "$TRANSIENT_CURL_EXIT_CODES"
+}
+
+wait_before_retry() {
+  local seconds="$1"
+  if has_run_deadline && [ "$(download_seconds_left)" -lt "$seconds" ]; then seconds="$(download_seconds_left)"; fi
+  if [ "$seconds" -gt 0 ]; then sleep "$seconds"; fi
+}
+
+next_backoff() {
+  local doubled=$(( $1 * 2 ))
+  if [ "$doubled" -gt "$DOWNLOAD_BACKOFF_CAP_SECONDS" ]; then echo "$DOWNLOAD_BACKOFF_CAP_SECONDS"; else echo "$doubled"; fi
+}
+
+download() {
+  local destination="$1" url="$2" attempt exit_code http_status backoff="$DOWNLOAD_FIRST_BACKOFF_SECONDS"
+  for (( attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++ )); do
+    if download_out_of_time; then log "the run's time budget ran out before $(basename "$destination" .part) was downloaded"; return 1; fi
+    http_status="$(download_once "$destination" "$url")"
+    exit_code=$?
+    if [ "$exit_code" -eq 0 ]; then return 0; fi
+    if ! download_may_succeed_later "$exit_code" "$http_status"; then
+      log "download of $(basename "$destination" .part) failed for good (curl exit $exit_code, HTTP $http_status)"
+      return 1
+    fi
+    wait_before_retry "$backoff"
+    backoff="$(next_backoff "$backoff")"
+  done
+  log "download of $(basename "$destination" .part) still failing after $DOWNLOAD_ATTEMPTS attempts"
+  return 1
+}
+
+registry_url() { jq -r --arg key "$1" '.[$key] // empty' "$REGISTRY_URLS_FILE"; }
+
+download_registry_key() {
+  local key="$1" name url
+  name="$(basename "$key")"
+  url="$(registry_url "$key")"
+  [ -n "$url" ] || { log "no URL listed for registry key $key"; return 1; }
+  log "download registry key $key"
+  rm -f "${STORE:?}/${name:?}.part"
+  download "$STORE/$name.part" "$url" && mv "$STORE/$name.part" "$STORE/$name"
+}
+
+download_registry_keys() {
+  local key
+  for key in "$@"; do download_registry_key "$key" || true; done
+}
+
 fetch_registry_keys() {
   [ $# -gt 0 ] || return 0
+  if [ -n "$REGISTRY_URLS_FILE" ]; then download_registry_keys "$@"; return 0; fi
   ensure_registry_client || { note_failure "registry client install"; return 1; }
   REGISTRY_CLIENT="$CLIENT_DIR/node_modules/$REGISTRY_CLIENT_PACKAGE" node "$TOOLS_DIR/fetch-registry.js" "$STORE" "$@"
 }
@@ -114,7 +187,7 @@ fetch_huggingface() {
   discard_stale "$name"
   log "fetch $url"
   rm -f "${STORE:?}/${name:?}.part"
-  curl -fsSL --retry "$CURL_RETRIES" --retry-all-errors -o "$STORE/$name.part" "$url" &&
+  download "$STORE/$name.part" "$url" &&
     verify_sha256 "$STORE/$name.part" "$expected" && mv "$STORE/$name.part" "$STORE/$name" &&
     record_file "$name" "$(huggingface_source "$repo" "$revision" "$name")"
 }

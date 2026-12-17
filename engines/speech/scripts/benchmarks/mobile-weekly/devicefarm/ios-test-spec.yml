@@ -1,0 +1,37 @@
+version: 0.1
+ios_test_host: macos_sequoia
+
+phases:
+  install:
+    commands:
+      - devicefarm-cli use node 18
+      - devicefarm-cli use appium 2
+      - devicefarm-cli use python 3.11
+      - pip3 install pymobiledevice3==11.65.0
+
+  pre_test:
+    commands:
+      - |-
+        appium --base-path=/wd/hub --log-timestamp --log-no-colors --relaxed-security >> "$DEVICEFARM_LOG_DIR/appium.log" 2>&1 &
+
+  test:
+    commands:
+      - |-
+        set +e
+        unset SUDO_UID SUDO_GID SUDO_USER
+        BUNDLE="$DEVICEFARM_TEST_PACKAGE_PATH"
+        TOOLS="$BUNDLE/home/src/speech/engines/speech/scripts/benchmarks/mobile-weekly"
+        chmod -R u+x "$BUNDLE/home/builds" "$BUNDLE/host-bin"
+        export PATH="$BUNDLE/host-bin:$PATH"
+        export IOS_BENCH_APPIUM_SESSION_URL="$(bash "$TOOLS/devicefarm/open-appium-session.sh" --udid "$DEVICEFARM_DEVICE_UDID" \
+          --app "$DEVICEFARM_APP_PATH" --agent-build "$DEVICEFARM_APPIUM_WDA_DERIVED_DATA_PATH_V9")"
+        bash "$TOOLS/run-bundle.sh" \
+          --bundle "$BUNDLE" --shard "$BUNDLE/shard.json" --registry-urls "$BUNDLE/registry-urls.json" \
+          --out "$DEVICEFARM_LOG_DIR/speech-bench" > "$DEVICEFARM_LOG_DIR/speech-bench.log" 2>&1
+        BENCH_STATUS=$?
+        cp "$DEVICEFARM_LOG_DIR/speech-bench/speech-bench-results.tar.gz" "$DEVICEFARM_LOG_DIR/"
+        tail -n 100 "$DEVICEFARM_LOG_DIR/speech-bench.log"
+        test "$BENCH_STATUS" -eq 0 && test -s "$DEVICEFARM_LOG_DIR/speech-bench-results.tar.gz"
+
+artifacts:
+  - $DEVICEFARM_LOG_DIR

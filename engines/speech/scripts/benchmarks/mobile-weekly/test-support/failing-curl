@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly HTTP_STATUS="${FAKE_CURL_HTTP_STATUS:-403}"
+readonly FAILURES="${FAKE_CURL_FAILURES:-}"
+readonly HTTP_ERROR_EXIT_CODE=22
+readonly OUTPUT_OPTION="-o"
+readonly OK_STATUS=200
+readonly DOWNLOADED_CONTENT="weights"
+
+argument_after() {
+  local flag="$1"
+  shift
+  while [ $# -gt 1 ]; do
+    if [ "$1" = "$flag" ]; then echo "$2"; return 0; fi
+    shift
+  done
+}
+
+calls_so_far() { wc -l < "$FAKE_CURL_LOG" | tr -d ' '; }
+
+still_failing() { [ -z "$FAILURES" ] || [ "$(calls_so_far)" -le "$FAILURES" ]; }
+
+main() {
+  echo "$*" >> "$FAKE_CURL_LOG"
+  if still_failing; then printf '%s' "$HTTP_STATUS"; exit "$HTTP_ERROR_EXIT_CODE"; fi
+  echo "$DOWNLOADED_CONTENT" > "$(argument_after "$OUTPUT_OPTION" "$@")"
+  printf '%s' "$OK_STATUS"
+}
+
+main "$@"

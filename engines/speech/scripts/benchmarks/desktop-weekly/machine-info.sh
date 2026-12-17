@@ -5,6 +5,7 @@ set -uo pipefail
 readonly BYTES_PER_GIB=1073741824
 readonly KIB_PER_GIB=1048576
 readonly VULKAN_FIELDS_PER_DEVICE=4
+readonly IOS_ARCHITECTURE="arm64"
 
 load_config
 setup_path
@@ -82,12 +83,80 @@ tools_json() {
     '{cmake:$cmake, ninja:$ninja, compiler:$compiler, python:$python, node:$node, git:$git, nvcc:$nvcc}'
 }
 
-main() {
-  jq -n --arg hostname "$(hostname -s)" --arg os "$OS_NAME" --arg os_version "$(os_version)" --arg kernel "$(uname -r)" \
+device_property() { device_shell getprop "$1" | tr -d '\r'; }
+
+android_os_version() { echo "Android $(device_property ro.build.version.release) ($(device_property ro.build.id))"; }
+
+android_memory_gib() {
+  device_shell cat /proc/meminfo | awk -v kib="$KIB_PER_GIB" '/^MemTotal:/ { printf "%.0f", $2 / kib }'
+}
+
+android_gpu_name() { device_shell dumpsys SurfaceFlinger 2>/dev/null | sed -n 's/^GLES: *//p' | head -n 1 | tr -d '\r'; }
+
+ndk_revision() {
+  if [ -n "${ANDROID_NDK_REVISION:-}" ]; then echo "$ANDROID_NDK_REVISION"; return 0; fi
+  sed -n 's/^Pkg.Revision *= *//p' "${ANDROID_NDK_ROOT:-}/source.properties" 2>/dev/null
+}
+
+android_tools_json() {
+  tools_json | jq --arg ndk "$(ndk_revision)" '. + {ndk: $ndk, compiler: ("Android NDK " + $ndk + " clang")}'
+}
+
+android_device_json() {
+  jq -n --arg manufacturer "$(device_property ro.product.manufacturer)" --arg model "$(device_property ro.product.model)" \
+    --arg soc "$(device_property ro.soc.model)" '{manufacturer:$manufacturer, model:$model, soc:$soc}'
+}
+
+android_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os_version "$(android_os_version)" --arg kernel "$(device_shell uname -r | tr -d '\r')" \
+    --arg arch "$(device_property ro.product.cpu.abi)" --arg cpu "$(device_property ro.soc.model)" --argjson cpus "$(online_cpus)" \
+    --argjson memory "$(android_memory_gib)" --arg gpu "$(android_gpu_name)" --argjson device "$(android_device_json)" \
+    --argjson tools "$(android_tools_json)" --arg collected "$(utc_now)" \
+    '{hostname:$hostname, os:"Android", os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
+      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:$tools, collected:$collected}'
+}
+
+host_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os "$OS_NAME" --arg os_version "$(os_version)" --arg kernel "$(uname -r)" \
     --arg arch "$(uname -m)" --arg cpu "$(cpu_model)" --argjson cpus "$(cpu_count)" --argjson memory "$(memory_gib)" \
     --argjson gpu "$(gpu_json)" --argjson tools "$(tools_json)" --arg collected "$(utc_now)" \
     '{hostname:$hostname, os:$os, os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
       memory_gib:$memory, gpu:$gpu, tools:$tools, collected:$collected}'
+}
+
+ios_memory_gib() {
+  ios_known_value physical_memory_kib | awk -v kib="$KIB_PER_GIB" '{ printf "%.0f", $1 / kib }'
+}
+
+xcode_version() { first_line "${XCRUN:-xcrun}" xcodebuild -version; }
+
+ios_tools_json() {
+  tools_json | jq --arg xcode "$(xcode_version)" '. + {xcode: $xcode, compiler: ($xcode + " clang")}'
+}
+
+ios_device_json() {
+  jq -n --arg model "$(ios_known_value device_model)" --arg name "$(ios_known_value device_name)" \
+    --arg soc "$(ios_known_value cpu_brand)" --arg platform "$IOS_PLATFORM" \
+    '{manufacturer:"Apple", model:$model, name:$name, soc:$soc, platform:$platform}'
+}
+
+ios_cpu_name() {
+  local brand
+  brand="$(ios_known_value cpu_brand)"
+  echo "${brand:-$(ios_known_value device_model)}"
+}
+
+ios_machine_json() {
+  jq -n --arg hostname "$(machine_name)" --arg os_version "$IOS_PLATFORM_NAME $(ios_known_value system_version)" \
+    --arg kernel "$(ios_known_value kernel_release)" --arg arch "$IOS_ARCHITECTURE" --arg cpu "$(ios_cpu_name)" \
+    --argjson cpus "$(online_cpus)" --argjson memory "$(ios_memory_gib)" --arg gpu "$(ios_known_value gpu_name)" \
+    --argjson device "$(ios_device_json)" --argjson tools "$(ios_tools_json)" --arg collected "$(utc_now)" --arg os "$IOS_PLATFORM_NAME" \
+    '{hostname:$hostname, os:$os, os_version:$os_version, kernel:$kernel, arch:$arch, cpu:$cpu, cpu_count:$cpus,
+      memory_gib:$memory, gpu:{name:$gpu, unified_memory:true}, device:$device, tools:$tools, collected:$collected}'
+}
+
+main() {
+  if target_is_phone; then on_phone machine_json; else host_machine_json; fi
 }
 
 main "$@"

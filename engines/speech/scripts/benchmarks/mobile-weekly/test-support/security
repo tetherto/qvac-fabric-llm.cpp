@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+main() {
+  [ "$1 $2 $3" = "cms -D -i" ] || { echo "fake security: unsupported $*" >&2; return 2; }
+  cat "$4"
+}
+
+main "$@"
