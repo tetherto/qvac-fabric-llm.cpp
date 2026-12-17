@@ -260,7 +260,9 @@ jobs:
     needs: [runner_names, coreml_authorize]
     if: needs.coreml_authorize.outputs.allowed == 'true'
     runs-on: ${{ needs.runner_names.outputs.macos_arm64_gpu }}
-    timeout-minutes: 120
+    # The generated TDT 0.6B encoder spends minutes in k-means, in its tests,
+    # its real-weights gate and its two schedule runs (up to 30 min each).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
