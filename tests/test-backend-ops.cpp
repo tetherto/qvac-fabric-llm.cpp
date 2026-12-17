@@ -21,6 +21,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-route-switches.h"
 
 #define GGML_COMMON_DECL_CPP
 #include "../ggml/src/ggml-common.h"
@@ -26316,7 +26317,7 @@ static void add_mul_mat_strided_vec4_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
-// A route's own switch wins when it is set; otherwise GGML_VK_RELAXED_NUMERICS decides.
+// The environment's reading of a route switch, the oracle for the backend probe: the route's own switch wins when set, otherwise GGML_VK_RELAXED_NUMERICS decides.
 static bool vk_route_switch_on(const char * route_switch) {
     const char * e = getenv(route_switch);
     if (e == nullptr) {
@@ -26325,23 +26326,30 @@ static bool vk_route_switch_on(const char * route_switch) {
     return e != nullptr && atoi(e) != 0;
 }
 
+// The route switch bits the backend resolved, read through its probe.
+static bool vk_route_resolved(ggml_backend_t backend, uint32_t bit) {
+    using switches_fn = uint32_t (*)(ggml_backend_t);
+    auto resolved = backend_proc<switches_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_switches");
+    return resolved != nullptr && (resolved(backend) & bit) != 0;
+}
+
 // Whether a switched-on wide WMMA mat-vec route (f16 or int8) takes this Q8_0 shape from the dense tile.
 struct wmma_wide_route_hooks {
-    const char * env_switch;
+    uint32_t switch_bit;
     const char * supported;
     const char * rule;
 };
 
 static constexpr wmma_wide_route_hooks wmma_wide_route_hook_table[] = {
-    {"GGML_VK_MMVQ_WMMA_WIDE_F16", "ggml_backend_vk_mmvq_wmma_wide_f16_supported", "ggml_backend_vk_mmvq_wmma_wide_f16_rule"},
-    {"GGML_VK_MMVQ_WMMA_WIDE", "ggml_backend_vk_mmvq_wmma_wide_supported", "ggml_backend_vk_mmvq_wmma_wide_rule"},
+    {VK_MMVQ_WMMA_WIDE_F16_BIT, "ggml_backend_vk_mmvq_wmma_wide_f16_supported", "ggml_backend_vk_mmvq_wmma_wide_f16_rule"},
+    {VK_MMVQ_WMMA_WIDE_INT8_BIT, "ggml_backend_vk_mmvq_wmma_wide_supported", "ggml_backend_vk_mmvq_wmma_wide_rule"},
 };
 
 static bool wmma_wide_route_takes(ggml_backend_t backend, const wmma_wide_route_hooks & hooks, int64_t m, int64_t n, int64_t k) {
     using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
     auto supported = backend_proc<backend_supported_fn>(backend, hooks.supported);
     auto rule = backend_proc<rule_fn>(backend, hooks.rule);
-    return vk_route_switch_on(hooks.env_switch) && supported != nullptr && supported(backend) && rule != nullptr &&
+    return vk_route_resolved(backend, hooks.switch_bit) && supported != nullptr && supported(backend) && rule != nullptr &&
            rule(backend, GGML_TYPE_Q8_0, (uint32_t) m, (uint32_t) n, (uint32_t) k);
 }
 
@@ -26919,18 +26927,28 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
     static constexpr int64_t hc_up_m = 8192;
     static constexpr int64_t hc_up_k = 256;
     const float b_scale;
+    const float weight_scale;
     bool vulkan = false;
     backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_f16_count"};
     bool device_supported = false;
+    bool switch_resolved = false;
     rule_fn rule = nullptr;
 
-    test_mul_mat_vec_wmma_wide_f16(ggml_type type, int64_t m, int64_t n, int64_t k, float b_scale = 1.0f) :
-        test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true), b_scale(b_scale) {}
+    test_mul_mat_vec_wmma_wide_f16(ggml_type type, int64_t m, int64_t n, int64_t k, float b_scale = 1.0f, float weight_scale = 1.0f) :
+        test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true),
+        b_scale(b_scale), weight_scale(weight_scale) {}
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE_F16"; }
 
     std::string vars() override {
-        return b_scale == 1.0f ? test_mul_mat::vars() : test_mul_mat::vars() + ",b_scale=" + std::to_string((int) b_scale);
+        std::string v = test_mul_mat::vars();
+        if (b_scale != 1.0f) {
+            v += ",b_scale=" + std::to_string((int) b_scale);
+        }
+        if (weight_scale != 1.0f) {
+            v += ",weight_scale=" + std::to_string(weight_scale);
+        }
+        return v;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -26938,19 +26956,17 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
             if (t->type == GGML_TYPE_F32) {
                 init_tensor_uniform(t, -b_scale, b_scale);
             } else {
-                init_tensor_uniform(t);
+                init_tensor_uniform(t, -weight_scale, weight_scale);
             }
         }
     }
-
-    static bool switch_on() { return vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16"); }
 
     bool inside_bounds() const {
         const bool rows = (m >= min_m && m < max_m_excl) || (m == hc_up_m && k == hc_up_k);
         return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && rows && k >= min_k && (k <= max_k || m >= keep_k_min_m) && k % k_multiple == 0;
     }
 
-    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_on(); }
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved; }
 
     // Activations near the f16 maximum sum past 65504 on routes that accumulate in f16, so they only run on a Vulkan device where this route engages.
     bool skip_backend(ggml_backend_t backend) override {
@@ -26961,13 +26977,14 @@ struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
             return true;
         }
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
-        return !(supported != nullptr && supported(backend) && switch_on() && inside_bounds());
+        return !(supported != nullptr && supported(backend) && vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) && inside_bounds());
     }
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
         device_supported = supported != nullptr && supported(backend);
+        switch_resolved = vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT);
         rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_rule");
         routed.sample(backend);
         return fusion_count(backend);
@@ -27017,7 +27034,13 @@ struct test_mul_mat_vec_wmma_wide_f16_parity : public test_case {
             return true;
         }
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
-        return supported == nullptr || !supported(backend) || !test_mul_mat_vec_wmma_wide_f16::switch_on();
+        return supported == nullptr || !supported(backend) || !vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) || dense_reference_route_off();
+    }
+
+    // the 64-column reference takes the dense f16 Q8_0 tile, which these switches move elsewhere
+    static bool dense_reference_route_off() {
+        const char * dense_tile = getenv("GGML_VK_Q8_0_WMMA");
+        return (dense_tile != nullptr && atoi(dense_tile) == 0) || getenv("GGML_VK_DISABLE_MMVQ") != nullptr;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
@@ -27083,6 +27106,9 @@ static constexpr int64_t wmma_wide_f16_widths[] = {8, 9, 12, 16, 17, 24, 32, 40,
 // large-|B| cases, activations up to 6e4 (the f16 maximum is 65504)
 static constexpr int64_t wmma_wide_f16_big_widths[] = {9, 16, 17, 32, 48};
 static constexpr float wmma_wide_f16_big_scale = 6e4f;
+// weights that quantize to a Q8_0 scale near 1e-6, where an f16 scale is subnormal
+static constexpr float wmma_wide_f16_small_weight_scale = 1.3e-4f;
+static constexpr int64_t wmma_wide_f16_small_weight_widths[] = {9, 16, 48};
 static constexpr small_m_mat_vec_shape wmma_wide_f16_big_shapes[] = {
     {GGML_TYPE_Q8_0, 512, 2048}, {GGML_TYPE_Q8_0, 2048, 2048}, {GGML_TYPE_Q8_0, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256},
 };
@@ -27103,6 +27129,9 @@ static void add_wmma_wide_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
         for (const auto & s : wmma_wide_f16_big_shapes) {
             cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16(s.type, s.m, n, s.k, wmma_wide_f16_big_scale));
         }
+    }
+    for (int64_t n : wmma_wide_f16_small_weight_widths) {
+        cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16(GGML_TYPE_Q8_0, 2048, n, 2048, 1.0f, wmma_wide_f16_small_weight_scale));
     }
     for (int64_t n : wmma_wide_f16_parity_widths) {
         for (const auto & s : wmma_wide_f16_parity_shapes) {
@@ -27125,6 +27154,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     bool vulkan = false;
     backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_count"};
     bool device_supported = false;
+    bool switch_resolved = false;
     rule_fn rule = nullptr;
     bool f16_takes_shape = false;
 
@@ -27133,8 +27163,6 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE"; }
 
-    static bool switch_on() { return vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE"); }
-
     bool inside_bounds() const {
         return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k <= max_k && k % k_multiple == 0;
     }
@@ -27142,16 +27170,17 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     bool f16_route_takes_shape(ggml_backend_t backend) const {
         auto f16_supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
         auto f16_rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_rule");
-        return test_mul_mat_vec_wmma_wide_f16::switch_on() && f16_supported != nullptr && f16_supported(backend) && f16_rule != nullptr &&
+        return vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) && f16_supported != nullptr && f16_supported(backend) && f16_rule != nullptr &&
                f16_rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k);
     }
 
-    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_on() && !f16_takes_shape; }
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved && !f16_takes_shape; }
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_supported");
         device_supported = supported != nullptr && supported(backend);
+        switch_resolved = vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_INT8_BIT);
         rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_rule");
         f16_takes_shape = f16_route_takes_shape(backend);
         routed.sample(backend);
@@ -27302,8 +27331,6 @@ static void add_wmma_wide_perf_cases(std::vector<std::unique_ptr<test_case>> & c
 // The resolved switches of the two wide WMMA routes follow the environment: a route's own switch wins, GGML_VK_RELAXED_NUMERICS decides otherwise.
 struct test_vk_wmma_wide_switches : public test_case {
     using switches_fn = uint32_t (*)(ggml_backend_t);
-    static constexpr uint32_t f16_bit = 1;
-    static constexpr uint32_t int8_bit = 2;
 
     std::string vars() override { return "env"; }
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "VK_WMMA_WIDE_SWITCHES"; }
@@ -27323,8 +27350,8 @@ struct test_vk_wmma_wide_switches : public test_case {
         if (resolved == nullptr) {
             return "missing switch hook";
         }
-        const uint32_t expected = (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16") ? f16_bit : 0u) |
-                                  (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE") ? int8_bit : 0u);
+        const uint32_t expected = (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16") ? VK_MMVQ_WMMA_WIDE_F16_BIT : 0u) |
+                                  (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE") ? VK_MMVQ_WMMA_WIDE_INT8_BIT : 0u);
         if (resolved(backend) == expected) {
             return {};
         }
