@@ -198,7 +198,7 @@ struct moe_cache_lru {
 
 #ifdef LLAMA_QWEN_APPLE_STREAMING
     // A full layer occupies consecutive slots. Repair both maps before decode resumes.
-    bool place_layer(int32_t il, int32_t base) {
+    bool place_layer(int32_t il, int32_t base, bool * needed = nullptr) {
         int32_t * slots = slot_map[il];
         int32_t e = 0;
         while (e < n_expert && slots[e] == base + e) {
@@ -208,6 +208,14 @@ struct moe_cache_lru {
             return false;
         }
         for (e = 0; e < n_expert; ++e) {
+            if (needed) {
+                if (slots[e] == base + e) {
+                    needed[e] = false;
+                }
+                if (!needed[e]) {
+                    continue;
+                }
+            }
             if (slots[e] < n_slots) {
                 const int32_t old = slots[e];
                 key_of[old] = -1;
@@ -217,6 +225,9 @@ struct moe_cache_lru {
             }
         }
         for (e = 0; e < n_expert; ++e) {
+            if (needed && !needed[e]) {
+                continue;
+            }
             const int32_t s = base + e;
             const int32_t key = key_of[s];
             if (key >= 0) {
@@ -498,7 +509,8 @@ struct llama_moe_cache::impl {
 
     // For long prompts, keep whole layers in the existing banks and alternate the last two
     // regions for the remaining layers. Each Metal matmul then sees only one layer of experts.
-    static constexpr int64_t stream_min_tokens = 256;
+    static constexpr int64_t stream_min_tokens = 128;
+    static constexpr int64_t whole_layer_min_tokens = 576;
     static constexpr size_t read_chunk = 2u << 20;
     bool stream_layers = false;
     std::vector<int32_t> identity;
@@ -508,7 +520,7 @@ struct llama_moe_cache::impl {
         return stream_layers && size_t(il) < layers.size() && layers[il].base >= 0;
     }
 
-    void read_layer(int32_t il) {
+    void read_layer(int32_t il, const bool * needed = nullptr) {
         const auto & l = layers[il];
         const auto & g = groups[l.ig];
         struct piece {
@@ -522,9 +534,20 @@ struct llama_moe_cache::impl {
             const auto * bank = g.banks[p];
             auto * dst = (uint8_t *) bank->data + l.base*bank->nb[2];
             const auto & src = l.sources[p];
-            const size_t n = ggml_nbytes(l.experts[p]);
-            for (size_t i = 0; i < n; i += read_chunk) {
-                pieces.push_back({ src.fd, src.offset + i, std::min(read_chunk, n - i), dst + i });
+            const size_t stride = bank->nb[2];
+            const int count = l.experts[p]->ne[2];
+            int end = 0;
+            while (end < count) {
+                const int start = end++;
+                if (needed && !needed[start]) {
+                    continue;
+                }
+                while (end < count && (!needed || needed[end])) {
+                    ++end;
+                }
+                for (size_t i = start*stride; i < end*stride; i += read_chunk) {
+                    pieces.push_back({ src.fd, src.offset + i, std::min(read_chunk, end*stride - i), dst + i });
+                }
             }
         }
         std::sort(pieces.begin(), pieces.end(), [](const piece & a, const piece & b) {
@@ -1265,7 +1288,22 @@ struct llama_moe_cache::impl {
         if (stream_layers) {
             finish_prefetch();
             if (sel->src[0]->ne[1] >= stream_min_tokens && can_stream(il)) {
-                stream_layer(backend, dst, il);
+                if (sel->src[0]->ne[1] < whole_layer_min_tokens) {
+                    ggml_backend_synchronize(backend);
+                    ids.resize(ggml_nelements(sel));
+                    ggml_backend_tensor_get(sel, ids.data(), 0, ggml_nbytes(sel));
+                    bool needed[256] = {};
+                    for (int e : ids) {
+                        GGML_ASSERT(e >= 0 && e < 256);
+                        needed[e] = true;
+                    }
+                    if (g.lru.place_layer(il, l.base, needed)) {
+                        read_layer(il, needed);
+                    }
+                    ggml_backend_tensor_set(dst, identity.data(), 0, ggml_nbytes(dst));
+                } else {
+                    stream_layer(backend, dst, il);
+                }
                 return true;
             }
         }

@@ -11,7 +11,7 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 ## Opt in to Qwen4 layer streaming on macOS
 
-Use this when a Qwen4 MoE GGUF exceeds available unified memory. Keep the full model on local storage. The streaming path reads weights directly into a shared Metal cache and keeps the model's expert selection unchanged. Short prompts can be slower because loading a whole layer can read more weights than the prompt needs.
+Use this when a Qwen4 MoE GGUF exceeds available unified memory. Keep the full model on local storage. The streaming path reads weights directly into a shared Metal cache and keeps the model's expert selection unchanged. Prefill speed varies with microbatch size and the number of distinct experts selected.
 
 Build a static server with Metal linked in. The build option is off by default.
 
@@ -36,7 +36,11 @@ QWEN_LAYER_STREAM=1 build-qwen/bin/llama-server -m "$MODEL" \
 
 With `-lv 4`, look for `streaming 40 MoE layers directly from GGUF into shared Metal buffers` at startup on this model. The cache budget covers expert weights only. Leave memory for the rest of the model, the context, compute buffers and macOS.
 
-This path requires a single Metal device, memory-mapped Qwen4 expert tensors with 256 experts per layer, and zero CPU share for misses. For microbatches of at least 256 tokens, eligible layers stream as a unit when their cache allocation can hold a full layer. Decode reuses cached weights and reads missing experts individually.
+This path requires a single Metal device, memory-mapped Qwen4 expert tensors with 256 experts per layer, and zero CPU share for misses. When the expert cache can hold a full layer, the runtime chooses how to load weights for each microbatch, including the final partial batch.
+
+- For 128 to 575 tokens, read only the selected experts missing from their layer slots. Combine adjacent reads.
+- For 576 tokens and above, stream whole layers and read ahead when a second buffer is available.
+- Smaller batches use the existing path. Decode reuses cached weights and reads missing experts individually.
 
 Omit `QWEN_LAYER_STREAM=1` to return to the standard MoE cache with the same settings. Set `--moe-cache-mib 0` to disable the cache entirely.
 
