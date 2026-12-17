@@ -3,7 +3,7 @@
 # setup-ggml.sh: stage the fabric ggml for the bundled-ggml dev build of tts-cpp.
 #
 # The shared ggml of the QVAC speech stack is the ggml/ tree of
-# qvac-fabric-llm.cpp (the same ggml the LLM stack ships; published to vcpkg
+# qvac-fabric (the same ggml the LLM stack ships; published to vcpkg
 # as the qvac-fabric port). This script fetches that repository at the pinned
 # commit into tts/ggml-src/ and exposes its ggml/ tree as
 # tts/ggml/, which TTS_CPP_USE_SYSTEM_GGML=OFF adds as a subdirectory.
@@ -19,8 +19,8 @@
 
 set -euo pipefail
 
-GGML_REPO_URL="https://github.com/tetherto/qvac-fabric-llm.cpp.git"
-GGML_REF="3cefcca8107194a372f015b13f27cd1aac301b67"   # qvac-fabric-llm.cpp v11739.3.0 (temp-11739)
+GGML_REPO_URL="https://github.com/tetherto/qvac-fabric.git"
+GGML_REF="3cefcca8107194a372f015b13f27cd1aac301b67"   # qvac-fabric v11739.3.0 (temp-11739)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TTS_CPP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,7 +36,7 @@ if [ -d "${GGML_SRC_DIR}/.git" ]; then
     echo "setup-ggml: existing clone at ${GGML_SRC_DIR}; fetching and checking out pin ${GGML_REF:0:10}"
     fetch_pin
 else
-    echo "setup-ggml: cloning qvac-fabric-llm.cpp @ ${GGML_REF:0:10} into ${GGML_SRC_DIR}"
+    echo "setup-ggml: cloning qvac-fabric @ ${GGML_REF:0:10} into ${GGML_SRC_DIR}"
     rm -rf "${GGML_SRC_DIR}"
     git init -q "${GGML_SRC_DIR}"
     git -C "${GGML_SRC_DIR}" remote add origin "${GGML_REPO_URL}"

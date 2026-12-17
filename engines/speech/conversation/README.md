@@ -52,7 +52,7 @@ ctest --test-dir build/conversation -C Release --output-on-failure
 
 Standalone configuration with `-S engines/speech/conversation` also uses the
 enclosing Fabric checkout by default. For a different layout, pass
-`-DCONVERSATION_LLM_SOURCE_DIR=/path/to/qvac-fabric-llm.cpp`.
+`-DCONVERSATION_LLM_SOURCE_DIR=/path/to/qvac-fabric`.
 `CONVERSATION_GGML_SOURCE_DIR` optionally supplies a compatible QVAC ggml source
 tree. `CONVERSATION_USE_SYSTEM_GGML=ON` instead consumes an installed ggml package.
 The repository umbrella build can also enable this engine with

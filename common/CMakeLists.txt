@@ -70,7 +70,7 @@ set(${TARGET}_HEADERS
     download.h
     finetune.h
     fit.h   # qvac: declarations for the fit helpers (memory_breakdown_print, get_device_memory_data)
-    file-lock.h    
+    file-lock.h
     hf-cache.h
     http.h
     imatrix-loader.h

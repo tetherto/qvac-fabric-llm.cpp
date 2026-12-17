@@ -207,7 +207,7 @@ cmake -S parakeet -B build-opencl -DGGML_OPENCL=ON
 
 ## AMD XDNA NPU
 
-Parakeet uses Fabric LLM's native GGML XDNA backend and the existing GGUF model.
+Parakeet uses Fabric's native GGML XDNA backend and the existing GGUF model.
 It needs no ONNX export or ONNX Runtime session. Select it with
 `EngineOptions::backend = "xdna"` or `--backend xdna`; `XDNA0` is accepted too.
 `Engine::backend_device()` reports `BackendDevice::NPU` for this selection.
@@ -1018,7 +1018,7 @@ is 1.25 times the largest value over the 270 runs, rounded up to 1 MiB:
 | `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
 
 The largest preparation increment, 106,365,336 bytes, came from a
-[2026-11-23 CI run](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/45190140829).
+2026-11-23 CI run (45190140829).
 Its 1.25 margin requires 127 MiB after rounding; the checker and its safety
 margin are unchanged.
 

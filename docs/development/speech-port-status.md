@@ -2,7 +2,7 @@
 
 Snapshot: `temp-11259` at `d249ebc9c`, 2026-10-21.
 
-The combined [PR #346](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/346)
+The combined [PR #346](https://github.com/tetherto/qvac-fabric/pull/346)
 is superseded by the reviewed stack below. Superseded does not mean that every
 change from the combined PR has landed. Remaining implementation work stays in a
 separate follow-up PR.
@@ -11,12 +11,12 @@ separate follow-up PR.
 
 | Area | PR | Scope |
 | --- | --- | --- |
-| Infrastructure | [#363](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/363) | Tensor name capacity and RPC protocol update. |
-| Ops and CPU | [#367](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/367) | Thirteen speech operations, generic names, CPU references, tests, and RPC protocol 111. |
-| Metal | [#386](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/386) | Nine speech operations; the other four retain CPU fallback. |
-| Vulkan | [#388](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/388) | Thirteen operations, alignment/grid gates, and stable channel normalization on Vulkan and Metal. |
-| OpenCL | [#401](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/401) | Five operations and CI runtime detection. The source scanner was removed before merge. |
-| Hexagon | [#415](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/415) | SNAKE only, with QDC runner coverage. |
+| Infrastructure | [#363](https://github.com/tetherto/qvac-fabric/pull/363) | Tensor name capacity and RPC protocol update. |
+| Ops and CPU | [#367](https://github.com/tetherto/qvac-fabric/pull/367) | Thirteen speech operations, generic names, CPU references, tests, and RPC protocol 111. |
+| Metal | [#386](https://github.com/tetherto/qvac-fabric/pull/386) | Nine speech operations; the other four retain CPU fallback. |
+| Vulkan | [#388](https://github.com/tetherto/qvac-fabric/pull/388) | Thirteen operations, alignment/grid gates, and stable channel normalization on Vulkan and Metal. |
+| OpenCL | [#401](https://github.com/tetherto/qvac-fabric/pull/401) | Five operations and CI runtime detection. The source scanner was removed before merge. |
+| Hexagon | [#415](https://github.com/tetherto/qvac-fabric/pull/415) | SNAKE only, with QDC runner coverage. |
 
 The proposed Metal extras were assessed as unnecessary for the speech models or
 already covered by the Metal/Vulkan parts; they are not a separate merged patch.
@@ -51,24 +51,24 @@ an integration checklist, not a claim that each change is still missing there.
 
 - Generic names for the five former `SUPERTONIC_*` operations and matching model
   call sites; preserve enum/GLU compatibility and RPC protocol coordination
-  ([#367](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/367)).
+  ([#367](https://github.com/tetherto/qvac-fabric/pull/367)).
 - Shifted two-pass channel variance in standalone/fused Vulkan and Metal kernels,
   with the large-offset regression cases
-  ([#388](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/388)).
+  ([#388](https://github.com/tetherto/qvac-fabric/pull/388)).
 - Vulkan view-alignment and dispatch-grid gates, element offsets for LSTM_CELL
   and TDT_STEP, and the minimum-workgroup gate for depthwise/norm fusion
-  ([#388](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/388)).
+  ([#388](https://github.com/tetherto/qvac-fabric/pull/388)).
 - OpenCL GRU saturation clamps and host-supplied local-array limit; portable
   softplus conversions; explicit generic-device opt-in and honest CI reporting
   when no compatible device ran
-  ([#401](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/401)).
+  ([#401](https://github.com/tetherto/qvac-fabric/pull/401)).
 - SNAKE vector-boundary cases and QDC checks that require actual HTP execution
-  ([#415](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/415)). Keep the
+  ([#415](https://github.com/tetherto/qvac-fabric/pull/415)). Keep the
   work-queue API and compute-flag adaptation specific to the target backend version.
 
 ### Candidates retained from the superseded combined PR
 
-These were listed in [#346](https://github.com/tetherto/qvac-fabric-llm.cpp/pull/346)
+These were listed in [#346](https://github.com/tetherto/qvac-fabric/pull/346)
 and are not all delivered by the smaller stack. Reassess them against the newer
 upstream backend before transferring a patch:
 

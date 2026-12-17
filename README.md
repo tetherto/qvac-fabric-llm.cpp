@@ -1,6 +1,12 @@
 <div align="center">
 
-<h1>qvac-fabric</h1>
+<h1 align="center" id="qvac-fabric"><img src="docs/assets/qvac-fabric.svg" alt="QVAC Fabric"></h1>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qvac-fabric-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/qvac-fabric-light.gif">
+  <img src="docs/assets/qvac-fabric-dark.gif" alt="QVAC Fabric running speech-to-text, image generation and translation on device">
+</picture>
 
 <p><strong>On-device AI engines for language, speech and audio, and image and video generation.</strong></p>
 
@@ -11,7 +17,7 @@
 
 </div>
 
-`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and server hardware. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
+`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and any edge device. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
 
 ---
 
@@ -31,7 +37,7 @@ The flags combine: one configure can build any set of engines. Add `-DBUILD_LLAM
 ## Quick Start
 
 ```bash
-git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git qvac-fabric
+git clone https://github.com/tetherto/qvac-fabric.git
 cd qvac-fabric
 
 # LLM only (CPU, plus Metal on Apple silicon)
@@ -187,7 +193,7 @@ The official [microsoft/BitNet](https://github.com/microsoft/BitNet) inference f
 
 ## Speech and Audio Engines
 
-[`engines/speech/`](engines/speech/README.md) holds the speech and audio engines formerly developed in `qvac-fabric-speech.cpp`. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
+[`engines/speech/`](engines/speech/README.md) holds the speech and audio engines. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
 
 ### What they can do
 

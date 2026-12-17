@@ -2,7 +2,7 @@
 # Stage the fabric ggml for the standalone parakeet build. Idempotent.
 #
 # The shared ggml of the QVAC speech stack is the ggml/ tree of
-# qvac-fabric-llm.cpp (the same ggml the LLM stack ships; published to vcpkg
+# qvac-fabric (the same ggml the LLM stack ships; published to vcpkg
 # as the qvac-fabric port). Backend filename-prefix loading, non-Adreno OpenCL
 # support and the OpenCL program-binary cache are commits in that tree, so no
 # local patches are applied here.
@@ -12,8 +12,8 @@
 
 set -euo pipefail
 
-GGML_URL="https://github.com/tetherto/qvac-fabric-llm.cpp.git"
-GGML_REF="3cefcca8107194a372f015b13f27cd1aac301b67"   # qvac-fabric-llm.cpp v11739.3.0 (temp-11739)
+GGML_URL="https://github.com/tetherto/qvac-fabric.git"
+GGML_REF="3cefcca8107194a372f015b13f27cd1aac301b67"   # qvac-fabric v11739.3.0 (temp-11739)
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
