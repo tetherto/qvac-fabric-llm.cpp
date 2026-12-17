@@ -11,6 +11,7 @@ namespace DFlowNative {
         ggml_context* folded_context_        = nullptr;
         ggml_backend_buffer_t folded_buffer_ = nullptr;
         std::map<std::string, ggml_tensor*> folded_;
+        bool phase_convolution_ = false;
 
         ggml_tensor* rms(ggml_context* c, ggml_tensor* x, const std::string& name) {
             return bf16(c, ggml_mul(c, ggml_rms_norm(c, x, 1e-6f), f32(c, weights_.shape(name + ".weight", {x->ne[0]}))));
@@ -46,9 +47,29 @@ namespace DFlowNative {
         ggml_tensor* upsample(ggml_context* c, ggml_tensor* x, const std::string& name) {
             const int64_t channels = x->ne[0], width = x->ne[1] * 2, height = x->ne[2] * 2;
             auto spatial = ggml_cont(c, ggml_permute(c, x, 2, 0, 1, 3));
-            auto y       = ggml_conv_transpose_2d_p0(c, folded_.at(name), spatial, 2);
-            y            = ggml_cont(c, ggml_view_3d(c, y, width, height, channels, y->nb[1], y->nb[2], y->nb[0] + y->nb[1]));
-            y            = ggml_add(c, y, ggml_reshape_3d(c, f32(c, weights_.shape(name + ".conv.bias", {channels})), 1, 1, channels));
+            ggml_tensor* y;
+            if (phase_convolution_) {
+                std::array<ggml_tensor*, 4> phases;
+                auto kernel = folded_.at(name);
+                for (int phase = 0; phase < 4; ++phase) {
+                    auto w        = ggml_reshape_4d(c, ggml_view_1d(c, kernel, 4 * channels * channels, phase * 4 * channels * channels * sizeof(ggml_fp16_t)),
+                                                    2, 2, channels, channels);
+                    auto part     = ggml_conv_2d(c, w, spatial, 1, 1, 1, 1, 1, 1);
+                    phases[phase] = ggml_cont(c, ggml_view_3d(c, part, width / 2, height / 2, channels,
+                                                              part->nb[1], part->nb[2],
+                                                              (phase % 2) * part->nb[0] + (phase / 2) * part->nb[1]));
+                }
+                auto row = [&](int phase) {
+                    auto a = ggml_reshape_4d(c, phases[phase], 1, width / 2, height / 2, channels);
+                    auto b = ggml_reshape_4d(c, phases[phase + 1], 1, width / 2, height / 2, channels);
+                    return ggml_reshape_4d(c, ggml_concat(c, a, b, 0), width, 1, height / 2, channels);
+                };
+                y = ggml_reshape_3d(c, ggml_concat(c, row(0), row(2), 1), width, height, channels);
+            } else {
+                y = ggml_conv_transpose_2d_p0(c, folded_.at(name), spatial, 2);
+                y = ggml_cont(c, ggml_view_3d(c, y, width, height, channels, y->nb[1], y->nb[2], y->nb[0] + y->nb[1]));
+            }
+            y = ggml_add(c, y, ggml_reshape_3d(c, f32(c, weights_.shape(name + ".conv.bias", {channels})), 1, 1, channels));
             return bf16(c, ggml_cont(c, ggml_permute(c, y, 1, 2, 0, 3)));
         }
         std::vector<float> trunk(const std::vector<float>& latents, int width, int height) {
@@ -118,6 +139,9 @@ namespace DFlowNative {
 
     public:
         Dinac3Decoder(ggml_backend_t backend, const std::string& path) : weights_(backend) {
+            auto device        = ggml_backend_get_device(backend);
+            auto registration  = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+            phase_convolution_ = registration && std::strcmp(ggml_backend_reg_name(registration), "MTL") == 0;
             try {
                 weights_.load({{path, "", "decoder."}, {path, "", "latent_mean"}, {path, "", "latent_var"}});
                 folded_context_ = ggml_init({ggml_tensor_overhead() * 8, nullptr, true});
@@ -144,6 +168,17 @@ namespace DFlowNative {
                                     const ggml_bf16_t rounded                    = ggml_fp32_to_bf16(value);
                                     kernels[i][((in * n + out) * 4 + y) * 4 + x] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(rounded));
                                 }
+                    if (phase_convolution_) {
+                        // Keep the rounded folded kernel; four spatial phases use Metal's matrix convolution.
+                        auto original = kernels[i];
+                        for (int phase = 0; phase < 4; ++phase)
+                            for (int out = 0; out < n; ++out)
+                                for (int in = 0; in < n; ++in)
+                                    for (int y = 0; y < 2; ++y)
+                                        for (int x = 0; x < 2; ++x)
+                                            kernels[i][(((phase * n + out) * n + in) * 2 + y) * 2 + x] =
+                                                original[((in * n + out) * 4 + 3 - phase / 2 - 2 * y) * 4 + 3 - phase % 2 - 2 * x];
+                    }
                     folded_[name] = ggml_new_tensor_4d(folded_context_, GGML_TYPE_F16, 4, 4, n, n);
                 }
                 folded_buffer_ = ggml_backend_alloc_ctx_tensors(folded_context_, backend);
