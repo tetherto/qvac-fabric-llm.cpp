@@ -273,6 +273,19 @@ static void test_pitched_sequence_restore() {
     GGML_ASSERT(actual == expected);
 }
 
+static void test_packed_range_bounds() {
+    constexpr size_t nbytes = 64, pitch = 16, packed = 12;
+    GGML_ASSERT(llama_io_packed_range_ok(nbytes, pitch, 0, 4, packed));
+    GGML_ASSERT(llama_io_packed_range_ok(nbytes, pitch, 0, 4, pitch));
+    GGML_ASSERT(llama_io_packed_range_ok(nbytes, pitch, pitch, 3, pitch));
+    GGML_ASSERT(llama_io_packed_range_ok(nbytes, pitch, nbytes, 0, packed));
+    GGML_ASSERT(!llama_io_packed_range_ok(nbytes, pitch, 0, 5, packed));
+    GGML_ASSERT(!llama_io_packed_range_ok(nbytes, pitch, pitch, 4, pitch));
+    GGML_ASSERT(!llama_io_packed_range_ok(nbytes, pitch, nbytes + 1, 0, packed));
+    GGML_ASSERT(!llama_io_packed_range_ok(nbytes, pitch, 0, 4, pitch + 1));
+    GGML_ASSERT(!llama_io_packed_range_ok(nbytes, pitch, SIZE_MAX - pitch, 2, packed));
+}
+
 // upstream (ggml-org/llama.cpp#28392): FP8 KV cache support checks and shared K/V cache scales
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -383,6 +396,7 @@ int main() {
     test_quantized_k_shift_width_pads_to_block();
     test_sequence_state_roundtrip_preserves_mrope_ext();
     test_pitched_sequence_restore();
+    test_packed_range_bounds();
     test_fp8_cache_support();
 
     llama_backend_free();

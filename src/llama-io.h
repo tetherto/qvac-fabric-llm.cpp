@@ -7,6 +7,9 @@
 
 struct ggml_tensor;
 
+// rows of pitch bytes from offset, the last one touching only last_row_bytes, must lie inside a tensor of nbytes
+bool llama_io_packed_range_ok(size_t nbytes, size_t pitch, size_t offset, size_t rows, size_t last_row_bytes);
+
 class llama_io_write_i {
 public:
     llama_io_write_i() = default;

@@ -1,9 +1,18 @@
 #include "llama-io.h"
 
+#include "ggml.h"
 #include "ggml-backend.h"
 
 #include <cstring>
 #include <vector>
+
+bool llama_io_packed_range_ok(size_t nbytes, size_t pitch, size_t offset, size_t rows, size_t last_row_bytes) {
+    if (rows == 0) {
+        return offset <= nbytes;
+    }
+    return last_row_bytes <= pitch && offset <= nbytes && rows - 1 <= (nbytes - offset) / (pitch ? pitch : 1) &&
+           offset + (rows - 1) * pitch + last_row_bytes <= nbytes;
+}
 
 void llama_io_write_i::write_string(const std::string & str) {
     uint32_t str_size = str.size();
@@ -20,6 +29,7 @@ void llama_io_write_i::get_tensor_data(const ggml_tensor * tensor, void * dst, s
 
     const size_t pitch = tensor->nb[1];
     const size_t rows  = size / packed_row;
+    GGML_ASSERT(llama_io_packed_range_ok(ggml_nbytes(tensor), pitch, offset, rows, packed_row));
     const uint8_t * src;
     if (ggml_backend_buffer_is_host(tensor->buffer)) {
         src = static_cast<const uint8_t *>(tensor->data) + offset;
@@ -57,6 +67,7 @@ void llama_io_read_i::set_tensor_data(ggml_tensor * tensor, const void * src, si
 
     const size_t pitch = tensor->nb[1];
     const size_t rows  = size / packed_row;
+    GGML_ASSERT(llama_io_packed_range_ok(ggml_nbytes(tensor), pitch, offset, rows, pitch));
     const bool host = ggml_backend_buffer_is_host(tensor->buffer);
     uint8_t * dst;
     if (host) {
