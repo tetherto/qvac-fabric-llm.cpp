@@ -2302,15 +2302,6 @@ static SidecarRequest encoder_sidecar_request(const char * stage, const std::str
     return request;
 }
 
-// The model types whose encoder this library has a generation template
-// for: EOU, at its streaming window, and TDT (the 0.6B v3 encoder at 15 s;
-// another TDT GGUF matches no template and reports no_template). Every other
-// model's encoder slot stays prebuilt-only, as before generation, and its
-// GGUF is never probed.
-static bool encoder_template_family(const ParakeetCtcModel & model) {
-    return model.model_type == ParakeetModelType::EOU || model.model_type == ParakeetModelType::TDT;
-}
-
 // Registers the encoder sidecar slots. Presence-driven and additive, as
 // before, but the load is a background job: the model is usable
 // on ggml at once, and a missing, disabled or failed sidecar leaves ggml.
@@ -2375,7 +2366,8 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
     // lacks, so it never generates.
     const std::string & function = model.impl->coreml_function;
     std::vector<pcm::generation::Candidate> probed;
-    if (encoder_template_family(model) && is_default_function(function) && !path_is_directory(path)) {
+    if (coreml_encoder_template_family(model.model_type) && is_default_function(function) &&
+        !path_is_directory(path)) {
         probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
     }
     pcm::SourceStat loaded = model.impl->source;

@@ -1006,9 +1006,11 @@ private:
         }
         if (op == "exp" || op == "sin" || op == "cos") {
             // round_to_dtype(libm in f64), element-wise.
-            double (*fn)(double) = op == "exp"   ? static_cast<double (*)(double)>(std::exp)
-                                   : op == "sin" ? static_cast<double (*)(double)>(std::sin)
-                                                 : static_cast<double (*)(double)>(std::cos);
+            // Lambdas, not &std::exp: taking a standard function's address is
+            // unspecified behaviour.
+            double (*fn)(double) = op == "exp"   ? +[](double v) { return std::exp(v); }
+                                   : op == "sin" ? +[](double v) { return std::sin(v); }
+                                                 : +[](double v) { return std::cos(v); };
             V x = eval(*e.args[0]);
             V o = fresh();
             if (x->dt == DType::weak) {

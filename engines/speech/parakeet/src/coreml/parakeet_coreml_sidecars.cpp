@@ -369,7 +369,7 @@ CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const Sid
     const pcm::ComputeUnits units = sidecars.resolved().units_or(request.stage_default);
     // The same split as a generated diarizer set: the envelope is
     // (resident + transient) x margin, and its resident part is resident x margin.
-    const double margin = memory.margin > 0 ? memory.margin : 1.25;
+    const double margin = pcm::generation::margin_of(memory);
     const uint64_t envelope = pcm::generation::envelope_bytes(memory, units);
     const uint64_t resident = std::min(
         envelope, fitutil::sat_u64_from_double(

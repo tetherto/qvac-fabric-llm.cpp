@@ -33,9 +33,11 @@
 #include <vector>
 
 using parakeet::LongFormWindow;
+using parakeet::ParakeetModelType;
 using parakeet::WindowTrim;
 using parakeet::append_committed_frames;
 using parakeet::compute_window_trim;
+using parakeet::coreml_encoder_template_family;
 using parakeet::long_form_context_frames_from_overlap;
 using parakeet::long_form_window_frames_from_seconds;
 using parakeet::plan_long_form_windows;
@@ -301,6 +303,25 @@ void check_nemotron_cache_aware_resolution() {
            "nemotron resolve: generic long-form input uses cache-aware execution");
     expect(!should_use_nemotron_cache_aware_offline(1101, -1, true, 10000),
            "nemotron resolve: negative window option permits an unwindowed reference");
+}
+
+// The engine and the fit share this predicate: the fit charges a generated
+// encoder exactly for the families the engine generates one for.
+void check_encoder_template_families() {
+    expect(coreml_encoder_template_family(ParakeetModelType::EOU),
+           "encoder templates: EOU generates its encoder");
+    expect(coreml_encoder_template_family(ParakeetModelType::TDT),
+           "encoder templates: TDT generates its encoder");
+    const ParakeetModelType prebuilt_only[] = {
+        ParakeetModelType::CTC,        ParakeetModelType::RNNT,
+        ParakeetModelType::NEMOTRON,   ParakeetModelType::SORTFORMER,
+        ParakeetModelType::NEMOTRON_DIARIZATION,
+    };
+    for (const ParakeetModelType type : prebuilt_only) {
+        expect(!coreml_encoder_template_family(type),
+               "encoder templates: family " + std::to_string(static_cast<int>(type)) +
+                   " stays prebuilt-only");
+    }
 }
 
 // Drive the real trim + append over a synthetic encoder output and assert the
@@ -596,6 +617,7 @@ int main() {
     check_coreml_fixed_shape_resolution();
     check_coreml_eou_exact_shape_resolution();
     check_nemotron_cache_aware_resolution();
+    check_encoder_template_families();
 
     // Trim + append seam stitching (multiples of sub so subsampling is exact).
     check_stitch(2048, 256, 64, 8);   // several equal windows

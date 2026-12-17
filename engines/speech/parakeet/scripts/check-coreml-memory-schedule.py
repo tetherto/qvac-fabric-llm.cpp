@@ -42,12 +42,14 @@ all_ready_s be set), and serve at least one Core ML pass after that, counted
 by the capacity that served it. The compiler's growth is checked over the
 whole run and per load (each load from the service's size when it started, so
 a service that shrank between loads cannot hide a later compile), and a run
-with a stage on cpu_and_ane whose compiler grew less than 64 MiB is not a cold
-run and fails. Under other compute units Core ML may give the Neural Engine
-only part of the program (the EOU encoder under all on an M4 Max grew the
-compiler by as little as 5 MiB in a cold run), so the growth cannot tell a
-cold run from a warm one there; the harness's fresh signing identity and cache
-directory per run keep those runs cold. A stage seen more than once in a phase
+whose compiler grew less than 64 MiB is not a cold run and fails. With
+--cold-floor-ane-only that floor applies only to runs with a stage on
+cpu_and_ane: under other compute units Core ML may give the Neural Engine only
+part of the program (the EOU encoder under all on an M4 Max grew the compiler
+by as little as 5 MiB in a cold run), so the growth cannot tell a cold run
+from a warm one there; the harness's fresh signing identity and cache
+directory per run keep those runs cold. Only the EOU schedule passes it; the
+other schedules keep the floor. A stage seen more than once in a phase
 is checked at its largest value. The run must have overlapped inference with
 the background work: among its pass_intervals, a ggml pass ran during a
 prepare (generate or compile) and one during a load or warm (one pass
@@ -196,7 +198,7 @@ def overlap_failures(path, r):
     return out
 
 
-def check_run(path, r, templates):
+def check_run(path, r, templates, cold_floor_ane_only=False):
     """Returns (row, failures) for one report."""
     failures = []
     if r.get("mode") != "coreml" or not r.get("baseline_bytes"):
@@ -283,7 +285,7 @@ def check_run(path, r, templates):
     row["ane_baseline"] = r.get("ane_compiler_baseline", "unknown")
     # A cpu_and_ane stage's whole program is compiled for the Neural Engine.
     whole_ane = any((units.get(stage) or "cpu_and_ane") == "cpu_and_ane" for stage in templates)
-    if whole_ane and growth < COLD_COMPILER_FLOOR:
+    if (whole_ane or not cold_floor_ane_only) and growth < COLD_COMPILER_FLOOR:
         failures.append(f"{path}: ANECompilerService grew {mib(growth)} MiB during the loads, below the "
                         f"{mib(COLD_COMPILER_FLOOR)} MiB of a cold run (a warm run measures no compile)")
     load_growth = row.get("ane_load_growth", 0)
@@ -317,6 +319,9 @@ def check_run(path, r, templates):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--template-dir", action="append", required=True)
+    ap.add_argument("--cold-floor-ane-only", action="store_true",
+                    help="apply the cold-run compiler floor only to runs with a stage on cpu_and_ane (for a "
+                         "template Core ML may give the Neural Engine only part of under other units)")
     ap.add_argument("runs", nargs="+")
     a = ap.parse_args(argv)
 
@@ -337,7 +342,7 @@ def main(argv=None):
           "| Steady growth (MiB) | ANECompilerService growth (MiB) | Reserve (MiB) |")
     print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for path in a.runs:
-        row, f = check_run(path, json.loads(Path(path).read_text()), templates)
+        row, f = check_run(path, json.loads(Path(path).read_text()), templates, a.cold_floor_ane_only)
         failures += f
         if row is None:
             continue

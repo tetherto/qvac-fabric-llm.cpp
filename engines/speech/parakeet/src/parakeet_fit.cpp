@@ -506,10 +506,7 @@ CoremlCharge coreml_encoder_fit_charge(const ParakeetCtcModel & model, const Fit
 CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts,
                                                  bool enabled) {
 #ifdef PARAKEET_USE_COREML
-    // The engine probes the encoder templates for EOU and TDT only (encoder_template_family).
-    if (!enabled || (model.model_type != ParakeetModelType::EOU && model.model_type != ParakeetModelType::TDT)) {
-        return {};
-    }
+    if (!enabled || !coreml_encoder_template_family(model.model_type)) return {};
     if (model.model_variant == "transcribepsy-250m-eu") return {};
     // Clean Mode loads the Clean Mode function, which a generated bundle
     // lacks, so the engine never generates for it.
@@ -517,6 +514,8 @@ CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model,
     const std::string path = coreml_encoder_sidecar_path(opts.model_gguf_path);
     if (bundle_present(path)) return {};
     CoremlSidecars sidecars(opts.coreml);
+    // Without generation plan() routes nothing to generate: skip the probe.
+    if (!sidecars.generation_status().supported) return {};
     const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, opts.model_gguf_path);
     const SidecarRequest request = encoder_request("encoder", path, false, false, true, nullptr,
                                                    pick_encoder_template(probed), pcm::SourceStat{});
