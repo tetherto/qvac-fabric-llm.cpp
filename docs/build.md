@@ -611,6 +611,32 @@ A route's own switch wins over `GGML_VK_RELAXED_NUMERICS` when it is set: `GGML_
 
 K is a multiple of 64 from 256: the int8 route takes K up to 4096, the f16 route K up to 4096 or, from 2048 rows, any larger K. The rule was fitted on K <= 4096; 2048 rows and up keep the shape the ship lease measured at K = 6144, and the other larger K (Qwen3.8 Q8_0, K = 5120 at 1024 rows, loses in-model) stays on the default routes.
 
+### Strix Halo (gfx1151) route switches
+
+These routes run on RADV gfx1151 only; other devices keep their routes and ignore the switches. A switch marked "on" is read as an integer, and `0` turns the route off. A switch marked "off" turns the route on for any nonzero integer. `GGML_VK_RELAXED_NUMERICS` does not change them.
+
+| Switch | Default | Effect |
+|---|---|---|
+| `GGML_VK_FUSE_FFN_ROUTER` | on | single-token FFN router fusion |
+| `GGML_VK_FUSE_SSM_GATES` | on | merged SSM gate projections |
+| `GGML_VK_FUSE_SSM_QKVZ` | on | the extra SSM QKVZ projection read with the gates |
+| `GGML_VK_FUSE_SSM_DEFERRED` | on | deferred-state SSM fusion |
+| `GGML_VK_MMVQ_ID_SWIGLU` | on | Q4_K and Q5_K gate and up `MUL_MAT_ID` with SwiGLU in one mat-vec (also needs `GGML_VK_MMID_ROUTED_PAIR`) |
+| `GGML_VK_MMVQ_Q8_0_8` | on | the q8_0_8 pipelines for 7 to 16 column Q8_0 projections of the verification step |
+| `GGML_VK_MMID_Q45` | on | the 64-lane Q4_K and Q5_K `MUL_MAT_ID` mat-vec |
+| `GGML_VK_MMID_WMMA_LANES` | on | alternating WMMA lanes in the routed expert tiles |
+| `GGML_VK_MMID_BATCH_KB` | 4096 and 16384 | stripe size in KB of batched K-quant expert reads; `0` dispatches per token |
+| `GGML_VK_SSM_IN_CONV_PACK` | on | packed SSM input convolution |
+| `GGML_VK_GDN_WINDOW` | on | 8-token gated delta net windows |
+| `GGML_VK_GDN_DEFERRED_PREFIX` | on | prefix kernel of the deferred gated delta net |
+| `GGML_VK_MMID_VEC_MAX` | off | raises the token limit of the `MUL_MAT_ID` mat-vec route to N, at most 32 |
+| `GGML_VK_MMID_GROUPS` | off | grouped `MUL_MAT_ID` expert tiles |
+| `GGML_VK_MMVQ_Q8_0_PACK` | off | packed Q8_0 tiles for the mat-vec |
+| `GGML_VK_MMVQ_Q4_K_PACK` | off | packed Q4_K tiles for the mat-vec |
+| `GGML_VK_Q8_0_WMMA_PACK` | off | packed Q8_0 tile reuse in the dense WMMA GEMM |
+| `GGML_VK_HC_UP_PACK` | off | packed hyper-connection up projection tiles |
+| `GGML_VK_HC_RESIDUAL` | off | `bf16` or `f16` stores the hyper-connection residual in that type instead of f32 |
+
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.
