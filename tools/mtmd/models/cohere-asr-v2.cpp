@@ -1,6 +1,33 @@
 #include "models.h"
 
 #include <cmath>
+#include <string_view>
+
+namespace {
+
+constexpr std::string_view opencl_registry = "OpenCL";
+
+std::string_view backend_registry(const mtmd_subcontext * ctx) {
+    const auto device = ggml_backend_get_device(ctx->backends.backend);
+    const auto registry = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+    return registry ? ggml_backend_reg_name(registry) : "";
+}
+
+}
+
+bool mtmd_graph_cohere_asr_v2::uses_direct_subsampling(std::string_view backend_registry) {
+    return backend_registry == opencl_registry;
+}
+
+mtmd_graph_cohere_asr_v2::mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img,
+                                                   bool align, bool embeddings)
+    : mtmd_graph(ctx, img), align(align), embeddings(embeddings), direct_subsampling(uses_direct_subsampling(backend_registry(ctx))) {}
+
+ggml_tensor * mtmd_graph_cohere_asr_v2::subsampling_conv(ggml_tensor * input) const {
+    auto * weights = model.pre_encode_conv_X_w[0];
+    return direct_subsampling ? ggml_conv_2d_direct(ctx0, weights, input, 2, 2, 1, 1, 1, 1)
+                              : ggml_conv_2d(ctx0, weights, input, 2, 2, 1, 1, 1, 1);
+}
 
 ggml_tensor * mtmd_graph_cohere_asr_v2::boundary_conv(
         ggml_tensor * input, const mtmd_model::cohere_alignment_head::affine & layer, int dilation) const {
@@ -54,7 +81,7 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
     ggml_tensor * mel = cur;
 
     // [freq, time, chan]
-    cur = ggml_conv_2d(ctx0, model.pre_encode_conv_X_w[0], cur, 2, 2, 1, 1, 1, 1);
+    cur = subsampling_conv(cur);
     cur = ggml_silu(ctx0, ggml_add(ctx0, cur, model.pre_encode_conv_X_b[0]));
     for (int i : {2, 5}) {
         cur = ggml_conv_2d_dw_direct(ctx0, model.pre_encode_conv_X_w[i], cur, 2, 2, 1, 1, 1, 1);

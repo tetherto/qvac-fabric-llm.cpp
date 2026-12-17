@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define MTMD_COHERE_FILE_API 1
+#define MTMD_COHERE_FILE_API 2
 
 struct mtmd_cohere_file_params {
     const char * decoder;
@@ -24,6 +24,7 @@ struct mtmd_cohere_file_params {
     const char * reference_text;
     bool clean;
     bool use_gpu;
+    const char * device;
 };
 
 MTMD_API int32_t mtmd_cohere_run_file(const struct mtmd_cohere_file_params * request, char ** output);

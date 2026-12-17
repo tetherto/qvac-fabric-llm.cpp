@@ -1,5 +1,6 @@
 #include "mtmd-helper.h"
 #include "mtmd-cohere.h"
+#include "mtmd-subcontext.h"
 
 #include <nlohmann/json.hpp>
 #include <utf8proc.h>
@@ -412,6 +413,36 @@ json transcribe_and_align(mtmd_context * audio, llama_model * model, const trans
 
 namespace {
 
+std::string available_devices() {
+    std::string names;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        names += names.empty() ? "" : ", ";
+        names += ggml_backend_dev_name(ggml_backend_dev_get(i));
+    }
+    return names.empty() ? "none" : names;
+}
+
+ggml_backend_dev_t select_shared_device(const mtmd_cohere_file_params & request) {
+    if (!request.use_gpu) {
+        return nullptr;
+    }
+    if (!mtmd_cohere_names_device(request)) {
+        return mtmd_select_device(true, nullptr);
+    }
+    const auto device = ggml_backend_dev_by_name(request.device);
+    if (!device) {
+        throw std::invalid_argument(std::string("unknown device ") + request.device + ", available: " + available_devices());
+    }
+    return device;
+}
+
+void require_encoder_on_named_device(const mtmd_cohere_file_params & request, ggml_backend_dev_t device,
+                                     const mtmd_context * encoder) {
+    if (mtmd_cohere_left_named_device(request, device, mtmd_get_backend_device(encoder))) {
+        throw std::runtime_error(std::string("the Cohere encoder does not fit on ") + request.device);
+    }
+}
+
 json run_file(const mtmd_cohere_file_params & request) {
     if (!request.decoder || !*request.decoder || !request.encoder || !*request.encoder ||
         !request.tokenizer || !*request.tokenizer || !request.audio || !*request.audio) {
@@ -423,11 +454,16 @@ json run_file(const mtmd_cohere_file_params & request) {
     }
     const std::string mode = request.clean ? "clean" : "verbatim";
     const bool forced = request.reference_text != nullptr;
+    const auto device = select_shared_device(request);
+    ggml_backend_dev_t decoder_devices[] = {device, nullptr};
     const alignment_tokenizer tokenizer(request.tokenizer);
     auto model_params = llama_model_default_params();
     model_params.vocab_only = forced;
     if (!request.use_gpu) {
         model_params.n_gpu_layers = 0;
+    }
+    if (!request.use_gpu || device) {
+        model_params.devices = decoder_devices;
     }
     const std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(request.decoder, model_params), llama_model_free);
@@ -437,11 +473,14 @@ json run_file(const mtmd_cohere_file_params & request) {
 
     auto params = mtmd_context_params_default();
     params.use_gpu = request.use_gpu;
+    params.device = device;
+    params.backend_device = device ? ggml_backend_dev_name(device) : nullptr;
     params.warmup = false;
     const mtmd::context_ptr audio(mtmd_init_from_file(request.encoder, model.get(), params));
     if (!audio) {
         throw std::runtime_error("cannot load the Cohere encoder");
     }
+    require_encoder_on_named_device(request, device, audio.get());
     const auto media = mtmd_helper_bitmap_init_from_file(audio.get(), request.audio, false, mtmd_helper_init_opt_default());
     const mtmd::bitmap_ptr bitmap(media.bitmap);
     const mtmd_helper::video_ptr video(media.video_ctx);

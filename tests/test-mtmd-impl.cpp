@@ -9,6 +9,8 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-cohere.h"
+#include "models/models.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 
@@ -127,11 +129,47 @@ MAKE_TEST(test_cohere_file_api_errors) {
                    std::string(output ? output : ""));
     mtmd_cohere_free_string(output);
 
-    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false};
+    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false, nullptr};
     t.assert_equal("invalid language rejected", 1, mtmd_cohere_run_file(&malformed_language, &output));
     t.assert_equal("language validation message", std::string("expected a two-letter language code or auto"),
                    std::string(output ? output : ""));
     mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params unknown_device{"d", "e", "t", "a", "en", nullptr, false, true, "NoSuchDevice"};
+    t.assert_equal("unknown device rejected", 1, mtmd_cohere_run_file(&unknown_device, &output));
+    t.assert_equal("device validation message", size_t(0),
+                   std::string(output ? output : "").find("unknown device NoSuchDevice, available: "));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params cpu_ignores_device{"d", "e", "t", "a", "en", nullptr, false, false, "NoSuchDevice"};
+    t.assert_equal("missing tokenizer rejected on CPU", 1, mtmd_cohere_run_file(&cpu_ignores_device, &output));
+    t.assert_equal("a CPU run does not resolve the device", std::string::npos,
+                   std::string(output ? output : "").find("unknown device"));
+    mtmd_cohere_free_string(output);
+}
+
+MAKE_TEST(test_cohere_named_device_is_kept) {
+    const auto loaded = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const ggml_backend_dev_t elsewhere = nullptr;
+    const mtmd_cohere_file_params named{"d", "e", "t", "a", "en", nullptr, false, true, "GPUOpenCL"};
+    const mtmd_cohere_file_params unnamed{"d", "e", "t", "a", "en", nullptr, false, true, nullptr};
+    const mtmd_cohere_file_params cpu{"d", "e", "t", "a", "en", nullptr, false, false, "GPUOpenCL"};
+    t.assert_equal("an encoder moved off the named device is reported", true,
+                   mtmd_cohere_left_named_device(named, elsewhere, loaded));
+    t.assert_equal("an encoder on the named device is accepted", false,
+                   mtmd_cohere_left_named_device(named, loaded, loaded));
+    t.assert_equal("the default device keeps the CPU retry", false,
+                   mtmd_cohere_left_named_device(unnamed, elsewhere, loaded));
+    t.assert_equal("a CPU run ignores the device name", false,
+                   mtmd_cohere_left_named_device(cpu, elsewhere, loaded));
+}
+
+MAKE_TEST(test_cohere_direct_subsampling_backends) {
+    t.assert_equal("OpenCL uses the direct convolution", true,
+                   mtmd_graph_cohere_asr_v2::uses_direct_subsampling("OpenCL"));
+    t.assert_equal("the Hexagon NPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("HTP"));
+    t.assert_equal("the CPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("CPU"));
+    t.assert_equal("a missing registry keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling(""));
 }
 
 

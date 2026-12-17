@@ -20,6 +20,27 @@ if [[ $status != 2 ]] || ! grep -q -- '--reference-file requires a path' "$log";
 fi
 
 status=0
+"$bin/cohere-cli" --device >"$log" 2>&1 || status=$?
+if [[ $status != 2 ]] || ! grep -q -- '--device requires a name' "$log"; then
+    cat "$log" >&2
+    exit 1
+fi
+
+status=0
+"$bin/cohere-cli" --cpu --device --json "$decoder" "$encoder" "$tokenizer" "$audio" en verbatim >"$log" 2>&1 || status=$?
+if [[ $status != 2 ]] || ! grep -q -- '--device requires a name' "$log"; then
+    cat "$log" >&2
+    exit 1
+fi
+
+status=0
+"$bin/cohere-cli" --device NoSuchDevice "$decoder" "$encoder" "$tokenizer" "$audio" en verbatim >"$log" 2>&1 || status=$?
+if [[ $status != 1 ]] || ! grep -q 'unknown device NoSuchDevice, available: ' "$log"; then
+    cat "$log" >&2
+    exit 1
+fi
+
+status=0
 "$bin/llama-mtmd-cli" "${args[@]}" -ub 256 >"$log" 2>&1 || status=$?
 if [[ $status != 1 ]] || ! grep -q 'requires a microbatch of at least 375 tokens (-ub 375), configured 256' "$log"; then
     cat "$log" >&2
