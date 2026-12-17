@@ -2262,7 +2262,9 @@ private:
                 sampler_attached = slot.reset_backend_sampler();
                 task.params.sampling.backend_sampling = false;
             }
-            if (prompt_copy_cap > 0 && !sampler_attached && server_prompt_copy_is_greedy(task.params.sampling)) {
+            // the verify path fills pre-sampling probabilities only, so such a request copies nothing
+            const bool post_probs_requested = task.params.sampling.n_probs > 0 && task.params.post_sampling_probs;
+            if (prompt_copy_cap > 0 && !sampler_attached && !post_probs_requested && server_prompt_copy_is_greedy(task.params.sampling)) {
                 slot.n_max_prompt_copy = prompt_copy_cap;
             }
 
