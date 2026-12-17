@@ -542,11 +542,23 @@ static bool reserves_without_shortlist(llama_context * ctx) {
     return graph && ggml_graph_get_tensor(graph, "dflash2_lattice") && !graph_has_shortlist_hint(graph);
 }
 
+static void set_env_var(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 // a drafter that does not fit the shortlist kernel keeps the full head even when the switch is set
 static bool check_shortlist_falls_back() {
-    setenv("LLAMA_DFLASH2_SHORTLIST", "32", 1);
+    set_env_var("LLAMA_DFLASH2_SHORTLIST", "32");
     const bool ok = run_on_dflash2_context(case_type::valid_selector, reserves_without_shortlist);
-    unsetenv("LLAMA_DFLASH2_SHORTLIST");
+    set_env_var("LLAMA_DFLASH2_SHORTLIST", nullptr);
     return ok;
 }
 
