@@ -121,6 +121,11 @@ class CohereAsrV2AudioModel(MmprojModel):
         self.gguf_writer.add_audio_attention_layernorm_eps(enc["rms_norm_eps"])
         self.gguf_writer.add_audio_subsampling_factor(enc["subsampling_factor"])
         self.gguf_writer.add_audio_conv_kernel_size(enc["conv_kernel_size"])
+        alignment = self.global_config.get("alignment_head_config")
+        if alignment is not None:
+            self.gguf_writer.add_uint32("clip.audio.cohere.ctc_layer", alignment["word_timestamp_layer"])
+            self.gguf_writer.add_uint32("clip.audio.cohere.boundary_layer", alignment["word_boundary_layer"])
+            self.gguf_writer.add_array("clip.audio.cohere.boundary_dilations", alignment["word_boundary_dilations"])
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # the checkpoint stores fb and window in bf16, the reference recomputes them in f32
@@ -133,21 +138,29 @@ class CohereAsrV2AudioModel(MmprojModel):
         yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_WINDOW, suffix=""), torch.hann_window(fe["win_length"], periodic=False)
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
-        if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
+        if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window", "aux_ctc.")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
-        # the decoder goes to the text model, aux_ctc is the word timestamp head (not supported)
+        # The encoder bridge and alignment heads belong to the audio projector.
         if name == "transf_decoder._decoder.encoder_bridge.weight":
+            return name, gen
+        if name.startswith("aux_ctc."):
             return name, gen
         if not name.startswith("encoder.") or name.endswith(".num_batches_tracked"):
             return None
         return name, gen
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("aux_ctc."):
+            if name.startswith("aux_ctc.heads.") and name.endswith(".weight"):
+                data_torch = data_torch.squeeze(-1)
+            yield name, data_torch
+            return
+
         # fold running_mean, running_var and eps into weight and bias
         if ".conv.batch_norm." in name:
             assert bid is not None

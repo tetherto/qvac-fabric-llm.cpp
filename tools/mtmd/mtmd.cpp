@@ -5,6 +5,7 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
+#include "mtmd-cohere.h"
 #include "mtmd-image.h"
 #include "debug/mtmd-debug.h"
 
@@ -1792,10 +1793,8 @@ struct mtmd_tokenizer {
         }
 
         if (vocab != nullptr) {
-            // an encoder-decoder model starts the decoder sequence with its decoder start token instead of BOS
-            // its media chunks go to the encoder, so the token goes to the first text chunk, after them
             const llama_model * tmodel = ctx->text_model;
-            const bool is_enc_dec = tmodel && llama_model_has_encoder(tmodel) && llama_model_has_decoder(tmodel);
+            const bool is_enc_dec = mtmd_is_cohere_transcribe(tmodel);
             llama_token tok_first = LLAMA_TOKEN_NULL;
             if (is_enc_dec) {
                 tok_first = llama_model_decoder_start_token(tmodel);
@@ -2602,8 +2601,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
 static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd);
 
-static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd) {
-    mtmd_image_f32_batch batch = batch_f32.clone();
+static bool mtmd_audio_prepare_batch(mtmd_context * ctx, mtmd_image_f32_batch & batch, mtmd_audio_preproc_out * source, uint32_t idx) {
     if (source) {
         if (!ctx->audio_preproc->compute(*source)) {
             LOG_ERR("%s: unable to compute the mel\n", __func__);
@@ -2612,7 +2610,64 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
         GGML_ASSERT(idx < source->entries.size());
         batch.entries[0] = source->entries[idx];
     }
-    return ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
+    return true;
+}
+
+static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd) {
+    auto batch = batch_f32.clone();
+    return mtmd_audio_prepare_batch(ctx, batch, source, idx) &&
+           ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
+}
+
+mtmd_audio_alignment * mtmd_audio_alignment_encode(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                                   bool output_embeddings) {
+    if (!ctx || !ctx->ctx_a || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_AUDIO ||
+            !chunk->tokens_audio || chunk->tokens_audio->is_placeholder() ||
+            ctx->ctx_a->model.proj_type != PROJECTOR_TYPE_COHERE_ASR_V2 ||
+            !ctx->ctx_a->model.cohere_alignment.ctc.w) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        const auto & tokens = *chunk->tokens_audio;
+        auto batch = tokens.batch_f32.clone();
+        if (batch.entries.size() != 1 ||
+                !mtmd_audio_prepare_batch(ctx, batch, tokens.source.get(), tokens.source_idx)) {
+            return nullptr;
+        }
+        auto alignment = std::make_unique<mtmd_audio_alignment>();
+        mtmd_subctx_encode_params params;
+        params.n_threads = ctx->n_threads;
+        params.imgs = &batch;
+        params.alignment = alignment.get();
+        std::vector<float> embeddings;
+        if (output_embeddings) {
+            embeddings.resize(static_cast<size_t>(tokens.n_tokens) * ctx->n_embd_out());
+            params.out_embd = &embeddings;
+        }
+        if (!ctx->ctx_a->encode(&params)) {
+            return nullptr;
+        }
+        if (output_embeddings) {
+            ctx->out_embd = std::move(embeddings);
+        }
+        return alignment.release();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+mtmd_audio_alignment_view mtmd_audio_alignment_get_view(const mtmd_audio_alignment * alignment) {
+    if (!alignment) {
+        return {};
+    }
+    return {alignment->ctc.data(), alignment->boundaries.data(),
+            alignment->ctc_frames, alignment->ctc_classes, alignment->mel_frames};
+}
+
+void mtmd_audio_alignment_free(mtmd_audio_alignment * alignment) {
+    delete alignment;
 }
 
 static bool mtmd_qwen3tts_encode_speaker(mtmd_context * ctx, const mtmd_audio_tokens & audio_tokens,

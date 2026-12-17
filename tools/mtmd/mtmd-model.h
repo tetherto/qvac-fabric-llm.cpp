@@ -176,6 +176,9 @@ struct mtmd_hparams {
 
     int32_t audio_chunk_size           = 0;
     int32_t audio_conv_kernel_size     = 0;
+    int32_t cohere_ctc_layer = -1;
+    int32_t cohere_boundary_layer = -1;
+    std::vector<int32_t> cohere_boundary_dilations;
     int32_t audio_max_pos_emb          = 0;
     int32_t audio_proj_window_size     = 0;
     int32_t audio_proj_downsample_rate = 0;
@@ -1353,6 +1356,24 @@ struct mtmd_model {
     std::array<ggml_tensor *, 7> pre_encode_conv_X_b = {nullptr};
     ggml_tensor * pre_encode_out_w = nullptr;
     ggml_tensor * pre_encode_out_b = nullptr;
+
+    struct cohere_alignment_head {
+        struct affine {
+            ggml_tensor * w;
+            ggml_tensor * b;
+        };
+        struct block {
+            affine norm;
+            affine conv;
+            affine pointwise;
+        };
+        affine ctc{};
+        affine encoder_proj{};
+        affine mel_proj{};
+        affine classifier{};
+        ggml_tensor * subframes = nullptr;
+        std::vector<block> blocks;
+    } cohere_alignment;
 
     // gemma4
     ggml_tensor * std_bias = nullptr;

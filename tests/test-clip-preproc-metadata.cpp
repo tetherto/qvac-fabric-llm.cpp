@@ -219,7 +219,64 @@ static void expect_passes_validation(const char * name, const fixture_params & p
     std::printf("ok   %s: passed the sizing check and failed later, on tensors\n", name);
 }
 
+static void expect_invalid_cohere_heads(uint32_t width, uint32_t heads, const char * expected) {
+    const char * path = "test-cohere-invalid-heads.gguf";
+    gguf_context * ctx = gguf_init_empty();
+    gguf_set_val_str(ctx, "general.architecture", "clip");
+    gguf_set_val_bool(ctx, KEY_HAS_AUDIO_ENC, true);
+    gguf_set_val_str(ctx, KEY_PROJ_TYPE, "cohere_asr_v2");
+    gguf_set_val_u32(ctx, "clip.audio.embedding_length", width);
+    gguf_set_val_u32(ctx, "clip.audio.attention.head_count", heads);
+    gguf_set_val_u32(ctx, "clip.audio.feed_forward_length", 4096);
+    gguf_set_val_u32(ctx, "clip.audio.block_count", 1);
+    gguf_set_val_u32(ctx, "clip.audio.projection_dim", 1024);
+    gguf_set_val_f32(ctx, "clip.audio.attention.layer_norm_epsilon", 1e-6f);
+    gguf_set_val_u32(ctx, KEY_A_NUM_MEL_BINS, 128);
+    gguf_set_val_u32(ctx, KEY_AUDIO_SUBSMPL_FACTOR, 8);
+    gguf_set_val_u32(ctx, KEY_A_CONV_KERNEL_SIZE, 9);
+    ggml_context * tensors = ggml_init({64 * 1024, nullptr, false});
+    for (const char * name : {"a.blk.0.attn_q.weight", "a.blk.0.attn_k.weight",
+                              "a.blk.0.attn_v.weight", "a.blk.0.attn_out.weight"}) {
+        auto * projection = ggml_new_tensor_2d(tensors, GGML_TYPE_F32, 32, 32);
+        ggml_set_name(projection, name);
+        ggml_set_zero(projection);
+        gguf_add_tensor(ctx, projection);
+    }
+    auto * norm = ggml_new_tensor_1d(tensors, GGML_TYPE_F32, 8);
+    ggml_set_name(norm, "a.blk.0.attn_q_norm.weight");
+    ggml_set_zero(norm);
+    gguf_add_tensor(ctx, norm);
+    const bool written = gguf_write_to_file(ctx, path, false);
+    ggml_free(tensors);
+    gguf_free(ctx);
+    if (!written) {
+        ++g_failures;
+        return;
+    }
+
+    std::string error;
+    try {
+        mtmd_model_params params{};
+        params.no_alloc = true;
+        auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        mtmd_model_load(path, params, ggml_backend_dev_buffer_type(cpu));
+    } catch (const std::exception & e) {
+        error = e.what();
+    }
+    std::remove(path);
+    if (error.find(expected) == std::string::npos) {
+        std::printf("FAIL Cohere width=%u heads=%u: expected %s, got %s\n", width, heads, expected, error.c_str());
+        ++g_failures;
+    }
+}
+
 int main() {
+    expect_invalid_cohere_heads(32, 8, "invalid Cohere attention norm width");
+    expect_invalid_cohere_heads(64, 8, "invalid Cohere attention projection");
+    expect_invalid_cohere_heads(1024, 0, "invalid Cohere attention geometry");
+    expect_invalid_cohere_heads(0, 16, "invalid Cohere attention geometry");
+    expect_invalid_cohere_heads(1024, 3, "invalid Cohere attention geometry");
+    expect_invalid_cohere_heads(1008, 16, "Cohere RoPE requires even head width");
     for (bool no_alloc : {true, false}) {
         expect_weight_buffers(1, no_alloc);
         expect_weight_buffers(2, no_alloc);

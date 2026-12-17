@@ -55,6 +55,85 @@ struct test_registry {
     static const test_registry test_registry_ ## name(#name, &name);  \
     static void name(testing & t)
 
+MAKE_TEST(test_audio_alignment_across_chunks) {
+    const float first_ctc[] = { 10, 0, 0, 0, 0, 10 };
+    const float second_ctc[] = { 0, 10, 0 };
+    float first_boundaries[9 * 2] = {};
+    float second_boundaries[8 * 2] = {};
+    const mtmd_audio_alignment_view chunks[] = {
+        { first_ctc, first_boundaries, 2, 3, 9 },
+        { second_ctc, second_boundaries, 1, 3, 8 },
+    };
+    const int32_t labels[] = { 0, 1 };
+    const size_t word_sizes[] = { 1, 1 };
+    mtmd_audio_word_span ctc[2] = {}, refined[2] = {};
+    t.assert_equal("refined path", 1, mtmd_audio_alignment_decode_chunks(chunks, 2, labels, 2, word_sizes, 2, ctc, refined));
+    t.assert_equal("first word start", int64_t(0), ctc[0].start_frame);
+    t.assert_equal("first word end", int64_t(8), ctc[0].end_frame);
+    t.assert_equal("second word uses the true chunk offset", int64_t(9), ctc[1].start_frame);
+    t.assert_equal("second word end", int64_t(17), ctc[1].end_frame);
+    t.assert_equal("second refined start", ctc[1].start_frame, refined[1].start_frame);
+    t.assert_equal("second refined end", ctc[1].end_frame, refined[1].end_frame);
+
+    const int32_t blank_as_label[] = { 0, 2 };
+    t.assert_equal("reject explicit blank", -1,
+                   mtmd_audio_alignment_decode_chunks(chunks, 2, blank_as_label, 2, word_sizes, 2, ctc, refined));
+}
+
+MAKE_TEST(test_audio_alignment_trace_budget) {
+    constexpr size_t frames = 4096;
+    const std::vector<float> logits(frames * 3, 0.0f);
+    const std::vector<float> boundaries(frames * 8 * 2, 0.0f);
+    const mtmd_audio_alignment_view chunk = { logits.data(), boundaries.data(), frames, 3, frames * 8 };
+    const mtmd_audio_alignment_view chunks[] = { chunk, chunk };
+    std::vector<int32_t> labels(frames);
+    for (size_t i = 0; i < labels.size(); ++i) {
+        labels[i] = i % 2;
+    }
+    const size_t count = labels.size();
+    mtmd_audio_word_span ctc{}, refined{};
+    t.assert_equal("combined traceback exceeds 64 MiB", -1,
+                   mtmd_audio_alignment_decode_chunks(chunks, 2, labels.data(), count, &count, 1, &ctc, &refined));
+    std::fill(labels.begin(), labels.end(), 0);
+    t.assert_equal("repeated labels require double steps", -1,
+                   mtmd_audio_alignment_decode(chunk, labels.data(), count, &count, 1, &ctc, &refined));
+}
+
+MAKE_TEST(test_audio_alignment_refinement_fallback) {
+    const float logits[] = { 10, 0, 0, 0, 10, 0 };
+    const float boundaries[8 * 2] = {};
+    const mtmd_audio_alignment_view chunk = { logits, boundaries, 1, 3, 8 };
+    const int32_t labels[] = { 0, 1 };
+    const size_t word_sizes[] = { 1, 1 };
+    mtmd_audio_word_span ctc[2] = {}, refined[2] = {};
+    t.assert_equal("two 40 ms spans fit but two 60 ms spans do not", 0,
+                   mtmd_audio_alignment_decode(chunk, labels, 2, word_sizes, 2, ctc, refined));
+    t.assert_equal("second label starts at the half frame", int64_t(4), ctc[1].start_frame);
+    t.assert_equal("fallback keeps the CTC start", ctc[1].start_frame, refined[1].start_frame);
+    t.assert_equal("fallback keeps the CTC end", ctc[1].end_frame, refined[1].end_frame);
+}
+
+MAKE_TEST(test_cohere_file_api_errors) {
+    char * output = nullptr;
+    t.assert_equal("null output rejected", 1, mtmd_cohere_run_file(nullptr, nullptr));
+    t.assert_equal("null options rejected", 1, mtmd_cohere_run_file(nullptr, &output));
+    t.assert_equal("error returned to caller", std::string("Cohere options are required"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params missing_paths{};
+    t.assert_equal("missing file paths rejected", 1, mtmd_cohere_run_file(&missing_paths, &output));
+    t.assert_equal("path validation message", std::string("decoder, encoder, tokenizer and audio paths are required"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false};
+    t.assert_equal("invalid language rejected", 1, mtmd_cohere_run_file(&malformed_language, &output));
+    t.assert_equal("language validation message", std::string("expected a two-letter language code or auto"),
+                   std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+}
+
 
 //
 // mtmd_image
