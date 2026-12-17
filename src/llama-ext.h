@@ -162,6 +162,9 @@ LLAMA_API int32_t llama_argmax_dev_rows(struct llama_context * ctx);
 // sequence (the root, then placeholders) whose tokens, parents and positions (root position + depth) the graph reads
 // from tree_dev; it copies tree_dev to tree_last, which llama_tree_last_get reads after the decode
 LLAMA_API bool    llama_set_tree_dev    (struct llama_context * ctx, int32_t n_nodes); // 0: off
+// whether dev runs the ops a tree built and verified on the device needs (GGML_OP_SPEC_TREE, _TREE_WALK, _TREE_MASK,
+// _NGRAM_HASH): the server's default for one greedy DFlash2 slot
+LLAMA_API bool    llama_tree_dev_supported(ggml_backend_dev_t dev);
 LLAMA_API int32_t llama_tree_dev_n_out  (const struct llama_context * ctx);
 LLAMA_API void    llama_tree_dev_next   (struct llama_context * ctx, bool value);
 LLAMA_API bool    llama_tree_dev_upload (struct llama_context * ctx, const int32_t * planes);

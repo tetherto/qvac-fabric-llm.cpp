@@ -126,7 +126,8 @@ struct llama_context {
     // a draft context's deferred draft batch writes the target's next tree there (llama_set_spec_tree)
     ggml_tensor * spec_tree_dst_get() const {
         llama_context * tgt = cparams.ctx_other;
-        return spec_accept.shape.n_seq > 0 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
+        // one sequence: the server verifies a device tree only when one slot generates
+        return spec_accept.shape.n_seq == 1 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
             tgt->get_tree_dev_n_out() == 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
     }
     ggml_tensor * get_tree_probe() const { return tree_probe; }

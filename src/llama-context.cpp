@@ -2217,6 +2217,24 @@ static ggml_tensor * llama_tensor_dev_view(ggml_backend_dev_t dev, ggml_tensor *
     return v;
 }
 
+bool llama_tree_dev_supported(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    // a backend that has the tree ops has NGRAM_HASH, which it takes at any size (the others' checks look at sizes)
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    t->op = GGML_OP_NGRAM_HASH;
+    const bool ok = ggml_backend_dev_supports_op(dev, t);
+    ggml_free(ctx);
+    return ok;
+}
+
 bool llama_context::set_tree_dev(int32_t n_nodes) {
     synchronize();
 
@@ -2236,7 +2254,7 @@ bool llama_context::set_tree_dev(int32_t n_nodes) {
     }
 
     ggml_backend_dev_t dev = model.dev_output();
-    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    if (!llama_tree_dev_supported(dev)) {
         return false;
     }
 

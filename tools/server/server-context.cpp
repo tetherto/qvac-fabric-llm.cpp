@@ -1530,17 +1530,25 @@ private:
 
         params_base = params;
 
-        // LLAMA_TREE_DEV: the verify takes its tokens from the device tree, and a token embedding lookup on the CPU would
-        // split its graph there, the host waiting for the drafter before it queues the rest. The lookup goes to the GPU
-        // (on unified memory the mapped weights are not copied), unless the user placed token_embd themselves
-        if (tree_dev_nodes() > 0) {
-            ggml_backend_dev_t gpu = nullptr;
-            for (size_t i = 0; i < ggml_backend_dev_count() && gpu == nullptr; ++i) {
-                const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
-                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    gpu = ggml_backend_dev_get(i);
-                }
+        // device trees (tree_dev_nodes): the verify takes its tokens from the device tree, and a token embedding lookup on
+        // the CPU would split its graph there, the host waiting for the drafter before it queues the rest. The lookup goes
+        // to the GPU, unless the user placed token_embd themselves. By default only where the mapped weights are not copied
+        // (unified memory: buffers from host pointers) and the GPU has the tree ops
+        ggml_backend_dev_t gpu = nullptr;
+        for (size_t i = 0; i < ggml_backend_dev_count() && gpu == nullptr; ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                gpu = ggml_backend_dev_get(i);
             }
+        }
+        bool gpu_host_ptr = false;
+        if (gpu != nullptr) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(gpu, &props);
+            gpu_host_ptr = props.caps.buffer_from_host_ptr;
+        }
+        if (tree_dev_env() > 0 || (tree_dev_env() < 0 && tree_dev_default_params(params_base) && gpu_host_ptr &&
+                                   llama_tree_dev_supported(gpu))) {
             auto & ov = params_base.tensor_buft_overrides;
             auto it = std::find_if(ov.begin(), ov.end(), [](const llama_model_tensor_buft_override & o) { return o.pattern == nullptr; });
             const bool user = std::any_of(ov.begin(), it, [](const llama_model_tensor_buft_override & o) {
@@ -1865,6 +1873,8 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        spec_accept_dev = false;
+        tree_dev_n      = 0;
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
 
@@ -1874,20 +1884,9 @@ private:
             if ((gpu_accept ? atoi(gpu_accept) != 0 : true) && common_speculative_drafts_trees(spec.get()) &&
                     llama_set_argmax_dev(ctx_tgt, true)) {
                 SRV_INF("%s", "the drafter accepts its trees on the device\n");
+                spec_accept_dev = true;
             }
-            if (tree_dev_nodes() > 0) {
-                // the drafter builds each next tree on the device and the verify reads it there (see tree_dev_on)
-                const auto & cal = common_speculative_lattice_tree_cal();
-                if (params_base.speculative.draft.n_auto || common_spec_lookup_n() > 0 || params_base.n_parallel != 1 ||
-                        !llama_set_tree_dev(ctx_tgt, tree_dev_nodes()) ||
-                        !llama_set_spec_tree(ctx_dft, tree_dev_nodes(), cal.data(), (int32_t) cal.size())) {
-                    SRV_WRN("%s", "LLAMA_TREE_DEV: needs one slot, no n-auto, no lookup chain and a device tree; off\n");
-                    llama_set_tree_dev(ctx_tgt, 0);
-                    tree_dev_off = true;
-                } else {
-                    SRV_INF("LLAMA_TREE_DEV: trees of %d draft entries built and verified on the device\n", tree_dev_nodes());
-                }
-            } else if (tree_dev_test_nodes() > 0) {
+            if (tree_dev_test_nodes() > 0) {
                 if (!llama_set_tree_dev(ctx_tgt, tree_dev_test_nodes())) {
                     SRV_ERR("%s", "LLAMA_TREE_DEV_TEST: no tree on the device\n");
                 } else {
@@ -1905,6 +1904,31 @@ private:
         spec_tree_multi_tgt = spec_tree_tgt && llama_tree_verify_multi_seq(ctx_tgt);
         if (spec && !spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
             SRV_WRN("%s", "LLAMA_SPEC_TREE is ignored: the target model or its memory does not verify trees\n");
+        }
+
+        // device trees: the drafter builds each next tree on the device and the verify reads it there, queued behind the
+        // drafter with no host step between them (see tree_dev_nodes). On by default where the server drafts trees with
+        // DFlash2 and accepts them on the device, the target's GPU has the tree ops, and the tree has a fixed size; the
+        // steps of one generating slot past the dense QSA steps use it, the others build their trees on the host
+        if (spec && tree_dev_test_nodes() <= 0 && tree_dev_env() != 0) {
+            const bool req = tree_dev_env() > 0;
+            const int  tree_env = common_spec_tree_env_get().mode;
+            const bool trees = spec_tree_tgt && common_speculative_drafts_trees(spec.get()) &&
+                (tree_env > 0 || (tree_env < 0 && llama_memory_gdn_tree(llama_get_memory(ctx_tgt))));
+            const int32_t n = req ? tree_dev_env() :
+                common_spec_tree_env_get().n > 0 ? common_spec_tree_env_get().n : common_speculative_n_max(spec.get());
+            const auto & cal = common_speculative_lattice_tree_cal();
+            if (tree_dev_default_params(params_base) && trees && spec_accept_dev &&
+                    llama_set_tree_dev(ctx_tgt, n) && llama_set_spec_tree(ctx_dft, n, cal.data(), (int32_t) cal.size())) {
+                tree_dev_n = n;
+                SRV_INF("device trees: trees of %d draft entries built and verified on the device (LLAMA_TREE_DEV=0: off)\n", n);
+            } else {
+                llama_set_tree_dev(ctx_tgt, 0);
+                if (req) {
+                    SRV_WRN("%s", "LLAMA_TREE_DEV: needs DFlash2 trees accepted on the device, no n-auto, no lookup chain and "
+                                  "a GPU with the tree ops; off\n");
+                }
+            }
         }
 
         if (!spec && params_base.speculative.has_synth()) {
@@ -4383,6 +4407,7 @@ private:
                             common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
                             slot.spec_draft.assign(n_dev, slot.sampled);
                             slot.spec_draft_parents.assign(n_dev, -1);
+                            slot.stats.n_draft_tokens += n_dev; // the drafting slots count theirs below
                             slot.spec_draft_est.clear();
                             const size_t n_rec = std::min<size_t>(slot.spec_prompt.size(), 16);
                             tree_dev_recent.assign(slot.spec_prompt.end() - n_rec, slot.spec_prompt.end());
@@ -5479,14 +5504,37 @@ private:
     // builds the next tree from its lattice (llama_set_spec_tree), and the next verify reads it there (llama_tree_dev_next)
     // with placeholders in the batch, so it is queued right after the target's results without waiting for the drafter.
     // The host learns the tree after the verify (llama_tree_last_get) for its accept
-    bool         tree_dev_off   = false;
+    // On by default (see load_model); LLAMA_TREE_DEV=0 off, N a tree of N draft entries
+    int32_t      tree_dev_n      = 0;
+    bool         spec_accept_dev = false; // the drafter accepts the verified trees on the device (spec_draft_deferred)
     llama_seq_id tree_dev_avail = -1;    // the drafter's last deferred batch built the next tree of this slot
     llama_seq_id tree_dev_step  = -1;    // the batch being built / just decoded verifies this slot's device tree
     std::vector<llama_token> tree_dev_recent;
 
     int32_t tree_dev_nodes() const {
-        static const int32_t n = getenv("LLAMA_TREE_DEV") ? atoi(getenv("LLAMA_TREE_DEV")) : 0;
-        return tree_dev_off ? 0 : n;
+        return tree_dev_n;
+    }
+
+    // LLAMA_TREE_DEV: -1 unset (the default), 0 off, N > 0 trees of N draft entries
+    static int32_t tree_dev_env() {
+        static const int32_t n = getenv("LLAMA_TREE_DEV") ? std::max(0, atoi(getenv("LLAMA_TREE_DEV"))) : -1;
+        return n;
+    }
+
+    // the parameters device trees need: a DFlash draft alone (draft-dflash loads a DFlash2 model as DFlash2, which
+    // common_speculative_drafts_trees checks once it is loaded), trees, a fixed tree size (no n-auto: it sizes each step's
+    // tree from the drafter's estimates on the host) and no prompt-lookup chain (merged into the tree on the host)
+    static bool tree_dev_default_params(const common_params & params) {
+        // (--spec-type appends to the default NONE)
+        const auto & types = params.speculative.types;
+        const auto is_dflash = [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        };
+        return std::any_of(types.begin(), types.end(), is_dflash) &&
+               std::all_of(types.begin(), types.end(), [&](common_speculative_type t) {
+                   return t == COMMON_SPECULATIVE_TYPE_NONE || is_dflash(t);
+               }) &&
+               common_spec_tree_env_get().mode != 0 && !params.speculative.draft.n_auto && common_spec_lookup_n() == 0;
     }
 
     // after a verify from the device tree: its tree into the slot's draft (placeholders until now), for the accept
