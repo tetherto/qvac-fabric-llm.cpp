@@ -183,6 +183,31 @@ struct Engine::Impl {
         if (!opts.backends_dir.empty())     det::set_backends_directory(opts.backends_dir);
         if (!opts.opencl_cache_dir.empty()) det::set_opencl_cache_dir(opts.opencl_cache_dir);
 
+        // Fit's memory-degrade: with a budget, Core ML is dropped when only the
+        // ggml verdict fits, for the workload and headroom the caller's fit
+        // assessed. It runs before this engine creates its backend or reads
+        // its voice, so it reads the same free memory fit_params reports.
+        bool degrade = false;
+#ifdef TTS_CPP_USE_COREML
+        if (opts.coreml.memory_budget_bytes) {
+            FitOptions fit;
+            fit.llm_gguf_path = llm_path;
+            fit.flow_gguf_path = flow_path;
+            fit.hift_gguf_path = hift_path;
+            fit.voice_gguf_path = voice_path;
+            fit.n_gpu_layers = opts.n_gpu_layers;
+            fit.vulkan_device = opts.vulkan_device;
+            fit.backend = opts.backend;
+            fit.backends_dir = opts.backends_dir;
+            fit.text_tokens = opts.fit_text_tokens;
+            fit.speech_tokens = opts.fit_speech_tokens;
+            fit.margin_bytes = opts.fit_margin_bytes;
+            fit.coreml = opts.coreml;
+            fit.coreml_ignore_prebuilt = opts.coreml_ignore_prebuilt;
+            degrade = fit_params(fit).coreml.disabled_reason == "memory";
+        }
+#endif
+
         // Automatic selection is constrained to the backends the CosyVoice3
         // graphs are parity-gated against (test-cosyvoice-{flow,llm,hift}-gpu):
         // OpenCL on Adreno, Metal on Apple, and Vulkan on desktop hosts.  The
@@ -267,30 +292,6 @@ struct Engine::Impl {
                                              : "transcript given: zero-shot mode");
         }
 
-        // Fit's memory-degrade: with a budget, Core ML is dropped when only the
-        // ggml verdict fits, for the workload and headroom the caller's fit
-        // assessed. The other stages load per synthesis, so this reads the
-        // same free memory fit_params reports.
-        bool degrade = false;
-#ifdef TTS_CPP_USE_COREML
-        if (opts.coreml.memory_budget_bytes) {
-            FitOptions fit;
-            fit.llm_gguf_path = llm_path_;
-            fit.flow_gguf_path = flow_path_;
-            fit.hift_gguf_path = hift_path_;
-            fit.voice_gguf_path = voice_path;
-            fit.n_gpu_layers = opts.n_gpu_layers;
-            fit.vulkan_device = opts.vulkan_device;
-            fit.backend = opts.backend;
-            fit.backends_dir = opts.backends_dir;
-            fit.text_tokens = opts.fit_text_tokens;
-            fit.speech_tokens = opts.fit_speech_tokens;
-            fit.margin_bytes = opts.fit_margin_bytes;
-            fit.coreml = opts.coreml;
-            fit.coreml_ignore_prebuilt = opts.coreml_ignore_prebuilt;
-            degrade = fit_params(fit).coreml.disabled_reason == "memory";
-        }
-#endif
         coreml_stages = cosyvoice_coreml_stages::create(flow_path_, hift_path_, opts.coreml,
                                                         opts.coreml_ignore_prebuilt, degrade);
         // The LM and flow-DiT sidecars load now, on the units resolved once
