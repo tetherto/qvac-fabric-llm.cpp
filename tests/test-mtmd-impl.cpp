@@ -9,6 +9,7 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "models/models.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 
@@ -144,6 +145,14 @@ MAKE_TEST(test_cohere_file_api_errors) {
     t.assert_equal("a CPU run does not resolve the device", std::string::npos,
                    std::string(output ? output : "").find("unknown device"));
     mtmd_cohere_free_string(output);
+}
+
+MAKE_TEST(test_cohere_direct_subsampling_backends) {
+    t.assert_equal("OpenCL uses the direct convolution", true,
+                   mtmd_graph_cohere_asr_v2::uses_direct_subsampling("OpenCL"));
+    t.assert_equal("the Hexagon NPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("HTP"));
+    t.assert_equal("the CPU keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling("CPU"));
+    t.assert_equal("a missing registry keeps im2col", false, mtmd_graph_cohere_asr_v2::uses_direct_subsampling(""));
 }
 
 

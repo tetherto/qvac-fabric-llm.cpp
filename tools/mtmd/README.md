@@ -124,6 +124,12 @@ seconds. Encoder times are for the second and third chunk.
 The first chunk takes longer on the GPU, 1.8 s for Nano and 2.6 s for the full
 model, because OpenCL compiles its attention kernels on first use.
 
+On OpenCL the first subsampling convolution uses the direct convolution
+operator. Its im2col form has nine taps per output, which Adreno multiplies on
+its slowest kernel at 180 ms per chunk. Every other backend keeps the im2col
+form: Hexagon computes direct convolutions in half precision, and with it one
+of the 28 fixture clips of the full model lost a comma.
+
 The full model's encoder has 160-wide attention heads, a size the OpenCL flash
 attention kernels do not cover, so those layers run the explicit attention
 path. Adding the head size was measured and left out: it saved 7% on a warm

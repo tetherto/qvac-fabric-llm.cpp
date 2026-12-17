@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -724,10 +725,12 @@ struct mtmd_graph_cohere_asr_v2 : mtmd_graph {
 
     const bool align;
     const bool embeddings;
+    const bool direct_subsampling;
     mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img,
-                            bool align, bool embeddings)
-        : mtmd_graph(ctx, img), align(align), embeddings(embeddings) {}
+                            bool align, bool embeddings);
     ggml_cgraph * build() override;
+    static bool uses_direct_subsampling(std::string_view backend_registry);
+    ggml_tensor * subsampling_conv(ggml_tensor * input) const;
     ggml_tensor * boundary_logits(ggml_tensor * mel, ggml_tensor * encoder) const;
     ggml_tensor * boundary_conv(ggml_tensor * input, const mtmd_model::cohere_alignment_head::affine & layer,
                                 int dilation) const;
