@@ -30,20 +30,13 @@ const uint ROWS_PER_WG = 16;
 const uint MAX_TILES = 3;
 const uint TILES = (NUM_COLS + TILE - 1) / TILE;
 const uint SUB = 32;
-#if defined(DATA_A_Q8_0)
 // a Q8_0 block is one sub-block; two per unit keep every wave busy at K = 256
-#define SUBS_PER_UNIT_N 2
+const uint SUBS_PER_UNIT = 2;
 const uint BLOCKS_PER_UNIT = 2;
-#else
-#define SUBS_PER_UNIT_N 8
-const uint BLOCKS_PER_UNIT = 1;
-#endif
-const uint SUBS_PER_UNIT = SUBS_PER_UNIT_N;
 const uint UNIT = SUBS_PER_UNIT * SUB;
 const uint NWAVES = BLOCK_SIZE / WAVE;
 const uint CM_ELEMS = 8;
 const uint Q8_1_PER_X4 = 4;
-const uint Q45_K_SCALE_BYTES = 12;
 
 // per wave, two slots of unit scales [tile][sub][column parity][8 columns], so a lane reads its 8 columns contiguously
 const uint DS_TILE_U32 = SUBS_PER_UNIT * TILE;
@@ -72,17 +65,9 @@ uint ds_slot(const uint u) {
 
 void stage_tile_scales(const uint u, const uint t) {
     const uint o = ds_slot(u) + t * DS_TILE_U32 + (lane_row % 2) * (TILE / 2) + lane_row / 2;
-#if SUBS_PER_UNIT_N == 8
-    // lane (column lane_row, x4 block lane_half of the unit) copies the four ds of that x4 block
-    const uint xb = (col_q8_1[t] + u * SUBS_PER_UNIT) / Q8_1_PER_X4 + lane_half;
-    [[unroll]] for (uint i = 0; i < Q8_1_PER_X4; ++i) {
-        ds_sh[o + (lane_half * Q8_1_PER_X4 + i) * TILE] = packFloat2x16(data_b_v4[xb].ds[i]);
-    }
-#else
     // lane (column lane_row, sub-block lane_half of the unit) copies the ds of that sub-block
     const uint blk = col_q8_1[t] + u * SUBS_PER_UNIT + lane_half;
     ds_sh[o + lane_half * TILE] = packFloat2x16(data_b_v4[blk / Q8_1_PER_X4].ds[blk % Q8_1_PER_X4]);
-#endif
 }
 
 void stage_unit_scales(const uint u) {
@@ -131,11 +116,7 @@ void set_wgt(const uint hh, const uvec4 v) {
 void build_act(const uint u, const uint s, const uint t) {
     const uint blk = col_q8_1[t] + u * SUBS_PER_UNIT + s;
     const uint xb = blk / Q8_1_PER_X4;
-#if SUBS_PER_UNIT_N == 8
-    const uint q8_sub = s % Q8_1_PER_X4;
-#else
     const uint q8_sub = blk % Q8_1_PER_X4;
-#endif
     uvec4 lo, hi;
     split_halves(uvec4(data_b_v4[xb].qs[q8_sub * 2 + lane_half]), lo, hi);
     set_act(0, lo);
@@ -187,67 +168,6 @@ void accumulate_unit(const uint ib, const uint u, inout float sums[MAX_TILES][CM
                     sums[t][e] += d * ds[e].x * float(acc[e]);
                 }
             }
-        }
-    }
-}
-#elif defined(DATA_A_Q6_K)
-const uint Q6_K_QL_U16 = 16;
-const uint Q6_K_QH_U16 = 8;
-
-uvec4 q6_k_pairs(const uint ib, const bool qh_half, const uint idx) {
-    uvec4 w;
-    [[unroll]] for (uint i = 0; i < 4; ++i) {
-        const uint lo = qh_half ? uint(data_a_packed16[ib].qh[idx + 2 * i]) : uint(data_a_packed16[ib].ql[idx + 2 * i]);
-        const uint hi = qh_half ? uint(data_a_packed16[ib].qh[idx + 2 * i + 1]) : uint(data_a_packed16[ib].ql[idx + 2 * i + 1]);
-        w[i] = lo | (hi << 16);
-    }
-    return w;
-}
-
-// the 16 signed values of 16-value group 2 s + lane_half of the unit
-uvec4 q6_k_values(const uint ib, const uint s) {
-    // quarter q of a 128-value half H: ql bytes 64 H + 32 (q % 2) + [16 lane_half, +16) shifted by 4 (q / 2), qh bytes 32 H + [16 lane_half, +16) shifted by 2 q
-    const uint hv = s / 4;
-    const uint q = s % 4;
-    const uvec4 ql = q6_k_pairs(ib, false, 32 * hv + (q % 2) * Q6_K_QL_U16 + 8 * lane_half);
-    const uvec4 qh = q6_k_pairs(ib, true, 16 * hv + 8 * lane_half);
-    const uvec4 v = ((ql >> (4 * (q / 2))) & 0x0F0F0F0F) | (((qh >> (2 * q)) & 0x03030303) << 4);
-    return ((v ^ 0x80808080) - 0x20202020) ^ 0x80808080;
-}
-
-void accumulate_unit(const uint ib, const uint u, inout float sums[MAX_TILES][CM_ELEMS]) {
-    const float d = float(data_a_packed16[ib].d);
-    stage_unit_scales(u);
-    shared_barrier();
-
-    float sum_d[MAX_TILES][CM_ELEMS];
-    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
-        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
-            sum_d[t][e] = 0.0;
-        }
-    }
-    [[unroll]] for (uint s = 0; s < SUBS_PER_UNIT; ++s) {
-        // the two int8 scales of the 16-value groups of sub-block s share one 16-bit word
-        const int sp = int(data_a_packed16[ib].scales[s]);
-        const int sc0 = bitfieldExtract(sp, 0, 8);
-        const int sc1 = bitfieldExtract(sp, 8, 8);
-        build_wgt(q6_k_values(ib, s));
-        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
-            if (t < TILES) {
-                build_act(u, s, t);
-                const acc_mat acc0 = mul_half(0);
-                const acc_mat acc1 = mul_half(1);
-                vec2 ds[CM_ELEMS];
-                load_act_scales(u, s, t, ds);
-                [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
-                    sum_d[t][e] += ds[e].x * float(acc0[e] * sc0 + acc1[e] * sc1);
-                }
-            }
-        }
-    }
-    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
-        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
-            sums[t][e] += d * sum_d[t][e];
         }
     }
 }
