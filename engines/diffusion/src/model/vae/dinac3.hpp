@@ -208,20 +208,28 @@ namespace DFlowNative {
             require(latents.size() == size_t(width) * height * 96, "VAE latent size mismatch");
             auto features = trunk(latents, width, height);
             std::vector<float> rgb(size_t(width) * height * 256 * 3);
-            constexpr int tile = 8, halo = 9;
-            for (int y = 0; y < height; y += tile)
-                for (int x = 0; x < width; x += tile) {
+            constexpr int tile = 24, halo = 9;
+            auto origin = [](int at, int size) { return std::min(std::max(0, at - halo), std::max(0, size - tile - 2 * halo)); };
+            // Adjacent output tiles can share the same clipped input patch at image borders.
+            for (int y = 0, next_y; y < height; y = next_y) {
+                const int sy = origin(y, height);
+                for (next_y = y + tile; next_y < height && origin(next_y, height) == sy; next_y += tile) {
+                }
+                for (int x = 0, next_x; x < width; x = next_x) {
                     const int sh = std::min(height, tile + 2 * halo), sw = std::min(width, tile + 2 * halo);
-                    const int sy = std::min(std::max(0, y - halo), height - sh), sx = std::min(std::max(0, x - halo), width - sw);
+                    const int sx = origin(x, width);
+                    for (next_x = x + tile; next_x < width && origin(next_x, width) == sx; next_x += tile) {
+                    }
                     std::vector<float> patch(size_t(sw) * sh * 1152);
                     for (int row = 0; row < sh; ++row)
                         std::copy_n(features.data() + ((sy + row) * width + sx) * 1152, sw * 1152, patch.data() + row * sw * 1152);
                     const auto decoded = head(patch, sw, sh);
-                    const int rows = std::min(tile, height - y) * 16, columns = std::min(tile, width - x) * 16;
+                    const int rows = (std::min(next_y, height) - y) * 16, columns = (std::min(next_x, width) - x) * 16;
                     for (int row = 0; row < rows; ++row)
                         std::copy_n(decoded.data() + (((y - sy) * 16 + row) * sw * 16 + (x - sx) * 16) * 3,
                                     columns * 3, rgb.data() + ((y * 16 + row) * width * 16 + x * 16) * 3);
                 }
+            }
             return rgb;
         }
     };
