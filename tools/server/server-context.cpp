@@ -66,6 +66,12 @@ static bool server_configure_prompt_copy(common_params & params, const llama_mod
     return false;
 }
 
+static bool server_prompt_copy_is_sole_unsupported(const common_params & params) {
+    const auto & types = params.speculative.types;
+    return types.size() == 1 && types.front() == COMMON_SPECULATIVE_TYPE_NGRAM_COPY &&
+           !(params.n_parallel == 1 && common_speculative_supports_prompt_copy(params.speculative));
+}
+
 static bool server_prompt_copy_is_greedy(const common_params_sampling & sampling) {
     const auto has = [&](common_sampler_type type) {
         return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
@@ -1392,6 +1398,10 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (server_prompt_copy_is_sole_unsupported(params_base)) {
+            SRV_ERR("%s", "ngram-copy is the only speculator and needs --parallel 1 (the server default is 4)\n");
+            return false;
+        }
         const auto output_limits = server_output_limits(params_base);
         int32_t copy_rows = server_configure_prompt_copy(params_base) ?
             common_speculative_get_output_limits(params_base.n_batch, 1, common_speculative_n_max(&params_base.speculative)).total : 0;

@@ -1075,11 +1075,19 @@ static void test_prompt_copy_server(const std::string & which, const char * mode
         GGML_ASSERT(ordinary.n_draft_tokens == copy.n_draft_tokens && ordinary.n_draft_accepted == copy.n_draft_accepted);
         return;
     }
+    if (which == "only-copy-slots") {
+        // The copy is the only speculator and cannot run on four slots: the server refuses to start.
+        params.n_parallel = 4;
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_COPY};
+        server_context ctx([](server_spec_time_point, int32_t) -> int64_t { return 0; });
+        GGML_ASSERT(!ctx.load_model(params));
+        return;
+    }
     params.speculative.draft.n_auto = which == "replay" || which == "terminal" || which == "n-auto-copy";
     if (which != "default") {
         params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_COPY};
     }
-    if (which == "n-auto-copy") {
+    if (which == "n-auto-copy" || which == "slots") {
         // An n-gram key longer than the output never hits, so only the copy drafts and the controller settles on k = draft.
         params.speculative.ngram_simple.size_n = 24;
         params.speculative.ngram_simple.size_m = draft;

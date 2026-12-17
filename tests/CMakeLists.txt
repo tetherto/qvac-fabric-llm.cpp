@@ -422,7 +422,7 @@ if (TARGET test-server-component)
         ARGS --prompt-copy replay "${COPY_TARGET_DIR}/qwen4exp-dense.gguf")
     set_tests_properties(test-server-ngram-copy-replay PROPERTIES
         FIXTURES_REQUIRED copy-model ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_TRACE=1")
-    foreach(case auto-miss n-auto-copy terminal context-limit context-shift slots stateful sampling attached default)
+    foreach(case auto-miss n-auto-copy terminal context-limit context-shift slots only-copy-slots stateful sampling attached default)
         llama_test(test-server-component NAME test-server-ngram-copy-${case} LABEL behavior
             ARGS --prompt-copy ${case} "${SPEC_TARGET_DIR}/llama-dense.gguf")
         set_tests_properties(test-server-ngram-copy-${case} PROPERTIES
