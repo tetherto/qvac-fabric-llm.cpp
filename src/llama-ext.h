@@ -169,7 +169,6 @@ LLAMA_API int32_t llama_tree_dev_n_out  (const struct llama_context * ctx);
 LLAMA_API void    llama_tree_dev_next   (struct llama_context * ctx, bool value);
 LLAMA_API bool    llama_tree_dev_upload (struct llama_context * ctx, const int32_t * planes);
 LLAMA_API bool    llama_tree_last_get   (struct llama_context * ctx, int32_t * planes);
-LLAMA_API bool    llama_tree_probe_get  (struct llama_context * ctx, int32_t * data, int32_t n); // debug, LLAMA_TREE_PROBE
 
 struct llama_spec_accept_seq {
     llama_seq_id seq_id;

@@ -2270,9 +2270,6 @@ bool llama_context::set_tree_dev(int32_t n_nodes) {
     tree_last = ggml_new_tensor_2d(ctx_tree_dev.get(), GGML_TYPE_I32, tree_dev_n_out, 6);
     ggml_set_name(tree_dev,  "tree_dev");
     ggml_set_name(tree_last, "tree_last");
-    // debug (LLAMA_TREE_PROBE): room for a tensor of the verify graph
-    tree_probe = ggml_new_tensor_1d(ctx_tree_dev.get(), GGML_TYPE_I32, 65536);
-    ggml_set_name(tree_probe, "tree_probe");
 
     buf_tree_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tree_dev.get(), ggml_backend_dev_buffer_type(dev)));
     if (!buf_tree_dev) {
@@ -4782,7 +4779,6 @@ llm_graph_params llama_context::graph_params(
         /*.ple_embd_tree =*/ ubatch.tree_dev ? ple_embd_tree : nullptr,
         /*.tree_dev      =*/ ubatch.tree_dev ? tree_dev  : nullptr,
         /*.tree_last     =*/ ubatch.tree_dev ? tree_last : nullptr,
-        /*.tree_probe    =*/ ubatch.tree_dev ? tree_probe : nullptr,
         /*.spec_tree_dst =*/ spec_tree_dst_get(),
         /*.spec_tree_src =*/ spec_accept.shape.tree_dev && cparams.ctx_other ? cparams.ctx_other->get_tree_last() : nullptr,
         /*.spec_tree     =*/ spec_tree_dst_get() ? &spec_tree_cfg : nullptr,
@@ -6767,16 +6763,6 @@ bool llama_set_spec_tree(llama_context * ctx, int32_t n_nodes, const float * cal
     }
     ctx->spec_tree_cfg.n_nodes = n_nodes;
     ctx->spec_tree_cfg.cal.assign(cal, cal + n_cal);
-    return true;
-}
-
-bool llama_tree_probe_get(llama_context * ctx, int32_t * data, int32_t n) {
-    ggml_tensor * t = ctx->get_tree_probe();
-    if (t == nullptr) {
-        return false;
-    }
-    ctx->synchronize();
-    ggml_backend_tensor_get(t, data, 0, std::min<size_t>(n, 65536)*sizeof(int32_t));
     return true;
 }
 

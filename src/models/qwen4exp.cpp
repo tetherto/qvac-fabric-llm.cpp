@@ -921,7 +921,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 64)) {
+    if (ubatch.tree_dev) {
         // the tree on the device: its rows' pool members, visibility, tails and positions from the device's parents
         GGML_ASSERT(!inp->dense && ubatch.n_seqs == 1 && kpool >= 2);
         const int64_t n  = n_tokens;
@@ -963,13 +963,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         // the tail: the (rank + 1) % kpool cells down the path, then before the root
         inp->tail_idxs = ggml_tree_walk(ctx0, par, cells, hcells, nullptr, ph_rank,
                 0, 1, (int32_t) k1, 0, (int32_t) kpool, sentinel, 0, 0, 0, 0, 0, 0, 0);
-        if (getenv("LLAMA_TREE_PROBE")) {
-            cb(inp->pool_idxs_h, "kpool_idxs_h", -1);
-            cb(inp->new_pool_idxs_h, "kpool_new_idxs_h", -1);
-            cb(inp->new_pool_pos_h, "kpool_new_pos_h", -1);
-            cb(inp->pool_mask_h, "kpool_mask_h", -1);
-            cb(inp->tail_idxs_h, "kpool_tail_h", -1);
-        }
         cb(inp->pool_idxs, "kpool_idxs_tree", -1);
         cb(inp->new_pool_idxs, "kpool_new_idxs_tree", -1);
         cb(inp->new_pool_pos, "kpool_new_pos_tree", -1);
@@ -1985,7 +1978,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ggml_tensor * rows  = ple_inp->rows;
     ggml_tensor * table = model.per_layer_tok_embd;
 
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 32)) {
+    if (ubatch.tree_dev) {
         // the tree on the device: each token's window along its path in the device's tree, past the root the root's
         // predecessors, hashed there; the rows are gathered from the device's view of the table
         const int64_t n_gram = hparams.ple_ngram_size;

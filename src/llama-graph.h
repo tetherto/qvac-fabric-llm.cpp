@@ -309,7 +309,6 @@ public:
 
 // tree verify (llama_ubatch::is_tree, a tree per sequence): the parent of each token and tables of the columns that the token
 // convolutions read along each token's path, see llm_graph_context::build_tree_cols
-int llama_tree_dev_off(); // debug, see llama-graph.cpp
 
 class llm_graph_input_tree : public llm_graph_input_i {
 public:
@@ -1018,7 +1017,6 @@ struct llm_graph_params {
     ggml_tensor * ple_embd_tree = nullptr; // own per-layer token embeddings on the device, likewise
     ggml_tensor * tree_dev      = nullptr; // a tree verify's tree on the device (read), see llama_set_tree_dev
     ggml_tensor * tree_last     = nullptr; // its copy (write)
-    ggml_tensor * tree_probe    = nullptr; // debug, LLAMA_TREE_PROBE
     ggml_tensor * spec_tree_dst = nullptr; // ctx_other's tree_dev (write): the tree of its next verify
     ggml_tensor * spec_tree_src = nullptr; // ctx_other's tree_last (read): the trees of a deferred acceptance
     const llama_spec_tree_cfg * spec_tree = nullptr;
@@ -1356,7 +1354,6 @@ struct llm_graph_context {
     ggml_tensor * tok_embd_src;
     ggml_tensor * tree_dev;
     ggml_tensor * tree_last;
-    ggml_tensor * tree_probe;
     ggml_tensor * spec_tree_dst;
     ggml_tensor * spec_tree_src;
     const llama_spec_tree_cfg * spec_tree;
@@ -1365,8 +1362,6 @@ struct llm_graph_context {
 
     // the tree on the device (llama_ubatch::tree_dev): the verify's copy of tree_dev, read by every input derived from it
     mutable ggml_tensor * tree_planes = nullptr;
-    mutable uint32_t      probed_mask = 0;     // debug, LLAMA_TREE_PROBE
-    mutable int           probe_seen  = 0;
     mutable std::vector<std::pair<std::vector<int32_t>, ggml_tensor *>> tree_dev_cols; // {n_hist, steps...} -> table
 
     const llama_spec_accept_state * spec_accept;

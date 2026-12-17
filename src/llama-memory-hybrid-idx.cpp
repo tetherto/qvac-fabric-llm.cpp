@@ -964,7 +964,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
         for (uint32_t i = 0; i < nt; ++i) {
             // the tree on the device: any row may end a pool, the graph masks the ones that do not
-            if (!(ubatch.tree_dev && !(llama_tree_dev_off() & 64)) && (st.tree_rank[i] + 1) % kpool != 0) {
+            if (!ubatch.tree_dev && (st.tree_rank[i] + 1) % kpool != 0) {
                 continue;
             }
             const llama_seq_id s  = ubatch.seq_id[i][0];
@@ -1360,7 +1360,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         const llama_pos    p = ubatch->pos[i];
         const auto & sq = lay.seqs[s];
 
-        const uint32_t n_tail = st.tree && ubatch->tree_dev && !(llama_tree_dev_off() & 64) ? kpool - 1 : by_order ?
+        const uint32_t n_tail = st.tree && ubatch->tree_dev ? kpool - 1 : by_order ?
             (uint32_t) ((rank[i] + 1) % kpool) :
             (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
 

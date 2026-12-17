@@ -130,7 +130,6 @@ struct llama_context {
         return spec_accept.shape.n_seq == 1 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
             tgt->get_tree_dev_n_out() >= 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
     }
-    ggml_tensor * get_tree_probe() const { return tree_probe; }
     int32_t       get_tree_dev_n_out() const { return tree_dev_n_out; }
 
     // a draft context: its deferred draft batches build the target's next tree (llama_set_spec_tree)
@@ -724,7 +723,6 @@ private:
     ggml_backend_buffer_ptr buf_tree_dev;
     ggml_tensor *           tree_dev       = nullptr;
     ggml_tensor *           tree_last      = nullptr;
-    ggml_tensor *           tree_probe     = nullptr;
     int32_t                 tree_dev_n_out = 0;
     bool                    tree_dev_next  = false; // the next decode's tree comes from tree_dev
     // tables the tree verify gathers on the device: the token and the per-layer token embeddings as the device reads them

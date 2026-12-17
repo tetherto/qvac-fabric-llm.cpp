@@ -5597,23 +5597,6 @@ private:
         }
         tree_dev_test_slot = slot.id;
 
-        // LLAMA_TREE_DEV_TRACE=path (debug): each verified tree, its root position, then tokens and parents
-        static const char * trace = getenv("LLAMA_TREE_DEV_TRACE");
-        if (trace) {
-            FILE * f = fopen(trace, "a");
-            fprintf(f, "%d |", (int) root);
-            for (int32_t i = 0; i < n; ++i) {
-                fprintf(f, " %d:%d", planes[0*n_out + i], planes[1*n_out + i]);
-            }
-            fprintf(f, "\n");
-            fclose(f);
-        }
-
-        static int64_t n_fill = 0;
-        if (getenv("LLAMA_TREE_DEV_LOG") && ++n_fill % 32 == 0) {
-            SRV_INF("LLAMA_TREE_DEV: %lld verifies from the device tree\n", (long long) n_fill);
-        }
-
         // --spec-draft-n-auto: the tree's estimates into the means, the planned size and the calibration of its ranks
         if (params_base.speculative.draft.n_auto && spec_n_auto.ready()) {
             spec_tree_size({ &slot }, false, true);
@@ -5657,9 +5640,8 @@ private:
         llama_tree_dev_upload(ctx_tgt, planes.data());
 
         saved = toks;
-        static const bool keep = getenv("LLAMA_TREE_DEV_TEST_KEEP") && atoi(getenv("LLAMA_TREE_DEV_TEST_KEEP")) != 0;
-        const llama_pos root = keep ? INT32_MIN : toks[0].pos[0];
-        for (int32_t i = 1; i < n && !keep; ++i) {
+        const llama_pos root = toks[0].pos[0];
+        for (int32_t i = 1; i < n; ++i) {
             auto & t = toks[i];
             for (auto & p : t.pos) {
                 if (p == t.pos[0]) {
@@ -5824,24 +5806,6 @@ private:
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (tree_dev_test) {
                 batch.view.tokens = std::move(tree_saved);
-                static int n_probe = 0;
-                if (getenv("LLAMA_TREE_PROBE") && ret == 0 && n_probe++ < 2) {
-                    const int32_t n_probe_vals = getenv("LLAMA_TREE_PROBE_N") ? atoi(getenv("LLAMA_TREE_PROBE_N")) : 32;
-                    std::vector<int32_t> vals(n_probe_vals);
-                    llama_tree_probe_get(ctx_tgt, vals.data(), n_probe_vals);
-                    std::string s;
-                    const bool as_f32 = getenv("LLAMA_TREE_PROBE_F32") != nullptr;
-                    for (int32_t v : vals) {
-                        if (as_f32) {
-                            float f;
-                            memcpy(&f, &v, 4);
-                            s += std::to_string(f) + " ";
-                        } else {
-                            s += std::to_string(v) + " ";
-                        }
-                    }
-                    SRV_INF("tree probe %s: %s\n", getenv("LLAMA_TREE_PROBE"), s.c_str());
-                }
             }
             // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next
             // blocks behind the verify, before the host has the target's results
@@ -5850,38 +5814,6 @@ private:
             }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
-            }
-            // LLAMA_TREE_DUMP=path (debug): the logits of the first tree batches, appended as {n_rows, n_vocab, rows}
-            static const char * dump = getenv("LLAMA_TREE_DUMP");
-            static int n_dumped = 0;
-            if (ret == 0 && dump && n_dumped < 4 && off == 0 && batch.view.size() > 1 && batch.view.tokens[0].tree_parent == -1) {
-                FILE * f = fopen(dump, "ab");
-                const int32_t n  = batch.view.size();
-                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                fwrite(&n, 4, 1, f);
-                fwrite(&nv, 4, 1, f);
-                for (int32_t i = 0; i < n; ++i) {
-                    const int32_t tp[2] = { batch.view.tokens[i].id, batch.view.tokens[i].tree_parent };
-                    fwrite(tp, 4, 2, f);
-                    fwrite(llama_get_logits_ith(ctx_tgt, i), sizeof(float), nv, f);
-                }
-                fclose(f);
-                ++n_dumped;
-            }
-            // LLAMA_PLAIN_DUMP=path (debug): the logits of the first one-token batches, the reference of the tree dumps
-            static const char * pdump = getenv("LLAMA_PLAIN_DUMP");
-            static int n_pdumped = 0;
-            if (ret == 0 && pdump && n_pdumped < 48 && off == 0 && batch.view.size() == 1) {
-                FILE * f = fopen(pdump, "ab");
-                const int32_t n  = 1;
-                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                fwrite(&n, 4, 1, f);
-                fwrite(&nv, 4, 1, f);
-                const int32_t tp[2] = { batch.view.tokens[0].id, -1 };
-                fwrite(tp, 4, 2, f);
-                fwrite(llama_get_logits_ith(ctx_tgt, 0), sizeof(float), nv, f);
-                fclose(f);
-                ++n_pdumped;
             }
         });
 

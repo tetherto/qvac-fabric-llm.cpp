@@ -588,15 +588,6 @@ void llm_graph_input_tree::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(parents->ne[0] == n_tokens);
         ggml_backend_tensor_set(parents, ubatch->tree_parent, 0, n_tokens*sizeof(int32_t));
     }
-    if (getenv("LLAMA_TREE_DEV_PRINT") && ubatch->tree_dev) {
-        static int n_print = 0;
-        if (n_print++ < 3) {
-            for (int64_t i = 0; i < n_tokens; ++i) {
-                fprintf(stderr, "tree ubatch %lld: tok %d parent %d pos %d\n", (long long) i, ubatch->token ? ubatch->token[i] : -1,
-                        ubatch->tree_parent[i], ubatch->pos[i]);
-            }
-        }
-    }
     if (pos_root && pos_root->buffer) {
         GGML_ASSERT(ubatch->tree_dev && pos_root->ne[0] == n_tokens);
         std::vector<int32_t> pr(n_tokens, ubatch->pos[0]);
@@ -1834,7 +1825,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     tok_embd_src     (params.tok_embd_src),
     tree_dev         (params.tree_dev),
     tree_last        (params.tree_last),
-    tree_probe       (params.tree_probe),
     spec_tree_dst    (params.spec_tree_dst),
     spec_tree_src    (params.spec_tree_src),
     spec_tree        (params.spec_tree),
@@ -1854,42 +1844,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
-    }
-    // LLAMA_TREE_PROBE=a[,b...] (debug): the first tensor of each name (I32, or F32 as its bits) into the 4096-element region
-    // j of the probe; LLAMA_TREE_PROBE_OFF: the first element; LLAMA_TREE_PROBE_NTH: the n-th tensor of a single name
-    static const std::vector<std::string> probes = [] {
-        std::vector<std::string> v;
-        const char * e = getenv("LLAMA_TREE_PROBE");
-        std::string cur_s;
-        for (const char * c = e ? e : ""; ; ++c) {
-            if (*c == ',' || *c == 0) {
-                if (!cur_s.empty()) v.push_back(cur_s);
-                cur_s.clear();
-                if (*c == 0) break;
-            } else {
-                cur_s += *c;
-            }
-        }
-        return v;
-    }();
-    static const int probe_nth = getenv("LLAMA_TREE_PROBE_NTH") ? atoi(getenv("LLAMA_TREE_PROBE_NTH")) : 0;
-    if (!probes.empty() && tree_probe && (cur->type == GGML_TYPE_I32 || cur->type == GGML_TYPE_F32 || cur->type == GGML_TYPE_F16)) {
-        for (size_t j = 0; j < probes.size() && j < 32; ++j) {
-            if (probes[j] != name || (probed_mask >> j & 1)) {
-                continue;
-            }
-            if (probes.size() == 1 && probe_seen++ != probe_nth) {
-                continue;
-            }
-            probed_mask |= 1u << j;
-            const int64_t region = probes.size() == 1 ? ggml_nelements(tree_probe) : 4096;
-            static const int64_t off = getenv("LLAMA_TREE_PROBE_OFF") ? atoll(getenv("LLAMA_TREE_PROBE_OFF")) : 0;
-            const int64_t n = std::min<int64_t>(ggml_nelements(cur) - off, region);
-            ggml_tensor * src = ggml_view_1d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n, off*ggml_element_size(cur));
-            ggml_tensor * dst = ggml_view_1d(ctx0, tree_probe, n, j*region*sizeof(int32_t));
-            dst->type = cur->type == GGML_TYPE_I32 ? GGML_TYPE_I32 : GGML_TYPE_F32; // F16 goes over as F32
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
-        }
     }
 }
 
@@ -3006,13 +2960,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 // input embeddings with optional lora
 static llm_graph_input_tree * llm_graph_get_inp_tree(llm_graph_context & ctx);
 
-// LLAMA_TREE_DEV_OFF (debug): a bitmask of the device tree's inputs that stay the host's, 1 tokens, 2 positions,
-// 4 parents, 8 conv columns, 16 rec_idx, 32 PLE rows, 64 k-pools (with LLAMA_TREE_DEV_TEST_KEEP=1 the batch keeps the tree)
-int llama_tree_dev_off() {
-    static const int v = getenv("LLAMA_TREE_DEV_OFF") ? atoi(getenv("LLAMA_TREE_DEV_OFF")) : 0;
-    return v;
-}
-
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
@@ -3113,7 +3060,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     // a tree on the device: its tokens, from the device's copy of the embeddings (the host's would be read before the
     // drafter writes them)
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 1)) {
+    if (ubatch.tree_dev) {
         GGML_ASSERT(tok_embd_tree != nullptr);
         embd0 = ggml_get_rows(ctx0, tok_embd_tree, build_tree_plane(0));
     }
@@ -3219,7 +3166,7 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
 
     res->add_input(std::move(inp));
 
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 2)) {
+    if (ubatch.tree_dev) {
         // the root's position plus the depth, in the sections of a text token ([p, p, p, 0] with 4)
         auto * it = llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this));
         if (!it->pos_root) {
@@ -4567,14 +4514,14 @@ static llm_graph_input_tree * llm_graph_get_inp_tree(llm_graph_context & ctx) {
 }
 
 ggml_tensor * llm_graph_context::build_tree_parents() const {
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 4)) {
+    if (ubatch.tree_dev) {
         return build_tree_plane(1);
     }
     return llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this))->parents;
 }
 
 void llm_graph_context::build_tree_rec_idx(llm_graph_input_rs * inp) const {
-    if (!ubatch.tree_dev || inp->rec_idx == nullptr || (llama_tree_dev_off() & 16)) {
+    if (!ubatch.tree_dev || inp->rec_idx == nullptr) {
         return;
     }
     // the parents within the seq at 3 + K .. (see llama_memory_recurrent::set_input_gdn_deferred): a row's parent row,
@@ -4585,9 +4532,6 @@ void llm_graph_context::build_tree_rec_idx(llm_graph_input_rs * inp) const {
     inp->rec_idx = ggml_tree_walk(ctx0, build_tree_plane(1), nullptr, nullptr, inp->rec_idx_host, nullptr,
             1, 0, 1, 0, 0, -1, 0, 1, 0, 0, 3 + K, 1, 0);
     cb(inp->rec_idx, "rec_idx_tree", -1);
-    if (getenv("LLAMA_TREE_PROBE")) {
-        cb(inp->rec_idx_host, "rec_idx_host", -1);
-    }
 }
 
 ggml_tensor * llm_graph_context::build_tree_plane(int plane) const {
@@ -4606,7 +4550,7 @@ ggml_tensor * llm_graph_context::build_tree_plane(int plane) const {
 }
 
 ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const {
-    if (ubatch.tree_dev && !(llama_tree_dev_off() & 8)) {
+    if (ubatch.tree_dev) {
         // the same table from the device's parents: the step lists are arithmetic (the taps of a dilated conv)
         std::vector<int32_t> key = { (int32_t) n_hist };
         key.insert(key.end(), steps.begin(), steps.end());
@@ -4626,11 +4570,6 @@ ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vect
                 steps[0], step_inc, n_steps, 0, 0, -1, 0, 1, (int32_t) n_hist, (int32_t) n_hist, 0, 0, 0);
         t = ggml_reshape_3d(ctx0, t, n_steps, n_tokens, 1);
         cb(t, "tree_cols_dev", -1);
-        if (getenv("LLAMA_TREE_PROBE")) {
-            std::string s;
-            for (int32_t v : steps) s += std::to_string(v) + ",";
-            fprintf(stderr, "tree table dev #%zu: n_hist %d steps %s\n", tree_dev_cols.size(), (int) n_hist, s.c_str());
-        }
         tree_dev_cols.emplace_back(std::move(key), t);
         return t;
     }
@@ -4648,14 +4587,6 @@ ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vect
     ggml_set_input(t);
     ggml_set_name(t, "tree_cols");
     inp->tables.push_back({ n_hist, steps, t });
-    if (getenv("LLAMA_TREE_PROBE")) {
-        std::string s;
-        for (int32_t v : steps) s += std::to_string(v) + ",";
-        fprintf(stderr, "tree table host #%zu: n_hist %d steps %s\n", inp->tables.size() - 1, (int) n_hist, s.c_str());
-        // the host table goes through a copy that the probe can see
-        ggml_tensor * c = ggml_cont(ctx0, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
-        cb(c, "tree_cols_host", -1);
-    }
 
     return t;
 }
