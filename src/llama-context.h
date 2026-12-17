@@ -400,6 +400,8 @@ private:
 
     // the previous graphs are not reused after this
     void graph_res_prev_reset();
+    void reset_cohere_kv();
+    void prepare_cohere_kv(uint32_t frames);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
