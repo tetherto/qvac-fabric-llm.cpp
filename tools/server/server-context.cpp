@@ -1171,6 +1171,7 @@ private:
     bool                     qvac_context_initialization_failed = false;
     bool                     qvac_load_order = false;
     bool                     qvac_browser_load = false;
+    size_t                   qvac_prompt_fill_start = 0;
     std::vector<uint64_t> qvac_decode_counts;
 
     int trace = 0;        // env: LLAMA_TRACE
@@ -3958,6 +3959,27 @@ private:
         }
     }
 
+    // The order the prompt pass visits slots in. Upstream fills the batch in slot
+    // order, so a long prompt in a low slot holds every batch until it is done.
+    // The embedded service starts one slot further each step, so a prompt waits at
+    // most one rotation for its turn. Parents still come before children.
+    std::vector<server_slot *> qvac_prompt_fill_order() {
+        std::vector<server_slot *> order;
+        order.reserve(slots.size());
+        const size_t n     = slots.size();
+        const size_t start = qvac_load_order && n ? qvac_prompt_fill_start++ % n : 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < n; ++i) {
+                auto &     slot     = slots[(start + i) % n];
+                const bool is_child = slot.is_processing() && slot.task->is_child();
+                if (is_child == (pass == 1)) {
+                    order.push_back(&slot);
+                }
+            }
+        }
+        return order;
+    }
+
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
             try {
@@ -4552,7 +4574,8 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            auto prompt_order = qvac_prompt_fill_order();
+            iterate(prompt_order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
