@@ -105,6 +105,7 @@ struct htp_pad_context {
     uint32_t row_start;
 
     size_t   type_size;
+    bool     reflect_1d;
 
     // Row sizes for DMA kernel (populated when VTCM is available)
     size_t   src_row_size;
@@ -210,6 +211,34 @@ static void pad_job_per_hvx_hvx(const htp_thread_t * th, unsigned int nth, unsig
 }
 
 // ---------------------------------------------------------------------------
+// PAD_REFLECT_1D row in VTCM: the row is mirrored at its first and last element
+// ---------------------------------------------------------------------------
+
+static inline void pad_reflect_left(float * dst, const float * src, int32_t lp0) {
+    for (int32_t i = 1; i <= lp0; i++) {
+        dst[lp0 - i] = src[i];
+    }
+}
+
+static inline void pad_reflect_right(float * dst, const float * src, int32_t ne00, int32_t lp0, int32_t rp0) {
+    for (int32_t i = 1; i <= rp0; i++) {
+        dst[lp0 + ne00 - 1 + i] = src[ne00 - 1 - i];
+    }
+}
+
+static inline void pad_reflect_row_vtcm(uint8_t * dst_spad, const uint8_t * src_spad, uint32_t ne00, int32_t lp0, int32_t rp0) {
+    uint8_t * dst_interior = dst_spad + (size_t) lp0 * sizeof(float);
+
+    if ((uintptr_t) dst_interior % VLEN == 0) {
+        hvx_copy_f32_aa(dst_interior, src_spad, ne00);
+    } else {
+        hvx_copy_f32_ua(dst_interior, src_spad, ne00);
+    }
+    pad_reflect_left((float *) dst_spad, (const float *) src_spad, lp0);
+    pad_reflect_right((float *) dst_spad, (const float *) src_spad, (int32_t) ne00, lp0, rp0);
+}
+
+// ---------------------------------------------------------------------------
 // HVX + DMA PAD kernel - aligned, double-buffered
 // ---------------------------------------------------------------------------
 
@@ -269,7 +298,9 @@ static void pad_job_per_hvx_hvx_dma(const htp_thread_t * th, unsigned int nth, u
                                              lp3, rp3, ne3);
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
-        if (!interior) {
+        if (pctx->reflect_1d) {
+            pad_reflect_row_vtcm(dst_spad_cur, src_spad_cur, ne00, lp0, rp0);
+        } else if (!interior) {
             hvx_splat_f32_a(dst_spad_cur, 0.0f, ne0);
         } else {
             hvx_splat_f32_a(dst_spad_cur, 0.0f, ne0);
@@ -556,6 +587,7 @@ int op_pad(struct htp_ops_context * octx) {
         .total_dst_rows       = nrows,
         .row_start            = row_start,
         .type_size            = type_size,
+        .reflect_1d           = kparams->kernel_type == HTP_PAD_KERNEL_REFLECT_1D_DMA,
         .src_row_size         = src_row_size,
         .src_row_size_aligned = layout.src_row_size_aligned,
         .dst_row_size         = dst_row_size,
@@ -577,6 +609,7 @@ int op_pad(struct htp_ops_context * octx) {
             work_queue_run(octx->ctx->hvx_queue, pad_job_per_hvx_hvx_circular,     &pctx, n_hvx);
             break;
         case HTP_PAD_KERNEL_HVX_DMA:
+        case HTP_PAD_KERNEL_REFLECT_1D_DMA:
             work_queue_run(octx->ctx->hvx_queue, pad_job_per_hvx_hvx_dma,          &pctx, n_hvx);
             break;
         default:

@@ -74,6 +74,26 @@ void test_thinking_chat_template() {
     validate_reasoning_capability(true, qwen35_template);
 }
 
+void test_qwen4_chat_template() {
+    const std::string model_template = R"jinja(
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}
+)jinja";
+    validate_reasoning_capability(true, model_template);
+    require(fast_assistant_prefill(model_template) == "<think></think>", "Qwen4 immediate-answer prefill has extra whitespace");
+    require(std::string(open_reasoning_prefill(true)) == "<think>" &&
+            std::string(close_reasoning_prefill(true)) == "</think>", "Qwen4 private reasoning has extra whitespace");
+    require(qwen4_assistant_content("  Hello.\n") == "<think></think>Hello.", "Qwen4 history lost its empty reasoning span");
+    require(qwen4_assistant_content(" \r\n") == "<think></think>", "Qwen4 history did not trim an empty reply");
+}
+
 void test_private_and_answer_budgets() {
     constexpr int answer_tokens = 128;
     constexpr int private_tokens = 64;
@@ -93,6 +113,7 @@ int main() {
     try {
         test_nonthinking_chat_template();
         test_thinking_chat_template();
+        test_qwen4_chat_template();
         test_private_and_answer_budgets();
         std::cout << "Language model chat-profile tests passed\n";
     } catch (const std::exception & error) {

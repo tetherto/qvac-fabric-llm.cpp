@@ -1321,11 +1321,18 @@ static bool ggml_gallocr_reserve_n_impl(
     return true;
 }
 
+static bool ggml_gallocr_first_allocator(ggml_gallocr_t galloc, int index);
+
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
     GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
+        // buffer ids of the same buffer type share one allocator: count it at its first id only,
+        // as ggml_gallocr_get_buffer_size counts the buffer
+        if (!ggml_gallocr_first_allocator(galloc, i)) {
+            continue;
+        }
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
         }
@@ -1340,9 +1347,28 @@ bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
     return ggml_gallocr_reserve_n(galloc, graph, NULL, NULL);
 }
 
+static bool ggml_is_dummy_chunk(ggml_backend_buffer_t chunk, ggml_backend_buffer_t buffer) {
+    // A grown chunk can reuse the address of the old dummy buffer.
+    return chunk != NULL && ggml_backend_buffer_get_size(chunk) == 0 && chunk == buffer;
+}
+
+static bool ggml_gallocr_has_dummy_buffer(ggml_gallocr_t galloc, ggml_backend_buffer_t buffer) {
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        const struct vbuffer * vbuf = galloc->buffers[i];
+        if (vbuf == NULL) {
+            continue;
+        }
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && vbuf->chunks[c] != NULL; ++c) {
+            if (ggml_is_dummy_chunk(vbuf->chunks[c], buffer)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, struct tensor_alloc * tensor_alloc) {
     int buffer_id = tensor_alloc->buffer_id;
-    assert(tensor->data || tensor->view_src || ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
 
     if (tensor->view_src != NULL) {
         if (tensor->buffer == NULL) {
@@ -1351,10 +1377,25 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
                 // this tensor was allocated without ggml-backend
                 return;
             }
+            if (tensor->view_src->data == NULL && tensor->view_offs == 0 && ggml_is_empty(tensor) &&
+                ggml_gallocr_has_dummy_buffer(galloc, tensor->view_src->buffer)) {
+                tensor->buffer = tensor->view_src->buffer;
+                return;
+            }
             ggml_backend_view_init(tensor);
         }
     } else {
         if (tensor->data == NULL) {
+            if (tensor->buffer != NULL && ggml_is_empty(tensor)) {
+                const int chunk = tensor_alloc->addr.chunk;
+                const struct vbuffer * vbuf = buffer_id >= 0 && buffer_id < galloc->n_buffers
+                    ? galloc->buffers[buffer_id] : NULL;
+                if (vbuf != NULL && chunk >= 0 && chunk < GGML_VBUFFER_MAX_CHUNKS && tensor_alloc->addr.offset == 0 &&
+                    ggml_is_dummy_chunk(vbuf->chunks[chunk], tensor->buffer)) {
+                    return;
+                }
+                GGML_ABORT("empty tensor buffer does not match its planned zero-sized chunk");
+            }
             assert(tensor_alloc->addr.offset != SIZE_MAX);
             assert(ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
             ggml_vbuffer_tensor_alloc(galloc->buffers[buffer_id], tensor, tensor_alloc->addr);

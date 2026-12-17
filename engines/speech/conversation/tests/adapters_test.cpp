@@ -17,6 +17,7 @@ using namespace qvac::conversation;
 namespace {
 constexpr int smoke_reply_tokens = 32;
 constexpr int smoke_context_tokens = 512;
+constexpr int smoke_tool_context_tokens = 1024;
 constexpr int smoke_batch_tokens = 128;
 constexpr int repeated_requests = 3;
 constexpr std::size_t long_prompt_characters = 8192;
@@ -294,7 +295,117 @@ void test_llm_model(const std::string & path) {
     std::string response;
     model->generate(history, [&](const std::string & piece) { response += piece; return true; }, cancellation);
     require(!response.empty(), "LLM failed to trim old turns to the context budget");
-    std::cout << "BotPsy model smoke passed\n";
+    std::cout << "Local LLM smoke passed\n";
+}
+
+class TextTurnRecognizer final : public Recognizer {
+    std::string transcribe(const Audio &, Cancellation &) override {
+        throw std::logic_error("Text turn unexpectedly invoked speech recognition");
+    }
+};
+
+class RecordingSynthesizer final : public Synthesizer {
+public:
+    std::string spoken;
+
+    void synthesize(const SpeechSegment & segment, const AudioCallback & output, Cancellation &) override {
+        if (!spoken.empty()) spoken += ' ';
+        spoken += segment.text;
+        const float silence = 0.0f;
+        output(&silence, 1, input_sample_rate);
+    }
+};
+
+void test_qwen4_registered_tools(const std::string & path) {
+    LanguageModelConfig config;
+    config.model_path = path;
+    config.gpu_layers = -1;
+    config.context_tokens = smoke_tool_context_tokens;
+    config.batch_tokens = smoke_batch_tokens;
+    config.max_tokens = smoke_reply_tokens;
+    config.tool_max_tokens = smoke_reply_tokens * 3;
+    config.temperature = 0;
+    int calls = 0;
+    config.tools.push_back({"lookup_order", "Look up an order by its order ID. Call this tool to learn an order's status.",
+        R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+        [&](std::string_view arguments, Cancellation &) {
+            require(arguments == R"({"order_id":"QV-742"})", "Registered tool received wrong order ID");
+            ++calls;
+            return "Order QV-742 was delivered to Lisbon.";
+        }});
+    auto model = make_language_model(config);
+    Cancellation cancellation;
+    const auto answer = [&](const std::string & input) {
+        TextTurnRecognizer recognizer;
+        RecordingSynthesizer synthesizer;
+        PipelineConfig pipeline_config;
+        pipeline_config.system_prompt = "Answer briefly in English. Use the supplied tool for order lookups.";
+        Pipeline pipeline(recognizer, *model, synthesizer, pipeline_config);
+        const auto result = pipeline.run_text(input, cancellation);
+        require(!result.cancelled && !synthesizer.spoken.empty() &&
+                synthesizer.spoken.find("<tool_call>") == std::string::npos,
+                "Qwen4 pipeline produced empty speech or spoke tool markup");
+        return synthesizer.spoken;
+    };
+    answer("Say hello.");
+    require(calls == 0, "Ordinary reply unexpectedly called a registered tool");
+    const auto response = answer("Look up order QV-742 and tell me where it was delivered.");
+    require(response.find("Lisbon") != std::string::npos && calls == 1,
+            "Qwen4 pipeline spoke " + response + " after " + std::to_string(calls) + " tool calls");
+    std::cout << "Qwen4 caller-registered tool smoke passed\n";
+}
+
+void test_qwen4_reasoning_and_tool_reply_limit(const std::string & path) {
+    LanguageModelConfig config;
+    config.model_path = path;
+    config.gpu_layers = -1;
+    config.context_tokens = smoke_tool_context_tokens;
+    config.batch_tokens = smoke_batch_tokens;
+    config.temperature = 0;
+    config.max_tokens = 16;
+    config.reasoning = true;
+    config.reasoning_tokens = 24;
+    config.tool_max_tokens = 128;
+    int calls = 0;
+    int pieces = 0;
+    int pieces_before_call = 0;
+    config.tools.push_back({"lookup_order", "Call this tool to learn an order's status.",
+        R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+        [&](std::string_view, Cancellation &) {
+            ++calls;
+            pieces_before_call = pieces;
+            return "Order QV-742 was delivered to Lisbon.";
+        }});
+    auto model = make_language_model(config);
+    Cancellation cancellation;
+    std::string reply;
+    const TokenCallback emit = [&](const std::string & text) {
+        ++pieces;
+        reply += text;
+        return true;
+    };
+    model->generate_turn({{"system", "Follow the request directly without preamble."},
+                          {"user", "Count from one to fifty in English using a comma after each number."}},
+                         emit, cancellation);
+    require(calls == 0 && pieces > 0 && pieces <= config.max_tokens && reply.find("<think>") == std::string::npos,
+            "A tool-enabled plain reply exceeded its visible token limit or exposed reasoning");
+
+    reply.clear();
+    pieces = 0;
+    model->generate_turn({{"system", "For order lookups, call lookup_order immediately. Answer with the destination only."},
+                          {"user", "Use lookup_order for order QV-742. Where was it delivered?"}},
+                         emit, cancellation);
+    require(calls == 1 && reply.find("Lisbon") != std::string::npos && reply.find("<think>") == std::string::npos,
+            "Private reasoning or the small visible budget prevented a valid tool call and follow-up");
+
+    reply.clear();
+    pieces = 0;
+    model->generate_turn({{"system", "Say 'Checking now.' as visible text before calling lookup_order. "
+                                     "After the tool result, count from one to fifty in English."},
+                          {"user", "Check order QV-742 using the tool. Say 'Checking now.' before invoking it."}},
+                         emit, cancellation);
+    require(calls == 2 && pieces_before_call > 0 && pieces > pieces_before_call && pieces <= config.max_tokens,
+            "Tool preamble and follow-up did not share the same visible reply limit: " + reply);
 }
 
 void test_supertonic_model(const std::string & path) {
@@ -402,9 +513,14 @@ int main() {
         test_llm_validation();
         test_tts_validation();
         const auto llm = environment("CONVERSATION_TEST_LLM");
+        const auto qwen4 = environment("CONVERSATION_TEST_QWEN4");
         const auto tts = environment("CONVERSATION_TEST_SUPERTONIC");
         const auto asr_audio = environment("CONVERSATION_TEST_ASR_AUDIO");
         if (!llm.empty()) test_llm_model(llm);
+        if (!qwen4.empty()) {
+            test_qwen4_registered_tools(qwen4);
+            test_qwen4_reasoning_and_tool_reply_limit(qwen4);
+        }
         if (!tts.empty()) {
             test_supertonic_model(tts);
             test_supertonic_segment_boundaries(tts);

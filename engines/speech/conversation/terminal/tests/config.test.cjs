@@ -6,6 +6,23 @@ const path = require('node:path');
 const { WORKSPACE_ROOT, createDefaults, migrateConfiguration, normalizeConfiguration, buildArguments, quoteArgument, terminalCommand, readConfiguration, writeConfiguration } = require('../config.cjs');
 const sharedDefaults = require('../../config/defaults.json');
 
+test('desktop tools are forwarded only when explicitly requested', () => {
+  assert(!buildArguments({}).includes('--desktop-tools'));
+  assert(buildArguments({ additionalArguments: ['--desktop-tools'] }).includes('--desktop-tools'));
+});
+
+test('workspace replacement authorization is an explicit native argument', () => {
+  const additionalArguments = ['--tool-workspace', 'workspace', '--tool-replace-document', 'report.txt'];
+  assert.deepEqual(buildArguments({ additionalArguments }, { events: false }).slice(-4), additionalArguments);
+});
+
+test('custom models can forward a Jinja template file', () => {
+  const args = buildArguments({ llmModel: 'custom.gguf', chatTemplateFile: 'custom template.jinja' });
+  assert.equal(args[args.indexOf('--llm-model') + 1], 'custom.gguf');
+  assert.equal(args[args.indexOf('--chat-template-file') + 1], 'custom template.jinja');
+  assert(!buildArguments({}).includes('--chat-template-file'));
+});
+
 test('monorepo defaults resolve the sibling workspace and in-tree speech classifier', () => {
   assert.equal(WORKSPACE_ROOT, path.resolve(__dirname, '../../../../../..'));
   const defaults = createDefaults(WORKSPACE_ROOT);
@@ -617,7 +634,7 @@ test('language model selection preserves custom weights and tuned sampling', asy
   assert.equal(custom.llmProfile, 'custom');
   assert.equal(custom.customLlmModel, custom.llmModel);
   assert.equal(custom.llmName, 'Custom GGUF');
-  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b']) {
+  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b', 'qwen4-35b-a3b']) {
     const qwen = createModelProfiles().find(model => model.id === id);
     assert(qwen, `Missing language model profile: ${id}`);
     const selected = await writeConfiguration(filename, { ...custom, llmProfile: qwen.id, llmModel: qwen.path });

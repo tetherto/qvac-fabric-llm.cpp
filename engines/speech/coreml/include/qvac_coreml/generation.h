@@ -12,6 +12,7 @@
 #include "qvac_coreml/slot.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -73,6 +74,10 @@ struct Candidate {
     // its ggml stage over a generated sidecar. The engine decides the device
     // class (PlanInput::device_excluded); the runtime never reads it.
     std::vector<std::string> prefer_ggml_on;
+    // template.json expected_warm_load_ms per function (positive values only):
+    // the bounded wait's expected warm load before this host observed one
+    // (SlotSpec::expected_warm_load_ms).
+    std::map<std::string, int64_t> expected_warm_load_ms;
 };
 
 // Looks the templates up (embedded, or <resolved.template_dir>/<id> where the
@@ -94,15 +99,12 @@ bool source_stat(const std::string & path, SourceStat & out);
 // swapped and restored between them.
 bool source_stat_fd(int fd, const std::string & path, SourceStat & out);
 
-// The identity of the file an engine loaded its weights from, from path
-// samples, for an engine that cannot read through one descriptor. `before`
-// and `after` are source_stat of the path the engine loaded, taken before its
-// first open of it and after its last read; `path` is the path it asks to
-// generate from. When the two stats differ (the file was replaced during the
-// load), either is missing (`ok_*` false) or `path` resolves to another file,
-// the result is marked `changed`, so prepare fails with source_changed rather
-// than generating from weights the engine did not load. A file replaced after
-// the first sample and restored before the last one passes unseen.
+// Check the source identity before the engine's first read and after its last
+// read. Prefer source_stat_fd on the retained descriptor. Engines that reopen
+// the file can use source_stat before the first open and after the last read,
+// but cannot detect a pathname swap that was undone between the two samples.
+// If either sample fails, the identity changes, or the resolved path changes,
+// prepare fails with source_changed.
 SourceStat loaded_source(const SourceStat & before, bool ok_before, const SourceStat & after, bool ok_after,
                          const std::string & path);
 
@@ -115,6 +117,12 @@ PrepareRequest prepare_request(const Candidate & c, const SourceStat & source, c
 // is released when it returns; the LoadFn takes its own (begin_load). An
 // unsupported cache volume returns PrepareResult::unsupported ("cache_fs").
 PrepareResult prepare(const PrepareRequest & req, PrepareContext & ctx);
+
+// LookupFn of route `generate` (SlotSpec::lookup_fn): the complete artifact
+// the cache's memo maps this source (same file identity, template and
+// options) to. Reads only the cache: no digest, no generation, no lock kept.
+// A source marked `changed` always misses (prepare refuses it).
+bool lookup(const PrepareRequest & req, PrepareResult & out);
 
 // For LoadFns. A generated artifact (LoadRequest::tmpl set) loads under the
 // shared lease of its cache entry: begin_load takes it and returns false

@@ -47,6 +47,16 @@
 //                         byte less it is degraded (encoder slot disabled), although fit
 //                         with the defaults (longer audio, larger margin)
 //                         would not fit ggml there and so would keep it
+//   fit-clean-mode        in Clean Mode fit_params charges an encoder or
+//                         decoder sidecar only when it declares the Clean
+//                         Mode function, a dual-mode decoder also beside a
+//                         verbatim-only encoder; with use = require an
+//                         encoder sidecar without it is an invalid-arguments
+//                         verdict
+//   clean-mode            a dual-mode encoder and decoder sidecar run Clean
+//                         Mode on Core ML: a phrase spliced in twice is
+//                         dropped as on ggml, and kept by the same sidecars
+//                         loaded verbatim
 //   strict-push-stream    with use = require, stream_start refuses a TDT push
 //                         stream whose windows are longer than the sidecar,
 //                         before any audio; use = automatic still starts it
@@ -58,6 +68,11 @@
 //                         use = off
 //   encoderless-use-off   an encoder-less GGUF with use = off fails to load
 //                         with kGgufLoadNoEncoderWeights (rc=17), as today
+//   encoderless-fit       fit_params projects an encoder-less GGUF next to
+//                         its sidecar: no ggml encoder graphs, the sidecar
+//                         charged and reported as required
+//   encoderless-budget    a memory budget the sidecar's charge exceeds does
+//                         not turn Core ML off: there is no ggml route
 //   eu-labels             TranscribePsy EU reports the program each dispatch
 //                         ran on: with the gate programs removed the gate runs
 //                         on ggml and the main pass on Core ML, so the call is
@@ -518,6 +533,146 @@ void case_fit_layouts(const std::string & eu_gguf, const std::string & sortforme
     }
 }
 
+constexpr const char * kNeuralEngineInputs =
+    R"("inputSchema":[{"name":"mel"},{"name":"pad_mask"},{"name":"key_bias"}])";
+constexpr const char * kDualModeFunctions = R"(,"functions":[{"name":"main"},{"name":"clean"}])";
+constexpr const char * kInvalidArguments = "invalid-arguments";
+constexpr const char * kNoEncoderRoute = "none";
+constexpr const char * kPrebuiltEncoderRoute = "prebuilt";
+constexpr const char * kModelUnreadable = "model-unreadable";
+constexpr uint64_t kNeuralEngineTransientDivisor = 4;
+
+void write_encoder_metadata(const fs::path & bundle, const char * functions) {
+    std::ofstream(bundle / "metadata.json") << "[{" << kNeuralEngineInputs << functions << "}]";
+}
+
+void write_decoder_bundle(const fs::path & bundle, uint64_t bytes, const char * functions) {
+    write_sized_bundle(bundle, bytes);
+    std::ofstream(bundle / "metadata.json") << R"([{"inputSchema":[])" << functions << "}]";
+}
+
+uint64_t neural_engine_charge(uint64_t weights) {
+    return with_margin(weights) + with_margin(weights / kNeuralEngineTransientDivisor);
+}
+
+parakeet::FitResult fit_in_mode(const fs::path & staged, bool clean_mode,
+                                CoremlOptions::Use use = CoremlOptions::Use::automatic) {
+    parakeet::FitOptions fo;
+    fo.model_gguf_path = staged.string();
+    fo.n_gpu_layers = 99;
+    fo.audio_seconds = 60.0f;
+    fo.clean_mode = clean_mode;
+    fo.coreml.use = use;
+    return parakeet::fit_params(fo);
+}
+
+void case_fit_clean_mode(const std::string & clean_gguf) {
+    constexpr uint64_t kWeights = 1024ull << 20;
+    const fs::path dir = fresh_dir("fit-clean-mode");
+    const fs::path staged = dir / "transcribepsy2.gguf";
+    const fs::path bundle = dir / "transcribepsy2-encoder.mlmodelc";
+    fs::create_symlink(fs::canonical(clean_gguf), staged);
+    write_sized_bundle(bundle, kWeights);
+
+    write_encoder_metadata(bundle, "");
+    const parakeet::FitResult verbatim = fit_in_mode(staged, false);
+    const parakeet::FitResult unserved = fit_in_mode(staged, true);
+    std::printf("       verbatim-only sidecar: verbatim=%llu clean=%llu route=%s\n",
+                (unsigned long long) verbatim.coreml.bytes, (unsigned long long) unserved.coreml.bytes,
+                unserved.coreml.encoder_route.c_str());
+    expect(verbatim.coreml.encoder_route == "prebuilt" && verbatim.coreml.bytes > 0,
+           "fit-clean-mode: a verbatim load charges the encoder sidecar");
+    expect(unserved.status != parakeet::FitStatus::Error && unserved.coreml.bytes == 0,
+           "fit-clean-mode: Clean Mode charges no sidecar that lacks its function");
+    expect(fit_in_mode(staged, true, CoremlOptions::Use::require).reason == kInvalidArguments,
+           "fit-clean-mode: requiring Core ML with a verbatim-only sidecar is invalid");
+
+    write_encoder_metadata(bundle, kDualModeFunctions);
+    const parakeet::FitResult served = fit_in_mode(staged, true);
+    std::printf("       dual-mode sidecar: clean=%llu\n", (unsigned long long) served.coreml.bytes);
+    expect(served.coreml.encoder_route == "prebuilt" && served.coreml.bytes == verbatim.coreml.bytes,
+           "fit-clean-mode: Clean Mode charges a dual-mode sidecar as a verbatim load does");
+    expect(fit_in_mode(staged, true, CoremlOptions::Use::require).reason != kInvalidArguments,
+           "fit-clean-mode: requiring Core ML with a dual-mode sidecar is accepted");
+
+    constexpr uint64_t kDecoderWeights = 16ull << 20;
+    const fs::path decoder = dir / "transcribepsy2-decoder.mlmodelc";
+    write_decoder_bundle(decoder, kDecoderWeights, kDualModeFunctions);
+    const parakeet::FitResult both = fit_in_mode(staged, true);
+    write_encoder_metadata(bundle, "");
+    const parakeet::FitResult decoder_only = fit_in_mode(staged, true);
+    std::printf("       dual-mode decoder: with dual-mode encoder=%llu with verbatim-only encoder=%llu route=%s\n",
+                (unsigned long long) both.coreml.bytes, (unsigned long long) decoder_only.coreml.bytes,
+                decoder_only.coreml.encoder_route.c_str());
+    expect(decoder_only.coreml.encoder_route == kNoEncoderRoute &&
+               decoder_only.coreml.bytes == neural_engine_charge(kDecoderWeights),
+           "fit-clean-mode: a dual-mode decoder beside a verbatim-only encoder is charged on its own");
+    expect(both.coreml.bytes == served.coreml.bytes + with_margin(kDecoderWeights),
+           "fit-clean-mode: a dual-mode decoder adds its resident weights to the encoder's charge");
+    expect(fit_in_mode(staged, false).coreml.bytes == verbatim.coreml.bytes + with_margin(kDecoderWeights),
+           "fit-clean-mode: a verbatim load charges the decoder sidecar too");
+    write_decoder_bundle(decoder, kDecoderWeights, "");
+    expect(fit_in_mode(staged, true).coreml.bytes == 0,
+           "fit-clean-mode: Clean Mode charges no decoder that lacks its function");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+struct SampleRange {
+    float begin_seconds;
+    float end_seconds;
+};
+
+// jfk.wav with "ask not" spoken three times in a row.
+constexpr SampleRange kRepeatedPhraseSplice[] = {{0.0f, 4.2f}, {3.3f, 4.2f}, {3.3f, 11.0f}};
+constexpr const char * kRepeatedPhrase = "ask not, ask not";
+
+std::vector<float> spliced(const std::vector<float> & source, int rate) {
+    std::vector<float> audio;
+    for (const SampleRange & range : kRepeatedPhraseSplice) {
+        const size_t begin = std::min(source.size(), (size_t) (range.begin_seconds * (float) rate));
+        const size_t end = std::min(source.size(), (size_t) (range.end_seconds * (float) rate));
+        audio.insert(audio.end(), source.begin() + (std::ptrdiff_t) begin, source.begin() + (std::ptrdiff_t) end);
+    }
+    return audio;
+}
+
+parakeet::EngineResult transcribe_in_mode(const std::string & gguf, bool clean_mode, CoremlOptions coreml,
+                                          const std::vector<float> & audio, int rate) {
+    parakeet::EngineOptions options = engine_options(gguf, std::move(coreml));
+    options.clean_mode = clean_mode;
+    parakeet::Engine engine(options);
+    return engine.transcribe_samples(audio.data(), (int) audio.size(), rate);
+}
+
+CoremlOptions required_ready_options() {
+    CoremlOptions coreml = coreml_ready_options();
+    coreml.use = CoremlOptions::Use::require;
+    return coreml;
+}
+
+void case_clean_mode(const std::string & clean_gguf, const std::string & wav) {
+    std::vector<float> source;
+    int rate = 0;
+    if (!parakeet_test::load_wav_pcm16le_mono(wav, source, rate) || source.empty()) {
+        expect(false, "clean-mode: the wav loads");
+        return;
+    }
+    const std::vector<float> audio = spliced(source, rate);
+    const parakeet::EngineResult verbatim = transcribe_in_mode(clean_gguf, false, required_ready_options(), audio, rate);
+    const parakeet::EngineResult on_ggml = transcribe_in_mode(clean_gguf, true, off(), audio, rate);
+    const parakeet::EngineResult on_coreml = transcribe_in_mode(clean_gguf, true, required_ready_options(), audio, rate);
+    std::printf("       verbatim Core ML: %s\n       Clean Mode ggml:  %s\n       Clean Mode Core ML: %s\n",
+                verbatim.text.c_str(), on_ggml.text.c_str(), on_coreml.text.c_str());
+    expect(verbatim.encoder_used_coreml && has(verbatim.text, kRepeatedPhrase),
+           "clean-mode: the dual-mode sidecars loaded verbatim keep the repeated phrase");
+    expect(!has(on_ggml.text, kRepeatedPhrase), "clean-mode: Clean Mode on ggml drops the repeated phrase");
+    expect(on_coreml.encoder_used_coreml && on_coreml.decoder_used_coreml,
+           "clean-mode: Clean Mode ran the encoder and the decoder on Core ML");
+    expect(on_coreml.text == on_ggml.text, "clean-mode: Clean Mode on Core ML transcribes as on ggml");
+    expect(verbatim.decoder_used_coreml, "clean-mode: the verbatim call ran the decoder on Core ML");
+}
+
 bool same_fit(const parakeet::FitResult & a, const parakeet::FitResult & b) {
     return a.status == b.status && a.ggml_required_bytes == b.ggml_required_bytes &&
            a.ggml_only_fits == b.ggml_only_fits && a.coreml.fits == b.coreml.fits &&
@@ -688,6 +843,27 @@ void case_encoderless(const std::string & gguf) {
                require ? "owner-push-stream: use = require refuses windows over the owner's capacity"
                        : "owner-push-stream: automatic refuses them too (no ggml encoder weights)");
     }
+
+    parakeet::FitOptions projection;
+    projection.model_gguf_path = gguf;
+    projection.n_gpu_layers = engine_options(gguf, off()).n_gpu_layers;
+    const parakeet::FitResult fit = parakeet::fit_params(projection);
+    std::printf("       encoder-less fit: %s route=%s ggml=%llu coreml=%llu\n", fit.reason.c_str(),
+                fit.coreml.encoder_route.c_str(), (unsigned long long) fit.ggml_required_bytes,
+                (unsigned long long) fit.coreml.bytes);
+    expect(fit.status != parakeet::FitStatus::Error && fit.coreml.required && !fit.ggml_only_fits &&
+               fit.coreml.encoder_route == kPrebuiltEncoderRoute && fit.coreml.bytes > 0 &&
+               fit.device.encoder_compute_bytes == 0,
+           "encoderless-fit: the projection charges the sidecar, no ggml encoder, and reports Core ML as required");
+    projection.coreml = off();
+    expect(parakeet::fit_params(projection).reason == kModelUnreadable,
+           "encoderless-fit: with use = off the projection is model-unreadable, as the load fails");
+
+    CoremlOptions tight = coreml_ready_options();
+    tight.memory_budget_bytes = (int64_t) fit.ggml_required_bytes;
+    parakeet::Engine budgeted(engine_options(gguf, tight));
+    expect(budgeted.encoder_on_coreml(),
+           "encoderless-budget: a budget below the sidecar's charge keeps the encoder on Core ML");
 }
 
 }  // namespace
@@ -813,7 +989,7 @@ void case_capacity_miss(const std::string & gguf, const std::string & wav) {
 
 int main(int argc, char ** argv) {
     std::string which = "transcription", gguf, wav, diar_gguf, encoderless, eu_gguf, sortformer_gguf;
-    std::string sub_gguf, sub_encoder, sub_decoder;
+    std::string sub_gguf, sub_encoder, sub_decoder, clean_gguf;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--case") which = argv[i + 1];
@@ -826,6 +1002,7 @@ int main(int argc, char ** argv) {
         else if (a == "--sub-gguf") sub_gguf = argv[i + 1];
         else if (a == "--sub-encoder") sub_encoder = argv[i + 1];
         else if (a == "--sub-decoder") sub_decoder = argv[i + 1];
+        else if (a == "--clean-gguf") clean_gguf = argv[i + 1];
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -836,6 +1013,8 @@ int main(int argc, char ** argv) {
                          (which == "encoderless" && !encoderless.empty()) ||
                          (which == "eu-labels" && !eu_gguf.empty() && !wav.empty()) ||
                          (which == "fit-layouts" && !eu_gguf.empty() && !sortformer_gguf.empty()) ||
+                         (which == "fit-clean-mode" && !clean_gguf.empty()) ||
+                         (which == "clean-mode" && !clean_gguf.empty() && !wav.empty()) ||
                          (which == "sortformer" && !sortformer_gguf.empty() && !wav.empty()) ||
                          (which == "pending-encoder" && !sub_gguf.empty() && !sub_encoder.empty() &&
                           !sub_decoder.empty() && !wav.empty());
@@ -845,10 +1024,12 @@ int main(int argc, char ** argv) {
                              "       %s --case encoderless --encoderless-gguf E.gguf\n"
                              "       %s --case eu-labels --eu-gguf EU.gguf --wav W.wav\n"
                              "       %s --case fit-layouts --eu-gguf EU.gguf --sortformer-gguf S.gguf\n"
+                             "       %s --case fit-clean-mode --clean-gguf C.gguf\n"
+                             "       %s --case clean-mode --clean-gguf C.gguf --wav W.wav\n"
                              "       %s --case sortformer --sortformer-gguf S.gguf --wav W.wav\n"
                              "       %s --case pending-encoder --sub-gguf T.gguf --sub-encoder E.mlmodelc "
                              "--sub-decoder D.mlmodelc --wav W.wav\n",
-                     argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                     argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     try {
@@ -868,6 +1049,10 @@ int main(int argc, char ** argv) {
             case_eu_labels(eu_gguf, wav);
         } else if (which == "fit-layouts") {
             case_fit_layouts(eu_gguf, sortformer_gguf);
+        } else if (which == "fit-clean-mode") {
+            case_fit_clean_mode(clean_gguf);
+        } else if (which == "clean-mode") {
+            case_clean_mode(clean_gguf, wav);
         } else if (which == "sortformer") {
             case_strict_too_wide(sortformer_gguf, wav);
         } else if (which == "pending-encoder") {

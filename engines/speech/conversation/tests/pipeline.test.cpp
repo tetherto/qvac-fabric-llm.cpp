@@ -81,7 +81,12 @@ struct ExampleEchoModel : LanguageModel {
     std::vector<std::string> replies;
     std::vector<std::vector<Message>> prompts;
     std::size_t cancel_on_call = 0;
+    int user_turns = 0;
     Cancellation * cancellation = nullptr;
+    void generate_turn(const std::vector<Message> & messages, const TokenCallback & emit, Cancellation & stop) override {
+        ++user_turns;
+        generate(messages, emit, stop);
+    }
     void generate(const std::vector<Message> & messages, const TokenCallback & emit, Cancellation &) override {
         prompts.push_back(messages);
         emit(replies.at(prompts.size() - 1));
@@ -117,6 +122,7 @@ void test_prompt_example_echo_retries_before_publication() {
     require(model.prompts.size() == 3 && model.prompts.back().back().content == latest &&
             model.prompts.back()[2].content == example_reply,
             "Example recovery altered user input or previous conversation");
+    require(model.user_turns == 2, "Automatic reply recovery attempted another tool-enabled turn");
     require(model.prompts.back().front().content.find(example_reply) == std::string::npos &&
             pipeline.history().front().content == effective_system_prompt(config) &&
             pipeline.config().system_prompt == config.system_prompt,

@@ -7,7 +7,7 @@
 //     (TTS_CPP_SHARED defined), the symbol gets the right
 //     dllexport / dllimport modifier.
 //   - on GCC / clang, the symbol stays at default ELF visibility even
-//     when the library target sets CXX_VISIBILITY_PRESET=hidden +
+//     when the library target sets CXX_VISIBILITY_PRESET=hidden + 
 //     VISIBILITY_INLINES_HIDDEN=ON (which we do, mirroring parakeet),
 //     and even in static builds.
 //

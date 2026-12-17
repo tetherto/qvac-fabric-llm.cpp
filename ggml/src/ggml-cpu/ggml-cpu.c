@@ -1596,7 +1596,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool pair_iq2_rows) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1630,6 +1631,56 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+                if (pair_iq2_rows && ir1 + 3 < MIN(iir1 + blck_1, ir1_end)) {
+                    const void * src_cols[4] = { src1_col };
+                    float * dst_cols[4] = { dst_col };
+                    float group_tmp[4][16];
+                    for (int col = 1; col < 4; ++col) {
+                        const struct mmid_row_mapping next = MMID_MATRIX_ROW(cur_a, ir1 + col);
+                        const int64_t next_i11 = next.i1 % ne11;
+                        src_cols[col] = (const char *) wdata +
+                            (src1_cont || src1->type != vec_dot_type
+                            ? (next_i11 + next.i2 * ne11) * row_size
+                            : next_i11 * nb11 + next.i2 * nb12);
+                        dst_cols[col] = (float *) ((char *) dst->data + next.i1 * nb1 + next.i2 * nb2);
+                    }
+                    const int64_t end = MIN(iir0 + blck_0, ir0_end);
+                    for (int64_t ir0 = iir0; ir0 < end; ++ir0) {
+                        float result[4];
+                        ggml_vec_dot_iq2_xxs_q8_K_quad(ne00, result, src0_cur + ir0 * nb01, src_cols);
+                        for (int col = 0; col < 4; ++col) {
+                            group_tmp[col][ir0 - iir0] = result[col];
+                        }
+                    }
+                    for (int col = 0; col < 4; ++col) {
+                        memcpy(&dst_cols[col][iir0], group_tmp[col], (end - iir0) * sizeof(float));
+                    }
+                    ir1 += 3;
+                    continue;
+                }
+                if (pair_iq2_rows && ir1 + 1 < MIN(iir1 + blck_1, ir1_end)) {
+                    const struct mmid_row_mapping next = MMID_MATRIX_ROW(cur_a, ir1 + 1);
+                    const int64_t next_i11 = next.i1 % ne11;
+                    const char * next_src = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (next_i11 + next.i2 * ne11) * row_size
+                        : next_i11 * nb11 + next.i2 * nb12);
+                    float * next_dst = (float *) ((char *) dst->data + next.i1 * nb1 + next.i2 * nb2);
+                    float next_tmp[16];
+                    const int64_t end = MIN(iir0 + blck_0, ir0_end);
+                    for (int64_t ir0 = iir0; ir0 < end; ++ir0) {
+                        ggml_vec_dot_iq2_xxs_q8_K_pair(ne00, &tmp[ir0 - iir0], &next_tmp[ir0 - iir0],
+                                                       src0_cur + ir0 * nb01, src1_col, next_src);
+                    }
+                    memcpy(&dst_col[iir0], tmp, (end - iir0) * sizeof(float));
+                    memcpy(&next_dst[iir0], next_tmp, (end - iir0) * sizeof(float));
+                    ++ir1;
+                    continue;
+                }
+#else
+                GGML_UNUSED(pair_iq2_rows);
+#endif
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
@@ -1673,6 +1724,11 @@ static void ggml_compute_forward_mul_mat_id(
         vec_dot_type = vds.vec_dot_type;
     }
     ggml_from_float_t const from_float = type_traits_cpu[vec_dot_type].from_float;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const bool pair_iq2_rows = !params->use_ref && type == GGML_TYPE_IQ2_XXS && vec_dot_type == GGML_TYPE_Q8_K;
+#else
+    const bool pair_iq2_rows = false;
+#endif
 
     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
     //       the code needs to be refactored to enable this (src1 is currently converted based on vec_dot_type alone)
@@ -1834,7 +1890,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, vec_dot, vec_dot_type, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, pair_iq2_rows
             );
 
             if (nth >= nchunk0 * nchunk1) {

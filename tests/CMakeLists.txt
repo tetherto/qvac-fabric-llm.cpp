@@ -320,6 +320,14 @@ llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-d
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+if (LLAMA_BUILD_TOOLS AND GGML_CPU AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-llama-bench-output COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_llama_bench_output.py
+            $<TARGET_FILE:llama-bench> $<TARGET_FILE:test-llama-archs>)
+    endif()
+endif()
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)
     llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
@@ -420,6 +428,14 @@ llama_test(
     ARGS "${MODEL_DIR}/llama-dense.gguf"
 )
 set_tests_properties(test-fit-measured PROPERTIES FIXTURES_REQUIRED generate-models)
+# on qwen3, enabling layer inputs grows the compute buffers
+llama_test(
+    test-fit-measured
+    NAME test-fit-measured-qwen3
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen3-dense.gguf"
+)
+set_tests_properties(test-fit-measured-qwen3 PROPERTIES FIXTURES_REQUIRED generate-models)
 
 llama_build(test-fusion.cpp)
 
@@ -645,6 +661,11 @@ else()
 endif()
 
 llama_build_and_test(test-backend-memory.cpp LINK ggml)
+target_include_directories(test-backend-memory PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_test(test-backend-memory NAME test-empty-tensor-buffer-growth ARGS --empty-tensor-buffer-growth)
+llama_test(test-backend-memory NAME test-sched-copy-prefix-cpu ARGS --copy-prefix-cpu)
+llama_test(test-backend-memory NAME test-sched-copy-prefix-device ARGS --copy-prefix-device)
+set_tests_properties(test-sched-copy-prefix-device PROPERTIES SKIP_RETURN_CODE 77)
 # a synthetic buffer type with a guard; needs the non-public ggml-backend-impl.h
 llama_build_and_test(test-backend-buffer-size.cpp LINK ggml)
 target_include_directories(test-backend-buffer-size PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
@@ -659,6 +680,7 @@ llama_build_and_test(test-convrot.cpp LINK ggml)
 llama_build(test-im2col-3d.cpp LINK ggml)
 if (GGML_CPU)
     llama_test(test-im2col-3d NAME test-im2col-3d-cpu LABEL "main behavior backend" ARGS CPU)
+    llama_build_and_test(test-out-prod-cpu.cpp LABEL "main behavior backend" LINK ggml)
 endif()
 if (GGML_CUDA)
     llama_test(test-im2col-3d NAME test-im2col-3d-cuda LABEL "main behavior backend" ARGS CUDA)
@@ -857,6 +879,18 @@ endif()
 # libmtmd
 if (LLAMA_MTMD)
     llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
+    llama_build_and_test(test-qwen3tts-stream.cpp LABEL "model behavior" LINK mtmd llama)
+    set_tests_properties(test-qwen3tts-stream PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-qwen3tts-reference.cpp LABEL "model behavior" LINK mtmd llama)
+    set_tests_properties(test-qwen3tts-reference PROPERTIES SKIP_RETURN_CODE 77)
+    if (MTMD_QWEN3TTS_COREML)
+        llama_build_and_test(test-qwen3tts-coreml.cpp LABEL "model behavior" LINK mtmd llama)
+        set_tests_properties(test-qwen3tts-coreml PROPERTIES SKIP_RETURN_CODE 77)
+        llama_build_and_test(test-qwen3tts-speaker-coreml.cpp LABEL "model behavior" LINK mtmd llama)
+        set_tests_properties(test-qwen3tts-speaker-coreml PROPERTIES SKIP_RETURN_CODE 77)
+        llama_build_and_test(test-qwen3tts-decoder-coreml.cpp LABEL "model behavior" LINK mtmd llama)
+        set_tests_properties(test-qwen3tts-decoder-coreml PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     # QVAC-21914: clip flash-attention AUTO budget arithmetic (pure CPU).
     llama_build_and_test(test-clip-fa-cutoff.cpp LINK mtmd)
@@ -882,6 +916,16 @@ if (LLAMA_MTMD)
         # QVAC-23075: preprocessing metadata rejected at load, on generated metadata-only mmprojs.
         llama_build_and_test(test-clip-preproc-metadata.cpp LINK mtmd)
         target_include_directories(test-clip-preproc-metadata PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
+
+        # Qwen3VL warmup image size, which sizes the compute reserve and mtmd_get_memory_usage,
+        # on generated mmprojs: the size on a metadata-only one, and on a tiny weighted one that
+        # images filling the bound in other shapes fit the reserve.
+        llama_build_and_test(test-mtmd-warmup-size.cpp LINK mtmd)
+        target_include_directories(test-mtmd-warmup-size PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
+        foreach(mode IN ITEMS untiled tiled)
+            llama_test(test-mtmd-warmup-size NAME test-mtmd-mergeable-pair-${mode} LABEL behavior
+                ARGS ${mode} ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+        endforeach()
     endif()
 endif()
 
@@ -943,6 +987,8 @@ endif()
 if (GGML_METAL)
     llama_build_and_test(test-metal-glu-alias.cpp)
     set_tests_properties(test-metal-glu-alias PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-metal-conv-1d.cpp LABEL "main behavior backend" LINK ggml)
+    set_tests_properties(test-metal-conv-1d PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 find_package(Threads REQUIRED)
@@ -978,6 +1024,7 @@ if (LLAMA_COREML_FFN)
     add_executable(test-coreml-ffn-export test-coreml-ffn-export.cpp)
     target_compile_features(test-coreml-ffn-export PRIVATE cxx_std_17)
     target_include_directories(test-coreml-ffn-export PRIVATE ${PROJECT_BINARY_DIR}/src)
+    target_compile_definitions(test-coreml-ffn-export PRIVATE COREML_FFN_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/llama-coreml-ffn-templates")
     target_link_libraries(test-coreml-ffn-export PRIVATE ggml)
     llama_test(test-coreml-ffn-export)
 endif()

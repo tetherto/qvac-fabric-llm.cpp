@@ -3,6 +3,9 @@
 Per-device baselines for `test-fusion`, one CSV per backend (e.g. `MTL.csv`). Rows are
 `arch,moe,mode,label,count`. Regenerate a CSV whenever fusion patterns change.
 
+A variant of a generated layout, which `test-llama-archs` writes as `<arch>-dense-<variant>.gguf`
+(e.g. `qwen35-dense-merged.gguf`), has rows of its own under `<arch>-<variant>` (`qwen35-merged`).
+
 ## Update a baseline
 
 ```sh

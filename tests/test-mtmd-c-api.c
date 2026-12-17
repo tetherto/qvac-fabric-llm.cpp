@@ -73,7 +73,15 @@ int main(void) {
 
     size_t n_chunks = mtmd_input_chunks_size(chunks);
     printf("Number of chunks: %zu\n", n_chunks);
-    assert(n_chunks > 0);
+    assert(n_chunks > 3);
+
+    // Two untiled 24x24 still images emit two grids. A video frame pair emits one.
+    const mtmd_input_chunk * stills = mtmd_input_chunks_get(chunks, 2);
+    const mtmd_input_chunk * frames = mtmd_input_chunks_get(chunks, 3);
+    assert(strcmp(mtmd_input_chunk_get_id(stills), "still_image_batch") == 0);
+    assert(strcmp(mtmd_input_chunk_get_id(frames), "video_frame_pair") == 0);
+    assert(mtmd_input_chunk_get_n_tokens(stills) == 2 * 24 * 24);
+    assert(mtmd_input_chunk_get_n_tokens(frames) == 24 * 24);
 
     for (size_t i = 0; i < n_chunks; i++) {
         const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, i);

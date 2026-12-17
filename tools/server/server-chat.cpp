@@ -807,10 +807,6 @@ json convert_speech_to_tts(const json & inp_body) {
         throw std::invalid_argument("Only 'audio' stream_format is supported for speech");
     }
 
-    if (!json_value(inp_body, "instructions", std::string()).empty()) {
-        SRV_WRN("%s", "'instructions' is not supported for speech and is ignored\n");
-    }
-
     return tts_body;
 }
 

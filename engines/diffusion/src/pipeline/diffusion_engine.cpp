@@ -225,6 +225,70 @@ bool StableDiffusionGGML::refresh_model_sources() {
     return candidate.refresh_files(false) && apply_model_update(std::move(candidate));
 }
 
+bool StableDiffusionGGML::prepare_flux2_fit([[maybe_unused]] const sd_ctx_params_t& params) {
+#ifdef SD_USE_COREML
+    if (version != VERSION_FLUX2_KLEIN)
+        return true;
+    const char* path = *SAFE_STR(params.coreml_diffusion_path) ? params.coreml_diffusion_path : params.coreml_unet_path;
+    path = flux_coreml_model_path(path);
+    if (*SAFE_STR(path)) {
+        flux2_coreml_inputs_ = flux_coreml_inspect_inputs(path);
+        return flux2_coreml_inputs_.has_value();
+    }
+#endif
+    return true;
+}
+
+bool StableDiffusionGGML::select_flux2_image_backend(const FluxCoreMLInputs& inputs,
+                                                      const std::optional<FluxCoreMLInputs>& hires_inputs,
+                                                      bool coreml_compatible) {
+    if (version != VERSION_FLUX2_KLEIN)
+        return true;
+    if (!flux2_coreml_inputs_) {
+        auto runner = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
+        if (!runner || !runner->is_coreml_requested())
+            return true;
+#ifdef SD_USE_COREML
+        flux2_coreml_inputs_ = runner->input_shapes();
+        if (!flux2_coreml_inputs_)
+            return false;
+#else
+        return false;
+#endif
+    }
+
+    const auto& supported = *flux2_coreml_inputs_;
+    const auto supports = [&](const FluxCoreMLInputs& shape) {
+        return std::find(supported.begin(), supported.end(), shape) != supported.end();
+    };
+    const bool fallback = !coreml_compatible || !supports(inputs) || (hires_inputs && !supports(*hires_inputs));
+    if (fit_dry_run) {
+        flux2_ggml_fallback_ = fallback;
+        LOG_INFO("FLUX.2 fit selected %s", fallback ? "the GGML fallback" : "Core ML");
+        return true;
+    }
+    if (fallback == flux2_ggml_fallback_)
+        return true;
+    if (get_cancel_flag() == SD_CANCEL_ALL)
+        return false;
+
+    RunnerGroups groups{RunnerGroup::Core};
+    if (*SAFE_STR(config_->params.coreml_tae_decoder_path))
+        groups.insert(RunnerGroup::VAE);
+    LOG_INFO("FLUX.2 image request selected %s", fallback ? "the GGML fallback" : "Core ML");
+    flux2_ggml_fallback_ = fallback;
+    try {
+        if (apply_model_update(model_manager->loader(), nullptr, std::move(groups)))
+            return true;
+    } catch (...) {
+        flux2_ggml_fallback_ = !fallback;
+        runner_state_.ready = false;
+        throw;
+    }
+    flux2_ggml_fallback_ = !fallback;
+    return false;
+}
+
 bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
                                              std::unique_ptr<ModelConfig> next_config,
                                              RunnerGroups groups) {
@@ -1145,12 +1209,25 @@ void StableDiffusionGGML::configure_weight_loading() {
 }
 
 sd::model_builders::Context StableDiffusionGGML::model_build_context() {
-    return {config_->params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager};
+    auto params = config_->params;
+    // Dry runs measure the GGML graph without opening Core ML programs.
+    bool use_ggml = flux2_ggml_fallback_;
+#ifdef SD_USE_COREML
+    use_ggml |= fit_dry_run && version == VERSION_FLUX2_KLEIN;
+#endif
+    if (use_ggml) {
+        params.coreml_diffusion_path = nullptr;
+        params.coreml_unet_path = nullptr;
+        params.coreml_te_path = nullptr;
+        params.coreml_tae_decoder_path = nullptr;
+    }
+    return {params, version, model_manager->loader().get_tensor_storage_map(), backend_manager, model_manager, use_ggml};
 }
 
 bool StableDiffusionGGML::build_core_runners() {
     sd::model_builders::CoreRunners runners;
-    if (!sd::model_builders::build_core_runners(model_build_context(), runners)) {
+    const auto context = model_build_context();
+    if (!sd::model_builders::build_core_runners(context, runners)) {
         return false;
     }
     cond_stage_model           = std::move(runners.conditioner);
@@ -1165,7 +1242,7 @@ bool StableDiffusionGGML::build_core_runners() {
         LOG_ERROR("Core ML FLUX.2 denoiser was requested but could not be loaded");
         return false;
     }
-    if (strlen(SAFE_STR(config_->params.coreml_te_path)) > 0) {
+    if (strlen(SAFE_STR(context.params.coreml_te_path)) > 0) {
         auto llm_embedder = std::dynamic_pointer_cast<LLMEmbedder>(cond_stage_model);
         if (!llm_embedder || !llm_embedder->is_coreml_te_requested()) {
             LOG_ERROR("coreml_te_path only supports FLUX.2-klein");
@@ -1183,7 +1260,7 @@ bool StableDiffusionGGML::build_core_runners() {
     }
     const bool flux_takes_coreml = (coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
                                    (coreml_qwen_model && coreml_qwen_model->is_coreml_requested());
-    if (strlen(SAFE_STR(config_->params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
+    if (strlen(SAFE_STR(context.params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
         auto coreml_unet = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
         if (!coreml_unet) {
             LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS), FLUX.2-klein and Qwen-Image-2.1");

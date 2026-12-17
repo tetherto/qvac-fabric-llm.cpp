@@ -6,18 +6,31 @@
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
 #include "mtmd-coreml-ffn.h"
+#include "mtmd-qwen3tts-coreml.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <future>
 #include <map>
 #include <memory>
 #include <random>
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
+
+template <typename ReleaseCache, typename AllocateGraph>
+bool mtmd_qwen3tts_retry_allocation(bool allocated, bool cache_retained, ReleaseCache release_cache,
+                                    AllocateGraph allocate_graph) {
+    if (!allocated && cache_retained) {
+        release_cache();
+        return allocate_graph();
+    }
+    return allocated;
+}
 
 // runs the graphs of one mtmd_model on the shared backends and scheduler
 
@@ -34,6 +47,10 @@ struct mtmd_subctx_params {
     // vision Core ML FFN sidecar, off when coreml_ffn_cache is empty
     std::string coreml_ffn_cache;
     std::string mmproj_path;
+    std::string audio_code_predictor_coreml_model;
+    std::string audio_speaker_coreml_model;
+    std::string audio_decoder_coreml_model;
+    bool audio_code_predictor_coreml_required = false;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -53,11 +70,15 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
+
+    ggml_backend_sched_ptr create_scheduler(int max_nodes);
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
@@ -141,7 +162,8 @@ struct mtmd_subctx_encode_params {
     // GEN_WAV
     const std::vector<int32_t> * codes = nullptr;     // this frame's 16 RVQ codes
     const std::vector<float> *   feats = nullptr;     // continuous counterpart of codes
-    std::vector<float> * out_audio = nullptr;         // decoded PCM samples, F32
+    std::vector<float> * out_audio = nullptr;         // PCM samples, or pre-DAC features if split_dac
+    bool split_dac = false;
     const mtmd_gen_ref * ref = nullptr; // TTS reference conditioning of the voice
     // TTS_VOCODE internal stage inputs
     const std::vector<float> * mel_in   = nullptr;
@@ -190,11 +212,24 @@ struct mtmd_subcontext {
 
     // graphs built while it is set hold pointers into it
     std::unique_ptr<mtmd_coreml_ffn, void (*)(mtmd_coreml_ffn *)> coreml_ffn{nullptr, mtmd_coreml_ffn_free};
+    std::unique_ptr<mtmd_qwen3tts_coreml, void (*)(mtmd_qwen3tts_coreml *)> qwen3tts_coreml{nullptr, nullptr};
+    std::atomic<mtmd_audio_code_predictor_coreml_status> qwen3tts_coreml_status{MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF};
+    bool audio_code_predictor_coreml_required = false;
+
+    std::unique_ptr<mtmd_qwen3tts_speaker, void (*)(mtmd_qwen3tts_speaker *)> speaker_coreml{nullptr, nullptr};
+    std::atomic<bool> speaker_used_coreml{false};
+    // Destruction joins any outstanding device compilation. The task owns both paths.
+    std::shared_future<std::shared_ptr<mtmd_qwen3tts_decoder>> decoder_coreml;
+    std::atomic<bool> decoder_error_reported{false};
+    std::shared_ptr<mtmd_qwen3tts_decoder> get_decoder(bool wait);
+    std::atomic<bool> decoder_used_coreml{false};
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
 
     bool encode(mtmd_subctx_encode_params * params);
+
+    std::map<ggml_backend_dev_t, size_t> estimate_qwen3tts_compute();
 
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
@@ -210,6 +245,28 @@ struct mtmd_subcontext {
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
 
 private:
+    void init_qwen3tts_coreml(const mtmd_subctx_params & params);
+
+    struct qwen3tts_predictor_cache {
+        // Neither the graph metadata nor the allocations may be reset by a codec or reference graph.
+        std::vector<uint8_t> meta;
+        ggml_backend_sched_ptr scheduler;
+        ggml_cgraph * graph = nullptr;
+        ggml_tensor * output = nullptr;
+        int top_k = 0;
+        float top_p = 0.0f;
+        float temp = 0.0f;
+        mtmd_flash_attn_type flash_attn = MTMD_FLASH_ATTN_TYPE_AUTO;
+        bool unavailable = false;
+
+        void disable();
+        bool matches(const mtmd_subctx_encode_params & params, mtmd_flash_attn_type attention) const;
+        void remember(ggml_cgraph * allocated_graph, ggml_tensor * allocated_output,
+                      const mtmd_subctx_encode_params & params, mtmd_flash_attn_type attention);
+    } qwen3tts_predictor;
+
+    qwen3tts_predictor_cache * get_qwen3tts_predictor_cache(const mtmd_subctx_encode_params & params);
+
     struct support_info_op {
         ggml_tensor * op;
 

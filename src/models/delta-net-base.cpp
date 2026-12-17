@@ -149,7 +149,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_ragged(
     conv_states = ggml_reshape_3d(ctx0, conv_states, d_conv - 1, C, n_seqs);
     cb(conv_states, "conv_states", il);
 
-    qkv_mixed = ggml_reshape_2d(ctx0, qkv_mixed, C, n_tokens);
+    // a view, not a reshape: with merged qkv|z weights (attn_qkv_gate) qkv_mixed is a strided view of the projection,
+    // whose rows the ragged conv reads through nb[1]
+    GGML_ASSERT(qkv_mixed->ne[1] == n_tokens);
+    qkv_mixed = ggml_view_2d(ctx0, qkv_mixed, C, n_tokens, qkv_mixed->nb[1], 0);
 
     ggml_tensor * conv_out = ggml_ssm_conv_ragged(ctx0, qkv_mixed, conv_states, conv_kernel, inp->seq_off, true);
     cb(conv_out, "conv_ragged", il);

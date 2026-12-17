@@ -769,8 +769,11 @@ static bool ggml_metal_fusion_check_gdn_gates(
         return false;
     }
 
+    // contiguity only in FULL mode: with merged ssm_beta_alpha weights alpha and beta are strided views of the
+    // projection, contiguous only for one token, so checking it in STRUCTURAL mode would pack the group in decode
+    // graphs only, and the graph optimizer would then order them unlike the reserved prompt graph
     for (const ggml_tensor * t : { alpha, dt, a, beta, (const ggml_tensor *) add, (const ggml_tensor *) mul, (const ggml_tensor *) sig }) {
-        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        if (t->type != GGML_TYPE_F32 || (mode == GGML_METAL_FUSION_FULL && !ggml_is_contiguous(t))) {
             return false;
         }
     }

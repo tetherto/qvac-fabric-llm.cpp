@@ -3,6 +3,10 @@
 
 Requires numpy and gguf. Metadata and retained tensor payloads are copied without
 conversion. The result requires a compatible Core ML encoder at runtime.
+
+A Clean Mode adapter's encoder pairs (clean.blk.*) go with the encoder they
+adapt; its two decoder biases stay, so the result still runs Clean Mode from a
+dual-mode encoder sidecar.
 """
 
 import argparse
@@ -10,7 +14,7 @@ from pathlib import Path
 import struct
 
 
-ENCODER_PREFIX = "encoder."
+ENCODER_PREFIXES = ("encoder.", "clean.blk.")
 COPY_BUFFER_BYTES = 1024 * 1024
 
 
@@ -58,7 +62,7 @@ def strip_encoder(gguf_path, output_path):
     if gguf_path.resolve() == output_path.resolve():
         raise ValueError("Input and output GGUF paths must differ")
     reader = gguf.GGUFReader(gguf_path)
-    tensors = [tensor for tensor in reader.tensors if not tensor.name.startswith(ENCODER_PREFIX)]
+    tensors = [tensor for tensor in reader.tensors if not tensor.name.startswith(ENCODER_PREFIXES)]
     removed = len(reader.tensors) - len(tensors)
     if removed == 0:
         raise ValueError("Input GGUF contains no encoder.* tensors")
