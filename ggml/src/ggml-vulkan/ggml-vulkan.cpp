@@ -11890,6 +11890,17 @@ static bool ggml_vk_mmvq_q4_k_tile(ggml_backend_vk_context * ctx, vk_context & s
     return true;
 }
 
+// The Q8_0 projections of the Strix Halo verification step that the q8_0_8 pipelines take: seven or eight columns on
+// one wave per row, nine to sixteen on two adjacent waves per row.
+static bool ggml_vk_mmvq_q8_0_8_single(int64_t ne00, int64_t ne01, int64_t ne11) {
+    return (ne11 == 7 || ne11 == 8) && ne00 == 2048 && (ne01 == 8192 || ne01 == 12288);
+}
+
+static bool ggml_vk_mmvq_q8_0_8_pair(int64_t ne00, int64_t ne01, int64_t ne11) {
+    return ne11 >= 9 && ne11 <= 16 &&
+           ((ne00 == 2048 && ne01 == 512) || (ne00 == 4096 && ne01 == 2048) || (ne00 == 8192 && ne01 == 260));
+}
+
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
@@ -11974,12 +11985,6 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             GGML_LOG_INFO("ggml_vulkan: Q8_0 f16 WMMA wide mat-vec engaged (m=%u n=%u k=%u)\n", (unsigned) ne01, (unsigned) ne11, (unsigned) ne00);
         }
-    }
-
-    if (quantize_y && ne11 >= radv_rdna3_mmvq_wmma_wide_min_cols && ne11 <= mul_mat_vecq_wmma_wide_max_cols &&
-        dmmv == ctx->device->pipeline_mmvq_wmma_wide[src0->type][ne11 - 1]) {
-        ctx->mmvq_wmma_wide_count.fetch_add(1, std::memory_order_relaxed);
-        ctx->mmvq_wmma_wide_by_cols[ne11].fetch_add(1, std::memory_order_relaxed);
     }
 
     // an exactly-BF16 F32 weight read through its BF16 copy: the F32 pipeline's layout (workgroup, rows, K rotation), so the sums keep their order
@@ -12235,9 +12240,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     // These Strix Halo verification projections all use Q8_1 activations.
     // Keep the large input projections on the matrix path above eight
     // columns. For the smaller projections use two adjacent waves per row.
-    const bool q8_single = (ne11 == 7 || ne11 == 8) && ne00 == 2048 && (ne01 == 8192 || ne01 == 12288);
-    const bool q8_pair = ne11 >= 9 && ne11 <= 16 &&
-                         ((ne00 == 2048 && ne01 == 512) || (ne00 == 4096 && ne01 == 2048) || (ne00 == 8192 && ne01 == 260));
+    const bool q8_single = ggml_vk_mmvq_q8_0_8_single(ne00, ne01, ne11);
+    const bool q8_pair = ggml_vk_mmvq_q8_0_8_pair(ne00, ne01, ne11);
     if ((q8_single || q8_pair) && ctx->device->pipeline_mmvq_q8_0_8[0][0] &&
         quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&
         !swap_inputs && !transpose_d && !swiglu && !epilogue_ops &&
@@ -12260,6 +12264,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
         ggml_vk_tensor_buffer_offset(ctx, src0) % 16 == 0 && ggml_vk_mmvq_q4_k_tile(ctx, subctx, src0, d_X, d_Y, d_Out)) {
         return;
+    }
+
+    // counted here, after the q8_0_8, tile and HC branches above had their chance to dispatch and return
+    if (quantize_y && ne11 >= radv_rdna3_mmvq_wmma_wide_min_cols && ne11 <= mul_mat_vecq_wmma_wide_max_cols &&
+        dmmv == ctx->device->pipeline_mmvq_wmma_wide[src0->type][ne11 - 1]) {
+        ctx->mmvq_wmma_wide_count.fetch_add(1, std::memory_order_relaxed);
+        ctx->mmvq_wmma_wide_by_cols[ne11].fetch_add(1, std::memory_order_relaxed);
     }
 
     ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
@@ -33770,6 +33781,13 @@ static bool ggml_backend_vk_mmvq_wmma_wide_rule(ggml_backend_t backend, int type
     return ggml_vk_mmvq_wmma_wide_shape((ggml_type) type, m, n, k);
 }
 
+static bool ggml_backend_vk_mmvq_q8_0_8_rule(ggml_backend_t backend, int type, uint32_t m, uint32_t n, uint32_t k) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto & device = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    return type == GGML_TYPE_Q8_0 && device->pipeline_mmvq_q8_0_8[0][0] &&
+           (ggml_vk_mmvq_q8_0_8_single(k, m, n) || ggml_vk_mmvq_q8_0_8_pair(k, m, n));
+}
+
 static uint64_t ggml_backend_vk_mmv_large_wg_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->mmv_large_wg_count.load(std::memory_order_relaxed);
@@ -34633,6 +34651,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_supported") == 0) {
         return (void *) ggml_backend_vk_mmvq_wmma_wide_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_q8_0_8_rule") == 0) {
+        return (void *) ggml_backend_vk_mmvq_q8_0_8_rule;
     }
     if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_rule") == 0) {
         return (void *) ggml_backend_vk_mmvq_wmma_wide_rule;

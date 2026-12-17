@@ -27686,6 +27686,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
     bool switch_resolved = false;
     rule_fn rule = nullptr;
     bool f16_takes_shape = false;
+    bool q8_0_8_takes_shape = false; // the Strix Halo q8_0_8 pipelines dispatch first and the wide counter must stay put
 
     test_mul_mat_vec_wmma_wide(ggml_type type, int64_t m, int64_t n, int64_t k) :
         test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
@@ -27709,7 +27710,7 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
                f16_rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k);
     }
 
-    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved && !f16_takes_shape; }
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved && !f16_takes_shape && !q8_0_8_takes_shape; }
 
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
@@ -27718,6 +27719,8 @@ struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
         switch_resolved = vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_INT8_BIT);
         rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_rule");
         f16_takes_shape = f16_route_takes_shape(backend);
+        const auto q8_0_8_rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_q8_0_8_rule");
+        q8_0_8_takes_shape = q8_0_8_rule != nullptr && q8_0_8_rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k);
         routed.sample(backend);
         return 0;
     }
