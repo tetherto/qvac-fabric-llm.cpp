@@ -107,10 +107,13 @@ inline std::vector<int64_t> sidecar_geometry(SidecarLoader loader, std::vector<i
     return rest;
 }
 
+inline constexpr const char * kCoremlDefaultFunction = "main";
+
 // One sidecar to register (route from plan(): prebuilt when present).
 struct SidecarRequest {
     std::string stage;          // status "stage": encoder, bypass-encoder, diarizer-<frames>
     std::string path;           // adjacent .mlmodelc (made absolute and canonical by add())
+    std::string function = kCoremlDefaultFunction;  // the function of a multifunction bundle to load
     bool present = false;       // the directory exists (today's path rules)
     pcm::ComputeUnits stage_default = pcm::ComputeUnits::all;
     pcm::LoadFn load_fn = nullptr;

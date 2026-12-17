@@ -4,6 +4,8 @@
 #include "model_io/safetensors_io.h"
 #include "upscaler.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -125,6 +127,47 @@ namespace upscaler_fit_test {
         GGML_ASSERT(!GGMLRunner::measure_mode_enabled() && !sd_get_metadata_only_read());
     }
 
+#ifdef SD_USE_COREML
+    void test_coreml_combined_fit(const std::string& dir, const std::string& esrgan) {
+        const auto dit = dir + "/flux-2-klein-4b.safetensors";
+        const auto llm = dir + "/qwen_3_4b.safetensors";
+        const auto vae = dir + "/flux2-vae.safetensors";
+        const auto ml  = dir + "/flux2-denoiser-512.mlmodelc-set";
+        sd_ctx_params_t params;
+        sd_ctx_params_init(&params);
+        params.diffusion_model_path  = dit.c_str();
+        params.llm_path              = llm.c_str();
+        params.vae_path              = vae.c_str();
+        params.preferred_gpu_backend = SD_BACKEND_PREF_CPU;
+        params.backend               = "vae=cpu";
+        sd_fit_workload_t workload;
+        sd_fit_workload_init(&workload);
+        sd_fit_result_t result{};
+        set_host_memory("64");
+        GGML_ASSERT(setenv("SDCPP_FLUX2_COREML_MODEL", ml.c_str(), 1) == 0);
+        GGML_ASSERT(sd_fit_params(&params, &workload, &result) == SD_FIT_SUCCESS);
+        GGML_ASSERT(result.device_count > 0);
+        sd_fit_result_free(&result);
+        unsetenv("SDCPP_FLUX2_COREML_MODEL");
+
+        params.coreml_diffusion_path = ml.c_str();
+        sd_upscaler_fit_params_t upscaler;
+        sd_upscaler_fit_params_init(&upscaler);
+        upscaler.esrgan_path = esrgan.c_str();
+        upscaler.device      = SD_UPSCALER_DEVICE_GPU;
+        upscaler.width       = 64;
+        upscaler.height      = 64;
+        GGML_ASSERT(setenv("SD_FIT_DEBUG_DEVICES", "GPU0:0.5", 1) == 0);
+        GGML_ASSERT(sd_fit_params_with_upscaler(&params, &workload, &upscaler, &result) == SD_FIT_FAILURE);
+        GGML_ASSERT(result.report && std::strstr(result.report, "retained upscaler does not fit"));
+        sd_fit_result_free(&result);
+        GGML_ASSERT(setenv("SD_FIT_DEBUG_DEVICES", "GPU0:2", 1) == 0);
+        GGML_ASSERT(sd_fit_params_with_upscaler(&params, &workload, &upscaler, &result) == SD_FIT_SUCCESS);
+        sd_fit_result_free(&result);
+        unsetenv("SD_FIT_DEBUG_DEVICES");
+    }
+#endif
+
 }  // namespace upscaler_fit_test
 
 int main() {
@@ -137,6 +180,10 @@ int main() {
     GGML_ASSERT(!sd_model_supports_video(nullptr));
     GGML_ASSERT(!sd_model_supports_video("missing-model.gguf"));
     upscaler_fit_test::test_measurement(path.string(), params_bytes);
+#ifdef SD_USE_COREML
+    if (const char* dir = std::getenv("SD_TEST_FLUX2_DIR"))
+        upscaler_fit_test::test_coreml_combined_fit(dir, path.string());
+#endif
     for (int scale : {1, 2}) {
         upscaler_fit_test::write_model(path, scale);
         GGML_ASSERT(sd_upscaler_model_scale(path.string().c_str()) == scale);

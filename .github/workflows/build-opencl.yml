@@ -113,7 +113,7 @@ jobs:
       POCL_SHA256: 7ddc01a7afcd49d4ec7fa9bf94df20852db44fcda629a9763086a8c541e5da1e
       POCL_LLVM_VERSION: '19'
       POCL_HOST_CPU: x86-64-v3
-      OPENCL_TEST_OPS: CONV_2D,CONV_2D_DW,POOL_2D,HARDSWISH,HARDSIGMOID,GRU,ZERO_UPSAMPLE,CHANNEL_SHUFFLE,AFFINE_PRELU,SNAKE,GROUP_NORM,GROUP_NORM_MUL_ADD
+      OPENCL_TEST_OPS: CONV_2D,CONV_2D_DW,POOL_2D,HARDSWISH,HARDSIGMOID,GRU,ZERO_UPSAMPLE,CHANNEL_SHUFFLE,AFFINE_PRELU,SNAKE,GROUP_NORM,GROUP_NORM_MUL_ADD,PAD,PAD_REFLECT_1D
       OPENCL_FA_CHUNK_PARAMS: 'kv=256,nb=4100,'
       OPENCL_FA_CHUNK_CASES: '2'
 
@@ -224,3 +224,31 @@ jobs:
           require_opencl_pass tbo.log
           ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -p "$OPENCL_FA_CHUNK_PARAMS" | tee tbo-fa.log
           require_all_cases_pass tbo-fa.log "$OPENCL_FA_CHUNK_CASES"
+
+      - name: Build (GGML_OPENCL, kernels read from files)
+        run: |
+          cmake -B build-files \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENCL=ON \
+            -DGGML_OPENCL_EMBED_KERNELS=OFF \
+            -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+          time cmake --build build-files --config Release -j $(nproc) --target test-backend-ops
+
+      - name: Test backend ops with an empty pad.cl (OpenCL)
+        working-directory: build-files/bin
+        run: |
+          # Without the pad kernels OpenCL must report PAD and PAD_REFLECT_1D
+          # as unsupported, so they fall back to the CPU instead of leaving
+          # the output unwritten.
+          export OCL_ICD_VENDORS="$RUNNER_TEMP/pocl/etc/OpenCL/vendors"
+          export GGML_OPENCL_ALLOW_GENERIC_DEVICE=1
+          : > pad.cl
+          # With -b, test-backend-ops exits non-zero when no selected case is supported
+          ./test-backend-ops test -b GPUOpenCL -o PAD,PAD_REFLECT_1D | tee tbo-no-pad.log || true
+          if ! grep -q "no test case ran: the selected test cases are not supported" tbo-no-pad.log; then
+            echo "::error::OpenCL still claims PAD or PAD_REFLECT_1D without pad.cl, see tbo-no-pad.log"
+            exit 1
+          fi

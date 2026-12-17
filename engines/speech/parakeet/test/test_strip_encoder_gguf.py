@@ -27,7 +27,7 @@ def field_bytes(field):
     return b"".join(part.tobytes() for part in field.parts)
 
 
-def create_fixture(path, endianess, include_encoder=True):
+def create_fixture(path, endianess, include_encoder=True, clean_mode=False):
     writer = gguf.GGUFWriter(path, "parakeet", endianess=endianess)
     writer.add_uint32("general.alignment", ALIGNMENT)
     writer.data_alignment = ALIGNMENT
@@ -47,6 +47,12 @@ def create_fixture(path, endianess, include_encoder=True):
         writer.add_tensor("encoder.norm.bias", np.zeros(8, dtype=np.float32))
     writer.add_tensor("encoder_extra.weight", np.arange(4, dtype=np.int32))
     writer.add_tensor("decoder.encoder.weight", np.arange(6, dtype=np.float32))
+    if clean_mode:
+        writer.add_uint32("parakeet.clean_mode.rank", 2)
+        writer.add_tensor("clean.tdt.joint.pred.bias", np.arange(5, dtype=np.float32))
+        if include_encoder:
+            writer.add_tensor("clean.blk.0.attn.q.down", np.arange(8, dtype=np.float16).reshape(2, 4))
+            writer.add_tensor("clean.blk.0.attn.q.up", np.arange(8, dtype=np.float16).reshape(4, 2))
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -89,6 +95,18 @@ class StripEncoderGgufTests(unittest.TestCase):
                 expected = self.source.with_name("expected.gguf")
                 create_fixture(expected, endianess, include_encoder=False)
                 self.assertEqual(self.output.read_bytes(), expected.read_bytes())
+
+    def test_clean_mode_encoder_pairs_leave_with_the_encoder_and_decoder_biases_stay(self):
+        create_fixture(self.source, gguf.GGUFEndian.LITTLE, clean_mode=True)
+        self.assertEqual(STRIPPER.strip_encoder(self.source, self.output), (4, 5))
+        output = gguf.GGUFReader(self.output)
+        names = [tensor.name for tensor in output.tensors]
+        self.assertIn("clean.tdt.joint.pred.bias", names)
+        self.assertFalse([name for name in names if name.startswith("clean.blk.")])
+        self.assertEqual(output.fields["parakeet.clean_mode.rank"].contents(), 2)
+        expected = self.source.with_name("expected.gguf")
+        create_fixture(expected, gguf.GGUFEndian.LITTLE, include_encoder=False, clean_mode=True)
+        self.assertEqual(self.output.read_bytes(), expected.read_bytes())
 
     def test_existing_output_and_input_are_never_overwritten(self):
         create_fixture(self.source, gguf.GGUFEndian.LITTLE)

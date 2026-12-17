@@ -17,9 +17,10 @@ import pathlib
 import re
 import statistics
 
+from report_engines import QVAC, canonical_engine
+
 HERE = pathlib.Path(__file__).resolve().parent
 REPORT = "report"
-QVAC = "qvac-fabric-speech.cpp"
 QVAC_ENGINES = (QVAC, "QVAC bundled whisper.cpp")
 MACHINE_HOSTS = {"DGX Spark": "spark-d9ca", "RTX 5090": "qvac-dev-linux-x64", "Strix Halo": "qvac-dev-strix-1", "Jetson Orin": "qvac-dev-linux-arm64",
                  "Mac Studio M3 Ultra": "qvac-dev-mac-arm64", "Mac mini M4": "mac-mini-m4-gpu"}
@@ -88,7 +89,7 @@ def split_name(label):
     if engine:
         return engine, variant
     found = NAME_WITH_VARIANT.match(label)
-    return (found.group(1), found.group(2)) if found else (label, "")
+    return (canonical_engine(found.group(1)), found.group(2)) if found else (canonical_engine(label), "")
 
 
 def page_machine(page):
@@ -315,7 +316,7 @@ def coverage_cell(context, item, task, index):
     found = PILL.match(item.strip())
     subject, reason = text(found.group(2)).split(": ", 1) if ": " in text(found.group(2)) else (text(found.group(2)), "")
     model, engine = subject.split(SEPARATOR, 1) if SEPARATOR in subject else (subject, "")
-    return {"id": f"r{index:03d}", "host": context["host"], "machine": context["machine"], "task": task, "model": model, "engine": engine,
+    return {"id": f"r{index:03d}", "host": context["host"], "machine": context["machine"], "task": task, "model": model, "engine": canonical_engine(engine),
             "backend": "", "status": text(found.group(1)), "rows": 0, "reason": reason, "source": context["source_file"], "scenario": ""}
 
 

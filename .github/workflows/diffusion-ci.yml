@@ -35,3 +35,28 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON ${{ matrix.options }}
       - run: cmake --build build --config Release --parallel 3
       - run: ctest --test-dir build/engines/diffusion -C Release --output-on-failure
+
+  coreml:
+    runs-on: macos-15
+    env:
+      SD_CLI: ${{ github.workspace }}/build/bin/sd-cli
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Python dependencies
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install torch==2.5.1 diffusers==0.31.0 coremltools==8.3.0 numpy==1.26.4 scikit-learn==1.5.2
+      - name: Build Core ML sidecar tests and sd-cli
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON -DSD_BUILD_EXAMPLES=ON -DGGML_METAL=ON -DSD_COREML=ON
+          cmake --build build --target test-coreml sd-cli --parallel 3
+      - name: Core ML sidecar tests
+        run: |
+          venv/bin/python engines/diffusion/tests/coreml/make_fixtures.py build/coreml-fixtures
+          build/bin/test-coreml build/coreml-fixtures
+      - name: Converter tests
+        working-directory: engines/diffusion
+        run: ../../venv/bin/python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py script/coreml/test_export_qwen_image_21.py
