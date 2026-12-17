@@ -690,6 +690,16 @@ if (GGML_VULKAN)
     if (GGML_BACKEND_DL)
         add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
     endif()
+    # the Vulkan sources and the switch table in docs/build.md must name the same GGML_VK_* variables; the red case reads a source
+    # with a name the table lacks
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/vk-env-table-red/unlisted.cpp "const char * e = getenv(\"GGML_VK_UNLISTED_SWITCH\");\n")
+    llama_test_cmd(${CMAKE_COMMAND} NAME test-vk-env-table
+        ARGS -DSRC_DIR=${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan -DDOC=${PROJECT_SOURCE_DIR}/docs/build.md
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vk-env-table.cmake)
+    llama_test_cmd(${CMAKE_COMMAND} NAME test-vk-env-table-red
+        ARGS -DSRC_DIR=${CMAKE_CURRENT_BINARY_DIR}/vk-env-table-red -DDOC=${PROJECT_SOURCE_DIR}/docs/build.md
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vk-env-table.cmake)
+    set_tests_properties(test-vk-env-table-red PROPERTIES PASS_REGULAR_EXPRESSION "GGML_VK_UNLISTED_SWITCH")
     llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL main
         ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
     set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
