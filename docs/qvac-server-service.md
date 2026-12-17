@@ -65,6 +65,21 @@ the native call finishes, so completion reaches JS after the exclusive job slot
 is released. The original `finetune` entry point retains its combined callback
 for compatibility; a terminal callback does not itself release a host job.
 
+Use `qvac_fabric_server_run_ex` for single requests. With
+`generationParams.top_logprobs` (1 to 50), it passes each sampled token's
+`{"type":"token_logprobs",id,text,logprob,topLogprobs}` JSON to its logprobs
+callback before any text that token adds. Like the addon's legacy engine, the
+service takes these values from a log-softmax over the whole vocabulary of raw
+logits, before any sampler, and renders special tokens in `text`. A token whose
+text is held back as an incomplete UTF-8 character still gets its entry. The
+service refuses `top_logprobs` in batch groups, with speculative decoding, with
+backend sampling, and from `qvac_fabric_server_run`, which has no logprobs
+callback. The cooperative driver emits the same JSON as a `Logprobs` event.
+`generationParams.continue_final_message` leaves the trailing assistant message
+open and continues after its content. The service refuses it on the legacy
+(non-Jinja) renderer, under a grammar or JSON schema set at load, and for content
+whose reasoning block the render does not close.
+
 Validation is in progress. Cache-file interoperability, extended checkpoint and
 RAM policies, GPU performance, all platform builds and a cooperative Wasm driver
 remain production cutover gates. Passing the small C conformance test alone is
@@ -84,6 +99,7 @@ Configure with `QVAC_SERVER_SERVICE_TESTS=ON`, build
 ```
 
 The test checks error handling, token counting, streaming and usage, deterministic
-repetition, two overlapping requests with targeted cancellation, cancellation
-before dispatch and engine cleanup. It uses a caller-supplied model and the CPU
+repetition, token log-probabilities and their ordering, reply continuation, two
+overlapping requests with targeted cancellation, cancellation before dispatch
+and engine cleanup. It uses a caller-supplied model and the CPU
 backend from the same build. It does not download models or require a listener.

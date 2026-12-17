@@ -75,6 +75,8 @@ struct server_context {
     bool load_model(common_params & params);
     bool        qvac_load_model(common_params & params, bool browser = false);
     std::string qvac_last_load_error(bool * context_initialization_failed = nullptr) const;
+    // The last load failed on a configuration the caller can correct.
+    bool qvac_last_load_error_is_invalid_argument() const;
     bool        qvac_speculative_active() const;
 
     // this function will block main thread until termination
@@ -190,6 +192,9 @@ struct server_routes {
                                   server_task_admission * admission,
                                   std::string &           reasoning_prefix,
                                   bool &                  tool_definitions_dropped);
+    // Renders the request without touching a slot, so render-time refusals
+    // leave the cache and KV state as they were.
+    void                qvac_check_chat(const server_http_req & req, std::vector<raw_buffer> files);
     server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
     std::unique_ptr<server_response_reader> qvac_submit_chat(const server_http_req & req,
                                                             std::vector<raw_buffer> files,

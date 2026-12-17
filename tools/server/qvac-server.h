@@ -183,6 +183,22 @@ QVAC_SERVER_API int qvac_fabric_server_run(qvac_fabric_server *             serv
                                            qvac_fabric_server_stats *       stats,
                                            char *                           error,
                                            size_t                           error_size);
+// As qvac_fabric_server_run, and with generationParams.top_logprobs each sampled
+// token's {"type":"token_logprobs",id,text,logprob,topLogprobs} JSON goes to
+// logprobs, on the same thread and before any text that token adds. A batch
+// payload, or a null logprobs callback, refuses top_logprobs.
+QVAC_SERVER_API int qvac_fabric_server_run_ex(qvac_fabric_server *             server,
+                                              uint64_t                         id,
+                                              const char *                     payload,
+                                              size_t                           size,
+                                              const qvac_fabric_server_media * media,
+                                              size_t                           media_count,
+                                              qvac_fabric_server_token_cb      token,
+                                              qvac_fabric_server_token_cb      logprobs,
+                                              void *                           user,
+                                              qvac_fabric_server_stats *       stats,
+                                              char *                           error,
+                                              size_t                           error_size);
 QVAC_SERVER_API int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
                                                     const char *         payload,
                                                     size_t               size,

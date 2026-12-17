@@ -27,6 +27,10 @@ inline constexpr const char * SPEC_DRAFT_N_MIN_KEY        = "spec_draft_n_min";
 inline constexpr const char * SPEC_DRAFT_N_MIN_KEY_DASHED = "spec-draft-n-min";
 inline constexpr const char * SPEC_DRAFT_P_MIN_KEY        = "spec_draft_p_min";
 inline constexpr const char * SPEC_DRAFT_P_MIN_KEY_DASHED = "spec-draft-p-min";
+inline constexpr const char * SPEC_DRAFT_N_SHORT_KEY        = "spec_draft_n_short";
+inline constexpr const char * SPEC_DRAFT_N_SHORT_KEY_DASHED = "spec-draft-n-short";
+inline constexpr const char * SPEC_DRAFT_LONG_COST_KEY        = "spec_draft_long_cost";
+inline constexpr const char * SPEC_DRAFT_LONG_COST_KEY_DASHED = "spec-draft-long-cost";
 inline constexpr const char * SPEC_DRAFT_MODEL_KEY        = "spec_draft_model";
 inline constexpr const char * SPEC_DRAFT_MODEL_KEY_DASHED = "spec-draft-model";
 
@@ -48,6 +52,11 @@ struct SpeculativeConfig {
     std::optional<int32_t>  draftNMax;
     std::optional<int32_t>  draftNMin;
     std::optional<float>    draftPMin;
+    /// Lattice drafters (DFlash2, DSpine, LiliCorr) only: keep `draftNShort`
+    /// drafts unless the full draft's expected accepted tokens pay for
+    /// `draftLongCost` (`--spec-draft-n-short`, `--spec-draft-long-cost`).
+    std::optional<int32_t>  draftNShort;
+    std::optional<float>    draftLongCost;
     /// The draft model file (`spec-draft-model`, llama-server's `-md`): the
     /// DFlash or DSpark model, or an external MTP head for `draft-mtp`.
     std::string             draftModelPath;

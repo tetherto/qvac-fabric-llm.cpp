@@ -79,6 +79,9 @@ struct server_control_response {
 
 struct task_params {
     bool qvac_contract = false;
+    // Embedded token_logprobs mode: raw-logit log-softmax for the sampled token
+    // and the n_probs most likely, with special-token pieces, in qvac_logprobs.
+    bool qvac_logprobs = false;
     bool qvac_restored_conversation = false;
     std::set<llama_token> qvac_render_preserved_tokens;
     bool stream          = false;
@@ -457,6 +460,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
+    json qvac_logprobs; // entries not yet sent with a partial result
     std::vector<std::string>  response_fields;
 
     task_params generation_params;
@@ -527,6 +531,7 @@ struct server_task_result_cmpl_partial : server_task_result {
                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
     bool audio_commit_drained = false; // realtime: non-final commit has fully decoded
     completion_token_output prob_output;
+    json qvac_logprobs; // entries sampled since the previous partial result
     server_slot_stats stats;
     result_prompt_progress progress;
 

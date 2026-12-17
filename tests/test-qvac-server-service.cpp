@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 using json = common_json;
 
@@ -48,6 +49,38 @@ static void run(result & out, int predict, const std::string & key = "") {
             value.text.append(data, size);
             if (value.cancel) qvac_fabric_server_job_cancel(value.server, value.id);
         }, &out, &out.stats, out.error, sizeof(out.error));
+}
+
+struct streamed {
+    std::string        text;
+    std::vector<json>  logprobs;
+    std::vector<char>  order; // 't' for text, 'l' for a logprobs entry
+    qvac_fabric_server_stats stats{};
+    char               error[2048]{};
+    int                status = -1;
+};
+
+static void run_ex(qvac_fabric_server * server, uint64_t id, const json & messages, const json & params,
+                   streamed & out, bool with_logprobs = true) {
+    const auto input = json::array({
+        { { "type", "text" }, { "input", messages.dump() }, { "generationParams", params } }
+    }).dump();
+    out.stats.struct_size = sizeof(out.stats);
+    const auto text = [](const char * data, size_t size, void * user) {
+        auto & value = *static_cast<streamed *>(user);
+        value.text.append(data, size);
+        value.order.push_back('t');
+    };
+    const auto logprobs = [](const char * data, size_t size, void * user) {
+        auto & value = *static_cast<streamed *>(user);
+        value.logprobs.push_back(json::parse(std::string(data, size)));
+        value.order.push_back('l');
+    };
+    out.status = with_logprobs ?
+        qvac_fabric_server_run_ex(server, id, input.data(), input.size(), nullptr, 0, text, logprobs, &out,
+                                  &out.stats, out.error, sizeof(out.error)) :
+        qvac_fabric_server_run(server, id, input.data(), input.size(), nullptr, 0, text, &out, &out.stats,
+                               out.error, sizeof(out.error));
 }
 
 int main(int argc, char ** argv) try {
@@ -94,6 +127,64 @@ int main(int argc, char ** argv) try {
     run(prefill, 0);
     require(prefill.status == 0, prefill.error);
     require(prefill.text.empty() && prefill.stats.generated_tokens == 0, "prefill sampled a token");
+    {
+        const json question = json::array({ { { "role", "user" }, { "content", "Name three colors." } } });
+        uint64_t   next_id  = 100;
+        const auto start    = [&](streamed & out, const json & messages, const json & params, bool with_logprobs = true) {
+            const auto id = next_id++;
+            require(qvac_fabric_server_job_begin(server.get(), id, error, sizeof(error)) == 0, error);
+            run_ex(server.get(), id, messages, params, out, with_logprobs);
+        };
+        streamed plain;
+        start(plain, question, { { "predict", 6 }, { "seed", 123 }, { "temp", 0 } });
+        require(plain.status == 0, plain.error);
+        require(plain.logprobs.empty(), "logprobs without top_logprobs");
+        streamed scored;
+        start(scored, question, { { "predict", 6 }, { "seed", 123 }, { "temp", 0 }, { "top_logprobs", 5 } });
+        require(scored.status == 0, scored.error);
+        require(scored.text == plain.text, "top_logprobs changed the generated text");
+        require(int64_t(scored.logprobs.size()) == scored.stats.generated_tokens,
+                "one logprobs entry per generated token");
+        require(!scored.order.empty() && scored.order.front() == 'l', "a token's entry precedes its text");
+        std::string joined;
+        for (const auto & entry : scored.logprobs) {
+            require(entry.at("type").get<std::string>() == "token_logprobs", "entry type");
+            const auto & top = entry.at("topLogprobs");
+            require(top.size() == 5, "top_logprobs entries");
+            require(top.at(0).at("id").get<int>() == entry.at("id").get<int>(), "temperature 0 picks the top token");
+            require(top.at(0).at("logprob").get<double>() == entry.at("logprob").get<double>(), "sampled logprob");
+            double total = 0;
+            for (size_t i = 0; i < top.size(); ++i) {
+                const double logprob = top.at(i).at("logprob").get<double>();
+                require(logprob <= 0, "logprob above zero");
+                require(i == 0 || logprob <= top.at(i - 1).at("logprob").get<double>(), "top entries are not sorted");
+                total += std::exp(logprob);
+            }
+            require(total <= 1 + 1e-5, "top probabilities exceed one");
+            joined += entry.at("text").get<std::string>();
+        }
+        require(joined.rfind(scored.text, 0) == 0, "entry texts hold the output");
+        streamed refused;
+        start(refused, question, { { "predict", 2 }, { "top_logprobs", 5 } }, false);
+        require(refused.status != 0 && std::string(refused.error).find("top_logprobs") != std::string::npos,
+                "top_logprobs accepted without a logprobs callback");
+        streamed range;
+        start(range, question, { { "predict", 2 }, { "top_logprobs", 51 } });
+        require(range.status != 0 && std::string(range.error).find("from 1 to 50") != std::string::npos,
+                "top_logprobs above 50 accepted");
+        const json kept = json::array({
+            { { "role", "user" },      { "content", "Count from one to ten in words." } },
+            { { "role", "assistant" }, { "content", "one, two, three," } }
+        });
+        streamed continued;
+        start(continued, kept, { { "predict", 4 }, { "seed", 123 }, { "temp", 0 }, { "continue_final_message", true } });
+        require(continued.status == 0, continued.error);
+        require(!continued.text.empty() && continued.text.find("one") == std::string::npos,
+                "continuation repeated the kept text");
+        streamed wrong_type;
+        start(wrong_type, kept, { { "predict", 2 }, { "continue_final_message", "yes" } });
+        require(wrong_type.status != 0, "non-boolean continue_final_message accepted");
+    }
     result cancelled{server.get(), 3, true};
     result peer{server.get(), 4, false};
     require(qvac_fabric_server_job_begin(server.get(), cancelled.id, error, sizeof(error)) == 0, error);
@@ -148,7 +239,7 @@ int main(int argc, char ** argv) try {
     require(qvac_fabric_server_job_begin(server.get(), corrupt.id, error, sizeof(error)) == 0, error);
     run(corrupt, 24, key);
     require(corrupt.status != 0, "truncated cache was accepted");
-    std::printf("PASS: token count, streaming, stats, seeded repeat, concurrent targeted cancel, cancel-before-run, cleanup\n");
+    std::printf("PASS: token count, streaming, stats, seeded repeat, token logprobs, continuation, concurrent targeted cancel, cancel-before-run, cleanup\n");
     return 0;
 } catch (const std::exception & e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

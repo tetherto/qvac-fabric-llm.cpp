@@ -159,6 +159,8 @@ struct generation_parameter_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+constexpr int max_top_logprobs = 50;
+
 std::string expected_property_type(const std::string & key, const char * type) {
     return "Expected property " + key + " to be of type " + type;
 }
@@ -326,6 +328,9 @@ void configure(qvac_fabric_server & server, const json & config, bool assess_fit
     }
     p.sleep_idle_seconds  = -1;
     p.ctx_shift           = false;
+    // A trailing assistant message stays closed unless the request sets
+    // generationParams.continue_final_message, as in the legacy engine.
+    p.prefill_assistant   = false;
     p.n_ctx_checkpoints   = int32_t(checkpoint_count);
     p.checkpoint_min_step = 8192;
     // Conversation identity and eviction are owned by the embedded service.
@@ -607,8 +612,27 @@ prepared_request chat_body(const json &                     input,
                  key == "reasoning_budget") && !value.is_number()) {
                 throw generation_parameter_error(expected_property_type(key, "number"));
             }
-            if (key == "parallel_tool_calls" && !value.is_boolean()) {
+            if ((key == "parallel_tool_calls" || key == "continue_final_message") && !value.is_boolean()) {
                 throw generation_parameter_error(expected_property_type(key, "boolean"));
+            }
+            if (key == "top_logprobs") {
+                if (!value.is_number() || value.get<double>() != std::floor(value.get<double>()) ||
+                    value.get<double>() < 1 || value.get<double>() > max_top_logprobs) {
+                    throw generation_parameter_error("generationParams.top_logprobs must be an integer from 1 to " +
+                                                     std::to_string(max_top_logprobs));
+                }
+                // n_probs rather than OpenAI logprobs, which llama-server refuses with streamed tools.
+                body["n_probs"]       = int(value.get<double>());
+                body["qvac_logprobs"] = true;
+                continue;
+            }
+            if (key == "continue_final_message") {
+                if (value.get<bool>()) {
+                    // Only the content is continued, as by the legacy engine.
+                    body["continue_final_message"] = "content";
+                    body["qvac_continue"]          = true;
+                }
+                continue;
             }
             if (key == "predict") {
                 body["max_tokens"] = value;
@@ -657,6 +681,29 @@ prepared_request chat_body(const json &                     input,
         body["max_tokens"] = 0;
     }
     return prepared;
+}
+
+bool speculative_enabled(const qvac_fabric_server & server) {
+    return !server.params.speculative.types.empty() &&
+           server.params.speculative.types.front() != COMMON_SPECULATIVE_TYPE_NONE;
+}
+
+// Refusals the legacy engine makes before it touches the cache or KV state.
+void reject_unsupported_generation(const qvac_fabric_server & server, const json & body, bool streams_logprobs) {
+    if (!json_value(body, "qvac_logprobs", false)) {
+        return;
+    }
+    if (!streams_logprobs) {
+        throw generation_parameter_error(
+            "generationParams.top_logprobs is not supported in a batch run() or without a logprobs callback");
+    }
+    if (server.context && server.context->qvac_speculative_active()) {
+        throw generation_parameter_error("generationParams.top_logprobs is not supported with speculative decoding");
+    }
+    // A backend sampler keeps only its own candidates, not the raw logits.
+    if (server.params.sampling.backend_sampling) {
+        throw generation_parameter_error("generationParams.top_logprobs is not supported with backend sampling");
+    }
 }
 
 server_http_req request(const json & body, const std::function<bool()> & stop) {
@@ -1023,6 +1070,9 @@ void run_group(qvac_fabric_server &                       server,
                     &out, &stats[index], error, sizeof(error));
                 if (out.failure) {
                     std::rethrow_exception(out.failure);
+                }
+                if (status == QVAC_FABRIC_SERVER_GENERATION_PARAMS_INVALID) {
+                    throw generation_parameter_error(error);
                 }
                 if (status == -2) {
                     throw std::invalid_argument(error);
@@ -1491,6 +1541,9 @@ static qvac_fabric_server * create_service(const char * config, size_t size, boo
         if (!result->context->qvac_load_model(result->params, cooperative)) {
             bool context_initialization_failed = false;
             const auto detail = result->context->qvac_last_load_error(&context_initialization_failed);
+            if (result->context->qvac_last_load_error_is_invalid_argument()) {
+                throw std::invalid_argument(detail);
+            }
             if (context_initialization_failed) {
                 throw cooperative_model_load_error(detail);
             }
@@ -1542,6 +1595,7 @@ qvac_fabric_server::cooperative_request submit_cooperative_request(
     std::string id = {}, server_task_admission * admission = nullptr) {
     auto prepared = chat_body(input, media, media_count, true);
     auto & body = prepared.body;
+    reject_unsupported_generation(server, body, admission == nullptr);
     const auto key = json_value(body, "qvac_cacheKey", std::string());
     const auto base = server.share_cache ? json_value(body, "qvac_baseCacheKey", std::string()) : std::string();
     const bool prefill = json_value(body, "qvac_prefill", false);
@@ -1807,6 +1861,14 @@ bool drain_cooperative_request(qvac_fabric_server::cooperative_request & item, b
         if (stats.generated_tokens > 0 && !item.reasoning_prefix.empty() &&
             !output(std::exchange(item.reasoning_prefix, {}))) {
             return false;
+        }
+        if (!batch && data.contains("qvac_logprobs")) {
+            for (auto entry : data.at("qvac_logprobs")) {
+                entry["type"] = "token_logprobs";
+                if (emit("Logprobs", entry.dump_safe())) {
+                    return false;
+                }
+            }
         }
         if (!result->is_stop()) {
             if (!output(json_value(data, "content", std::string()))) {
@@ -2158,6 +2220,22 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                            qvac_fabric_server_stats *       caller_stats,
                            char *                           error,
                            size_t                           error_size) {
+    return qvac_fabric_server_run_ex(server, id, payload, size, media, media_count, token, nullptr, user, caller_stats,
+                                     error, error_size);
+}
+
+int qvac_fabric_server_run_ex(qvac_fabric_server *             server,
+                              uint64_t                         id,
+                              const char *                     payload,
+                              size_t                           size,
+                              const qvac_fabric_server_media * media,
+                              size_t                           media_count,
+                              qvac_fabric_server_token_cb      token,
+                              qvac_fabric_server_token_cb      logprobs,
+                              void *                           user,
+                              qvac_fabric_server_stats *       caller_stats,
+                              char *                           error,
+                              size_t                           error_size) {
     constexpr size_t stats_v2_size = offsetof(qvac_fabric_server_stats, tool_definitions_dropped);
     size_t caller_stats_size = 0;
     qvac_fabric_server_stats result{};
@@ -2180,8 +2258,7 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         caller_stats_size                 = caller_stats->struct_size;
         stats->struct_size                = caller_stats->struct_size;
         stats->backend_device             = server->backend_device;
-        stats->speculative                = !server->params.speculative.types.empty() &&
-                                            server->params.speculative.types.front() != COMMON_SPECULATIVE_TYPE_NONE;
+        stats->speculative                = speculative_enabled(*server);
         const auto                  start = std::chrono::steady_clock::now();
         bool                        first = true;
         const std::function<bool()> stop  = [cancelled] {
@@ -2200,6 +2277,12 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
             throw std::runtime_error("server is not loaded");
         }
         auto        prepared = chat_body(input, media, media_count);
+        reject_unsupported_generation(*server, prepared.body, logprobs != nullptr);
+        if (json_value(prepared.body, "qvac_continue", false)) {
+            // Continuation refusals happen while rendering; render before the
+            // lease evicts, restores or dirties any slot.
+            server->routes->qvac_check_chat(request(prepared.body, stop), prepared.files);
+        }
         cache_lease lease(*server, prepared, stop);
         if (lease.index < 0) {
             return;
@@ -2252,6 +2335,15 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                     if (stats->generated_tokens > 0 && !reasoning_prefix.empty()) {
                         emit(reasoning_prefix);
                         reasoning_prefix.clear();
+                    }
+                }
+                // After a forced-open reasoning opener and before any text the
+                // token adds, as in the legacy engine.
+                if (logprobs && event.contains("qvac_logprobs")) {
+                    for (auto entry : event.at("qvac_logprobs")) {
+                        entry["type"]      = "token_logprobs";
+                        const auto encoded = entry.dump_safe();
+                        logprobs(encoded.data(), encoded.size(), user);
                     }
                 }
                 if (event.contains("tokens_cached")) {

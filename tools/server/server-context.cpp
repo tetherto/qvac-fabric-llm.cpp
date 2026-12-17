@@ -5,6 +5,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-coreml-ffn.h"
 #include "log.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
@@ -27,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cinttypes>
 #include <cstddef>
 #include <cstring>
@@ -331,6 +333,7 @@ struct server_slot {
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
+    json qvac_logprobs = json::array(); // token_logprobs entries not yet sent
 
     bool has_next_token = true;
     bool has_new_line   = false;
@@ -456,6 +459,7 @@ struct server_slot {
         ckpt_pool.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
+        qvac_logprobs = json::array();
         json_schema = json();
 
         task_prev = std::move(task);
@@ -1162,6 +1166,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
     std::string              qvac_load_error;
+    bool                     qvac_load_invalid_argument = false;
     bool                     qvac_context_initialization_failed = false;
     bool                     qvac_load_order = false;
     bool                     qvac_browser_load = false;
@@ -1275,6 +1280,7 @@ private:
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
         qvac_load_error.clear();
+        qvac_load_invalid_argument = false;
         qvac_context_initialization_failed = false;
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
@@ -1328,7 +1334,15 @@ private:
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
         std::string & mmproj_path = params_base.mmproj.path;
-        const std::string coreml_ffn_cache = has_mmproj && params_base.coreml_ffn_vision ? common_coreml_ffn_cache(params_base) : "";
+        // Resolving the default cache directory can throw, so only sidecar builds do it.
+        std::string coreml_ffn_cache;
+        if (has_mmproj && params_base.coreml_ffn_vision) {
+            if (llama_supports_coreml_ffn()) {
+                coreml_ffn_cache = common_coreml_ffn_cache(params_base);
+            } else {
+                SRV_WRN("%s", "Core ML FFN is unavailable in this build; the vision encoder uses the normal FFN\n");
+            }
+        }
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
@@ -1617,6 +1631,14 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
+                // Fabric rejects spec-draft-n-short for a draft that is not a
+                // lattice drafter only here. Running without speculation would
+                // hide that misconfiguration, so the embedded load fails.
+                if (params_base.speculative.draft.n_short > 0) {
+                    qvac_load_error            = std::string("[Speculative] ") + e.what() + "\n";
+                    qvac_load_invalid_argument = true;
+                    return false;
+                }
                 if (params_base.speculative.has_synth()) {
                     return false;
                 }
@@ -2393,6 +2415,55 @@ private:
         }
     }
 
+    // Log-softmax of the raw logits over the whole vocabulary, before any
+    // sampler, for the sampled token and the n_probs most likely, best first.
+    // Pieces render special tokens, so an end-of-generation token has text.
+    json qvac_token_logprobs(const server_slot & slot, llama_token sampled, int idx) const {
+        const float * logits = llama_get_logits_ith(slot.ctx_tgt, idx);
+        if (logits == nullptr) {
+            throw std::runtime_error("top_logprobs: no logits for the sampled position " + std::to_string(idx));
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const float   max_logit = *std::max_element(logits, logits + n_vocab);
+        double        sum       = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            sum += std::exp(static_cast<double>(logits[i] - max_logit));
+        }
+        const double log_norm = static_cast<double>(max_logit) + std::log(sum);
+        const auto   entry    = [&](llama_token id) {
+            return json{
+                { "id",      id                                                                   },
+                { "text",    common_token_to_piece(slot.ctx_tgt, id, true)                       },
+                { "logprob", static_cast<float>(static_cast<double>(logits[id]) - log_norm) }
+            };
+        };
+        // A k-sized heap keeps the cost at O(n_vocab log k) with no vocabulary-sized copy.
+        const auto better = [logits](llama_token a, llama_token b) {
+            return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+        };
+        const auto k = static_cast<size_t>(std::clamp<int32_t>(slot.task->params.sampling.n_probs, 0, n_vocab));
+        std::vector<llama_token> ids;
+        ids.reserve(k);
+        for (llama_token i = 0; i < n_vocab && k > 0; ++i) {
+            if (ids.size() < k) {
+                ids.push_back(i);
+                std::push_heap(ids.begin(), ids.end(), better);
+            } else if (better(i, ids.front())) {
+                std::pop_heap(ids.begin(), ids.end(), better);
+                ids.back() = i;
+                std::push_heap(ids.begin(), ids.end(), better);
+            }
+        }
+        std::sort_heap(ids.begin(), ids.end(), better);
+        json out = entry(sampled);
+        json top = json::array();
+        for (const auto id : ids) {
+            top.push_back(id == sampled ? out : entry(id));
+        }
+        out["topLogprobs"] = std::move(top);
+        return out;
+    }
+
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
         send_error(task.id, error, type);
     }
@@ -2436,6 +2507,7 @@ private:
         } else {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
             res->tokens.assign(1, tkn.tok);
+            res->qvac_logprobs = std::exchange(slot.qvac_logprobs, json::array());
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2509,6 +2581,7 @@ private:
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        res->qvac_logprobs         = std::exchange(slot.qvac_logprobs, json::array());
 
         res->verbose           = slot.task->params.verbose;
         res->stream            = slot.task->params.stream;
@@ -5511,7 +5584,9 @@ private:
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
 
-            if (slot.task->params.sampling.n_probs > 0) {
+            if (slot.task->params.qvac_logprobs) {
+                slot.qvac_logprobs.push_back(qvac_token_logprobs(slot, id, tok_idx));
+            } else if (slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
@@ -5879,6 +5954,10 @@ std::string server_context::qvac_last_load_error(bool * context_initialization_f
     return impl->qvac_load_error;
 }
 
+bool server_context::qvac_last_load_error_is_invalid_argument() const {
+    return impl->qvac_load_invalid_argument;
+}
+
 bool server_context::qvac_speculative_active() const {
     return impl->spec != nullptr;
 }
@@ -6211,6 +6290,20 @@ json server_routes::qvac_prepare(const server_http_req &   req,
     const bool explicit_grammar =
         body.contains("grammar") || body.contains("json_schema") ||
         (!params.sampling.grammar.empty() && params.sampling.grammar.type != COMMON_GRAMMAR_TYPE_TOOL_CALLS);
+    const bool continuation = json_value(body, "qvac_continue", false);
+    if (continuation) {
+        // The legacy renderer cannot leave a message open.
+        if (!meta->chat_params.use_jinja) {
+            throw server_generation_constraint_error("generationParams.continue_final_message requires Jinja");
+        }
+        // A load-time grammar never sees the kept text, so it would restart at the first generated token.
+        const auto loaded = params.sampling.grammar.type;
+        if (!params.sampling.grammar.empty() &&
+            (loaded == COMMON_GRAMMAR_TYPE_USER || loaded == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT)) {
+            throw server_generation_constraint_error(
+                "generationParams.continue_final_message cannot be combined with a grammar or json_schema set at load");
+        }
+    }
     json constraints = json::object();
     for (const auto key : { "grammar", "json_schema" }) {
         if (body.contains(key)) {
@@ -6228,8 +6321,10 @@ json server_routes::qvac_prepare(const server_http_req &   req,
             no_user = false;
         }
     }
-    const bool may_prime = no_user && (json_value(body, "qvac_prefill", false) ||
-                                      !body.contains("tools") || body.at("tools").empty());
+    // A placeholder user turn would become the continued message's predecessor
+    // and turn a continuation into a restart.
+    const bool may_prime = no_user && !continuation &&
+                           (json_value(body, "qvac_prefill", false) || !body.contains("tools") || body.at("tools").empty());
     json prepared;
     std::exception_ptr plain_error;
     try {
@@ -6321,6 +6416,50 @@ json server_routes::qvac_prepare(const server_http_req &   req,
             std::rethrow_exception(plain_error);
         }
     }
+    if (continuation) {
+        // The render closes reasoning before the kept content, so an opener the
+        // content leaves open, or a render that ends inside a reasoning block,
+        // would replay the kept text as the start of the reply.
+        bool open = session.thinking_forced_open();
+        const auto & start_tag = session.thinking_start_tag();
+        const auto & messages  = body.at("messages");
+        if (!open && !start_tag.empty() && !messages.empty() && messages.back().contains("content")) {
+            const auto & content = messages.back().at("content");
+            std::string text;
+            if (content.is_string()) {
+                text = content.get<std::string>();
+            } else if (content.is_array()) {
+                for (const auto & part : content) {
+                    if (json_value(part, "type", std::string()) == "text") {
+                        text += json_value(part, "text", std::string());
+                    }
+                }
+            }
+            const auto at = text.rfind(start_tag);
+            if (at != std::string::npos) {
+                open = true;
+                for (const auto & end_tag : session.thinking_end_tags()) {
+                    const auto end = end_tag.empty() ? std::string::npos : text.find(end_tag, at + start_tag.size());
+                    if (end == std::string::npos) {
+                        continue;
+                    }
+                    open = false;
+                    // The legacy engine moves an inline reasoning block out of
+                    // the content before it checks what is left to continue.
+                    auto rest = text.substr(0, at) + text.substr(end + end_tag.size());
+                    if (rest.find_first_not_of(" \t\r\n") == std::string::npos) {
+                        throw server_generation_constraint_error(
+                            "generationParams.continue_final_message cannot continue a message with empty content");
+                    }
+                    break;
+                }
+            }
+        }
+        if (open) {
+            throw server_generation_constraint_error(
+                "generationParams.continue_final_message cannot continue a message whose reasoning block is not closed");
+        }
+    }
     if (tool_definitions_dropped && json_value(body, "tool_choice", std::string("auto")) == "required") {
         throw server_generation_constraint_error(std::string(meta->has_mtmd ? "[MtmdLlm]" : "[TextLlm]") +
                                                  " generationParams.tool_choice demanded a tool call, but the chat template "
@@ -6410,6 +6549,12 @@ std::unique_ptr<server_response_reader> server_routes::qvac_submit_chat(const se
     return reader;
 }
 
+void server_routes::qvac_check_chat(const server_http_req & req, std::vector<raw_buffer> files) {
+    common_chat_session session;
+    bool                tool_definitions_dropped = false;
+    qvac_prepare(req, files, session, tool_definitions_dropped);
+}
+
 server_tokens server_routes::qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files) {
     common_chat_session session;
     bool                tool_definitions_dropped = false;
@@ -6475,6 +6620,7 @@ int32_t server_routes::submit_completions(server_response_reader & rd,
                 meta->logit_bias_eog,
                 data);
         task.params.qvac_contract = json_value(data, "qvac_contract", false);
+        task.params.qvac_logprobs = task.params.qvac_contract && json_value(data, "qvac_logprobs", false);
         if (task.params.qvac_contract) {
             task.params.qvac_antiprompt = params.antiprompt;
         }
