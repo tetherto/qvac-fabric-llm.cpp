@@ -85,6 +85,9 @@ namespace DFlow {
         int64_t input_, output_;
         bool bias_;
         bool pointwise_conv_;
+        ggml_tensor* lora_down_ = nullptr;
+        ggml_tensor* lora_up_   = nullptr;
+        float lora_scale_       = 0.f;
 
         void init_params(ggml_context* c, const String2TensorStorage& weights, const std::string prefix) override {
             auto type        = get_type(prefix + "weight", weights, GGML_TYPE_BF16);
@@ -98,6 +101,17 @@ namespace DFlow {
     public:
         Projection(int64_t input, int64_t output, bool bias = true, bool pointwise_conv = false)
             : input_(input), output_(output), bias_(bias), pointwise_conv_(pointwise_conv) {}
+
+        void set_lora(ggml_tensor* down, ggml_tensor* up, float scale) {
+            if (pointwise_conv_ || !down || !up || !std::isfinite(scale) ||
+                down->ne[0] != input_ || down->ne[1] <= 0 || up->ne[0] != down->ne[1] || up->ne[1] != output_ ||
+                down->ne[2] != 1 || down->ne[3] != 1 || up->ne[2] != 1 || up->ne[3] != 1) {
+                throw std::runtime_error("Invalid DFlow LoRA projection");
+            }
+            lora_down_  = down;
+            lora_up_    = up;
+            lora_scale_ = scale;
+        }
 
         ggml_tensor* forward(ggml_context* c, ggml_tensor* x, ggml_backend_t backend = nullptr) {
             auto w = params.at("weight");
@@ -128,7 +142,18 @@ namespace DFlow {
             if (bias_) {
                 y = ggml_add(c, y, round_bf16(c, params.at("bias")));
             }
-            return round_bf16(c, y);
+            y = round_bf16(c, y);
+            if (lora_down_ && lora_scale_ != 0.f) {
+                auto down = ggml_cast(c, lora_down_, GGML_TYPE_BF16);
+                auto up   = ggml_cast(c, lora_up_, GGML_TYPE_BF16);
+                auto h    = ggml_mul_mat(c, down, x);
+                ggml_ext_set_acc_precision(h, GGML_PREC_F32);
+                h = ggml_mul_mat(c, up, round_bf16(c, h));
+                ggml_ext_set_acc_precision(h, GGML_PREC_F32);
+                h = round_bf16(c, ggml_scale(c, round_bf16(c, h), lora_scale_));
+                y = round_bf16(c, ggml_add(c, y, h));
+            }
+            return y;
         }
     };
 
@@ -176,6 +201,10 @@ namespace DFlow {
             blocks["attn.proj_out"] = std::make_shared<Projection>(config.width, config.width, false);
             blocks["mlp.up"]        = std::make_shared<Projection>(config.width, 4 * config.width);
             blocks["mlp.down"]      = std::make_shared<Projection>(4 * config.width, config.width);
+        }
+
+        void set_lora(const std::string& projection, ggml_tensor* down, ggml_tensor* up, float scale) {
+            std::static_pointer_cast<Projection>(blocks.at(projection))->set_lora(down, up, scale);
         }
 
         ggml_tensor* forward(ggml_context* c, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* modulation = nullptr, float query_scale = 1.f, ggml_tensor* attention_mask = nullptr) {
@@ -278,6 +307,11 @@ namespace DFlow {
             blocks["final_norm"]                  = std::make_shared<Norm>(config.width, config.norm_eps);
             blocks["final_modulation"]            = std::make_shared<Projection>(config.time_width, 2 * config.width);
             blocks["velocity_head"]               = std::make_shared<Projection>(config.width, config.channels);
+        }
+
+        void set_lora(const std::string& target, ggml_tensor* down, ggml_tensor* up, float scale) {
+            const auto split = target.find('.', target.find('.') + 1);
+            std::static_pointer_cast<TransformerBlock>(blocks.at(target.substr(0, split)))->set_lora(target.substr(split + 1), down, up, scale);
         }
 
         ggml_tensor* prepare_text(ggml_context* c, ggml_tensor* tokens, ggml_tensor* pe) {

@@ -1,8 +1,8 @@
-# DFlow LoRA integration draft
+# DFlow LoRA integration
 
-This draft records the selected four-step LoRA reference for a later native Fabric implementation. It does not enable LoRA inference. It is stacked on [Fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762), starting at `9a18c36c2d85b16963af4bbd3200af08b2f9dc88`; after that PR merges, rebase and retarget this work to `temp-12429`.
+This draft implements unmerged DFlow LoRA inference through Fabric's normal diffusion API and CLI, with the beta schedule and ER-SDE solver needed by the selected four-step checkpoint. It is stacked on [Fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762), starting at `9a18c36c2d85b16963af4bbd3200af08b2f9dc88`; after that PR merges, rebase and retarget this work to `temp-12429`.
 
-The current [native DFlow pipeline](../src/runtime/dflow_pipeline.cpp) rejects nonempty LoRA requests and only implements Euler/Euler ancestral with a shifted linear schedule. Loading an adapter alone will not reproduce the selected result: ER-SDE and `beta_1_25` scheduling are also required.
+The [native pipeline](../src/runtime/dflow_pipeline.cpp) accepts one DFlow safetensors adapter per request. Adapter parameters are loaded for the denoiser stage and released before decoding. The existing no-LoRA defaults remain Euler ancestral with the shifted linear schedule; select the four-step settings explicitly.
 
 ## Selected reference
 
@@ -36,27 +36,58 @@ These are **Python/PyTorch reference results, not qvac-fabric benchmarks**. The 
 | Minimum | 0.706503 |
 | Maximum | 0.741014 |
 
-The timer surrounds the reference pipeline call and synchronizes CUDA before stopping. It excludes initial model loading, adapter setup and PNG writing. It cannot be compared directly with native cold-process timings in [dflow.md](dflow.md). Native LoRA speed, memory, Q4_K accuracy and image quality remain unmeasured.
+The timer surrounds the reference pipeline call and synchronizes CUDA before stopping. It excludes initial model loading, adapter setup and PNG writing. It cannot be compared directly with native cold-process timings in [dflow.md](dflow.md) or the native validation below.
 
 Visual inspection confirmed the broad JSON requests: left/right portrait placement, a two-person side swap, a blue cup and red book in separate positions, and readable `NIGHTFALL` text. Stored boxes use `[y0,x0,y1,x1]` normalized to 0..1000 and are compiled to model-facing pixel coordinates before encoding. Exact box overlap and persistent character identity were not scored. No rerolls were used to replace failures in the comparison.
 
 The 60k comparison showed increasing saturation with extra guidance; its eight-step variant showed heavy grain. These findings do not establish how 38k behaves with extra guidance or eight steps, which were not tested. The chosen default remains the tested 38k four-step setting.
 
-## Native implementation checklist
+## Native usage
 
-- [ ] Load the adapter through the existing `sd_img_gen_params_t.loras` request and model I/O facilities. Support the checkpoint's `<K>.lora_down.weight`, `<K>.lora_up.weight` and optional `<K>.alpha` keys, with or without the `denoiser.` prefix. Validate finite scale/alpha, tensor dimensions, rank, duplicate mappings and complete down/up pairs before allocating execution state; reject unsupported or unmatched tensors explicitly.
-- [ ] Add runtime LoRA projection support to [dflow.hpp](../src/model/diffusion/dflow.hpp), with parameter ownership in [dflow_native.hpp](../src/model/diffusion/dflow_native.hpp). The selected checkpoint targets four projections (`attn.qkv`, `attn.proj_out`, `mlp.up`, `mlp.down`) in six prefix, eighteen middle and six suffix blocks: 120 projections. It does not target the text refiner, encoder, adapter, VAE or convolutional heads.
-- [ ] Preserve the unmerged operation `base(x) + strength * (alpha / rank) * up(down(x))`. Match the reference activation casts, intermediate rounding and addition order with projection fixtures. Keep base GGUF weights unchanged; do not merge and requantize Q4_K weights or fold small updates into BF16 weights. A zero-strength or removed adapter must restore the base path.
-- [ ] Add the DFlow reference `beta_1_25` schedule and ER-SDE solver semantics to the native pipeline, including the resolution shift, noise convention and endpoint behavior. Verify complete timestep vectors and fixed-noise updates before comparing images. Do not silently substitute the existing Euler ancestral implementation.
-- [ ] Map guidance off to DFlow's PDG scale 1.0, with no second guidance denoiser pass. Keep attention gain separate from guidance; reproduce fixed -0.03 at 1024 x 1024. Validate the adapter-specific size rule before extending the preset to other resolutions.
-- [ ] Keep adapter state local to the request/context and compatible with staged model residency. Validate cancellation, failures, context reuse, adapter replacement and unloading without leaving stale adapter tensors or graphs. Preserve existing no-LoRA behavior and explicit rejection of unsupported modes.
-- [ ] Record the applied adapter identifier, strength, resolved schedule, solver and guidance in generation metadata. Use existing structured API/CLI plumbing; do not introduce a separate built-in server recipe solely for this acceleration LoRA.
+Use the model paths described in [dflow.md](dflow.md) and add these options. Put the pinned checkpoint in `loras/` under its upstream filename:
 
-## Acceptance before enabling support
+```sh
+sd-cli --diffusion-model dflow-2b-v0.7-BF16.gguf \
+  --llm text_encoder/model.safetensors --tokenizer text_encoder/tokenizer.json \
+  --vae dinac3_96/model.safetensors --backend cuda --rng cpu \
+  --lora-model-dir loras --lora-apply-mode at_runtime \
+  --prompt 'A cinematic portrait <lora:dflow2_4steps_edmd_ladd_rank_64_lora_chk00038000:1.0>' \
+  --width 1024 --height 1024 --steps 4 \
+  --sampling-method er_sde --scheduler beta --eta 1 --cfg-scale 1 \
+  --seed 17001 --output portrait.png
+```
 
-- [ ] Projection-level reference comparisons cover all four projection types, rank/alpha scaling, base bias, zero strength and BF16 rounding; malformed adapters fail clearly without partial application.
-- [ ] Schedule and solver fixtures match the pinned v0.7 reference, including final denoising and deterministic seeded noise. Existing 50-step no-LoRA fixtures still pass.
-- [ ] Run native 38k four-step generation first with an unquantized reference base, then independently with Q4_K. Report precision and component error separately; do not infer Q4_K quality from the BF16 experiment.
-- [ ] Repeat the 12 portrait prompts and six compiled JSON layouts with the same seeds and settings. Inspect images as well as finite tensors and hashes; document visible differences rather than treating a successful load as image-quality parity.
-- [ ] Validate CUDA, Metal and Vulkan before claiming backend support. Measure cold-process and warm generation separately, including adapter load time, GPU allocation and host RSS; do not reuse the 0.72-second PyTorch figure as native performance.
-- [ ] Run relevant native API/CLI checks for invalid input, metadata, cancellation and repeated generation, then update [dflow.md](dflow.md) and this draft to describe the actual supported behavior.
+For Q4_K, substitute the Q4_K base GGUF. The adapter is applied separately without modifying or requantizing the base weights. Q4_K images can differ visibly from the BF16 reference.
+
+The C API uses one `sd_lora_t` in `sd_img_gen_params_t.loras`, `lora_count = 1`, multiplier 1.0, `ER_SDE_SAMPLE_METHOD`, `BETA_SCHEDULER`, four steps, `eta = 1`, and `guidance.txt_cfg = 1`. Set the context RNG to `CPU_RNG`; the sampler RNG inherits it unless explicitly overridden. `LORA_APPLY_AUTO` and `LORA_APPLY_AT_RUNTIME` both use unmerged projections. Immediate merging, multiple adapters, and high-noise adapters are rejected.
+
+For DFlow, `beta` means Beta(1.25, 1.25) quantiles with the existing resolution shift. ER-SDE caps the noisy endpoint at 0.9999, uses third-stage divided differences and 16-point Gauss-Legendre quadrature, and returns the clean estimate at the final zero timestep. `eta` sets the independent-normal noise multiplier in [0,1]. Extra sampler arguments and custom schedules remain unsupported. Guidance 1 disables the second PDG pass; attention gain remains separate and is -0.03 at 1024 x 1024. Quality at other resolutions has not been validated for this adapter.
+
+## Adapter format and ownership
+
+[dflow_lora.hpp](../src/model/diffusion/dflow_lora.hpp) accepts `<K>.lora_down.weight`, `<K>.lora_up.weight`, and optional scalar `<K>.alpha`, with or without a `denoiser.` prefix. Alpha defaults to rank. F32, F16 and BF16 adapter tensors are supported. Targets are `attn.qkv`, `attn.proj_out`, `mlp.up`, and `mlp.down` in the six prefix, eighteen middle, and six suffix blocks. Partial sets of complete projection pairs are allowed; the selected checkpoint matches all 120 projections. Other targets, duplicate mappings, incomplete pairs, incompatible ranks/shapes, and non-finite strengths or alpha are rejected before model execution. Matrix values are checked while loading.
+
+[dflow.hpp](../src/model/diffusion/dflow.hpp) evaluates `base(x) + strength * (alpha / rank) * up(down(x))`, preserving BF16 rounding after the base projection, each adapter projection, scaling, and the final addition. [dflow_native.hpp](../src/model/diffusion/dflow_native.hpp) owns the adapter buffers for that request's denoiser. Zero strength takes the base projection path. Later requests construct fresh denoisers, so removal, replacement, cancellation, and errors cannot retain an earlier adapter.
+
+PNG/API metadata records the adapter path and multiplier, matched projection count, unmerged operation, sampler, resolved schedule and timesteps, resolution shift, attention gain, and guidance.
+
+## Native validation
+
+CUDA validation uses an RTX 5090, the pinned 38k adapter, a byte-verified lossless BF16 export, and the existing Q4_K base. The DFlow translation unit was rebuilt and the CLI and local probes relinked against the CUDA build from #762. The focused checks passed:
+
+- 28 sampler cases against the pinned v0.7 Python reference: linear/beta schedules, 1/2/3/4/7/8/50 steps, and zero/unit noise.
+- 18 projection cases: all four target types, zero/positive/negative strength, base biases, and F16/BF16 adapter storage.
+- 13 malformed-adapter checks covering tensor names, shapes, pairing, types, non-finite values and strength.
+- 15 public API checks covering invalid requests, zero-strength equivalence, seeded repeatability, strength changes, cancellation, and adapter removal on the next request.
+- The saved 1120 x 1664, 50-step no-LoRA CUDA baseline remains pixel-identical.
+
+All 18 selected prompts were rendered at 1024 x 1024 with each native base precision: 36 images with valid dimensions and recorded adapter/sampling metadata. Visual inspection found that BF16 closely follows the Python reference. Both native precisions followed the six layouts' broad placements, including the side swaps, separate blue cup/red book, and readable `NIGHTFALL` title. Q4_K changes some pose and facial details. Image identity, exact box overlap and a numerical quality score are not established by these checks.
+
+| Native base, 18 images each | Mean seconds | Minimum | Maximum |
+| --- | ---: | ---: | ---: |
+| BF16 | 7.484699 | 7.423914 | 7.576855 |
+| Q4_K | 6.883120 | 6.839050 | 6.973250 |
+
+These are cold-process wall times including model loading, encoding, denoising, decoding and PNG writing. They are not comparable to the 0.72-second Python pipeline-call measurement above. No rerolls replaced failures.
+
+Metal and Vulkan LoRA execution, memory peaks, warm inference timings, other resolutions, and full CI remain unverified. The draft stays open for review and those follow-up checks. No model weights, upstream Python loader, generated images, or local test programs are included in the change.

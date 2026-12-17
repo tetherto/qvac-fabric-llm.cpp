@@ -36,7 +36,8 @@ namespace DFlowNative {
         struct File {
             std::string path, prefix, select;
         };
-        explicit Weights(ggml_backend_t backend) : backend(backend) {}
+        explicit Weights(ggml_backend_t backend)
+            : backend(backend) {}
         ~Weights() {
             if (buffer)
                 ggml_backend_buffer_free(buffer);
@@ -46,7 +47,8 @@ namespace DFlowNative {
         Weights(const Weights&)            = delete;
         Weights& operator=(const Weights&) = delete;
         using Factory                      = std::function<void(ggml_context*, const String2TensorStorage&, std::map<std::string, ggml_tensor*>&)>;
-        void load(const std::vector<File>& files, const Factory& factory = {}) {
+        using Validator                    = std::function<void(const TensorStorage&, const std::vector<char>&)>;
+        void load(const std::vector<File>& files, const Factory& factory = {}, const Validator& validate = {}) {
             require(!context, "weights already loaded");
             struct Entry {
                 TensorStorage tensor;
@@ -112,6 +114,8 @@ namespace DFlowNative {
                 input.seekg(s.offset);
                 input.read(staging.data(), staging.size());
                 require(bool(input), "failed to read parameter: " + s.name);
+                if (validate)
+                    validate(s, staging);
                 ggml_backend_tensor_set(tensors.at(s.name), staging.data(), 0, bytes);
             }
         }

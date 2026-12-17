@@ -2,6 +2,7 @@
 #define __SD_MODEL_DIFFUSION_DFLOW_NATIVE_HPP__
 #include "model/common/dflow_native.hpp"
 #include "model/diffusion/dflow.hpp"
+#include "model/diffusion/dflow_lora.hpp"
 
 namespace DFlowNative {
     inline std::vector<float> position_matrices(int width, int height, int text_length) {
@@ -31,15 +32,19 @@ namespace DFlowNative {
     }
     class Denoiser {
         Weights weights_;
+        std::unique_ptr<Weights> lora_weights_;
         std::unique_ptr<DFlow::Model> model_;
 
     public:
-        Denoiser(ggml_backend_t backend, const std::string& path) : weights_(backend) {
+        Denoiser(ggml_backend_t backend, const std::string& path, const LoRA* lora = nullptr)
+            : weights_(backend) {
             weights_.load({{path, "", "denoiser."}}, [&](ggml_context* c, const String2TensorStorage& storage, std::map<std::string, ggml_tensor*>& parameters) {
                 model_ = std::make_unique<DFlow::Model>(DFlow::DFlowConfig::detect_from_weights(storage, "denoiser"));
                 model_->init(c, storage, "denoiser");
                 model_->get_param_tensors(parameters, "denoiser");
             });
+            if (lora)
+                lora_weights_ = lora->load(backend, *model_);
         }
         std::vector<float> prepare(const std::vector<float>& text) {
             require(text.size() % 2304 == 0 && !text.empty() && text.size() / 2304 < 8191, "invalid conditioning dimensions");

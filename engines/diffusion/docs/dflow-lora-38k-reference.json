@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "status": "reference_only_native_integration_pending",
+  "status": "native_implementation_cuda_validated_draft",
   "name": "DFlow v0.7 38k four-step guidance-off reference",
   "selected_on": "2026-12-17",
   "base": {
@@ -86,8 +86,8 @@
     "portrait_images": 12,
     "json_layout_images": 6,
     "all_finite": true,
-    "native_fabric_tested": false,
-    "q4_k_lora_tested": false,
+    "native_fabric_tested": true,
+    "q4_k_lora_tested": true,
     "generation_seconds": {
       "mean": 0.7198197999354711,
       "minimum": 0.7065029959776439,
@@ -97,6 +97,49 @@
         "adapter_setup",
         "PNG_writing"
       ]
-    }
+    },
+    "scope": "historical Python/PyTorch reference; see native_validation for Fabric results"
+  },
+  "native_validation": {
+    "implementation": "qvac-fabric native DFlow",
+    "date": "2026-12-17",
+    "device": "NVIDIA GeForce RTX 5090",
+    "build_scope": "DFlow translation unit recompiled and CUDA CLI/probes relinked against PR #762 build",
+    "base_precisions": [
+      "BF16",
+      "Q4_K"
+    ],
+    "selected_prompts": 18,
+    "total_images": 36,
+    "width": 1024,
+    "height": 1024,
+    "all_dimensions_and_metadata_valid": true,
+    "sampler_cases_passed": 28,
+    "projection_cases_passed": 18,
+    "malformed_adapter_checks_passed": 13,
+    "public_api_checks_passed": 15,
+    "no_lora_50_step_baseline_pixel_identical": true,
+    "visual_observation": "Both precisions follow six broad JSON layouts. BF16 closely follows the Python reference; Q4_K changes some pose and facial details. No identity or exact box score was established.",
+    "cold_process_seconds": {
+      "scope": "cold process including model loading and PNG writing",
+      "BF16": {
+        "mean": 7.484698778218848,
+        "minimum": 7.4239144009770826,
+        "maximum": 7.576854519022163
+      },
+      "Q4_K": {
+        "mean": 6.883120272282718,
+        "minimum": 6.839050156006124,
+        "maximum": 6.973250256036408
+      }
+    },
+    "not_validated": [
+      "Metal LoRA execution",
+      "Vulkan LoRA execution",
+      "memory peaks",
+      "warm inference timing",
+      "other resolutions",
+      "full CI"
+    ]
   }
 }
