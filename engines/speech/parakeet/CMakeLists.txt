@@ -2788,15 +2788,16 @@ if (PARAKEET_BUILD_TESTS)
         # 0.95 as for the published Unified sidecar); the short-input gate then
         # transcribes abcba.wav from 112 to 126 s, where the padded Unified
         # encoder returned an empty transcript, and checks the call ran on
-        # ggml with ggml's tokens and that the CLI's stream lines report ggml;
-        # its other modes check that use = require runs the same span on Core
-        # ML, that the span's mel padded by the caller to 1501 rows runs on
-        # ggml (a full 15 s span on Core ML), and that while the encoder is
-        # still being generated (a cache of its own) the span neither waits
-        # for it nor reports coreml_pending. For CTC, a push stream with the
-        # default options runs every window on Core ML under use = require and
-        # on ggml under automatic. The 60 s gate tiles jfk.wav to 60 s, every
-        # window on Core ML. A skip fails each gate: the encoder must have been
+        # ggml with ggml's tokens, that the CLI's stream lines report ggml and
+        # that --require-coreml fails a stream with no segment; its other
+        # modes check that use = require runs the same span on Core ML, that
+        # the span's mel padded by the caller to 1501 rows runs on ggml (a full
+        # 15 s span on Core ML), and that while the encoder is still being
+        # generated (a cache of its own) the span neither waits for it nor
+        # reports coreml_pending. For CTC, a push stream with the default
+        # options runs every window on Core ML under use = require and on ggml
+        # under automatic. The 60 s gate tiles jfk.wav to 60 s, every window
+        # on Core ML. A skip fails each gate: the encoder must have been
         # generated and active. On the M2, CTC measures 1.0 at 60 s (floor
         # 0.95); Unified 0.981 at 16 s and 0.937 at 60 s (floor 0.90), as the
         # exporter's bundle does.

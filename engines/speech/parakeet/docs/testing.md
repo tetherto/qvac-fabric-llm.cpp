@@ -197,7 +197,8 @@ the encoder from an empty cache; the others run after it on the same cache:
   ggml (these encoders take no `mel_valid_mask`, so under `use = automatic` an
   input shorter than their capacity stays on ggml) with a non-empty token
   stream equal to ggml's, and the CLI's `--stream` and `--stream-duplex`
-  lines must report ggml, where the calls ran;
+  lines must report ggml, where the calls ran. A `--stream-duplex` run on an
+  empty WAV (no segment) must exit 31 under `--require-coreml`;
 - `test-parakeet-coreml-short-input-require-generated-ctc` and `-unified`:
   the same span under `use = require` runs on the generated encoder,
   zero-padded;

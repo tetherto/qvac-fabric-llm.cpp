@@ -14,7 +14,8 @@
 //                coreml_pending, and both return the same non-empty tokens. A
 //                third child runs the parakeet CLI on the span with --stream
 //                and with --stream-duplex: each line reports where the call
-//                ran (ggml), not that the encoder is ready.
+//                ran (ggml), not that the encoder is ready. On an empty WAV
+//                (no segment) --stream-duplex --require-coreml exits 31.
 //   require      use = require keeps the span on the generated encoder,
 //                zero-padded: the call ran on Core ML (no token check).
 //   padded-mel   the span's mel, zero-padded by the caller to the encoder's
@@ -352,6 +353,27 @@ Payload child_cli(const std::string & gguf, const std::string & wav, double star
         p[key + "line"] = log_line(g_log, duplex ? "[stream-duplex] encoder_backend=" : "[stream] encoder_backend=");
         p[key + "state"] = encoder_state(status);
     }
+    // No samples, so no segment: --require-coreml must not pass.
+    const std::string empty_wav = dir + "/empty.wav";
+    write_wav(empty_wav, {}, rate);
+    {
+        std::vector<std::string> args = {"parakeet", "--model", gguf, "--wav", empty_wav, "--n-gpu-layers", "999",
+                                         "--stream", "--stream-duplex", "--coreml-wait", "construct",
+                                         "--require-coreml", "--bench"};
+        std::vector<char *> argv;
+        argv.reserve(args.size());
+        for (std::string & a : args) argv.push_back(a.data());
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            g_log.clear();
+        }
+        parakeet_log_set(&capture_log, nullptr);
+        const int rc = parakeet_cli_main(static_cast<int>(argv.size()), argv.data());
+        parakeet_log_set(nullptr, nullptr);
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        p["empty_rc"] = std::to_string(rc);
+        p["empty_line"] = log_line(g_log, "[stream-duplex] encoder_backend=");
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     return p;
@@ -486,6 +508,11 @@ int mode_automatic(Gate & g) {
                  "--stream reports ggml for a call that ran on ggml");
         g.expect(get(cli, "duplex_line").rfind("[stream-duplex] encoder_backend=ggml ", 0) == 0,
                  "--stream-duplex reports ggml for segments that ran on ggml");
+        std::printf("%s CLI --stream-duplex --require-coreml, empty WAV: %s (rc %s)\n", kTag,
+                    get(cli, "empty_line").c_str(), get(cli, "empty_rc").c_str());
+        g.expect(get(cli, "empty_rc") == "31" &&
+                     get(cli, "empty_line").rfind("[stream-duplex] encoder_backend=ggml ", 0) == 0,
+                 "--require-coreml exits 31 when the stream emitted no segment, which the line reports as ggml");
     }
     return g.verdict("automatic");
 }
