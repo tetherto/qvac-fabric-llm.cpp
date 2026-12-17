@@ -177,8 +177,9 @@ A preceding n-gram copy is not capped.
 `--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
 `--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
 budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
-The rule uses fixed single-slot Strix Halo costs and tracks acceptance separately for each request.
-Sampled requests and concurrent generators use the shared `n-auto` controller.
+The rule uses fixed Strix Halo step costs and tracks acceptance separately for each request. A single sequence uses the measured 3, 5 and 7 row steps (21.5, 25.6 and 29.4 ms); a packed step prices one fixed 17.7 ms plus 1.6 ms per sequence and about 2 ms per row, 0.5 ms more per row above 6 rows and 1.6 ms less per row above 32. The costs are not measured on other devices, so the chosen widths are tuned for Strix Halo only.
+The width is chosen per sequence, without the shared `n-auto` controller, when every generating sequence is a greedy request that qualifies for the rule and either only one sequence is generating, or the verifier is packed (a Qwen4 server with deferred GDN, see below) and `--spec-draft-widths` is empty. A packed step then chooses the widths of all its sequences together from one row budget, per draft decode call.
+In every other case the shared `n-auto` controller sets one model width: a sampled request, a sequence that does not qualify, several concurrent generators with an equal-width verifier or with `--spec-draft-widths`, or a server started without the confidence flag.
 Without the confidence flag, neither fixed widths nor `n-auto` change.
 
 See:
@@ -309,6 +310,8 @@ An example to use this approach can be the rewriting of source code by a LLM.
 This implementation looks for the most recent occurrence of the current n-gram in the token history and proposes up to m tokens from its continuation.
 If the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
 For a suffix of at least six tokens, the drafter can extend that period up to m tokens even if the history holds fewer than m tokens after the match.
+The period extension is on by default and is not behind a flag; it changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
+`--spec-ngram-simple-series` additionally lets it propose a repeated pattern whose decimal fields grow in an arithmetic progression (for example numbered lines). It is off by default.
 The target verifies each proposed token.
 
 ```
@@ -389,6 +392,15 @@ If a draft model is combined with a draftless decoding the draftless decoding ha
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
+
+### Qwen4 Packed Sequences
+
+A Qwen4 server with the deferred gated delta net commit (on by default where every layer runs on Metal, `LLAMA_GDN_DEFERRED=1` elsewhere) and more than one slot verifies sequences of different lengths in one packed step instead of equal splits. `LLAMA_RS_RAGGED=0` turns packed steps off.
+
+### DFlash2 Draft Shortlist
+
+`LLAMA_DFLASH2_SHORTLIST=32` keeps the 32 best rows of a first pass over the drafter head and rescores them in float with the original head rows before the selector. It is off by default and no other value turns it on.
+It applies only when the head is the target's shared Q6_K head (2048 columns, 2048 to 262144 rows, a multiple of 16), the drafter decodes blocks of 8 tokens with at most 8 blocks per step, and no logits are requested. Any other drafter keeps the full head and logs the reason when the variable is set.
 
 ### Synthetic Acceptance
 
@@ -533,6 +545,8 @@ Each slot holds one recurrent and one convolution state per sequence, so a mixed
                                         ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48)
 --spec-ngram-simple-min-hits            N
                                         minimum hits for ngram-simple speculative decoding (default: 1)
+--spec-ngram-simple-series
+                                        let ngram-simple propose repeated patterns with progressing decimal fields (default: disabled)
 ```
 
 ### n-gram Map Key Parameters
