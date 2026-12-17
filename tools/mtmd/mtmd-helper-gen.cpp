@@ -1,6 +1,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-qwen3tts-stream.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -195,6 +196,7 @@ public:
     void reset() override {
         seq_id = 0;
         pos = 0;
+        decoder.reset();
         codes_buf.clear();
         reference_codes.clear();
         gen_state.reset();
@@ -285,7 +287,7 @@ public:
 
         codes_buf.insert(codes_buf.end(), out.codes, out.codes + out.n_codes);
         const size_t chunk_frames = stream
-            ? (pcm_started ? stream_frames : first_stream_frames)
+            ? (decoder ? decoder->chunk_frames() : (pcm_started ? stream_frames : first_stream_frames))
             : window_frames;
         if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= chunk_frames) {
             if (!flush_gen_wav()) {
@@ -347,6 +349,9 @@ public:
         }
 
         // streaming: only return audio produced since the previous call
+        if (decoder && !decoder->poll(false, audio_pcm)) {
+            return 1;
+        }
         const size_t n_new = audio_pcm.size();
         if (out_n_samples) {
             *out_n_samples = (int64_t) n_new;
@@ -375,7 +380,10 @@ public:
     }
 
     int32_t flush() override {
-        return flush_gen_wav() ? 0 : 1;
+        if (!flush_gen_wav()) {
+            return 1;
+        }
+        return decoder && !decoder->poll(true, audio_pcm) ? 1 : 0;
     }
 
 private:
@@ -411,7 +419,19 @@ private:
         code_temp = inp.temp >= 0.0f ? inp.temp : def.temp;
         out_type = inp.out_type;
         stream = inp.stream;
-        return init_gen_state(inp.seed) && prime_reference_audio(abort);
+        if (!init_gen_state(inp.seed)) {
+            return false;
+        }
+        mtmd_qwen3tts_set_decoder_used(mctx, false);
+        // Transcript-conditioned streams must prime the complete decoder with
+        // reference codes, including the native DAC convolution history.
+        if (stream && reference_codes.empty()) {
+            auto predict = mtmd_qwen3tts_get_decoder(mctx);
+            if (predict) {
+                decoder = std::make_unique<mtmd_qwen3tts_stream>(mctx, gen_state.get(), std::move(predict));
+            }
+        }
+        return prime_reference_audio(abort);
     }
 
     bool prepare_prompt(const mtmd_helper_gen_audio_inp & inp, const mtmd_gen_audio_abort & abort) {
@@ -733,6 +753,13 @@ private:
         if (codes_buf.empty()) {
             return true;
         }
+        if (decoder) {
+            if (!decoder->push(codes_buf, audio_pcm)) {
+                return false;
+            }
+            codes_buf.clear();
+            return true;
+        }
         mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
         inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
         inp.codes      = codes_buf.data();
@@ -779,6 +806,7 @@ private:
     int32_t  top_k = 50;
     float    top_p = 1.0f;
     float    code_temp = 0.9f;
+    std::unique_ptr<mtmd_qwen3tts_stream> decoder;
     std::vector<int32_t> codes_buf;
     std::vector<int32_t> reference_codes;
     std::vector<float>   audio_pcm;
