@@ -83,6 +83,30 @@ static void test_lookup() {
     GGML_ASSERT(f.draft(999, copy::low_trust_match).empty());
 }
 
+static void test_miss_forgets_resume() {
+    fixture f;
+    f.begin();
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match) == range(first_draft, 132));
+    f.accept(copy::min_draft + 1);
+    // A lookup that finds nothing drops the resume point, so a short match no longer passes.
+    GGML_ASSERT(f.draft(999, copy::low_trust_match).empty());
+    GGML_ASSERT(f.draft(135, copy::resume_match).empty());
+}
+
+static void test_miss_resets_growth() {
+    fixture f;
+    f.begin();
+    GGML_ASSERT(f.draft(131, copy::low_trust_match).empty());
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
+    f.accept(first_draft);
+    GGML_ASSERT(f.draft(999, copy::low_trust_match).empty());
+    // One full accept before the miss and one after are not two in a row.
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
+    f.accept(first_draft);
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
+}
+
 static void test_width() {
     fixture f;
     f.begin();
@@ -141,6 +165,8 @@ static void test_stateful_drafters() {
 
 int main() {
     test_lookup();
+    test_miss_forgets_resume();
+    test_miss_resets_growth();
     test_width();
     test_independent_budgets();
     test_stateful_drafters();

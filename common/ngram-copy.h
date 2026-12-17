@@ -52,6 +52,8 @@ public:
             proposed = std::min(limit, source.size() - start);
             return true;
         }
+        resume = none;
+        streak = 0;
         return false;
     }
 
