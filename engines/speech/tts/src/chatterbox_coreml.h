@@ -315,6 +315,9 @@ public:
     // Bound to the S3Gen load (above) and made before any load through its
     // path.
     bool needs_loaded_weights() const;
+    // Bound to the S3Gen load (above), and its path was loaded again since:
+    // get() plans a new set for that load.
+    bool superseded() const;
 
     // Issues the construction group for the resolved prewarm scope: nothing
     // (none), the minimal set (minimal, predicted: HiFT plus the encoder and

@@ -181,13 +181,14 @@ struct cli_coreml_set {
     // The S3Gen weights were loaded through `gguf` (or the load failed): a
     // set waiting for them is made now and its construction group issued.
     // Never throws (it runs on the preload thread, where an exception ends the
-    // process): a set that cannot be made is reported and left unmade, and the
-    // S3Gen calls plan their own.
+    // process): a set that cannot be made is reported and left unmade, and
+    // current() asks for it again.
     void bind() {
         {
             std::lock_guard<std::mutex> lock(mu);
             if (!after_load) return;
             after_load = false;
+            follows_load = true;
         }
         std::shared_ptr<s3gen_sidecars> bound;
         try {
@@ -207,8 +208,18 @@ struct cli_coreml_set {
         std::lock_guard<std::mutex> lock(mu);
         return after_load;
     }
+    // The set the S3Gen calls use. One made by bind() follows this process's
+    // latest S3Gen load: once a call loads the weights again (after a failed
+    // preload) and so plans a new set, this returns that set.
     std::shared_ptr<s3gen_sidecars> current() const {
         std::lock_guard<std::mutex> lock(mu);
+        if (follows_load && (!set || set->superseded())) {
+            try {
+                if (auto now = s3gen_sidecars::get(gguf, options)) set = std::move(now);
+            } catch (...) {
+                // Keeps the last set: the calls report the failure themselves.
+            }
+        }
         return set;
     }
     // With wait = construct: blocks until the construction group finished,
@@ -236,7 +247,8 @@ private:
     std::chrono::steady_clock::time_point started;
     mutable std::mutex mu;
     bool after_load = false;
-    std::shared_ptr<s3gen_sidecars> set;
+    bool follows_load = false;  // made by bind()
+    mutable std::shared_ptr<s3gen_sidecars> set;
 };
 
 }  // namespace tts_cpp::chatterbox::detail

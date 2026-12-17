@@ -841,6 +841,32 @@ void cli_bind_never_throws(const std::string & twin) {
     }
     cb::coreml_test().fail_plan = 0;
     check(!threw, "a set that cannot be planned after the S3Gen load is reported, not thrown out of bind()");
+    check(cli.current() != nullptr, "the CLI asks for that set again once it can be planned");
+    cb::s3gen_sidecars::release_all();
+}
+
+// After a failed S3Gen preload, tts-cli's set (bound to the failed load)
+// gives way to the one the first S3Gen call plans when it loads the
+// weights: the CLI then predicts on and reports the set the calls use.
+void cli_set_follows_load(const std::string & twin) {
+    std::fprintf(stderr, "tts-cli set after a failed preload: %s\n", twin.c_str());
+    temp_dir scratch("cli-follow");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    o.prewarm = CoremlOptions::Prewarm::none;
+    cb::cli_coreml_set cli;
+    cli.start(path.string(), o);
+    require(cli.waiting_for_weights(), "a generated set waits for the S3Gen weights");
+    { const auto probe = cb::coreml_s3gen_source_before(path.string()); }  // the preload's load threw
+    cli.bind();
+    const auto failed = cli.current();
+    require(failed != nullptr, "a set after the failed preload");
+    mark_loaded(path.string());  // the first S3Gen call loads the weights
+    const auto planned = cb::s3gen_sidecars::get(path.string(), o);  // and acquires from them
+    check(planned && planned != failed && cli.current() == planned,
+          "after a failed preload, the CLI's set is the one the S3Gen call planned from its own load");
     cb::s3gen_sidecars::release_all();
 }
 
@@ -1439,6 +1465,7 @@ int hermetic(const std::vector<std::string> & twins) {
         unwind_oom_recorded(h);
         rebound_on_replacement(h);
         cli_bind_never_throws(h);
+        cli_set_follows_load(h);
         plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
         if (const std::string e = encoder_twin_of(twins); !e.empty()) first_demand_adopts(e, h);

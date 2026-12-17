@@ -1553,6 +1553,7 @@ std::vector<int> s3gen_sidecars::buckets(s3gen_stage stage) const { return p_->s
 bool s3gen_sidecars::has(s3gen_stage stage) const { return !p_->stages[(int) stage].slots.empty(); }
 bool s3gen_sidecars::generates() const { return p_->generates; }
 bool s3gen_sidecars::needs_loaded_weights() const { return p_->bound_to_load() && p_->bound == "unloaded"; }
+bool s3gen_sidecars::superseded() const { return p_->bound_to_load() && p_->bound != bound_identity(p_->gguf); }
 
 void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel, bool defer_wait) {
     const auto scope = map_enum<pcm::Prewarm, CoremlOptions::Prewarm>(p_->resolved.prewarm);
@@ -1787,6 +1788,7 @@ std::vector<int> s3gen_sidecars::buckets(s3gen_stage) const { return {}; }
 bool s3gen_sidecars::has(s3gen_stage) const { return false; }
 bool s3gen_sidecars::generates() const { return false; }
 bool s3gen_sidecars::needs_loaded_weights() const { return false; }
+bool s3gen_sidecars::superseded() const { return false; }
 void s3gen_sidecars::start_construction(const std::atomic<bool> *, bool) {}
 void s3gen_sidecars::wait_construction(const std::atomic<bool> *) {}
 bool s3gen_sidecars::waits_at_construction() const { return false; }
