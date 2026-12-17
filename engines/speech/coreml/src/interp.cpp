@@ -1358,7 +1358,7 @@ Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(c
     } catch (const EvalError & e) {
         result = e.err;
     } catch (const std::bad_alloc &) {
-        result = Error::transient("recipe: out of memory", "qvac.coreml", 12 /* ENOMEM */);
+        result = failed::exception_error(std::current_exception(), "recipe");
     }
     if (stats) {
         stats->peak_bytes = in.tracker.peak;
@@ -1404,7 +1404,7 @@ Error evaluate_patches(const Recipe & r, TensorSource & src, const std::function
     } catch (const EvalError & e) {
         return e.err;
     } catch (const std::bad_alloc &) {
-        return Error::transient("recipe: out of memory", "qvac.coreml", 12 /* ENOMEM */);
+        return failed::exception_error(std::current_exception(), "recipe");
     }
     return {};
 }
