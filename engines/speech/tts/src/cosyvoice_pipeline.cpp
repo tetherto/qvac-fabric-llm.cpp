@@ -221,9 +221,6 @@ static ggml_type cosyvoice_cpu_weight_type(const ggml_tensor * tensor, ggml_back
     return tensor->type;
 }
 
-// Shared body of cosyvoice_load_gguf and cosyvoice_load_gguf_metadata_only.
-// When `measure` is non-null the load is metadata-only: the buffers the real
-// path allocates are sized instead, and no tensor data leaves the disk.
 // One open of a GGUF for a load (POSIX): the metadata, the mapping and the
 // streamed weights read through this descriptor. Empty path (measure mode)
 // or a failed open: every read goes by path, as before.
@@ -283,6 +280,9 @@ struct cosyvoice_gguf_file {
 };
 }  // namespace
 
+// Shared body of cosyvoice_load_gguf and cosyvoice_load_gguf_metadata_only.
+// When `measure` is non-null the load is metadata-only: the buffers the real
+// path allocates are sized instead, and no tensor data leaves the disk.
 static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend_t backend,
                                           cosyvoice_fit_load_measure * measure,
                                           const std::function<void(int fd)> & on_open = {}) {

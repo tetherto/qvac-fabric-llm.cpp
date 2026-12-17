@@ -1051,15 +1051,15 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
                  "cached adoption\n";
 }
 
+static void check_prebuilt_reserve(const std::string & flow, const std::string & hift,
+                                   const tts_cpp::CoremlOptions & o);
+
 // A generated sidecar serves a unit only when the call loaded the file the
 // sidecar is generated from: once the GGUF at the path is replaced by another
 // one of the same geometry, the unit runs on ggml without requesting the
 // slot (not pending), and fails under strict. Hermetic: nothing is requested,
 // so nothing is generated (twins of the templates' reference manifests).
 // Returns false (skipped) when this host plans no generated route.
-static void check_prebuilt_reserve(const std::string & flow, const std::string & hift,
-                                   const tts_cpp::CoremlOptions & o);
-
 static bool check_source_identity(const std::string & flow_twin, const std::string & hift_twin) {
     namespace fs = std::filesystem;
     const fs::path dir = fs::path(test_tmpdir()) / ("cosyvoice-source-identity-" + test_process_tag());

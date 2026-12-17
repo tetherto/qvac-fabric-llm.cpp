@@ -315,8 +315,6 @@ struct Engine::Impl {
         return kNativeSampleRate;
     }
 
-    // Full text -> 24 kHz PCM pipeline.  `instruct` is the already-resolved
-    // bare instruction ("" = zero-shot).  `tmg` / `out_tokens` are optional.
     // One stage unit's Core ML model, acquired at the unit's start.
     cosyvoice_stage_call acquire(cosyvoice_stage s, int frames, const std::string & loaded_source,
                                  SynthesisResult * res) {
@@ -339,6 +337,8 @@ struct Engine::Impl {
         }
     }
 
+    // Full text -> 24 kHz PCM pipeline.  `instruct` is the already-resolved
+    // bare instruction ("" = zero-shot).  `tmg` / `out_tokens` are optional.
     std::vector<float> run(const std::string & text,
                            const std::string & instruct,
                            cosyvoice_timings * tmg = nullptr,
