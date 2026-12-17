@@ -570,13 +570,41 @@ bool coreml_resolves_off(const CoremlOptions & options) {
 #endif
 }
 
-std::vector<std::string> coreml_template_ids(int stage) {
-    switch ((s3gen_stage) stage) {
-    case s3gen_stage::encoder: return {"chatterbox-enc"};
-    case s3gen_stage::cfm: return {"chatterbox-cfm-b1", "chatterbox-cfm-b2"};
-    case s3gen_stage::hift: return {"chatterbox-hift-w128", "chatterbox-mtl-hift-w128"};
+namespace {
+
+// Each stage's templates in probe order, with the S3Gen variant each serves
+// (true: Turbo, s3gen.meanflow; false: Multilingual; unset: both).
+struct stage_template {
+    s3gen_stage stage;
+    const char * id;
+    std::optional<bool> meanflow;
+};
+constexpr stage_template STAGE_TEMPLATES[] = {
+    {s3gen_stage::encoder, "chatterbox-enc", std::nullopt},
+    {s3gen_stage::cfm, "chatterbox-cfm-b1", true},
+    {s3gen_stage::cfm, "chatterbox-cfm-b2", false},
+    {s3gen_stage::hift, "chatterbox-hift-w128", true},
+    {s3gen_stage::hift, "chatterbox-mtl-hift-w128", false},
+};
+
+#ifdef TTS_CPP_USE_COREML
+// Whether template `id` serves a GGUF of this variant (`meanflow`: Turbo).
+bool serves_variant(const std::string & id, bool meanflow) {
+    for (const stage_template & t : STAGE_TEMPLATES) {
+        if (id == t.id) return !t.meanflow || *t.meanflow == meanflow;
     }
-    return {};
+    return false;
+}
+#endif
+
+}  // namespace
+
+std::vector<std::string> coreml_template_ids(int stage) {
+    std::vector<std::string> ids;
+    for (const stage_template & t : STAGE_TEMPLATES) {
+        if ((int) t.stage == stage) ids.emplace_back(t.id);
+    }
+    return ids;
 }
 
 uint64_t coreml_cfm_rollback_bytes(const std::vector<std::string> & functions) {
@@ -1325,6 +1353,17 @@ stage_plan plan_stage(const std::string & gguf, const std::string & source, int 
             if (c.available && c.matched) {
                 out.candidate = std::move(c);
                 break;
+            }
+        }
+        // None matches: the stage reports why through the template of the
+        // GGUF's own variant (the other variant's refuses on s3gen.meanflow or
+        // s3gen.variant), else the first one available.
+        if (!out.candidate) {
+            const bool meanflow = s3gen_read_facts(source).meanflow;
+            for (auto & c : found) {
+                if (!out.candidate && c.available && serves_variant(c.template_id, meanflow)) {
+                    out.candidate = std::move(c);
+                }
             }
         }
         for (auto & c : found) {
