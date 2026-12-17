@@ -378,6 +378,7 @@ public:
     virtual ~llm_graph_input_cross_embd() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * cross_embd; // F32 [n_embd, n_outputs_enc]
 
@@ -790,6 +791,7 @@ public:
     ~llm_graph_input_attn_cross() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
 
 
     llm_attn_mask cross_attn_mask;
