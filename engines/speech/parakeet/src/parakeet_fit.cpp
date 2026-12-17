@@ -513,6 +513,8 @@ CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model,
     const std::string path = coreml_encoder_sidecar_path(opts.model_gguf_path);
     if (bundle_present(path)) return {};
     CoremlSidecars sidecars(opts.coreml);
+    // Without generation plan() routes nothing to generate: skip the probe.
+    if (!sidecars.generation_status().supported) return {};
     const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, opts.model_gguf_path);
     const SidecarRequest request = encoder_request("encoder", path, false, false, true, nullptr,
                                                    pick_encoder_template(probed), pcm::SourceStat{});
