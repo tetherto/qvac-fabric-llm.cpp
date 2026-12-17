@@ -6182,14 +6182,7 @@ static int run_encoder_ggml(ParakeetCtcModel & model, const float * mel, int n_m
                             int mel_valid, bool all_valid);
 
 int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels) {
-    // Scan from the end for the last non-zero mel frame: the mel
-    // pre-processor zeros out trailing pad frames (per-feature CMVN
-    // sets them to 0), and `compute_log_mel` always produces at least
-    // one valid frame. Reverse-scan with early-exit replaces the
-    // worst-case O(n_mel_frames * n_mels) full sweep with the typical
-    // case "the last frame is valid -> 1 inner iteration only" path
-    // -- the fast path for non-streaming `Engine::transcribe()` calls
-    // and the tail of any chunk in Mode 2 / Mode 3 streaming.
+    // The rows before the trailing all-zero ones; every row when all are zero.
     int mel_valid = 0;
     for (int t = n_mel_frames - 1; t >= 0; --t) {
         const float * row = mel + (size_t) t * n_mels;
