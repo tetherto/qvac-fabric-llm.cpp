@@ -541,9 +541,8 @@ Plan plan(const PlanInput & in, const Resolved & r) {
     if (r.generate == Generate::never) return none(SlotState::disabled, "generate=never");
     if (r.cache_dir.empty()) return none(SlotState::unsupported, "no_cache_dir");
     if (in.platform != Platform::macos) return none(SlotState::unsupported, "os");  // first deliverable: macOS
-    if (!os_at_least(in.os, 15, 0) || (in.multifunction_ane && !os_at_least(in.os, 15, 7))) {
-        return none(SlotState::unsupported, "os");
-    }
+    const OsVersion floor = in.multifunction_ane ? kMultifunctionAneMinMacos : kGenerationMinMacos;
+    if (!os_at_least(in.os, floor.major, floor.minor)) return none(SlotState::unsupported, "os");
     if (in.device_excluded) return none(SlotState::unsupported, "device");
     if (std::find(in.validated_units.begin(), in.validated_units.end(), in.units) == in.validated_units.end()) {
         return none(SlotState::unsupported, kUnvalidatedUnits);

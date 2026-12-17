@@ -154,48 +154,14 @@ struct TemplateFacts {
     OsVersion min_os;
 };
 
-// "15" or "15.7" (a third component is ignored); false otherwise.
-bool parse_os(const std::string & s, OsVersion & out) {
-    OsVersion v;
-    size_t i = 0;
-    auto number = [&](int & dst) {
-        if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
-        int n = 0;
-        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
-            if (n > 100000) return false;
-            n = n * 10 + (s[i++] - '0');
-        }
-        dst = n;
-        return true;
-    };
-    if (!number(v.major)) return false;
-    if (i < s.size() && s[i] == '.') {
-        ++i;
-        if (!number(v.minor)) return false;
-    }
-    out = v;
-    return true;
-}
-
-bool os_less(const OsVersion & a, const OsVersion & b) {
-    return a.major != b.major ? a.major < b.major : a.minor < b.minor;
-}
-
 TemplateFacts template_facts(const recipe::Template & t) {
     json storage;
     const json & j = template_json(t, storage);
     TemplateFacts f;
     if (auto m = j.find("multifunction_ane"); m != j.end() && m->is_boolean()) f.multifunction_ane = m->get<bool>();
-    // The floors plan() applies: macOS 15, and 15.7 for multifunction ANE
-    // templates.
-    f.min_os.major = 15;
-    f.min_os.minor = f.multifunction_ane ? 7 : 0;
-    if (auto mo = j.find("min_os"); mo != j.end() && mo->is_object()) {
-        if (auto mac = mo->find("macos"); mac != mo->end() && mac->is_string()) {
-            OsVersion declared;
-            if (parse_os(mac->get<std::string>(), declared) && os_less(f.min_os, declared)) f.min_os = declared;
-        }
-    }
+    // The floor plan() applies, as eligibility decides with it (plan() does
+    // not read template.json's min_os).
+    f.min_os = f.multifunction_ane ? kMultifunctionAneMinMacos : kGenerationMinMacos;
     return f;
 }
 

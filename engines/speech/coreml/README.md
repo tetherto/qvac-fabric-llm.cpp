@@ -384,10 +384,10 @@ the arguments. The runtime half lives in `include/qvac_coreml/host.h` and
 ```
 
 `generation_build` is the engine's `<P>_COREML_GENERATE`. `templates` lists
-what the library embeds, sorted by id; `min_os` is the macOS a template
-needs: its `template.json` `min_os.macos`, at least 15.0 and at least 15.7
-for a multifunction ANE template, the floors `plan()` applies.
-`os_supported` holds when this device is macOS at or above it.
+what the library embeds, sorted by id; `min_os` is the macOS floor `plan()`
+applies to a template: 15.0, or 15.7 for a multifunction ANE template.
+`os_supported` holds when this device is macOS at or above it, so it agrees
+with eligibility.
 `retired_template_ids` are the ids passed as `RETIRED_TEMPLATES` (below).
 `os` is null only in a build without Core ML.
 

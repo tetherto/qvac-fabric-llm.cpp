@@ -2724,6 +2724,28 @@ void case_host_eligibility_toys() {
 
     CHECK(host::env_prefix_of("parler") == "PARLER" && host::env_prefix_of("moss-sfx.v2") == "MOSS_SFX_V2");
 }
+
+// Capabilities report the macOS floor plan() applies, so they agree with
+// eligibility: a template whose template.json declares a higher min_os still
+// generates on the floor, and capabilities say so.
+void case_host_capabilities_floor() {
+    TempDir td;
+    const auto declared = toy_copy(td, "toy-stateless", "toy-stateless", "declared", [](json & t) {
+        validate_for_all(t);
+        t["min_os"]["macos"] = "26.0";
+    });
+    const host::Library lib{{declared}, {}};
+    const std::string match = td / "stateless.gguf";
+    CHECK(toy_gguf::write(match, "stateless"));
+    for (const int minor : {0, 7}) {
+        const host::Facts f = toy_facts(Platform::macos, kGenerationMinMacos.major, minor);
+        const json cap = host_doc(host::capabilities_json(lib, f));
+        const json j = host_doc(host::eligibility_json(lib, f, elig(td / "cache", match)));
+        CHECK_MSG(cap["templates"].size() == 1 && cap["templates"][0].value("min_os", "") == "15.0" &&
+                      cap["templates"][0].value("os_supported", false) && j.value("generate", false),
+                  "capabilities " + cap.dump() + ", eligibility " + j.dump());
+    }
+}
 #endif
 
 }  // namespace
@@ -2787,6 +2809,7 @@ int main(int argc, char ** argv) {
                          {"host-prune-user-tmp", case_host_prune_user_tmp},
 #endif
                          {"host-eligibility-toys", case_host_eligibility_toys},
+                         {"host-capabilities-floor", case_host_capabilities_floor},
 #endif
                      },
                      "test-coreml-cache");

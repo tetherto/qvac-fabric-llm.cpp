@@ -54,8 +54,8 @@ Facts device_facts();
 
 // {schema, coreml_build, generation_build, os: {platform, version, build},
 //  templates: [{id, family, stage, min_os, os_supported}], retired_template_ids}
-// min_os is the macOS floor generation applies to the template (15.0, or 15.7
-// for multifunction ANE templates, unless template.json asks for more).
+// min_os is the macOS floor plan() applies to the template (15.0, or 15.7 for
+// a multifunction ANE template), so os_supported agrees with eligibility.
 std::string capabilities_json(const Library & lib, const Facts & facts);
 
 struct EligibilityRequest {
