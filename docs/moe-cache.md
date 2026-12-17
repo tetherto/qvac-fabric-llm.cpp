@@ -9,6 +9,37 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`, but not when they are mmap'd (the default). The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
+## Opt in to Qwen4 layer streaming on macOS
+
+Use this when a Qwen4 MoE GGUF exceeds available unified memory. Keep the full model on local storage. The streaming path reads weights directly into a shared Metal cache and keeps the model's expert selection unchanged. Short prompts can be slower because loading a whole layer can read more weights than the prompt needs.
+
+Build a static server with Metal linked in. The build option is off by default.
+
+```bash
+cmake -S . -B build-qwen -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_BACKEND_DL=OFF \
+    -DLLAMA_QWEN_APPLE_STREAMING=ON
+cmake --build build-qwen --target llama-server -j 4
+```
+
+Set `MODEL` to the GGUF file or the first shard of a split model. Leave `QWEN_PACK_PATH` unset. This example uses a 4,608 MiB expert cache on a 16 GiB Mac.
+
+```bash
+MODEL=/path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+unset QWEN_PACK_PATH
+QWEN_LAYER_STREAM=1 build-qwen/bin/llama-server -m "$MODEL" \
+    --fit off -ngl 99 --cpu-moe --override-tensor 'per_layer_token_embd=CPU' \
+    --load-mode mmap --lazy-mode on --no-repack --no-host \
+    --moe-cache-mib 4608 --moe-cache-cpu-share 0 \
+    -c 4608 -b 1024 -ub 1024 -np 1 -fa on -lv 4
+```
+
+With `-lv 4`, look for `streaming 40 MoE layers directly from GGUF into shared Metal buffers` at startup on this model. The cache budget covers expert weights only. Leave memory for the rest of the model, the context, compute buffers and macOS.
+
+This path requires a single Metal device, memory-mapped Qwen4 expert tensors with 256 experts per layer, and zero CPU share for misses. For microbatches of at least 256 tokens, eligible layers stream as a unit when their cache allocation can hold a full layer. Decode reuses cached weights and reads missing experts individually.
+
+Omit `QWEN_LAYER_STREAM=1` to return to the standard MoE cache with the same settings. Set `--moe-cache-mib 0` to disable the cache entirely.
+
 ## Picking the arguments
 
 Put the script in front of your server command:
