@@ -4592,7 +4592,8 @@ void llm_graph_context::build_tree_rec_idx(llm_graph_input_rs * inp) const {
 
 ggml_tensor * llm_graph_context::build_tree_plane(int plane) const {
     GGML_ASSERT(ubatch.tree_dev && tree_dev != nullptr && tree_last != nullptr);
-    GGML_ASSERT(tree_dev->ne[0] == n_tokens && "the tree on the device has another size than the ubatch");
+    // the tree of this verify is the first n_tokens columns of tree_dev (llama_set_tree_dev sizes it for the largest)
+    GGML_ASSERT(tree_dev->ne[0] >= n_tokens && "the tree on the device is smaller than the ubatch");
     if (!tree_planes) {
         // the verify's own copy, for the host and the next steps of a draft context: the drafter that queues behind this
         // verify writes the next tree into tree_dev. The verify itself reads tree_dev, so that the copy is no barrier
@@ -5257,7 +5258,7 @@ llm_graph_input_spec_accept * llm_graph_context::build_inp_spec_accept() const {
 
     if (sh.tree_dev) {
         // ctx_other's device tree (planes 4-5 of tree_last: the (token, parent) pairs), which its verify copied
-        GGML_ASSERT(spec_tree_src != nullptr && spec_tree_src->ne[0] == sh.n_rows && sh.n_seq == 1);
+        GGML_ASSERT(spec_tree_src != nullptr && spec_tree_src->ne[0] >= sh.n_rows && sh.n_seq == 1);
         inp->tree = ggml_view_2d(ctx0, spec_tree_src, 2, sh.n_rows, 2*sizeof(int32_t), 4*spec_tree_src->nb[1]);
     } else {
         inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);

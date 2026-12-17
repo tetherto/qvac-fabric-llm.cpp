@@ -244,12 +244,25 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     if (spec_accept != nullptr && spec_tree != nullptr && spec_tree_dst != nullptr && res->t_h_nextn != nullptr) {
         ggml_tensor * lat = res->t_h_nextn;
         const int64_t n_blocks = ubatch.n_seqs_unq;
-        GGML_ASSERT(n_blocks == 1 && lat->ne[1] % n_blocks == 0 && spec_tree_dst->ne[0] == 1 + spec_tree->n_nodes);
+        GGML_ASSERT(n_blocks == 1 && lat->ne[1] % n_blocks == 0 && spec_tree_dst->ne[0] >= 1 + spec_tree->n_nodes);
         ggml_tensor * lat3   = ggml_reshape_3d(ctx0, lat, lat->ne[0], lat->ne[1]/n_blocks, n_blocks);
         ggml_tensor * anchor = ggml_view_1d(ctx0, inp_tokens, 1, 0);
         ggml_tensor * tree   = ggml_spec_tree(ctx0, lat3, anchor, (int32_t) hparams.dflash_selector_top_k, spec_tree->n_nodes,
                 spec_tree->cal.data(), (int32_t) spec_tree->cal.size());
         cb(tree, "spec_tree", -1);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, tree, tree->ne[0], tree->ne[1]), spec_tree_dst));
+        ggml_tensor * tree2 = ggml_reshape_2d(ctx0, tree, tree->ne[0], tree->ne[1]);
+        if (tree->ne[0] == spec_tree_dst->ne[0]) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tree2, spec_tree_dst));
+        } else {
+            // a smaller tree than the target's largest: planes 0-3 into the first 1 + n_nodes columns, and the (token,
+            // parent) pairs, which planes 4-5 hold packed, as one run from plane 4 (ggml_spec_accept reads them so)
+            const int64_t n = tree->ne[0];
+            ggml_tensor * a_src = ggml_view_2d(ctx0, tree2, n, 4, tree2->nb[1], 0);
+            ggml_tensor * a_dst = ggml_view_2d(ctx0, spec_tree_dst, n, 4, spec_tree_dst->nb[1], 0);
+            ggml_tensor * b_src = ggml_view_1d(ctx0, tree2, 2*n, 4*tree2->nb[1]);
+            ggml_tensor * b_dst = ggml_view_1d(ctx0, spec_tree_dst, 2*n, 4*spec_tree_dst->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, a_src, a_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, b_src, b_dst));
+        }
     }
 }

@@ -128,7 +128,7 @@ struct llama_context {
         llama_context * tgt = cparams.ctx_other;
         // one sequence: the server verifies a device tree only when one slot generates
         return spec_accept.shape.n_seq == 1 && spec_tree_cfg.n_nodes > 0 && tgt != nullptr && tgt->get_tree_dev() != nullptr &&
-            tgt->get_tree_dev_n_out() == 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
+            tgt->get_tree_dev_n_out() >= 1 + spec_tree_cfg.n_nodes ? tgt->get_tree_dev() : nullptr;
     }
     ggml_tensor * get_tree_probe() const { return tree_probe; }
     int32_t       get_tree_dev_n_out() const { return tree_dev_n_out; }

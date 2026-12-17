@@ -1022,6 +1022,7 @@ struct llm_graph_params {
     ggml_tensor * spec_tree_dst = nullptr; // ctx_other's tree_dev (write): the tree of its next verify
     ggml_tensor * spec_tree_src = nullptr; // ctx_other's tree_last (read): the trees of a deferred acceptance
     const llama_spec_tree_cfg * spec_tree = nullptr;
+    int32_t                     spec_tree_n = 0; // a copy of spec_tree->n_nodes: llama_set_spec_tree sets it a batch
 
     // device-side acceptance of ctx_other's last batch for this draft context's batches (llama_spec_accept_set)
     const llama_spec_accept_state * spec_accept = nullptr;
@@ -1154,6 +1155,7 @@ struct llm_graph_params {
             spec_tree_dst == other.spec_tree_dst &&
             spec_tree_src == other.spec_tree_src &&
             spec_tree     == other.spec_tree     &&
+            spec_tree_n   == other.spec_tree_n   &&
             tok_embd_tree == other.tok_embd_tree &&
             ple_embd_tree == other.ple_embd_tree &&
             spec_accept_shape == other.spec_accept_shape &&

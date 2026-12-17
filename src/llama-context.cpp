@@ -2388,7 +2388,7 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
     const bool tree_dev = tree == nullptr;
     if (tree_dev) {
         // the target's tree verify from the device: its tree is in tree_last
-        if (tgt->get_tree_last() == nullptr || n_seq != 1 || n_rows != tgt->get_tree_dev_n_out()) {
+        if (tgt->get_tree_last() == nullptr || n_seq != 1 || n_rows > tgt->get_tree_dev_n_out()) {
             st = {};
             return false;
         }
@@ -3403,8 +3403,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
-    if (balloc->tree_dev && (tree_dev == nullptr || (int32_t) balloc->get_n_tokens() != tree_dev_n_out)) {
-        LLAMA_LOG_ERROR("%s: a device tree batch needs llama_set_tree_dev and %d tokens\n", __func__, tree_dev_n_out);
+    if (balloc->tree_dev && (tree_dev == nullptr || (int32_t) balloc->get_n_tokens() > tree_dev_n_out)) {
+        LLAMA_LOG_ERROR("%s: a device tree batch needs llama_set_tree_dev and at most %d tokens\n", __func__, tree_dev_n_out);
         return -1;
     }
 
@@ -4786,6 +4786,7 @@ llm_graph_params llama_context::graph_params(
         /*.spec_tree_dst =*/ spec_tree_dst_get(),
         /*.spec_tree_src =*/ spec_accept.shape.tree_dev && cparams.ctx_other ? cparams.ctx_other->get_tree_last() : nullptr,
         /*.spec_tree     =*/ spec_tree_dst_get() ? &spec_tree_cfg : nullptr,
+        /*.spec_tree_n   =*/ spec_tree_dst_get() ? spec_tree_cfg.n_nodes : 0,
         /*.spec_accept   =*/ spec_accept.shape.n_seq > 0 ? &spec_accept : nullptr,
         /*.spec_accept_shape =*/ spec_accept.shape,
         /*.samplers    =*/ sampling.samplers,
