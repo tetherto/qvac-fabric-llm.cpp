@@ -494,6 +494,11 @@ struct server_slot {
         if (!task->need_sampling()) {
             return;
         }
+        // The addon's penalty history includes the prompt only for a request
+        // that reconciles a cache (a key, or sharing across keys).
+        if (task->params.qvac_contract && !task->params.cache_prompt) {
+            return;
+        }
 
         const int64_t t_start = ggml_time_us();
 
