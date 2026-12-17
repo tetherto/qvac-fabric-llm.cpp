@@ -108,6 +108,22 @@ void check_controlled_wait() {
     check(spins.load() == 1, "expected one spin transition during the controlled host poll");
 }
 
+// stopping a sleeping keeper ends its thread, and the keeper can then be deleted
+void check_stop_joins() {
+    ggml_time_init();
+    vk_irq_keeper keeper;
+    std::atomic<uint64_t> spins {0};
+    keeper.thread = std::thread([&] {
+        while (!keeper.stop.load()) {
+            ggml_vk_irq_keeper_cycle(&keeper, spins, [] {});
+        }
+    });
+    require_keeper_step(wait_for_flag(keeper.asleep), "the keeper did not go to sleep");
+    ggml_vk_irq_keeper_stop(&keeper);
+    check(!keeper.thread.joinable(), "the keeper thread was not joined");
+    check(spins.load() == 0, "a stopped keeper must not spin");
+}
+
 #ifndef _WIN32
 // a throwaway sysfs and procfs layout under a temporary directory
 struct fixture {
@@ -228,6 +244,21 @@ int pinned_cpu_of_thread(const char * name) {
     return cpu;
 }
 
+constexpr const char * KEEPER_THREAD_NAME = "vk-irq-keeper";
+constexpr int          KEEPER_TEARDOWN_ROUNDS = 2;
+
+int count_threads_named(const char * name) {
+    DIR * dir = opendir("/proc/self/task");
+    check(dir != nullptr, "cannot list this process's threads");
+    int count = 0;
+    for (struct dirent * e = readdir(dir); e; e = readdir(dir)) {
+        count += e->d_name[0] >= '0' && e->d_name[0] <= '9' &&
+                 read_first_line(std::string("/proc/self/task/") + e->d_name + "/comm") == name;
+    }
+    closedir(dir);
+    return count;
+}
+
 // one small graph through the backend, so the host waits on the device once
 void compute_once(ggml_backend_t backend) {
     constexpr int64_t N = 1024;
@@ -265,12 +296,21 @@ void check_keeper_thread() {
     }
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     check(backend != nullptr, "cannot init Vulkan device 0");
-    const int cpu = pinned_cpu_of_thread("vk-irq-keeper");
+    const int cpu = pinned_cpu_of_thread(KEEPER_THREAD_NAME);
     compute_once(backend);
     ggml_backend_free(backend);
+    check(count_threads_named(KEEPER_THREAD_NAME) == 0, "the keeper thread outlived its backend");
     check(cpu != -1, "no keeper thread with GGML_VK_IRQ_KEEPER=1");
     check(cpu == irq_cpu, "the keeper thread is not pinned to the interrupt CPU");
     std::printf("keeper thread pinned to CPU %d\n", cpu);
+    for (int round = 0; round < KEEPER_TEARDOWN_ROUNDS; ++round) {
+        ggml_backend_t again = ggml_backend_dev_init(dev, nullptr);
+        check(again != nullptr, "cannot init Vulkan device 0 again");
+        compute_once(again);
+        check(count_threads_named(KEEPER_THREAD_NAME) == 1, "expected one keeper thread while the backend lives");
+        ggml_backend_free(again);
+        check(count_threads_named(KEEPER_THREAD_NAME) == 0, "the keeper thread outlived its backend");
+    }
 }
 #else
 void check_keeper_thread() {
@@ -285,6 +325,7 @@ int main() try {
     check_default_rule();
     check_busy_rule();
     check_controlled_wait();
+    check_stop_joins();
     check_lookup();
     check_keeper_thread();
     std::puts("test-vulkan-irq-keeper: all checks passed");
