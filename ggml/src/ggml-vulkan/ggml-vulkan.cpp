@@ -399,8 +399,8 @@ static void ggml_vk_irq_keeper_spin_batch() {
     }
 }
 
-[[noreturn]] static void ggml_vk_irq_keeper_run(vk_irq_keeper * k) {
-    for (;;) {
+static void ggml_vk_irq_keeper_run(vk_irq_keeper * k) {
+    while (!k->stop.load()) {
         ggml_vk_irq_keeper_cycle(k, vk_irq_keeper_spins, ggml_vk_irq_keeper_spin_batch);
     }
 }
@@ -423,13 +423,11 @@ static void ggml_vk_start_irq_keeper(vk_device & device) {
         GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER off for %s: no single interrupt CPU found\n", device->name.c_str());
         return;
     }
-    // lives as long as the process, like the device it serves
     vk_irq_keeper * k = new vk_irq_keeper;
     k->spin_cap_us = VK_IRQ_KEEPER_SPIN_CAP_US;
     k->grace_us    = VK_IRQ_KEEPER_GRACE_US;
-    std::thread thread(ggml_vk_irq_keeper_run, k);
-    ggml_vk_irq_keeper_pin(thread.native_handle(), cpu);
-    thread.detach();
+    k->thread = std::thread(ggml_vk_irq_keeper_run, k);
+    ggml_vk_irq_keeper_pin(k->thread.native_handle(), cpu);
     device->irq_keeper = k;
     GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER on CPU %d for %s\n", cpu, device->name.c_str());
 }
@@ -33251,6 +33249,11 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
 }
 
 vk_device_struct::~vk_device_struct() {
+    if (irq_keeper != nullptr) {
+        ggml_vk_irq_keeper_stop(irq_keeper);
+        delete irq_keeper;
+    }
+
     // the build failed before the device was created, nothing to destroy
     if (device == VK_NULL_HANDLE) {
         return;

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #ifndef _WIN32
 #include <dirent.h>
@@ -67,8 +68,10 @@ struct vk_irq_keeper {
     std::atomic<int64_t> wait_start_us {0};
     std::atomic<int64_t> last_wait_end_us {0};
     std::atomic<bool>    asleep {false};
+    std::atomic<bool>    stop {false};
     std::mutex              mutex;
     std::condition_variable cv;
+    std::thread             thread;
 };
 
 static inline void ggml_vk_irq_keeper_wake(vk_irq_keeper * k) {
@@ -130,12 +133,27 @@ static inline void ggml_vk_irq_keeper_cycle(vk_irq_keeper * k, std::atomic<uint6
     {
         std::unique_lock<std::mutex> lock(k->mutex);
         k->asleep = true;
-        k->cv.wait(lock, [k] { return ggml_vk_irq_keeper_is_busy(k); });
+        k->cv.wait(lock, [k] { return k->stop.load() || ggml_vk_irq_keeper_is_busy(k); });
         k->asleep = false;
     }
+    if (k->stop.load()) {
+        return;
+    }
     spins.fetch_add(1);
-    while (ggml_vk_irq_keeper_is_busy(k)) {
+    while (!k->stop.load() && ggml_vk_irq_keeper_is_busy(k)) {
         spin_batch();
+    }
+}
+
+// ends the keeper thread and waits for it; the keeper can be deleted afterwards
+static inline void ggml_vk_irq_keeper_stop(vk_irq_keeper * k) {
+    {
+        std::lock_guard<std::mutex> lock(k->mutex);
+        k->stop.store(true);
+    }
+    k->cv.notify_all();
+    if (k->thread.joinable()) {
+        k->thread.join();
     }
 }
 
