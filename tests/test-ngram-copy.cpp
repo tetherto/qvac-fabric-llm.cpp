@@ -107,6 +107,23 @@ static void test_miss_resets_growth() {
     GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
 }
 
+static void test_begin_rebuilds_the_index() {
+    fixture f;
+    f.begin();
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match) == range(first_draft, 132));
+    f.prompt = range(prompt_len, first_token + 1000);
+    f.begin();
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    for (const size_t length : { size_t(0), size_t(1), copy::min_draft }) {
+        f.prompt = range(length, first_token);
+        f.begin();
+        GGML_ASSERT(f.draft(131, copy::min_match).empty());
+        GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    }
+}
+
 static void test_width() {
     fixture f;
     f.begin();
@@ -167,6 +184,7 @@ int main() {
     test_lookup();
     test_miss_forgets_resume();
     test_miss_resets_growth();
+    test_begin_rebuilds_the_index();
     test_width();
     test_independent_budgets();
     test_stateful_drafters();

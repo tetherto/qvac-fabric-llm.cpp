@@ -29,6 +29,7 @@ public:
         streak = 0;
         first = true;
         proposed = 0;
+        index_prompt();
     }
 
     bool match(const llama_tokens & history, llama_token anchor, int32_t cap, float temp) {
@@ -43,9 +44,6 @@ public:
         const size_t minimum = trust < low_trust ? low_trust_match : min_match;
         if (query < (resume == none ? minimum : resume_match)) {
             return false;
-        }
-        if (links.empty()) {
-            index_prompt();
         }
         start = find(history, anchor, query, minimum);
         if (start != none) {
@@ -80,6 +78,7 @@ public:
 
 private:
     static constexpr size_t key_tokens = 3;
+    static_assert(key_tokens == 3, "the index and lookup keys are built from three tokens");
     static constexpr size_t max_match = 64;
     static constexpr size_t max_candidates = 16;
     static constexpr size_t resume_back = 8;
@@ -102,6 +101,9 @@ private:
     };
 
     void index_prompt() {
+        if (source.size() <= key_tokens) {
+            return;
+        }
         links.resize(source.size(), none);
         heads.reserve(source.size() - key_tokens);
         for (size_t end = key_tokens; end < source.size(); ++end) {
