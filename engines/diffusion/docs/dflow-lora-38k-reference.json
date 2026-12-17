@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "status": "reference_only_native_integration_pending",
+  "name": "DFlow v0.7 38k four-step guidance-off reference",
+  "selected_on": "2026-12-17",
+  "base": {
+    "repository": "data-archetype/dflow_2b",
+    "version": "0.7",
+    "revision": "df87cbeabc1a1e16980614ab74746e4ab1b0e024",
+    "filename": "model.safetensors",
+    "sha256": "40fe7304c2f64bc6bf9512d2fb63409b9fc9c781e0d163fcc3f2f7b0c0f5ab4f",
+    "precision": "BF16"
+  },
+  "vae": {
+    "revision": "8f80cbfff730a12f3ad6d7fb47db565225aabe43",
+    "sha256": "1b9144694c96167f0aa741fabe0f19eb378d04b2b12d0c98612780a7a4b0d569",
+    "compatibility": "matching v0.7 dinac3_96"
+  },
+  "lora": {
+    "checkpoint": "chk00038000",
+    "strength": 1.0,
+    "unmerged": true,
+    "sha256": "19ab6e29287f1b93f17a0a2da66d1ba98a04afb24faf62b8ac61fa6c6f4a5451",
+    "repository": "lvladikov/DFlow2-Distill-4steps-eDMD-LADD-LoRA",
+    "revision": "e25aaaca0d98398a54369d75700950ca18bd41a2",
+    "source": "https://huggingface.co/lvladikov/DFlow2-Distill-4steps-eDMD-LADD-LoRA/resolve/e25aaaca0d98398a54369d75700950ca18bd41a2/_archive/checkpoints/dflow2_4steps_edmd_ladd_rank_64_lora_chk00038000.safetensors",
+    "rank": 64,
+    "alpha": 64,
+    "matched_projections": 120
+  },
+  "settings": {
+    "width": 1024,
+    "height": 1024,
+    "sampling": {
+      "solver": "er_sde",
+      "noise_scale": 1.0,
+      "schedule": {
+        "kind": "beta_1_25",
+        "steps": 4,
+        "beta_mean": 0.5,
+        "beta_concentration": 0.6
+      },
+      "base_log_snr_shift": -0.25,
+      "resolution_shift": true
+    },
+    "guidance": {
+      "pdg": null,
+      "cfg": {
+        "enabled": false,
+        "scale": null,
+        "window": {
+          "start_step": 0,
+          "stop_step": null
+        }
+      },
+      "self_attention_gain": -0.03,
+      "guidance_self_attention_gain": 0.0,
+      "projection": {
+        "mode": "off",
+        "parallel_weight": 1.0,
+        "first_band": 0
+      },
+      "rescale": 0.0,
+      "sparse_middle": {
+        "percent": 0.0,
+        "schedule": "prefix"
+      }
+    },
+    "emphasis": {
+      "mapping": "linear",
+      "strength": 1.0,
+      "encoder": true
+    },
+    "negative_prompt": ""
+  },
+  "reference_execution": {
+    "implementation": "DFlow v0.7 Python/PyTorch",
+    "torch_version": "2.15.0+cu132",
+    "device": "NVIDIA GeForce RTX 5090",
+    "compile": false,
+    "starting_noise_generator": "cpu",
+    "example_seed": 17001
+  },
+  "validation": {
+    "selected_images": 18,
+    "portrait_images": 12,
+    "json_layout_images": 6,
+    "all_finite": true,
+    "native_fabric_tested": false,
+    "q4_k_lora_tested": false,
+    "generation_seconds": {
+      "mean": 0.7198197999354711,
+      "minimum": 0.7065029959776439,
+      "maximum": 0.7410143869929016,
+      "excludes": [
+        "initial_model_loading",
+        "adapter_setup",
+        "PNG_writing"
+      ]
+    }
+  }
+}
