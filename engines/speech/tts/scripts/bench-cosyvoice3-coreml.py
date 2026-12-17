@@ -6,7 +6,9 @@ cosyvoice-bench on the pinned `cosyvoice3` workload of
 scripts/coreml/bench-manifest.json: the F32 flow and HiFT GGUFs, the seeded
 voice and speech tokens of tts/test/prepare_cosyvoice_generated_fixture.py
 (--tokens-in, so the LM is never run: the first call is the flow and the
-vocoder, the stages Core ML serves), seed 42, ggml on Metal.
+vocoder, the stages Core ML serves), seed 42, ggml on Metal. Each arm runs
+the manifest's count (workloads.cosyvoice3.runs, N below); --runs N runs N of
+each Metal and cold arm and N // 2 of the others instead.
 
   metal           COSYVOICE_COREML_DISABLE=1, a new process per run       N=10
   cold_prebuilt   fresh identity, the exporter's three sidecars copied
@@ -54,7 +56,7 @@ usage: bench-cosyvoice3-coreml.py --bench build/cosyvoice-bench
                             vocab.json, merges.txt; no sidecars)
            --llm LLM.gguf --fixture DIR (voice.gguf, parity-tokens.txt)
            --prebuilt DIR (the exporter's three .mlmodelc)
-           --out DIR [--runs 10] [--arms metal,cold_generate,...]
+           --out DIR [--runs N] [--arms metal,cold_generate,...]
 """
 
 import argparse
@@ -73,7 +75,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SPEECH = HERE.parent.parent
 FRESH_HOST = SPEECH / "scripts" / "coreml" / "fresh-host.sh"
+MANIFEST = SPEECH / "scripts" / "coreml" / "bench-manifest.json"
 ARMS = ("metal", "cold_prebuilt", "cold_generate", "time_to_ready", "cached_startup", "warm")
+COLD_ARMS = ("metal", "cold_prebuilt", "cold_generate")
 TEXT = "The quick brown fox jumps over the lazy dog."
 MODEL_FILES = ("cosyvoice3-flow-f32.gguf", "cosyvoice3-hift-f32.gguf", "vocab.json", "merges.txt")
 SIDECARS = ("cosyvoice3-flow-frontend.mlmodelc", "cosyvoice3-hift-f0.mlmodelc", "cosyvoice3-hift.mlmodelc")
@@ -308,20 +312,31 @@ def verdict_of(summary, rows, expected_counts, arms):
     return verdict
 
 
-def run_order(arms, runs):
+def arm_counts(pinned, arms, runs):
+    """Each requested arm's run count: the manifest's, or with --runs N, N for
+    the Metal and cold arms and N // 2 (at least 1) for the others."""
+    if runs:
+        return {arm: runs if arm in COLD_ARMS else max(1, runs // 2) for arm in arms}
+    missing = [arm for arm in arms if not isinstance(pinned.get(arm), int) or pinned[arm] < 1]
+    if missing:
+        sys.exit(f"workloads.cosyvoice3.runs in {MANIFEST} has no run count for {', '.join(missing)}")
+    return {arm: pinned[arm] for arm in arms}
+
+
+def run_order(counts):
     """The Metal and cold runs, one round at a time (Metal, cold prebuilt, cold
     generated), so drift in the machine's load over the benchmark reaches the
-    Metal baseline and the cold arms alike; then the time-to-ready runs."""
-    order = [(arm, i) for i in range(runs) for arm in ("metal", "cold_prebuilt", "cold_generate") if arm in arms]
-    if "time_to_ready" in arms:
-        order += [("time_to_ready", i) for i in range(max(1, runs // 2))]
+    Metal baseline and the cold arms alike (an arm with fewer runs sits out the
+    last rounds); then the time-to-ready runs."""
+    cold = [arm for arm in COLD_ARMS if arm in counts]
+    rounds = max((counts[arm] for arm in cold), default=0)
+    order = [(arm, i) for i in range(rounds) for arm in cold if i < counts[arm]]
+    order += [("time_to_ready", i) for i in range(counts.get("time_to_ready", 0))]
     return order
 
 
-def check_fixture(fixture):
+def check_fixture(fixture, pinned):
     """The voice and tokens must be the manifest's pinned workload."""
-    manifest = json.loads((SPEECH / "scripts" / "coreml" / "bench-manifest.json").read_text())
-    pinned = manifest["workloads"]["cosyvoice3"]["fixture"]
     for name, key in (("voice.gguf", "voice_sha256"), ("parity-tokens.txt", "tokens_sha256")):
         got = hashlib.sha256((Path(fixture) / name).read_bytes()).hexdigest()
         if got != pinned[key]:
@@ -344,14 +359,16 @@ def main():
     ap.add_argument("--fixture", required=True, help="voice.gguf and parity-tokens.txt")
     ap.add_argument("--prebuilt", required=True, help="the exporter's compiled sidecars of the same GGUFs")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--runs", type=int, default=10)
+    ap.add_argument("--runs", type=int,
+                    help="runs of each Metal and cold arm, half that of the others (default: the manifest's)")
     ap.add_argument("--arms", default=",".join(ARMS))
     a = ap.parse_args()
-    check_fixture(a.fixture)
+    workload = json.loads(MANIFEST.read_text())["workloads"]["cosyvoice3"]
+    check_fixture(a.fixture, workload["fixture"])
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     arms = [x for x in a.arms.split(",") if x]
-    small = max(1, a.runs // 2)
+    counts = arm_counts(workload.get("runs") or {}, arms, a.runs)
     hosts = Path(tempfile.mkdtemp(prefix="cosyvoice3-bench-hosts-"))
     results = out / "results.jsonl"
     rows = []
@@ -365,7 +382,7 @@ def main():
         print(json.dumps(row), flush=True)
 
     plain = model_dir(a, out, "ggml", prebuilt=False)
-    for arm, i in run_order(arms, a.runs):
+    for arm, i in run_order(counts):
         idle = wait_compiler_idle()
         if arm == "metal":
             row = run_bench(a.bench, a, plain, out, f"metal-{i}", env_extra={"COSYVOICE_COREML_DISABLE": "1"})
@@ -403,14 +420,14 @@ def main():
             record("prime_generated", run_bench(binary, a, plain, out, "prime-generated", generated))
             record("prime_prebuilt", run_bench(binary, a, pre, out, "prime-prebuilt", primed))
             if "cached_startup" in arms:
-                for i in range(small):
+                for i in range(counts["cached_startup"]):
                     row = run_bench(binary, a, plain, out, f"cached-{i}",
                                     ["--coreml-cache-dir", str(cache), "--coreml-ignore-prebuilt"])
                     row["cache_bytes"] = tree_bytes(cache)
                     row["e5rt_bytes"] = tree_bytes(e5rt)
                     record("cached_startup", row)
             if "warm" in arms:
-                for i in range(small):
+                for i in range(counts["warm"]):
                     record("warm_generated", run_bench(binary, a, plain, out, f"warm-gen-{i}", generated,
                                                        runs=3, warmup=1))
                     record("warm_prebuilt", run_bench(binary, a, pre, out, f"warm-pre-{i}", primed,
@@ -436,20 +453,11 @@ def main():
         summary[arm]["states"] = sorted({json.dumps(r.get("states"), sort_keys=True) for r in sel})
         summary[arm]["timings_ms"] = [r.get("timings_ms") for r in sel]
         summary[arm]["failed"] = sum(1 for r in sel if r.get("errors"))
-    expected = {}
-    if "metal" in arms:
-        expected["metal"] = a.runs
-    for arm in ("cold_prebuilt", "cold_generate"):
-        if arm in arms:
-            expected[arm] = a.runs
-    if "time_to_ready" in arms:
-        expected["time_to_ready"] = small
+    expected = {arm: counts[arm] for arm in (*COLD_ARMS, "time_to_ready", "cached_startup") if arm in counts}
     if "cached_startup" in arms or "warm" in arms:
         expected["prime_generated"] = expected["prime_prebuilt"] = 1
-    if "cached_startup" in arms:
-        expected["cached_startup"] = small
     if "warm" in arms:
-        expected["warm_generated"] = expected["warm_prebuilt"] = expected["warm_metal"] = small
+        expected["warm_generated"] = expected["warm_prebuilt"] = expected["warm_metal"] = counts["warm"]
     verdict = verdict_of(summary, rows, expected, arms)
     (out / "summary.json").write_text(json.dumps({"summary": summary, "verdict": verdict}, indent=1) + "\n")
     print(json.dumps(verdict))
