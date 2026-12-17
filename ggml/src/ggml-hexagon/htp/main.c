@@ -1060,6 +1060,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_TIMESTEP_EMBEDDING:
             return op_timestep_embedding(octx);
 
+        case HTP_OP_ROPE_FLUX:
+            return op_rope_flux(octx);
+
         case HTP_OP_POOL_2D:
             return op_pool_2d(octx);
 

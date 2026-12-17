@@ -481,6 +481,29 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     return true;
 }
 
+static bool htp_is_cast_of(const ggml_tensor * cast, ggml_type src_type, ggml_type dst_type) {
+    return cast->op == GGML_OP_CPY && cast->src[1] == cast && cast->type == dst_type && cast->src[0]->type == src_type;
+}
+
+static bool fuse_cpy_round_bf16(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_CPY || !prev.fused.empty() || !prev.node || !cur.node) return false;
+    if (!htp_is_cast_of(prev.node, GGML_TYPE_F32, GGML_TYPE_BF16) || !htp_is_cast_of(cur.node, GGML_TYPE_BF16, GGML_TYPE_F32)) return false;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
+
+    const ggml_tensor * src = prev.src0();
+    const ggml_tensor * dst = cur.dst();
+    if (htp_inplace_overlap_unsafe(dst, src)) return false;
+
+    struct htp_copy_kernel_params kparams;
+    if (!htp_kparams_solve_cpy_round_bf16(sess, src, dst, &kparams)) return false;
+
+    prev.inputs  = { src };
+    prev.outputs = { dst };
+    prev.fused.push_back(cur.node);
+    prev.set_kparams(kparams);
+    return true;
+}
+
 static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     GGML_UNUSED(sess);
     if (prev.opcode != HTP_OP_SSM_CONV) return false;
@@ -791,6 +814,14 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     return f;
 }
 
+static constexpr int32_t HTP_CAST_USES_WITH_ONE_READER = 2;
+
+static bool htp_is_bf16_cast_with_one_reader(const struct ggml_cgraph * graph, int idx) {
+    const ggml_tensor * node = graph->nodes[idx];
+    return node->op == GGML_OP_CPY && node->src[0] && htp_is_cast_of(node, GGML_TYPE_F32, GGML_TYPE_BF16) &&
+           ggml_node_has_n_uses(graph, idx, HTP_CAST_USES_WITH_ONE_READER);
+}
+
 void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
@@ -803,6 +834,10 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
              op == GGML_OP_SSM_CONV ||
              (op == GGML_OP_MUL_MAT && !htp_is_hadamard(node))) &&
             ggml_node_has_n_uses(graph, i, 1)) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
+
+        if (htp_is_bf16_cast_with_one_reader(graph, i)) {
             ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
         }
     }
@@ -835,7 +870,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
         case HTP_OP_GET_ROWS:
             return htp_fusion_enabled(HTP_FUSE_REPEAT_GET_ROWS) && fuse_repeat_get_rows(sess, prev, cur);
         case HTP_OP_CPY:
-            return htp_fusion_enabled(HTP_FUSE_GDN_CPY) && fuse_gdn_cpy(sess, prev, cur);
+            return (htp_fusion_enabled(HTP_FUSE_GDN_CPY)    && fuse_gdn_cpy(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_ROUND_BF16) && fuse_cpy_round_bf16(sess, prev, cur));
         case HTP_OP_MUL_MAT:
             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX) && fuse_mul_mat_nx(sess, prev, cur);
         case HTP_OP_MUL_MAT_ID:

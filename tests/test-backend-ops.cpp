@@ -10865,6 +10865,75 @@ struct test_rope_flux : public test_case {
     }
 };
 
+struct test_rope_flux_qkv_view : public test_case {
+    static constexpr int64_t n_slices = 3;
+
+    const int64_t d_head;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int64_t slice;
+    const bool with_pe;
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_head, n_head, n_tokens, slice, with_pe);
+    }
+
+    test_rope_flux_qkv_view(int64_t d_head = 128, int64_t n_head = 18, int64_t n_tokens = 257, int64_t slice = 1, bool with_pe = true)
+        : d_head(d_head), n_head(n_head), n_tokens(n_tokens), slice(slice), with_pe(with_pe) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t width = d_head * n_head;
+        ggml_tensor * qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_slices * width, n_tokens);
+        ggml_set_name(qkv, "qkv");
+
+        ggml_tensor * x = ggml_view_4d(ctx, qkv, d_head, n_head, n_tokens, 1,
+                                       d_head * qkv->nb[0], qkv->nb[1], qkv->nb[2], slice * width * qkv->nb[0]);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * pe = nullptr;
+        if (with_pe) {
+            pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, d_head / 2, n_tokens);
+            ggml_set_name(pe, "pe");
+        }
+
+        ggml_tensor * out = ggml_rope_flux(ctx, x, pe);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->view_src) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_round_bf16 : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_round_bf16(std::array<int64_t, 4> ne = {2304, 67, 1, 1})
+        : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * stored = ggml_cast(ctx, a, GGML_TYPE_BF16);
+        ggml_set_name(stored, "stored");
+
+        ggml_tensor * out = ggml_cast(ctx, stored, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_HINT_SRC0_IS_CONVROT_H256; the scale in front gives the hinted matmul a GPU producer
 struct test_mul_mat_convrot_h256 : public test_case {
     const int64_t n;
@@ -20621,6 +20690,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_rope_flux({2, 1, 1, 1}, true, false));
     test_cases.emplace_back(new test_rope_flux({2, 1, 1, 1}, true, false, true));
+    for (bool with_pe : {true, false}) {
+        test_cases.emplace_back(new test_rope_flux({128, 18, 257, 1}, with_pe));
+        for (int64_t slice : {0, 1, 2}) {
+            test_cases.emplace_back(new test_rope_flux_qkv_view(128, 18, 257, slice, with_pe));
+        }
+        test_cases.emplace_back(new test_rope_flux_qkv_view(64, 18, 33, 2, with_pe));
+    }
+
+    for (std::array<int64_t, 4> ne : {std::array<int64_t, 4>{2304, 67, 1, 1}, {128, 18, 33, 1}, {1, 40, 40, 1}, {96, 1, 1, 1}, {7, 5, 3, 2}}) {
+        test_cases.emplace_back(new test_round_bf16(ne));
+    }
 
     // FWHT tests
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));

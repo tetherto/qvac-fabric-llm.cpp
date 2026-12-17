@@ -17,6 +17,7 @@ enum htp_copy_kernel_type {
     HTP_COPY_KERNEL_GATHER_ROWS        = 6,
     HTP_COPY_KERNEL_TRANSPOSE          = 7,
     HTP_COPY_KERNEL_STRIDED_CONVERT    = 8,
+    HTP_COPY_KERNEL_ROUND_BF16         = 9,
 };
 
 struct htp_copy_convert_params {
