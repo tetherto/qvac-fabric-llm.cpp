@@ -554,7 +554,8 @@ jobs:
       # unless every sidecar was generated. The fit tests check the generated
       # charge is the same with an empty and a full cache and with fresh and
       # stale hints, the memory-degrade near the budget, and the status of
-      # compute units the templates were not validated for.
+      # compute units the templates were not validated for. A generated EOU
+      # encoder that Core ML refuses is quarantined and generated again.
       - name: Test (generated diarizers and MOSS-Transcribe, EOU, TDT, CTC and Unified encoders on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -572,8 +573,10 @@ jobs:
             --require test-parakeet-coreml-stream-window-gate-generated-eou \
             --require test-parakeet-coreml-stream-wer-generated-eou \
             --require test-fit-coreml-generated-eou-encoder \
+            --require test-parakeet-coreml-refused-generated-eou \
             --require test-transcribe-coreml-parity-generated-tdt \
             --require test-parakeet-coreml-long-form-gate-generated-tdt \
+            --require test-fit-coreml-generated-tdt-encoder \
             --require test-parakeet-coreml-long-form-generated-ctc-16s \
             --require test-parakeet-coreml-short-input-generated-ctc \
             --require test-parakeet-coreml-short-input-require-generated-ctc \
