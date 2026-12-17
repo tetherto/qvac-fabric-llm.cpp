@@ -55,7 +55,9 @@ The first command transcribes and times the generated text using the same encode
 pass. The second aligns a supplied transcript and loads only the text vocabulary
 from the decoder GGUF. Use `ja` or `zh` for piece-level timestamps, or `auto`
 to infer segmentation from the transcript. Prefix the arguments with `--cpu` to
-run on CPU.
+run on CPU, or with `--device NAME` to run the encoder and the decoder on one
+ggml device. An unknown name fails and lists the available devices. Without
+either flag the default GPU device runs both.
 
 The terminal output lists each word with its time in seconds. With `--json`,
 each entry includes both the CTC span and the final span. The `refined` flag
@@ -65,7 +67,9 @@ reports whether boundary refinement succeeded.
 backends before calling it. Set `reference_text` to `NULL` to transcribe or
 provide the transcript to align. The function returns 0 with JSON output or 1
 with an error message. Release the returned string with
-`mtmd_cohere_free_string`.
+`mtmd_cohere_free_string`. Set `device` to a ggml device name to select the
+backend, or leave it `NULL` for the default GPU device. `use_gpu=false` keeps
+both components on CPU.
 
 The libmtmd C API accepts text prepared by the alignment tokenizer. Call
 `mtmd_audio_alignment_encode` for each chunk and keep the returned object alive
@@ -84,6 +88,51 @@ a traceback above 64 MiB before allocating it. The file API also checks
 that the CTC logits retained for forced alignment fit within 256 MiB before
 encoding the chunks. For longer inputs, split the audio and reference text
 into matching sections.
+
+### Adreno GPU and Hexagon NPU
+
+On Snapdragon devices the encoder and the decoder both run on the Adreno GPU
+(`GPUOpenCL`) or on the Hexagon NPU (`HTP0`). Build with
+`scripts/snapdragon/build.py` as described in the
+[Snapdragon guide](../../docs/backend/snapdragon/README.md) and convert both
+GGUF files with `--outtype f16`.
+
+```sh
+llama-mtmd-cli -m cohere-decoder.gguf --mmproj cohere-encoder.gguf \
+  --audio sample.wav -p '<__media__>' --jinja --temp 0 -n 512 \
+  -sys '<|verbatim|><|en|>' --device HTP0 -ngl 99
+cohere-cli --device GPUOpenCL cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim
+```
+
+Name one device. Both tools list the GPU and the NPU as GPU devices, and a
+decoder spread over the two is slower than either alone.
+
+Measured on a Galaxy S25 (Snapdragon 8 Elite, 6 threads) with F16 weights and a
+97-second English clip, which the encoder takes in chunks of 35, 34 and 28
+seconds. Encoder times are for the second and third chunk.
+
+| Model | Device | Encoder per chunk | Decoder per token | Whole clip |
+| --- | --- | --- | --- | --- |
+| Nano | CPU | 3.6 s, 2.9 s | 67 ms | 27.9 s |
+| Nano | `GPUOpenCL` | 0.48 s, 0.40 s | 14 ms | 7.6 s |
+| Nano | `HTP0` | 0.35 s, 0.23 s | 5.6 ms | 3.5 s |
+| Full | CPU | 20.1 s, 17.9 s | 170 ms | 102 s |
+| Full | `GPUOpenCL` | 2.5 s, 2.0 s | 27 ms | 19.4 s |
+| Full | `HTP0` | 0.62 s, 0.48 s | 12 ms | 11.0 s |
+
+The first chunk takes longer on the GPU, 1.8 s for Nano and 2.6 s for the full
+model, because OpenCL compiles its attention kernels on first use.
+
+The full model's encoder has 160-wide attention heads, a size the OpenCL flash
+attention kernels do not cover, so those layers run the explicit attention
+path. Adding the head size was measured and left out: it saved 7% on a warm
+chunk and added 2 s of kernel compilation to the first one.
+
+The 28 fixture clips of each checkpoint give the same text on CPU, GPU and NPU,
+56 transcripts per device. Word times agree to one 10 ms frame, apart from one
+Japanese character that moves by one 80 ms CTC frame, for Nano on the NPU and
+for the full model on the GPU.
 
 Run the CLI regression test with the full Transcribe 2.0 model, a 30-second WAV file, jq and FFmpeg.
 

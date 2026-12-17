@@ -127,10 +127,22 @@ MAKE_TEST(test_cohere_file_api_errors) {
                    std::string(output ? output : ""));
     mtmd_cohere_free_string(output);
 
-    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false};
+    const mtmd_cohere_file_params malformed_language{"d", "e", "t", "a", "<|en|>", nullptr, false, false, nullptr};
     t.assert_equal("invalid language rejected", 1, mtmd_cohere_run_file(&malformed_language, &output));
     t.assert_equal("language validation message", std::string("expected a two-letter language code or auto"),
                    std::string(output ? output : ""));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params unknown_device{"d", "e", "t", "a", "en", nullptr, false, true, "NoSuchDevice"};
+    t.assert_equal("unknown device rejected", 1, mtmd_cohere_run_file(&unknown_device, &output));
+    t.assert_equal("device validation message", size_t(0),
+                   std::string(output ? output : "").find("unknown device NoSuchDevice, available: "));
+    mtmd_cohere_free_string(output);
+
+    const mtmd_cohere_file_params cpu_ignores_device{"d", "e", "t", "a", "en", nullptr, false, false, "NoSuchDevice"};
+    t.assert_equal("missing tokenizer rejected on CPU", 1, mtmd_cohere_run_file(&cpu_ignores_device, &output));
+    t.assert_equal("a CPU run does not resolve the device", std::string::npos,
+                   std::string(output ? output : "").find("unknown device"));
     mtmd_cohere_free_string(output);
 }
 
