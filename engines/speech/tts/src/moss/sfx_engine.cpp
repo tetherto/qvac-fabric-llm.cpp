@@ -187,8 +187,17 @@ struct SoundEffectEngine::Impl {
         return detail::gaussian_noise((size_t) config.latent_frames() * config.dit.in_channels, seed);
     }
 
-    void finish_decode(SoundEffectResult & result, const std::vector<float> & latents, int tenths,
-                       const detail::StageCall & vae) {
+    void finish_decode(SoundEffectResult & result, const std::vector<float> & latents, int tenths) {
+        // The decode is the VAE's unit: its route is chosen here, once, and
+        // held through the decode, so a stage that became ready during
+        // diffusion serves it. A warm-hinted load is waited on while it ends
+        // within the decode's estimated ggml time.
+        const detail::StageCall vae = vae_stage->acquire(
+            &cancel_requested, detail::sfx_vae_acquire_budget(kept_frames(output_samples(tenths))));
+        if (cancel_requested) {
+            result.cancelled = true;
+            return;
+        }
         const auto decode_start = std::chrono::steady_clock::now();
         result.pcm = decode(latents, tenths, vae);
         result.decode_ms = elapsed_ms(decode_start);
@@ -204,16 +213,6 @@ struct SoundEffectEngine::Impl {
     SoundEffectResult run(const ResolvedRequest & request, const SoundEffectProgress & progress) {
         SoundEffectResult result;
         result.sample_rate = model->config().vae.sample_rate;
-        // The request is the VAE's unit: its route is chosen here, once, and
-        // held through the decode, even if the stage becomes ready meanwhile.
-        // A warm-hinted load is waited on while it ends within the decode's
-        // estimated ggml time.
-        const detail::StageCall vae = vae_stage->acquire(
-            &cancel_requested, detail::sfx_vae_acquire_budget(kept_frames(output_samples(request.tenths))));
-        if (cancel_requested) {
-            result.cancelled = true;
-            return result;
-        }
         const auto text_start = std::chrono::steady_clock::now();
         const PromptContexts contexts = encode_prompts(request);
         result.text_ms = elapsed_ms(text_start);
@@ -224,7 +223,7 @@ struct SoundEffectEngine::Impl {
         result.diffusion_ms = elapsed_ms(diffusion_start);
         result.cancelled = !finished;
         if (finished) {
-            finish_decode(result, latents, request.tenths, vae);
+            finish_decode(result, latents, request.tenths);
         }
         return result;
     }
