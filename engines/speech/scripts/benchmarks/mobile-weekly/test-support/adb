@@ -2,6 +2,7 @@
 set -euo pipefail
 
 readonly DEVICE_COMMANDS_DIR="${FAKE_DEVICE_BIN:-}"
+readonly DEVICE_TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/device-bin"
 readonly DEVICE_PROC="${FAKE_DEVICE_PROC:-}"
 readonly SYNC_FLAG="--sync"
 
@@ -14,7 +15,7 @@ device_command() {
 }
 
 run_shell() {
-  PATH="${DEVICE_COMMANDS_DIR:+$DEVICE_COMMANDS_DIR:}$PATH" sh -c "$(device_command "$*")"
+  PATH="${DEVICE_COMMANDS_DIR:+$DEVICE_COMMANDS_DIR:}$DEVICE_TOOLS_DIR:$PATH" sh -c "$(device_command "$*")"
 }
 
 copy_tree() {

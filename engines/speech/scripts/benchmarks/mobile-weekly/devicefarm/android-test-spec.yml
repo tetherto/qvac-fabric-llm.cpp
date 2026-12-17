@@ -15,9 +15,10 @@ phases:
         bash "$BUNDLE/home/src/speech/engines/speech/scripts/benchmarks/mobile-weekly/run-bundle.sh" \
           --bundle "$BUNDLE" --shard "$BUNDLE/shard.json" --registry-urls "$BUNDLE/registry-urls.json" \
           --out "$DEVICEFARM_LOG_DIR/speech-bench" > "$DEVICEFARM_LOG_DIR/speech-bench.log" 2>&1
+        BENCH_STATUS=$?
         cp "$DEVICEFARM_LOG_DIR/speech-bench/speech-bench-results.tar.gz" "$DEVICEFARM_LOG_DIR/"
         tail -n 100 "$DEVICEFARM_LOG_DIR/speech-bench.log"
-        test -s "$DEVICEFARM_LOG_DIR/speech-bench-results.tar.gz"
+        test "$BENCH_STATUS" -eq 0 && test -s "$DEVICEFARM_LOG_DIR/speech-bench-results.tar.gz"
 
 artifacts:
   - $DEVICEFARM_LOG_DIR

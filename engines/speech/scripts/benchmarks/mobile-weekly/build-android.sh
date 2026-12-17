@@ -6,15 +6,17 @@ readonly ANDROID_API_LEVEL="29"
 readonly ANDROID_STL="c++_static"
 readonly SUPPORTED_BACKENDS="cpu opencl"
 readonly OPENMP_RUNTIME="libomp.so"
-readonly NDK_HOST_TAG="linux-x86_64"
 readonly NDK_RUNTIME_ARCH="aarch64"
+readonly LINUX_NDK_HOST_TAG="linux-x86_64"
+readonly DARWIN_NDK_HOST_TAG="darwin-x86_64"
+readonly HOST_OS="$(uname -s)"
 
 usage() {
   echo "usage: $0 --ggml-source <ggml dir> --engine-source <engines/speech dir> --out <build root> --backend <cpu|opencl> --targets \"<cmake targets>\" [--opencl-dir <dir with include/ and lib/libOpenCL.so>] [--jobs N]" >&2
   exit 2
 }
 
-GGML_SOURCE_DIR="" ENGINE_SOURCE_DIR="" OUT_DIR="" BACKEND="" TARGETS="" OPENCL_DIR="${OPENCL_DIR:-}" JOBS="$(nproc)"
+GGML_SOURCE_DIR="" ENGINE_SOURCE_DIR="" OUT_DIR="" BACKEND="" TARGETS="" OPENCL_DIR="${OPENCL_DIR:-}" JOBS=""
 
 parse_arguments() {
   while [ $# -gt 0 ]; do
@@ -31,6 +33,18 @@ parse_arguments() {
   done
   [ -n "$GGML_SOURCE_DIR" ] && [ -n "$ENGINE_SOURCE_DIR" ] && [ -n "$OUT_DIR" ] && [ -n "$BACKEND" ] && [ -n "$TARGETS" ] || usage
 }
+
+ndk_host_tag() {
+  case "$HOST_OS" in
+    Linux) echo "$LINUX_NDK_HOST_TAG" ;;
+    Darwin) echo "$DARWIN_NDK_HOST_TAG" ;;
+    *) echo "the Android build runs on Linux or macOS, not on $HOST_OS" >&2; exit 2 ;;
+  esac
+}
+
+require_supported_host() { ndk_host_tag > /dev/null; }
+
+host_cpu_count() { getconf _NPROCESSORS_ONLN; }
 
 require_supported_backend() {
   case " $SUPPORTED_BACKENDS " in *" $BACKEND "*) ;; *) echo "unsupported backend: $BACKEND" >&2; exit 2 ;; esac
@@ -87,7 +101,7 @@ build_engine() {
 }
 
 openmp_runtime_path() {
-  find "$(ndk_dir)/toolchains/llvm/prebuilt/$NDK_HOST_TAG/lib/clang" -path "*/$NDK_RUNTIME_ARCH/$OPENMP_RUNTIME" | head -n 1
+  find "$(ndk_dir)/toolchains/llvm/prebuilt/$(ndk_host_tag)/lib/clang" -path "*/$NDK_RUNTIME_ARCH/$OPENMP_RUNTIME" | head -n 1
 }
 
 stage_runtime_libraries() {
@@ -100,6 +114,8 @@ stage_runtime_libraries() {
 
 main() {
   parse_arguments "$@"
+  require_supported_host
+  JOBS="${JOBS:-$(host_cpu_count)}"
   require_supported_backend
   set_toolchain_arguments
   set_backend_arguments

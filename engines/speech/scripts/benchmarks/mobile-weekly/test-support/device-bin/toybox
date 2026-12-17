@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+readonly HOST_TIME="/usr/bin/time"
+readonly BYTES_PER_KIB=1024
+
+print_accounting() { printf 'Real time (s): 0\nMax RSS (KiB): %s\n' "$1" >&2; }
+
+run_with_bsd_time() {
+  local record code=0 peak_bytes
+  record="$(mktemp)"
+  "$HOST_TIME" -l "$@" 2> "$record" || code=$?
+  sed '/ real .* user .* sys$/,$d' "$record" >&2
+  peak_bytes="$(awk '/maximum resident set size/ { print $1 }' "$record")"
+  rm -f "$record"
+  print_accounting "$(( ${peak_bytes:-0} / BYTES_PER_KIB ))"
+  return "$code"
+}
+
+run_with_gnu_time() { "$HOST_TIME" -q -f 'Real time (s): %e\nMax RSS (KiB): %M' "$@"; }
+
+main() {
+  [ "${1:-} ${2:-}" = "time -v" ] || { echo "fake toybox: unsupported: $*" >&2; return 2; }
+  shift 2
+  if [ "$(uname -s)" = "Darwin" ]; then run_with_bsd_time "$@"; else run_with_gnu_time "$@"; fi
+}
+
+main "$@"

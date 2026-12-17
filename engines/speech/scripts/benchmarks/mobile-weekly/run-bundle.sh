@@ -106,12 +106,15 @@ write_run_record() {
   cp "$FAMILIES_JSON" "$OUT/families.json"
 }
 
+pack_results() { tar -czf "$1" -C "$OUT" --exclude "$RESULTS_ARCHIVE" .; }
+
 archive_results() {
-  local staging
+  local staging status=0
   staging="$(mktemp -d)"
-  tar -czf "$staging/$RESULTS_ARCHIVE" -C "$OUT" --exclude "$RESULTS_ARCHIVE" .
-  mv "$staging/$RESULTS_ARCHIVE" "$OUT/$RESULTS_ARCHIVE"
-  rmdir "$staging"
+  rm -f "$OUT/$RESULTS_ARCHIVE"
+  if pack_results "$staging/$RESULTS_ARCHIVE"; then mv "$staging/$RESULTS_ARCHIVE" "$OUT/$RESULTS_ARCHIVE"; else status=1; fi
+  rm -rf "$staging"
+  return "$status"
 }
 
 main() {
@@ -132,7 +135,7 @@ main() {
   run_backends "$families"
   write_pins "$families"
   write_run_record "$requested" "$families"
-  archive_results
+  archive_results || { log "FAILED: the results could not be archived; no $RESULTS_ARCHIVE is published"; exit 1; }
   log "end $MACHINE"
 }
 

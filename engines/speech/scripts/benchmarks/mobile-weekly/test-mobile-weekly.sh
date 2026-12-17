@@ -21,27 +21,54 @@ readonly FARM_RUNNING_POLLS=2
 readonly WORKFLOW_FILE="$ENGINE/../../.github/workflows/speech-benchmark-mobile.yml"
 readonly AWKWARD_REF="bench/o'connor \$(id)"
 readonly TRANSIENT_FAILURES=2
+readonly TEST_SPECS="$HERE/devicefarm/android-test-spec.yml $HERE/devicefarm/ios-test-spec.yml"
+readonly CREDENTIALS_ENVIRONMENT="speech-benchmark-mobile"
+readonly SIGN_IDENTITY="TEAMIDENTITY"
+readonly TAR_FAILURE_EXIT_CODE=2
+readonly TRUNCATED_ARCHIVE_BYTES=64
+readonly SECONDS_IN_A_MINUTE=60
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 
 check_scripts_parse() {
   local script
-  for script in "$HERE"/*.sh "$HERE"/devicefarm/*.sh "$SUPPORT"/*; do bash -n "$script" || fail "$script does not parse"; done
+  for script in "$HERE"/*.sh "$HERE"/devicefarm/*.sh "$SUPPORT"/* "$SUPPORT"/device-bin/*; do
+    [ -d "$script" ] || bash -n "$script" || fail "$script does not parse"
+  done
   sh -n "$HERE/device-run.sh" || fail "device-run.sh does not parse as a POSIX shell script"
   ok "every script parses"
 }
 
 reported_value() { sed -n "s/^$1: *//p" "$2"; }
 
+run_on_fake_device() { TMPDIR="$TMP" PATH="$SUPPORT/device-bin:$PATH" sh "$HERE/device-run.sh" "$@"; }
+
 check_device_runner_measures() {
   local code=0 wall
-  TMPDIR="$TMP" sh "$HERE/device-run.sh" sh -c "sleep 0.$SLEEP_MILLISECONDS; exit 7" 2> "$TMP/runner.err" || code=$?
+  run_on_fake_device sh -c "sleep 0.$SLEEP_MILLISECONDS; echo from-the-command >&2; exit 7" 2> "$TMP/runner.err" || code=$?
   [ "$code" = 7 ] || fail "device-run.sh returned $code instead of the command's exit code"
   wall="$(reported_value 'Remote wall clock (ms)' "$TMP/runner.err")"
   [ "$wall" -ge "$SLEEP_MILLISECONDS" ] && [ "$wall" -lt "$WALL_CEILING_MILLISECONDS" ] || fail "wall clock of a 0.3 s command: '$wall' ms"
   [ "$(reported_value 'Maximum resident set size (kbytes)' "$TMP/runner.err")" -gt 0 ] || fail "no peak memory reported"
+  grep -q "^from-the-command$" "$TMP/runner.err" || fail "the command's own stderr was lost: $(cat "$TMP/runner.err")"
+  if grep -q "^Real time\|^Max RSS" "$TMP/runner.err"; then fail "the accounting tool's own lines leaked: $(cat "$TMP/runner.err")"; fi
   ok "the device runner reports the command's wall clock, peak memory and exit code"
+}
+
+check_device_runner_measures_short_command() {
+  run_on_fake_device true 2> "$TMP/short.err" || fail "device-run.sh failed for a command that ends at once"
+  [ "$(reported_value 'Maximum resident set size (kbytes)' "$TMP/short.err")" -gt 0 ] ||
+    fail "a command that ends at once reported no peak memory: $(cat "$TMP/short.err")"
+  mkdir -p "$TMP/old-toybox"
+  printf '#!/bin/sh\necho "time: Unknown option v" >&2\nexit 1\n' > "$TMP/old-toybox/toybox"
+  chmod +x "$TMP/old-toybox/toybox"
+  if TMPDIR="$TMP" PATH="$TMP/old-toybox:$PATH" sh "$HERE/device-run.sh" true 2> "$TMP/unaccounted.err"; then
+    fail "a phone whose toybox cannot account a command ran it unmeasured"
+  fi
+  grep -q "time: Unknown option v" "$TMP/unaccounted.err" || fail "the accounting tool's complaint was lost: $(cat "$TMP/unaccounted.err")"
+  if grep -q "Maximum resident set size" "$TMP/unaccounted.err"; then fail "a peak was reported without accounting: $(cat "$TMP/unaccounted.err")"; fi
+  ok "the peak memory of a command that ends at once is the one accounted when it ended, and none is made up without accounting"
 }
 
 make_fake_tool() {
@@ -107,7 +134,8 @@ check_wrapper_pushes_directories() {
 check_wrapper_version() {
   [ "$(run_through_wrapper --version)" = "android-exec" ] || fail "--version"
   if run_through_wrapper 2> /dev/null; then fail "android-exec.sh accepted an empty command"; fi
-  ok "the adb wrapper answers --version and rejects an empty command"
+  if run_through_wrapper --release 2> /dev/null; then fail "android-exec.sh accepted --release without a path"; fi
+  ok "the adb wrapper answers --version and rejects an empty command and a release without a path"
 }
 
 check_build_rejects_unknown_backend() {
@@ -144,24 +172,74 @@ plan() {
 
 check_plan_packs_shards() {
   write_plan_fixtures
-  plan --shard-minutes 60 > "$TMP/plan.json" || fail "plan-shards.sh failed"
-  [ "$(jq -c '[.[] | select(.machine == "phone-one") | .families]' "$TMP/plan.json")" = '["a,b","c"]' ] ||
+  plan --shard-minutes 60 > "$TMP/plan.json" 2> /dev/null || fail "plan-shards.sh failed"
+  [ "$(jq -c '[.[] | select(.machine == "phone-one") | .families]' "$TMP/plan.json")" = '["a","b","c"]' ] ||
     fail "shards of phone-one: $(cat "$TMP/plan.json")"
   [ "$(jq -c '[.[] | select(.machine == "phone-two") | .families]' "$TMP/plan.json")" = '["a,c"]' ] ||
     fail "a device's skip_families or measured family_minutes were not honoured: $(cat "$TMP/plan.json")"
   [ "$(jq -c '[.[] | .skip_cells] | unique' "$TMP/plan.json")" = '["","a:opencl"]' ] || fail "skipped cells of the devices: $(cat "$TMP/plan.json")"
-  [ "$(plan --devices phone-three --shard-minutes 70 | jq -c '[.[].families]')" = '["a,b,c"]' ] ||
+  [ "$(plan --devices phone-three --shard-minutes 110 | jq -c '[.[].families]')" = '["a,b,c"]' ] ||
     fail "a device without measurements did not pack with the minutes of the device it names"
   [ "$(jq -c '[.[] | .platform + ":" + .target] | unique' "$TMP/plan.json")" = '["Android:android","iOS:ios"]' ] || fail "platforms of the plan rows"
   [ "$(jq -c '[.[] | .target + " " + .backends] | unique' "$TMP/plan.json")" = '["android cpu,opencl","ios cpu,metal"]' ] ||
     fail "backends of the plan rows: $(cat "$TMP/plan.json")"
   jq -e 'all(.[]; .model != null and (has("skip_families") or has("family_minutes") or has("minutes_like") | not))' "$TMP/plan.json" > /dev/null ||
     fail "plan rows lack the device fields"
-  [ "$(plan --devices phone-one --families c | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
+  [ "$(plan --devices phone-one --families c 2> /dev/null | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
   if plan --families "a;id" 2> /dev/null; then fail "an unknown family was accepted"; fi
   if plan --devices other 2> /dev/null; then fail "an unknown device was accepted"; fi
   if plan --shard-minutes 0 2> /dev/null; then fail "a zero shard size was accepted"; fi
   ok "the planner packs families into shards by measured minutes or timeout, per device, and accepts only known names"
+}
+
+check_plan_weighs_unmeasured_family_per_backend() {
+  plan --devices phone-one --shard-minutes 60 > "$TMP/weights.json" 2> "$TMP/weights.err" || fail "plan-shards.sh failed"
+  [ "$(jq -c '[.[] | .minutes]' "$TMP/weights.json")" = '[40,40,180]' ] ||
+    fail "a family without a measurement was not weighed with its timeout on each of the two backends: $(cat "$TMP/weights.json")"
+  grep -q "c may need 180 minutes on phone-one, more than the 60 a shard holds" "$TMP/weights.err" ||
+    fail "a family that exceeds the shard limit was not reported: $(cat "$TMP/weights.err")"
+  [ "$(grep -c "may need" "$TMP/weights.err")" = 1 ] || fail "a family that fits was reported as too large: $(cat "$TMP/weights.err")"
+  [ "$(plan --devices phone-two --shard-minutes 60 2> /dev/null | jq -c '[.[] | .minutes]')" = '[50]' ] ||
+    fail "a skipped cell was weighed, or a measured family was weighed by its timeout"
+  [ "$(plan --devices phone-one --families a,b --shard-minutes 80 | jq -c '[.[] | [.families, .minutes]]')" = '[["a,b",80]]' ] ||
+    fail "two unmeasured families that fill a shard exactly were split"
+  ok "an unmeasured family weighs its timeout on every backend it runs on, and one that exceeds a shard is reported and packed alone"
+}
+
+make_ndk_for_host() {
+  local ndk="$1" host_tag="$2"
+  mkdir -p "$ndk/build/cmake" "$ndk/toolchains/llvm/prebuilt/$host_tag/lib/clang/19/lib/linux/aarch64"
+  touch "$ndk/build/cmake/android.toolchain.cmake"
+  echo "openmp for $host_tag" > "$ndk/toolchains/llvm/prebuilt/$host_tag/lib/clang/19/lib/linux/aarch64/libomp.so"
+}
+
+make_host_tools() {
+  local tools="$1" system="$2"
+  mkdir -p "$tools"
+  printf '#!/bin/sh\necho "%s"\n' "$system" > "$tools/uname"
+  printf '#!/bin/sh\necho "$*" >> "%s"\n' "$tools/cmake.log" > "$tools/cmake"
+  printf '#!/bin/sh\necho "nproc: command not found" >&2\nexit 127\n' > "$tools/nproc"
+  chmod +x "$tools/uname" "$tools/cmake" "$tools/nproc"
+}
+
+build_android_on() {
+  local tools="$1" out="$2"
+  PATH="$tools:$PATH" ANDROID_NDK_ROOT="$TMP/host-ndk" bash "$HERE/build-android.sh" --ggml-source "$TMP" --engine-source "$TMP" \
+    --out "$out" --backend cpu --targets tool > "$TMP/host-build.log" 2>&1
+}
+
+check_android_build_follows_the_host() {
+  make_ndk_for_host "$TMP/host-ndk" darwin-x86_64
+  make_ndk_for_host "$TMP/host-ndk" linux-x86_64
+  make_host_tools "$TMP/mac-tools" Darwin
+  make_host_tools "$TMP/other-tools" Plan9
+  build_android_on "$TMP/mac-tools" "$TMP/mac-build" || fail "build-android.sh failed on a macOS host: $(cat "$TMP/host-build.log")"
+  [ "$(cat "$TMP/mac-build/cpu/runtime/libomp.so")" = "openmp for darwin-x86_64" ] || fail "the runtime did not come from the macOS NDK toolchain"
+  grep -Eq -- "--build .* -j[1-9][0-9]*( |$)" "$TMP/mac-tools/cmake.log" || fail "no job count without nproc: $(cat "$TMP/mac-tools/cmake.log")"
+  if build_android_on "$TMP/other-tools" "$TMP/other-build"; then fail "build-android.sh ran on an unsupported host"; fi
+  grep -q "runs on Linux or macOS, not on Plan9" "$TMP/host-build.log" || fail "the unsupported host was not named: $(cat "$TMP/host-build.log")"
+  [ ! -s "$TMP/other-tools/cmake.log" ] || fail "a build started on an unsupported host"
+  ok "the Android build takes the NDK toolchain and the job count of the host it runs on, and stops on an unsupported host"
 }
 
 check_models_download_from_urls() {
@@ -302,6 +380,31 @@ check_bundle_survives_refused_model() {
   ok "a model download the server refuses is tried once and the shard still writes its results archive"
 }
 
+make_failing_tar() {
+  mkdir -p "$1"
+  cat > "$1/tar" <<TAR
+#!/bin/sh
+if [ "\$1" = "-czf" ]; then echo "partial" > "\$2"; echo "tar: write error" >&2; exit $TAR_FAILURE_EXIT_CODE; fi
+exec "$(command -v tar)" "\$@"
+TAR
+  chmod +x "$1/tar"
+}
+
+check_bundle_publishes_no_partial_archive() {
+  local out="$TMP/unarchived-out" spec
+  make_failing_tar "$TMP/failing-tar"
+  if PATH="$TMP/failing-tar:$PATH" run_bundle --machine test-phone --out "$out" > "$TMP/unarchived.log" 2>&1; then
+    fail "run-bundle.sh succeeded although the archive could not be written"
+  fi
+  [ ! -e "$out/speech-bench-results.tar.gz" ] || fail "a partly written archive was published"
+  grep -q "the results could not be archived" "$TMP/unarchived.log" || fail "the archive failure was not logged: $(cat "$TMP/unarchived.log")"
+  [ -f "$out/results/cpu/tool-family.json" ] || fail "the shard did not run before the archive failed"
+  for spec in $TEST_SPECS; do
+    grep -q 'test "$BENCH_STATUS" -eq 0 && test -s' "$spec" || fail "$spec passes a shard whose run-bundle.sh failed"
+  done
+  ok "a results archive that cannot be written whole is not published, and the run and its test spec fail"
+}
+
 archive_shard() {
   local name="$1" family="$2" shard="$TMP/shard-$1"
   mkdir -p "$shard/results/cpu" "$shard/logs" "$TMP/downloads/$name"
@@ -317,7 +420,8 @@ archive_shard() {
 
 plan_row() {
   jq -cn --arg machine "$1" --argjson shard "$2" --arg families "$3" \
-    '{machine: $machine, shard: $shard, families: $families, backends: "cpu,opencl", skip_cells: "c:opencl"}'
+    '{machine: $machine, platform: "Android", model: "Planned Phone", shard: $shard, families: $families, backends: "cpu,opencl",
+      skip_cells: "c:opencl"}'
 }
 
 summarize_collected() {
@@ -357,6 +461,22 @@ check_collect_reports_missing_shards() {
   ok "a planned shard that returns nothing stays in the expected cells as incomplete, for a phone with and without other results"
 }
 
+check_collect_survives_unreadable_archive() {
+  local out="$TMP/collected-truncated" from="$TMP/truncated-downloads"
+  mkdir -p "$from/two"
+  cp -R "$TMP/downloads/one" "$from/one"
+  head -c "$TRUNCATED_ARCHIVE_BYTES" "$TMP/downloads/two/run_speech-bench-results.tar.gz" > "$from/two/run_speech-bench-results.tar.gz"
+  jq -s -c '.' <(plan_row phone 1 a) <(plan_row phone 2 b) > "$TMP/truncated-plan.json"
+  bash "$HERE/collect-results.sh" --from "$from" --out "$out" --plan "$TMP/truncated-plan.json" \
+    --families-json "$TMP/collect-families.json" 2> "$TMP/truncated.err" || fail "a partly written archive stopped the collection: $(cat "$TMP/truncated.err")"
+  [ "$(jq -r .status "$out/phone/results/cpu/a.json")" = "ok" ] || fail "the readable shard was not collected"
+  [ "$(jq -r .status "$out/phone/results/cpu/b.json")" = "incomplete" ] || fail "the unreadable shard's cells are not reported as incomplete"
+  jq -e '.missing_shards == [{shard: 2, families: "b"}]' "$out/phone/run.json" > /dev/null || fail "run.json: $(cat "$out/phone/run.json")"
+  grep -q "two/run_speech-bench-results.tar.gz cannot be read as a results archive" "$TMP/truncated.err" ||
+    fail "the unreadable archive was not named: $(cat "$TMP/truncated.err")"
+  ok "a partly written shard archive is reported and counted as missing while the other shards are collected"
+}
+
 check_collect_merges_shards() {
   archive_shard one a 2026-01-01T10:00:00Z 2026-01-01T10:30:00Z
   archive_shard two b 2026-01-01T09:00:00Z 2026-01-01T11:00:00Z
@@ -388,6 +508,29 @@ check_trigger_saves_reports() {
     fail "the run was not picked by its whole title and ref among runs that share the request's prefix: $(grep "run download" "$TMP/gh.log")"
   grep -q '^run-name: speech-benchmark-mobile \${{ inputs.request_id }}$' "$WORKFLOW_FILE" || fail "the workflow's run name is not the title the trigger looks for"
   ok "the trigger starts the workflow, finds its own run by title and ref, downloads its results and saves a report per phone"
+}
+
+trigger_for_test_phone() {
+  MOBILE_HOME="$TMP/mobile-home" CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh.log" FAKE_GH_RESULTS="$1" \
+    RUN_LOOKUP_SECONDS=0 bash "$HERE/trigger.sh" --families tool-family --label ci --no-mail
+}
+
+check_trigger_retry_replaces_the_run() {
+  local run="$TMP/mobile-home/test-phone/runs/$(date +%F)-ci" lost="$TMP/gh-lost-results"
+  [ "$(jq -r .pins.engine.sha "$run/summary.json")" = "abc" ] && [ -f "$run/pins.json" ] || fail "the first attempt saved no source pins"
+  mkdir -p "$TMP/no-downloads"
+  jq -s -c '.' <(plan_row test-phone 1 tool-family) > "$TMP/lost-plan.json"
+  bash "$HERE/collect-results.sh" --from "$TMP/no-downloads" --out "$lost" --plan "$TMP/lost-plan.json" \
+    --families-json "$TMP/bundle/home/families.json" 2> /dev/null || fail "collect-results.sh failed for a run without any archive"
+  trigger_for_test_phone "$lost" > "$TMP/retry-trigger.log" 2>&1 || fail "the retry failed: $(cat "$TMP/retry-trigger.log")"
+  [ ! -e "$run/pins.json" ] || fail "the retry kept the source pins of the earlier attempt"
+  jq -e '(.pins | length) == 0 and .machine == {hostname: "test-phone", os: "Android", device: {model: "Planned Phone"}}' \
+    "$run/summary.json" > /dev/null || fail "the retry's report inherits the earlier attempt: $(jq -c '[.pins, .machine]' "$run/summary.json")"
+  jq -e '.run.status == "failed" and .counts.ok == 0 and .counts.expected == 2' "$run/summary.json" > /dev/null ||
+    fail "the retry without results counts as: $(jq -c '[.run.status, .counts]' "$run/summary.json")"
+  [ ! -e "$run/logs/fetch-models.log" ] && [ -f "$run/DONE" ] || fail "files of the earlier attempt are still in the run directory"
+  [ -z "$(find "$TMP/mobile-home/test-phone/runs" -mindepth 1 -maxdepth 1 -name '.*')" ] || fail "the replacement left a staging directory"
+  ok "a retry with the same label replaces the run directory, so a phone that returns nothing inherits no device or source data"
 }
 
 make_fake_ios_app() {
@@ -644,6 +787,66 @@ check_ios_build_merges_backends() {
   ok "the iOS build merges the programs of several backends into one app and archives it as an .ipa"
 }
 
+sign_ios() {
+  XCRUN="$SUPPORT/xcrun" PLIST_BUDDY="$SUPPORT/PlistBuddy" SECURITY="$SUPPORT/security" FAKE_IOS_ROOT="$TMP/ios-simulator" \
+    FAKE_XCRUN_LOG="$TMP/sign-xcrun.log" bash "$HERE/sign-ios.sh" "$@" 2> "$TMP/sign.err"
+}
+
+check_ios_archive_is_signed_again() {
+  local archive="$TMP/ios-sign/host.ipa" profile="$TMP/ios-sign/team.mobileprovision"
+  mkdir -p "$TMP/ios-sign"
+  cp "$TMP/ios-merge/host.ipa" "$archive"
+  printf 'Entitlements\tteam-entitlements\n' > "$profile"
+  : > "$TMP/sign-xcrun.log"
+  sign_ios --archive "$archive" --sign-identity "$SIGN_IDENTITY" --provisioning-profile "$profile" || fail "sign-ios.sh failed: $(cat "$TMP/sign.err")"
+  grep -q "codesign --force --timestamp=none --sign $SIGN_IDENTITY .*/Payload/SpeechBenchHost.app/Frameworks/cpu-tool.bundle$" "$TMP/sign-xcrun.log" ||
+    fail "an embedded program was not signed with the identity: $(cat "$TMP/sign-xcrun.log")"
+  grep -q "codesign --force --timestamp=none --sign $SIGN_IDENTITY --entitlements .*/entitlements.plist .*/Payload/SpeechBenchHost.app$" \
+    "$TMP/sign-xcrun.log" || fail "the app was not signed with the profile's entitlements: $(cat "$TMP/sign-xcrun.log")"
+  unzip -p "$archive" "Payload/SpeechBenchHost.app/embedded.mobileprovision" | grep -q "team-entitlements" || fail "the profile is not in the signed archive"
+  unzip -l "$archive" | grep -q "Payload/SpeechBenchHost.app/Frameworks/metal-tool.bundle" || fail "the signed archive lost a program"
+  if sign_ios --archive "$archive" --sign-identity "$SIGN_IDENTITY"; then fail "sign-ios.sh accepted an identity without a profile"; fi
+  if sign_ios --archive "$archive" --app "$TMP/ios-merge/merged/SpeechBenchHost.app"; then fail "sign-ios.sh accepted two subjects"; fi
+  ok "an archived app is signed again with an identity and its profile, without a build"
+}
+
+workflow_jobs_with_secrets_outside_the_environment() {
+  awk -v environment="environment: $CREDENTIALS_ENVIRONMENT" '
+    function report() { if (job != "" && uses_secret && !protected) print job }
+    /^jobs:/ { in_jobs = 1; next }
+    in_jobs && /^  [a-z][a-z-]*:$/ { report(); job = $1; uses_secret = 0; protected = 0; next }
+    index($0, environment) { protected = 1 }
+    /\$\{\{ *secrets\./ { uses_secret = 1 }
+    END { report() }' "$WORKFLOW_FILE"
+}
+
+check_workflow_keeps_credentials_from_builds() {
+  [ -z "$(workflow_jobs_with_secrets_outside_the_environment)" ] ||
+    fail "jobs read secrets outside the $CREDENTIALS_ENVIRONMENT environment: $(workflow_jobs_with_secrets_outside_the_environment)"
+  [ "$(grep -c "^    environment: $CREDENTIALS_ENVIRONMENT$" "$WORKFLOW_FILE")" = 2 ] || fail "sign-ios and bench are not the two jobs of the environment"
+  if grep -q 'PACKAGE/bundle/home/src\|PACKAGE/test-spec' "$WORKFLOW_FILE"; then fail "a job with credentials runs a script from the built bundle"; fi
+  if grep -q 'IOS_SIGN_IDENTITY\|security unlock-keychain.*make-bundle' "$WORKFLOW_FILE"; then fail "the build still receives the signing identity"; fi
+  grep -q 'bash "$BENCH_TOOLS/presign-models.sh"' "$WORKFLOW_FILE" || fail "the model URLs are not signed by the checked-out script"
+  grep -q 'bash "$BENCH_TOOLS/sign-ios.sh" --archive' "$WORKFLOW_FILE" || fail "the app is not signed by the checked-out script"
+  ok "only the jobs of the protected environment read secrets, and they run the checked-out scripts, not the built bundle"
+}
+
+workflow_setting() { sed -n "s/^  $1: \"\([0-9]*\)\"$/\1/p" "$WORKFLOW_FILE"; }
+
+check_workflow_limits_cover_the_queue() {
+  local queue job upload wait session
+  queue="$(workflow_setting QUEUE_MINUTES)"; job="$(workflow_setting JOB_TIMEOUT_MINUTES)"; upload="$(workflow_setting UPLOAD_MINUTES)"
+  wait="$(workflow_setting WAIT_SECONDS)"; session="$(workflow_setting SESSION_SECONDS)"
+  [ "$queue" -gt 0 ] || fail "the workflow allows no time in the Device Farm queue"
+  [ "$wait" -ge $(( (queue + job) * SECONDS_IN_A_MINUTE )) ] || fail "the wait of $wait s does not cover $queue queued and $job running minutes"
+  [ "$session" -ge $(( wait + upload * SECONDS_IN_A_MINUTE )) ] || fail "the session of $session s ends before the wait and the uploads do"
+  grep -q 'max-parallel: ${{ fromJSON(inputs.parallel_runs) }}' "$WORKFLOW_FILE" || fail "the shards are not capped at the project's device slots"
+  grep -q 'max-wait-seconds: ${{ env.WAIT_SECONDS }}' "$WORKFLOW_FILE" || fail "the wait does not use WAIT_SECONDS"
+  grep -q 'role-duration-seconds: ${{ env.SESSION_SECONDS }}' "$WORKFLOW_FILE" || fail "the session does not use SESSION_SECONDS"
+  grep -q -- '--expires-seconds "$SESSION_SECONDS"' "$WORKFLOW_FILE" || fail "the model URLs do not live as long as the session"
+  ok "the workflow caps the runs in flight, and its wait, session and model URLs cover the queue time it allows"
+}
+
 build_ios() {
   bash "$HERE/build-ios.sh" --ggml-source "$TMP" --engine-source "$TMP" --out "$TMP/ios-out" --targets tool "$@" 2> "$TMP/build.err"
 }
@@ -688,11 +891,14 @@ check_ios_build_discards_another_platform() {
 main() {
   check_scripts_parse
   check_device_runner_measures
+  check_device_runner_measures_short_command
   check_wrapper_mirrors_paths
   check_wrapper_pushes_directories
   check_wrapper_version
   check_build_rejects_unknown_backend
   check_plan_packs_shards
+  check_plan_weighs_unmeasured_family_per_backend
+  check_android_build_follows_the_host
   check_models_download_from_urls
   check_models_are_presigned
   check_downloads_retry_transient_failures_only
@@ -701,9 +907,12 @@ main() {
   check_bundle_honours_shard_and_budget
   check_bundle_skips_shard_cells
   check_bundle_survives_refused_model
+  check_bundle_publishes_no_partial_archive
   check_collect_merges_shards
   check_collect_reports_missing_shards
+  check_collect_survives_unreadable_archive
   check_trigger_saves_reports
+  check_trigger_retry_replaces_the_run
   check_ios_wrapper_mirrors_paths
   check_ios_wrapper_accepts_darwin_time_flag
   check_ios_wrapper_resolves_linked_output_directory
@@ -721,6 +930,9 @@ main() {
   check_ios_build_packs_host_only_app
   check_ios_build_discards_another_platform
   check_ios_build_merges_backends
+  check_ios_archive_is_signed_again
+  check_workflow_keeps_credentials_from_builds
+  check_workflow_limits_cover_the_queue
   echo "all $PASS checks passed"
 }
 

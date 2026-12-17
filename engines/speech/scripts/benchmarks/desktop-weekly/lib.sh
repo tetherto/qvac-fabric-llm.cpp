@@ -826,9 +826,7 @@ families_fitting_target() {
   print_families_fitting_device "$1" "$(device_model_budget_mib)" | paste -sd, -
 }
 
-device_models_mirror() { echo "$ANDROID_BENCH_DIR/host$MODELS_DIR"; }
-
-android_release_storage() { device_shell rm -rf "$(device_models_mirror)"; }
+android_release_storage() { bash "$(mobile_tools_dir)/android-exec.sh" --release "$MODELS_DIR"; }
 
 ios_release_storage() {
   TMPDIR="$(target_scratch_dir)" bash "$(mobile_tools_dir)/ios-exec.sh" --release "$MODELS_DIR" > /dev/null 2>&1 || true
@@ -838,7 +836,7 @@ release_target_storage() {
   if target_is_phone; then on_phone release_storage; fi
 }
 
-android_stop_processes() { device_shell pkill -f "$ANDROID_BENCH_DIR/" || true; }
+android_stop_processes() { bash "$(mobile_tools_dir)/android-exec.sh" --stop || true; }
 
 ios_stop_processes() { ios_ask_host_app "" || true; }
 

@@ -10,6 +10,8 @@ readonly HOST_RUNTIME="${ANDROID_BENCH_RUNTIME_DIR:-}"
 readonly DEVICE_LIBRARY_PATH="/vendor/lib64"
 readonly OUTPUT_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 readonly TIME_VERBOSE_FLAG="-v"
+readonly RELEASE_FLAG="--release"
+readonly STOP_FLAG="--stop"
 readonly ADB_TOOL="${ADB:-adb}"
 
 DEVICE_COMMAND=()
@@ -137,10 +139,22 @@ run_on_device() {
   device_shell "cd $(quote_for_device "$binary_dir") && LD_LIBRARY_PATH=$DEVICE_LIBRARY_PATH:$(quote_for_device "$DEVICE_RUNTIME") sh $(quote_for_device "$DEVICE_RUNNER") ${DEVICE_COMMAND[*]}"
 }
 
+release_mirror() { device_shell "rm -rf $(quote_for_device "$(device_path "$1")")"; }
+
+stop_programs() { device_shell "pkill -f $(quote_for_device "$DEVICE_DIR/")"; }
+
+usage() {
+  echo "usage: $0 [-v] <binary> [arguments]" >&2
+  echo "       $0 $RELEASE_FLAG <host path>   removes the device's copy of a host file or directory" >&2
+  echo "       $0 $STOP_FLAG                  stops every program started from $DEVICE_DIR" >&2
+}
+
 main() {
   if [ "${1:-}" = "--version" ]; then echo "android-exec"; return 0; fi
+  if [ "${1:-}" = "$RELEASE_FLAG" ]; then [ $# -eq 2 ] || { usage; return 2; }; release_mirror "$2"; return; fi
+  if [ "${1:-}" = "$STOP_FLAG" ]; then stop_programs; return; fi
   if [ "${1:-}" = "$TIME_VERBOSE_FLAG" ]; then shift; fi
-  [ $# -ge 1 ] || { echo "usage: $0 [-v] <binary> [arguments]" >&2; return 2; }
+  [ $# -ge 1 ] || { usage; return 2; }
   local code=0
   push_runner
   push_runtime_libraries

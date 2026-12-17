@@ -728,7 +728,10 @@ assert_phone_fit_rule() {
   grep -Eq "skip large \(models of [67] MiB exceed the device budget of 4 MiB\)" "$TMP/fit.err" || fail "fit rule log: $(cat "$TMP/fit.err")"
 }
 
+device_models_mirror() { echo "$ANDROID_BENCH_DIR/host$MODELS_DIR"; }
+
 assert_phone_storage_and_heat() {
+  link_mobile_tools
   mkdir -p "$(device_models_mirror)"
   release_target_storage
   [ ! -e "$(device_models_mirror)" ] || fail "release_target_storage left the pushed models on the device"
@@ -755,9 +758,50 @@ check_phone_target() {
     assert_phone_fit_rule
     assert_phone_storage_and_heat
     assert_phone_machine_info ) || exit 1
+  rm -f "$(mobile_tools_dir)"
   [ "$(families_fitting_target small,large)" = "small,large" ] || fail "the fit rule filtered a host run"
   case "$(build_signature cpu)" in *"target="*) fail "a host build signature changed: $(build_signature cpu)" ;; esac
   ok "a phone target locks the phone, skips families over its memory budget, frees its storage and describes itself"
+}
+
+make_spaced_phone() {
+  local phone="$1"
+  mkdir -p "$phone/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' "$phone/pkill.arguments" > "$phone/bin/pkill"
+  chmod +x "$phone/bin/pkill"
+}
+
+use_spaced_phone() {
+  local phone="$1"
+  export ADB="$HERE/../mobile-weekly/test-support/adb" FAKE_DEVICE_BIN="$phone/bin"
+  export TARGET=android ANDROID_BENCH_DIR="$phone/bench dir"
+  GPU_LOCK="" BACKENDS=auto MODELS_DIR="$phone/model store"
+  load_config
+}
+
+assert_spaced_models_are_released() {
+  mkdir -p "$(device_models_mirror)/families"
+  echo "weights" > "$(device_models_mirror)/families/model.gguf"
+  release_target_storage
+  [ ! -e "$(device_models_mirror)" ] || fail "models under a device path with spaces were left on the phone"
+  [ -d "$ANDROID_BENCH_DIR" ] || fail "releasing the models removed the whole benchmark directory"
+}
+
+assert_spaced_stop_pattern_is_whole() {
+  stop_target_processes
+  [ "$(cat "$1/pkill.arguments")" = "-f"$'\n'"$ANDROID_BENCH_DIR/" ] ||
+    fail "the stop pattern for a directory with spaces reached the phone as: $(cat "$1/pkill.arguments")"
+}
+
+check_phone_cleanup_keeps_spaced_paths_whole() {
+  local phone="$TMP/spaced phone"
+  make_spaced_phone "$phone"
+  ( use_spaced_phone "$phone"
+    link_mobile_tools
+    assert_spaced_models_are_released
+    assert_spaced_stop_pattern_is_whole "$phone" ) || exit 1
+  rm -f "$(mobile_tools_dir)"
+  ok "cleanup on a phone keeps a model directory and a benchmark directory with spaces as one path each"
 }
 
 make_fake_iphone() {
@@ -1035,6 +1079,7 @@ main() {
   check_weekly_helpers
   check_info_scripts
   check_phone_target
+  check_phone_cleanup_keeps_spaced_paths_whole
   check_ios_target
   check_busy_iphone_is_left_alone
   check_run_budget

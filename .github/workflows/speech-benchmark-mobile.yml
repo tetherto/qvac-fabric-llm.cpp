@@ -8,16 +8,23 @@
 # The phones, their families and the shard plan come from mobile-weekly/devices.json
 # and desktop-weekly/families.json, so adding a phone or a family does not touch this file.
 #
-# Needs these repository secrets:
-#   AWS_OIDC_ROLE_ARN                         a role this repository may assume, allowed to use the Device Farm
-#                                             project and to read the model bucket. Its maximum session duration
-#                                             (MaxSessionDuration) must be at least 7200 seconds: IAM's default of
-#                                             one hour refuses the two-hour session a shard asks for
+# Credentials are kept away from the benchmarked code. The plan and bundle jobs build the dispatched branch and see
+# no secret. Only the jobs of the environment speech-benchmark-mobile (sign-ios and bench) see secrets, and they
+# build nothing and run nothing a build produced: they run the scripts checked out from the repository and hand the
+# built bundle to Device Farm as data.
+#
+# The environment speech-benchmark-mobile needs:
+#   deployment branches limited to the branches that may be benchmarked, so a job of any other branch gets no secret
+#   AWS_OIDC_ROLE_ARN                         a role allowed to use the Device Farm project and to read the model
+#                                             bucket. Its trust policy should accept only the subject
+#                                             repo:<owner>/<repository>:environment:speech-benchmark-mobile. Its maximum
+#                                             session duration (MaxSessionDuration) must be at least 10800 seconds:
+#                                             IAM's default of one hour refuses the three-hour session a shard asks for
 #   AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH  the Device Farm project the runs are scheduled in
 #   MODEL_S3_BUCKET                           the bucket of the model registry
 # and, to sign the iPhone app with a team's own identity instead of ad hoc:
 #   SPEECH_BENCH_IOS_CERTIFICATE_P12 (base64), SPEECH_BENCH_IOS_CERTIFICATE_PASSWORD,
-#   SPEECH_BENCH_IOS_PROVISIONING_PROFILE (base64), and the variable SPEECH_BENCH_IOS_BUNDLE_ID the profile covers.
+#   SPEECH_BENCH_IOS_PROVISIONING_PROFILE (base64), and the repository variable SPEECH_BENCH_IOS_BUNDLE_ID the profile covers.
 
 name: speech-benchmark-mobile
 
@@ -42,6 +49,10 @@ on:
         description: A Device Farm run holds families whose measured minutes (their timeouts when unmeasured) add up to at most this
         type: string
         default: "60"
+      parallel_runs:
+        description: Device Farm runs in flight at once; at most the device slots the project can use at the same time
+        type: string
+        default: "5"
       request_id:
         description: Free text shown in the run name; trigger.sh finds its run by it
         type: string
@@ -63,10 +74,15 @@ env:
   JQ_MACOS_SHA256: a9fe3ea2f86dfc72f6728417521ec9067b343277152b114f4e98d8cb0e263603
   DEVICE_FARM_REGION: us-west-2
   MODEL_REGION: eu-central-1
-  SESSION_SECONDS: "7200"
-  JOB_TIMEOUT_MINUTES: "100"
   BENCH_BUDGET_MINUTES: "80"
-  WAIT_SECONDS: "6600"
+  JOB_TIMEOUT_MINUTES: "100"
+  # A run may wait QUEUE_MINUTES for a device slot before its JOB_TIMEOUT_MINUTES begin. WAIT_SECONDS covers both, and
+  # SESSION_SECONDS, the life of the role session and of the model URLs it signs, covers WAIT_SECONDS and the
+  # UPLOAD_MINUTES before it. test-mobile-weekly.sh checks these relations.
+  QUEUE_MINUTES: "40"
+  UPLOAD_MINUTES: "40"
+  WAIT_SECONDS: "8400"
+  SESSION_SECONDS: "10800"
 
 jobs:
   # Every value that reaches the matrix is a phone name from devices.json or a family name from families.json.
@@ -87,8 +103,10 @@ jobs:
           DEVICES: ${{ inputs.devices }}
           FAMILIES: ${{ inputs.families }}
           SHARD_MINUTES: ${{ inputs.shard_minutes }}
+          PARALLEL_RUNS: ${{ inputs.parallel_runs }}
         run: |
           set -euo pipefail
+          [[ "$PARALLEL_RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::parallel_runs must be a positive integer"; exit 1; }
           matrix=$(bash "$BENCH_TOOLS/plan-shards.sh" --devices "$DEVICES" --families "$FAMILIES" --shard-minutes "$SHARD_MINUTES")
           families_of() { jq -r --arg target "$1" '[.[] | select(.target == $target) | .families | split(",")[]] | unique | join(",")' <<< "$matrix"; }
           {
@@ -96,7 +114,9 @@ jobs:
             echo "android-families=$(families_of android)"
             echo "ios-families=$(families_of ios)"
           } >> "$GITHUB_OUTPUT"
-          jq -r '.[] | "- \(.model), shard \(.shard): \(.families)"' <<< "$matrix" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "- \(.model), shard \(.shard), \(.minutes) min: \(.families)"' <<< "$matrix" >> "$GITHUB_STEP_SUMMARY"
+          jq -r --argjson limit "$SHARD_MINUTES" '.[] | select(.minutes > $limit)
+            | "::warning::\(.machine) shard \(.shard) (\(.families)) may need \(.minutes) minutes, more than the \($limit) a shard holds"' <<< "$matrix"
 
   bundle-android:
     needs: plan
@@ -134,7 +154,6 @@ jobs:
           if [ "$QUICK" = "true" ]; then set -- --quick; else set --; fi
           bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" "$@"
           bash "$BENCH_TOOLS/build-stub-app.sh" --out "$RUNNER_TEMP/package/speech-bench-host.apk"
-          cp "$BENCH_TOOLS/devicefarm/android-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
           tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -143,6 +162,7 @@ jobs:
           retention-days: 3
 
   # macos-15 on purpose: the Device Farm test host is macOS Sequoia and runs the reference ASR built here.
+  # The app leaves this job signed ad hoc; sign-ios gives it a team's identity when one is configured.
   bundle-ios:
     needs: plan
     if: needs.plan.outputs.ios-families != ''
@@ -152,12 +172,6 @@ jobs:
       BENCH_HOME: ${{ github.workspace }}/speech-bench
       BUNDLE_ID: ${{ vars.SPEECH_BENCH_IOS_BUNDLE_ID }}
     steps:
-      - name: Place the signing files
-        run: |
-          {
-            echo "KEYCHAIN=$RUNNER_TEMP/speech-bench.keychain-db"
-            echo "PROFILE=$RUNNER_TEMP/speech-bench.mobileprovision"
-          } >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: speech-bench/src/speech
@@ -167,6 +181,48 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/jq" "$JQ_RELEASE_URL/jq-macos-arm64"
           echo "$JQ_MACOS_SHA256  $RUNNER_TEMP/jq" | shasum -a 256 -c -
+      - name: Build the bundle
+        working-directory: speech-bench/src/speech
+        env:
+          FAMILIES: ${{ needs.plan.outputs.ios-families }}
+          QUICK: ${{ inputs.quick }}
+        run: |
+          set -euo pipefail
+          set -- TARGET=ios IOS_PLATFORM=device "ENGINE_BRANCH=$GITHUB_REF_NAME"
+          if [ -n "$BUNDLE_ID" ]; then set -- "$@" "IOS_BENCH_BUNDLE_ID=$BUNDLE_ID"; fi
+          bash "$BENCH_TOOLS/write-config.sh" --out "$BENCH_HOME/config.env" "$@"
+          if [ "$QUICK" = "true" ]; then set -- --quick; else set --; fi
+          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" \
+            --host-app "$RUNNER_TEMP/package/speech-bench-host.ipa" "$@"
+          tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speech-bench-build-ios
+          path: ${{ runner.temp }}/speech-bench-bundle.tar.gz
+          retention-days: 3
+
+  # The only job that holds the signing identity. It signs the app bundle-ios built with the checked-out sign-ios.sh
+  # and passes the bundle on; without signing secrets the bundle passes through as built.
+  sign-ios:
+    needs: bundle-ios
+    runs-on: macos-15
+    timeout-minutes: 20
+    environment: speech-benchmark-mobile
+    steps:
+      - name: Place the signing files
+        run: |
+          {
+            echo "KEYCHAIN=$RUNNER_TEMP/speech-bench.keychain-db"
+            echo "PROFILE=$RUNNER_TEMP/speech-bench.mobileprovision"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: engines/speech/scripts/benchmarks
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: speech-bench-build-ios
+          path: ${{ runner.temp }}
       - id: signing
         name: Import the signing identity
         env:
@@ -176,14 +232,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$CERTIFICATE_P12" ] || [ -z "$PROVISIONING_PROFILE" ]; then
-            echo "::notice::no signing secrets; the app is signed ad hoc and relies on the Device Farm re-signing it"
+            echo "::notice::no signing secrets; the app stays signed ad hoc and relies on the Device Farm re-signing it"
             exit 0
           fi
           keychain_password="$(uuidgen)"
           echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           echo "$PROVISIONING_PROFILE" | base64 --decode > "$PROFILE"
           security create-keychain -p "$keychain_password" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security set-keychain-settings -lut 1200 "$KEYCHAIN"
           security unlock-keychain -p "$keychain_password" "$KEYCHAIN"
           security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$KEYCHAIN" > /dev/null
@@ -192,22 +248,16 @@ jobs:
           identity="$(security find-identity -p codesigning -v "$KEYCHAIN" | sed -n 's/^ *1) \([0-9A-F]*\) .*/\1/p')"
           [ -n "$identity" ] || { echo "::error::the certificate holds no code signing identity"; exit 1; }
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
-      - name: Build the bundle
-        working-directory: speech-bench/src/speech
+      - name: Sign the host app
+        if: steps.signing.outputs.identity != ''
         env:
-          FAMILIES: ${{ needs.plan.outputs.ios-families }}
-          QUICK: ${{ inputs.quick }}
           IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           set -euo pipefail
-          set -- TARGET=ios IOS_PLATFORM=device "ENGINE_BRANCH=$GITHUB_REF_NAME"
-          if [ -n "$BUNDLE_ID" ]; then set -- "$@" "IOS_BENCH_BUNDLE_ID=$BUNDLE_ID"; fi
-          if [ -n "$IDENTITY" ]; then set -- "$@" "IOS_SIGN_IDENTITY=$IDENTITY" "IOS_PROVISIONING_PROFILE=$PROFILE"; fi
-          bash "$BENCH_TOOLS/write-config.sh" --out "$BENCH_HOME/config.env" "$@"
-          if [ "$QUICK" = "true" ]; then set -- --quick; else set --; fi
-          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" \
-            --host-app "$RUNNER_TEMP/package/speech-bench-host.ipa" "$@"
-          cp "$BENCH_TOOLS/devicefarm/ios-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
+          mkdir -p "$RUNNER_TEMP/package"
+          tar -xzf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package"
+          bash "$BENCH_TOOLS/sign-ios.sh" --archive "$RUNNER_TEMP/package/speech-bench-host.ipa" --sign-identity "$IDENTITY" \
+            --provisioning-profile "$PROFILE"
           tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
       - name: Remove the signing identity
         if: always()
@@ -221,17 +271,22 @@ jobs:
           retention-days: 3
 
   # A row whose platform has no bundle fails at the download; the other platform's rows still run.
+  # The bundle is data here: the job packs it and hands it to Device Farm, and runs only the checked-out scripts.
+  # max-parallel keeps the runs in flight within the project's device slots, so a row starts its session, its model
+  # URLs and its wait only when a slot can be expected; QUEUE_MINUTES covers a slot that other projects hold.
   bench:
-    needs: [plan, bundle-android, bundle-ios]
+    needs: [plan, bundle-android, sign-ios]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     name: ${{ matrix.row.machine }} shard ${{ matrix.row.shard }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 210
+    environment: speech-benchmark-mobile
     permissions:
       contents: read
       id-token: write
     strategy:
       fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel_runs) }}
       matrix:
         row: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
@@ -242,6 +297,10 @@ jobs:
         run: |
           [ -n "$PROJECT_ARN" ] || { echo "::error::the secret AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH is not set"; exit 1; }
           echo "PACKAGE=$RUNNER_TEMP/package" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: engines/speech/scripts/benchmarks
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: speech-bench-bundle-${{ matrix.row.target }}
@@ -251,7 +310,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$PACKAGE"
           tar -xzf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$PACKAGE" --no-same-owner
-      # One session for the presigned model URLs and the Device Farm run: a URL dies with the session that signed it.
+      # One session for the presigned model URLs, the queue and the Device Farm run: a URL dies with the session that signed it.
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
@@ -263,9 +322,9 @@ jobs:
           FAMILIES: ${{ matrix.row.families }}
         run: |
           set -euo pipefail
-          bash "$PACKAGE/bundle/home/src/speech/$BENCH_TOOLS/presign-models.sh" --families "$FAMILIES" \
-            --families-json "$PACKAGE/bundle/home/families.json" --bucket "$BUCKET" --region "$MODEL_REGION" \
-            --out "$PACKAGE/bundle/registry-urls.json"
+          bash "$BENCH_TOOLS/presign-models.sh" --families "$FAMILIES" \
+            --families-json "$BENCH_TOOLS/../desktop-weekly/families.json" --bucket "$BUCKET" --region "$MODEL_REGION" \
+            --expires-seconds "$SESSION_SECONDS" --out "$PACKAGE/bundle/registry-urls.json"
       - id: shard
         name: Pack the shard
         env:
@@ -273,12 +332,13 @@ jobs:
           FAMILIES: ${{ matrix.row.families }}
           SKIP_CELLS: ${{ matrix.row.skip_cells }}
           PLATFORM: ${{ matrix.row.platform }}
+          TARGET: ${{ matrix.row.target }}
         run: |
           set -euo pipefail
           jq -n --arg machine "$MACHINE" --arg families "$FAMILIES" --arg cells "$SKIP_CELLS" --argjson budget "$BENCH_BUDGET_MINUTES" \
             '{machine: $machine, families: $families, budget_minutes: $budget, skip_cells: $cells}' > "$PACKAGE/bundle/shard.json"
           (cd "$PACKAGE/bundle" && zip -qr "$RUNNER_TEMP/$SHARD.zip" .)
-          cp "$PACKAGE/test-spec.yml" "$RUNNER_TEMP/$SHARD.yml"
+          cp "$BENCH_TOOLS/devicefarm/$TARGET-test-spec.yml" "$RUNNER_TEMP/$SHARD.yml"
           if [ "$PLATFORM" = "iOS" ]; then app_type=IOS_APP; app="$PACKAGE/speech-bench-host.ipa"
           else app_type=ANDROID_APP; app="$PACKAGE/speech-bench-host.apk"; fi
           {

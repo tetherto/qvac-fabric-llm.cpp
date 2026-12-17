@@ -22,8 +22,6 @@ readonly PROGRAM_EXTENSION="bundle"
 readonly ENTRY_TABLE_NAME="programs.plist"
 readonly BUILD_ID_FILE="build-id"
 readonly PLATFORM_MARKER="PLATFORM"
-readonly AD_HOC_IDENTITY="-"
-readonly EMBEDDED_PROFILE_NAME="embedded.mobileprovision"
 readonly FILE_API_QUERY=".cmake/api/v1/query/codemodel-v2"
 readonly FILE_API_REPLY=".cmake/api/v1/reply"
 readonly PLIST_BUDDY="${PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
@@ -273,31 +271,10 @@ package_app() {
   elif ! is_host_only; then embed_programs; fi
 }
 
-sign_code() { "$XCRUN_TOOL" codesign --force --timestamp=none --sign "${SIGN_IDENTITY:-$AD_HOC_IDENTITY}" "$@"; }
-
-sign_programs() {
-  local program
-  for program in "$(app_dir)/$PROGRAMS_DIR_NAME"/*; do
-    if [ -e "$program" ]; then sign_code "$program"; fi
-  done
-}
-
-write_profile_entitlements() {
-  local profile="$(build_root)/provisioning-profile.plist"
-  security cms -D -i "$PROVISIONING_PROFILE" > "$profile"
-  "$PLIST_BUDDY" -x -c "Print :Entitlements" "$profile" > "$1"
-}
-
-sign_app_with_profile() {
-  local entitlements="$(build_root)/entitlements.plist"
-  cp "$PROVISIONING_PROFILE" "$(app_dir)/$EMBEDDED_PROFILE_NAME"
-  write_profile_entitlements "$entitlements"
-  sign_code --entitlements "$entitlements" "$(app_dir)"
-}
-
 sign_app() {
-  sign_programs
-  if [ -n "$SIGN_IDENTITY" ]; then sign_app_with_profile; else sign_code "$(app_dir)"; fi
+  set -- --app "$(app_dir)"
+  if [ -n "$SIGN_IDENTITY" ]; then set -- "$@" --sign-identity "$SIGN_IDENTITY" --provisioning-profile "$PROVISIONING_PROFILE"; fi
+  IOS_SIGN_IDENTITY="" IOS_PROVISIONING_PROFILE="" bash "$TOOLS_DIR/sign-ios.sh" "$@"
 }
 
 archive_app() {

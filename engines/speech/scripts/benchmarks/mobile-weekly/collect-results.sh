@@ -7,7 +7,7 @@ readonly INCOMPLETE_STATUS="incomplete"
 usage() {
   cat <<USAGE >&2
 usage: collect-results.sh --from DIR --out DIR [--plan FILE --families-json FILE]
-  Merges every shard archive under --from into DIR/<machine>/.
+  Merges every shard archive under --from into DIR/<machine>/. An archive that cannot be read is reported and left out.
   --plan           the shard matrix from plan-shards.sh. A planned shard without an archive keeps its cells in the
                    results with status $INCOMPLETE_STATUS, and is listed under missing_shards in run.json
   --families-json  the family specs for a phone none of whose shards returned (required with --plan)
@@ -72,11 +72,13 @@ merge_shard() {
   merge_run_record "$shard/run.json" "$destination/run.json"
 }
 
+unpack_archive() { tar -xzf "$1" -C "$2" 2> /dev/null && jq -e '.machine | type == "string"' "$2/run.json" > /dev/null 2>&1; }
+
 merge_archive() {
   local archive="$1" work
   work="$(mktemp -d)"
-  tar -xzf "$archive" -C "$work"
-  merge_shard "$work"
+  if unpack_archive "$archive" "$work"; then merge_shard "$work"
+  else echo "collect-results.sh: $archive cannot be read as a results archive; its shard counts as missing" >&2; fi
   rm -rf "$work"
 }
 
@@ -101,6 +103,7 @@ start_machine_without_results() {
   [ ! -e "$destination/run.json" ] || return 0
   mkdir -p "$destination/results" "$destination/logs"
   cp "$FAMILIES_JSON" "$destination/families.json"
+  echo "$row" | jq '{hostname: .machine, os: .platform, device: {model: .model}}' > "$destination/machine.json"
   echo "$row" | jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{machine, started: $now, finished: $now, backends,
     requested_families: "", families: "", skipped_cells: .skip_cells, returned_shards: [], missing_shards: []}' > "$destination/run.json"
 }

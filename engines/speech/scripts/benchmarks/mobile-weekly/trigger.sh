@@ -11,6 +11,8 @@ readonly RUN_LOOKUP_ATTEMPTS=30
 readonly RUN_LOOKUP_SECONDS="${RUN_LOOKUP_SECONDS:-10}"
 readonly RUN_WATCH_SECONDS="${RUN_WATCH_SECONDS:-60}"
 readonly ALL="all"
+readonly INCOMING_RUN_PREFIX=".incoming-"
+readonly RETIRED_RUN_PREFIX=".retired-"
 
 MOBILE_HOME="${MOBILE_HOME:-$HOME/speech-bench-mobile}"
 export BENCH_HOME="$MOBILE_HOME"
@@ -25,6 +27,7 @@ trigger_usage() {
 usage: trigger.sh [--devices a,b|all] [--families a,b|all] [--quick] [--ref BRANCH] [--label NAME] [--no-mail]
   Starts the Device Farm benchmark workflow, waits for it, and saves each phone's results and report
   under \$MOBILE_HOME/<phone>/runs/<date>[-NAME] on this machine (MOBILE_HOME defaults to ~/speech-bench-mobile).
+  A run directory of that name from an earlier attempt is replaced as a whole.
   --ref  the branch or tag to benchmark; the workflow of that ref runs (default: ENGINE_BRANCH)
 USAGE
 }
@@ -91,10 +94,18 @@ download_results() {
 
 run_record_field() { jq -r --arg key "$2" '.[$key] // empty' "$1/run.json"; }
 
+replace_run_dir() {
+  local source="$1" incoming="$RUNS_DIR/$INCOMING_RUN_PREFIX$RUN_NAME" retired="$RUNS_DIR/$RETIRED_RUN_PREFIX$RUN_NAME"
+  mkdir -p "$RUNS_DIR"
+  rm -rf "$incoming" "$retired"
+  cp -R "$source" "$incoming" || return 1
+  if [ -e "$RUN_DIR" ]; then mv "$RUN_DIR" "$retired" || return 1; fi
+  mv "$incoming" "$RUN_DIR" || return 1
+  rm -rf "$retired"
+}
+
 install_results() {
-  local source="$1"
-  mkdir -p "$RUN_DIR"
-  cp -R "$source/." "$RUN_DIR/"
+  replace_run_dir "$1" || trigger_fail "could not install the results of $MACHINE_NAME into $RUN_DIR"
   FAMILIES_JSON="$RUN_DIR/families.json"
   STARTED="$(run_record_field "$RUN_DIR" started)"
   BACKENDS="$(run_record_field "$RUN_DIR" backends)"
