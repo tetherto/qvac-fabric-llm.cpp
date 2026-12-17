@@ -2291,6 +2291,25 @@ void case_prepare_interrupted() {
     CHECK(again->status().error_class == ErrorClass::none);
 }
 
+// An interruption is not contention: a generation whose subscriber came back
+// starts again at once, however often it was interrupted, with no back-off.
+void case_prepare_interrupted_retries_at_once() {
+    Config cfg = fast_config();
+    cfg.backoff_initial = milliseconds(1000);  // each back-off would outlast the whole check
+    cfg.backoff_max = milliseconds(4000);
+    Env e(cfg);
+    Behaviour thrice;
+    thrice.interrupt = 3;
+    set_beh("prepare:rk", thrice);
+    auto gen = e.generated("rfn", "rk");
+    const auto start = std::chrono::steady_clock::now();
+    gen->request(Priority::now);
+    CHECK(wait_for([&] { return is_ready(gen); }));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(calls("prepare:rk") == 4 && calls("rfn") == 1);
+    CHECK(elapsed < cfg.backoff_initial);
+}
+
 // A generated artifact that vanished between its publication and the load
 // (a prune, a cleared cache) sends the slot back to preparation, which
 // regenerates it. The retry is bounded; a prebuilt slot just fails.
@@ -3921,6 +3940,7 @@ const Case kCases[] = {
     {"call-wait-pins-nothing", case_call_wait_pins_nothing},
     {"key-lock-requeue", case_key_lock_requeue},
     {"prepare-interrupted", case_prepare_interrupted},
+    {"prepare-interrupted-retries-at-once", case_prepare_interrupted_retries_at_once},
     {"artifact-gone-regenerates", case_artifact_gone_regenerates},
     {"prepare-unsupported", case_prepare_unsupported},
     {"memory-admission", case_memory_admission},
