@@ -865,6 +865,7 @@ int op_cpy(struct htp_ops_context * octx) {
             break;
         case HTP_COPY_KERNEL_TRANSPOSE:
             status = cpy_transpose(octx, kparams);
+            break;
         case HTP_COPY_KERNEL_STRIDED_CONVERT:
             status = cpy_strided_convert(octx, kparams);
             break;
