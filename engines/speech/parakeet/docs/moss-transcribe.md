@@ -260,7 +260,7 @@ windows went: `ggml`, the Core ML placement label (`coreml-all`,
 | `cache_dir` | Where generated sidecars and warm-load hints are kept. Unset: `QVAC_COREML_CACHE_DIR`, else no cache (no generation). |
 | `prewarm` | `predicted` (default) and `minimal` request the sidecar at construction; `none` requests nothing until a window asks for it or `coreml_prewarm` is called. |
 | `compute_units` | `all` (the default), `cpu_and_gpu`, `cpu_and_ane` or `cpu_only`. |
-| `memory_budget_bytes` | The budget the host assessed fit against (with `TranscribeOptions::coreml_fit`, its totals): when the Core ML-inclusive verdict fails and the ggml-only one passes, the engine resolves `use = off` (`memory`). |
+| `memory_budget_bytes` | The budget the host assessed fit against (with `TranscribeOptions::coreml_fit`, its totals): when the Core ML-inclusive total exceeds it and the ggml-only one does not, the engine resolves `use = off` (`memory`). `fit_params` applies it only in a Core ML build on a device that shares host memory, where its verdicts compare against the smaller of the budget and the free memory. |
 
 The environment variables of earlier releases keep their meaning:
 `MOSS_COREML_DISABLE` forces `use = off`, `MOSS_COREML_STRICT` gives
@@ -317,14 +317,15 @@ cache or the warm hints, so it is the same before and after the first load.
 An unknown `compute_units` (or another option the engine would refuse)
 returns `Error` / `invalid-arguments`, with the option named in `report`.
 
-With `options.coreml.memory_budget_bytes` set, both verdicts compare against
-that budget instead of the device's free memory (`device_free_bytes`
-reports it), as the engine's memory-degrade does. When the Core
-ML-inclusive verdict then fails and the ggml-only one passes, the engine
-would turn Core ML off for memory and run on ggml, so fit reports that
-fallback: `coreml.fits` is false, `coreml.disabled_reason` is `memory`,
-`coreml.bytes` keeps the charge, and `fits` and `host_bytes` are the
-ggml-only ones.
+With `options.coreml.memory_budget_bytes` set, in a Core ML build on a
+device that shares host memory, both verdicts compare against the smaller of
+that budget and the device's free memory (`device_free_bytes` reports it);
+elsewhere the budget is ignored. Memory-degrade follows the budget alone, as
+the engine decides it: when the Core ML-inclusive total exceeds the budget
+and the ggml-only total does not, the engine would turn Core ML off for
+memory and run on ggml, so fit reports that fallback: `coreml.fits` is false,
+`coreml.disabled_reason` is `memory`, `coreml.bytes` keeps the charge, and
+`fits` and `host_bytes` are the ggml-only ones.
 
 A cold Neural Engine load waits until available memory reaches the
 artifact's compiler reserve (`deferred(memory)` in the status meanwhile). An
@@ -597,8 +598,8 @@ sidecar of another window, a window that runs on ggml while the sidecar is
 pending, retiring a failed sidecar, `use = require` (also from
 `MOSS_COREML_STRICT` in a build without Core ML, where the first window
 throws), the per-run backend report and the `--coreml-*` flags;
-`test-moss-transcribe-fit` checks that a memory budget replaces the free
-memory reading. `test-parakeet-coreml-route` checks the encoder slot's glue on
+`test-moss-transcribe-fit` checks that a build without Core ML ignores a
+memory budget. `test-parakeet-coreml-route` checks the encoder slot's glue on
 the runtime with fake loaders: the `MOSS_COREML_*` variables, the slot
 request, the fit charge per route, and the compiler reserve of an adjacent
 sidecar (a cold load deferred at a reading between the default and the
@@ -610,7 +611,9 @@ Whisper encoder and adaptor on tiny random weights, the sidecar name rule, and,
 with `coremltools`, the converted program's input and output.
 `test-moss-transcribe-coreml-parity` first checks, on a tiny model, the fit's
 charge for an adjacent sidecar, its verdicts at a memory budget at, one byte
-under and below the Core ML-inclusive total, an unknown `compute_units`,
+under and below the Core ML-inclusive total, a budget above the free memory
+(it caps the free memory, while memory-degrade still follows the budget), an
+unknown `compute_units`,
 `coreml_prewarm` after constructing with `prewarm = none`, and `coreml_wait`
 and `coreml_prewarm` after a `cancel()`. Then it runs on a
 Mac with a compiled sidecar: set `MOSS_TRANSCRIBE_COREML_MODEL` to the GGUF and

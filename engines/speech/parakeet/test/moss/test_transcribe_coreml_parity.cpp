@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -294,10 +295,10 @@ void test_fit_sidecar_route() {
           "oversized metadata falls back to configuration-derived Core ML I/O");
     std::filesystem::remove(metadata_path);
 #endif
-    // A memory budget replaces the device's free memory in both verdicts. At
-    // the Core ML-inclusive total both pass; one byte under, ggml alone fits
-    // and the engine would run on it (memory-degrade), so the effective
-    // verdict is ggml's; under the ggml-only total nothing fits.
+    // A memory budget below the free memory is what both verdicts compare
+    // with. At the Core ML-inclusive total both pass; one byte under, ggml
+    // alone fits and the engine would run on it (memory-degrade), so the
+    // effective verdict is ggml's; under the ggml-only total nothing fits.
     const uint64_t inclusive = routed.ggml_required_bytes + routed.coreml.bytes;
     auto budgeted_options = options;
     budgeted_options.coreml.memory_budget_bytes = (int64_t) inclusive;
@@ -320,6 +321,28 @@ void test_fit_sidecar_route() {
     check(!refused.fits && !refused.ggml_only_fits && !refused.coreml.fits &&
               refused.coreml.disabled_reason.empty() && refused.status == parakeet::FitStatus::Failure,
           "under the ggml-only total nothing fits and Core ML is not degraded");
+    // The budget caps the device's free memory and never raises it: with a
+    // budget far above the free memory and a margin twice that memory,
+    // neither verdict fits.
+    auto roomy = options;
+    roomy.coreml.memory_budget_bytes = std::numeric_limits<int64_t>::max();
+    const auto capped = parakeet::moss::fit_params(roomy, {}, 0.02, routed.device_free_bytes * 2);
+    check(!capped.fits && !capped.ggml_only_fits && capped.coreml.disabled_reason.empty() &&
+              capped.device_free_bytes < (uint64_t) *roomy.coreml.memory_budget_bytes,
+          "a budget above the free memory does not raise it (" + capped.reason + ")");
+    // Memory-degrade compares with the budget alone, as the engine does: at a
+    // budget above the free memory, a margin that leaves ggml inside it and
+    // the Core ML charge outside turns Core ML off, and the ggml verdict is
+    // still judged against the free memory.
+    const uint64_t over_free = routed.device_free_bytes * 4;
+    auto over = options;
+    over.coreml.memory_budget_bytes = (int64_t) over_free;
+    const uint64_t to_budget = over_free - routed.ggml_required_bytes - routed.coreml.bytes / 2;
+    const auto over_degraded = parakeet::moss::fit_params(over, {}, 0.02, to_budget);
+    check(over_degraded.coreml.disabled_reason == "memory" && !over_degraded.fits &&
+              over_degraded.device_free_bytes < over_free,
+          "memory-degrade follows the budget; the verdict follows the free memory (" +
+              over_degraded.coreml.disabled_reason + ", " + over_degraded.reason + ")");
     auto tight = routed;
     tight.device_free_bytes = routed.ggml_required_bytes + routed.coreml.bytes / 2;
     finish_coreml_fit(tight, plain.host_bytes, 0);
