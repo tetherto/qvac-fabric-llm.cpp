@@ -1,7 +1,16 @@
+#include "ngram-copy.h"
 #include "speculative.h"
 
 #include <algorithm>
 #include <numeric>
+
+using copy = common_ngram_copy;
+
+static constexpr size_t      prompt_len   = 256;
+static constexpr llama_token first_token  = 100;
+static constexpr int32_t     max_draft    = copy::max_rows - 1;
+static constexpr int32_t     first_draft  = copy::initial_rows - 1;
+static constexpr int32_t     fallback_m   = 6;
 
 static llama_tokens range(size_t count, llama_token first) {
     llama_tokens tokens(count);
@@ -11,7 +20,7 @@ static llama_tokens range(size_t count, llama_token first) {
 
 struct fixture {
     common_speculative_ptr spec;
-    llama_tokens prompt = range(256, 100);
+    llama_tokens prompt = range(prompt_len, first_token);
 
     explicit fixture(bool fallback = false) {
         common_params_speculative params;
@@ -19,21 +28,21 @@ struct fixture {
         if (fallback) {
             params.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
             params.ngram_simple.size_n = 4;
-            params.ngram_simple.size_m = 6;
+            params.ngram_simple.size_m = fallback_m;
         }
-        GGML_ASSERT(common_speculative_n_max(&params) == 63);
-        GGML_ASSERT(common_speculative_n_max(&params, false) == (fallback ? 6 : 0));
+        GGML_ASSERT(common_speculative_n_max(&params) == max_draft);
+        GGML_ASSERT(common_speculative_n_max(&params, false) == (fallback ? fallback_m : 0));
         GGML_ASSERT(params.need_n_rs_seq() == 0);
         spec.reset(common_speculative_init(params, 1));
-        GGML_ASSERT(common_speculative_n_max(spec.get()) == 63);
-        GGML_ASSERT(common_speculative_n_max(spec.get(), false) == (fallback ? 6 : 0));
+        GGML_ASSERT(common_speculative_n_max(spec.get()) == max_draft);
+        GGML_ASSERT(common_speculative_n_max(spec.get(), false) == (fallback ? fallback_m : 0));
     }
 
     void begin() {
         common_speculative_begin(spec.get(), 0, prompt);
     }
 
-    llama_tokens draft(llama_token last, size_t matched, int32_t copy_cap = 63, float temp = 0.0f, int32_t ordinary_cap = -1) {
+    llama_tokens draft(llama_token last, size_t matched, int32_t copy_cap = max_draft, float temp = 0.0f, int32_t ordinary_cap = -1) {
         llama_tokens history = prompt;
         const auto suffix = range(matched - 1, last - (llama_token) matched + 1);
         history.insert(history.end(), suffix.begin(), suffix.end());
@@ -60,49 +69,49 @@ static void test_lookup() {
     const llama_tokens newer = { 2, 3, 4, 129, 130, 131, 7, 8, 9 };
     std::copy(newer.begin(), newer.end(), f.prompt.begin() + 100);
     f.begin();
-    GGML_ASSERT(f.draft(131, 12).empty());
-    GGML_ASSERT(f.draft(131, 11).empty());
-    GGML_ASSERT(f.draft(131, 12, -1).empty()); // an unset copy budget is off
-    GGML_ASSERT(f.draft(131, 12, 63, 0.5f).empty());
-    GGML_ASSERT(f.draft(131, 12, 2).empty());
-    GGML_ASSERT(f.draft(131, 12) == range(7, 132));
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match - 1).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match, -1).empty()); // an unset copy budget is off
+    GGML_ASSERT(f.draft(131, copy::min_match, max_draft, 0.5f).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match, 2).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match) == range(first_draft, 132));
     f.accept(4);
-    GGML_ASSERT(f.draft(135, 5) == range(7, 136));
-    f.accept(3);
-    GGML_ASSERT(f.draft(139, 5).empty());
-    GGML_ASSERT(f.draft(353, 24).empty()); // only two source tokens left
-    GGML_ASSERT(f.draft(999, 24).empty());
+    GGML_ASSERT(f.draft(135, copy::resume_match) == range(first_draft, 136));
+    f.accept(copy::min_draft);
+    GGML_ASSERT(f.draft(139, copy::resume_match).empty());
+    GGML_ASSERT(f.draft(353, copy::low_trust_match).empty()); // only two source tokens left
+    GGML_ASSERT(f.draft(999, copy::low_trust_match).empty());
 }
 
 static void test_width() {
     fixture f;
     f.begin();
-    GGML_ASSERT(f.draft(131, 24).empty());
-    for (uint16_t width : { 7, 15, 31 }) {
-        GGML_ASSERT(f.draft(131, 24, 3) == range(3, 132));
-        f.accept(3);
+    GGML_ASSERT(f.draft(131, copy::low_trust_match).empty());
+    for (int32_t width = first_draft; width < max_draft; width = 2 * (width + 1) - 1) {
+        GGML_ASSERT(f.draft(131, copy::low_trust_match, copy::min_draft) == range(copy::min_draft, 132));
+        f.accept(copy::min_draft);
         for (int i = 0; i < 2; ++i) {
-            GGML_ASSERT(f.draft(131, 24) == range(width, 132));
+            GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(width, 132));
             f.accept(width);
         }
     }
     for (int i = 0; i < 3; ++i) {
-        GGML_ASSERT(f.draft(131, 24) == range(63, 132));
-        f.accept(63);
+        GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(max_draft, 132));
+        f.accept(max_draft);
     }
-    GGML_ASSERT(f.draft(131, 24) == range(63, 132));
-    f.accept(62);
-    GGML_ASSERT(f.draft(131, 24) == range(7, 132));
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(max_draft, 132));
+    f.accept(max_draft - 1);
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
     f.accept(0);
-    GGML_ASSERT(f.draft(131, 24) == range(7, 132));
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
     f.accept(0);
-    GGML_ASSERT(f.draft(131, 12).empty());
-    GGML_ASSERT(f.draft(131, 23).empty());
-    GGML_ASSERT(f.draft(131, 24) == range(7, 132));
-    f.accept(7);
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::low_trust_match - 1).empty());
+    GGML_ASSERT(f.draft(131, copy::low_trust_match) == range(first_draft, 132));
+    f.accept(first_draft);
     f.begin();
-    GGML_ASSERT(f.draft(131, 12).empty());
-    GGML_ASSERT(f.draft(131, 12) == range(7, 132));
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match) == range(first_draft, 132));
 }
 
 static void test_independent_budgets() {
@@ -110,15 +119,15 @@ static void test_independent_budgets() {
     f.begin();
 
     // Five matching tokens give the ordinary four-gram a hit but not prompt-copy.
-    GGML_ASSERT(f.draft(131, 5, 63, 0.0f, 2) == range(2, 132));
+    GGML_ASSERT(f.draft(131, 5, max_draft, 0.0f, 2) == range(2, 132));
     GGML_ASSERT(common_speculative_last_type(f.spec.get(), 0) == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
-    GGML_ASSERT(f.draft(131, 5, 63, 0.0f, 0).empty());
+    GGML_ASSERT(f.draft(131, 5, max_draft, 0.0f, 0).empty());
     GGML_ASSERT(f.draft(131, 5, 0, 0.0f, 4) == range(4, 132));
 
-    GGML_ASSERT(f.draft(131, 12, 4, 0.0f, 0) == range(4, 132));
+    GGML_ASSERT(f.draft(131, copy::min_match, 4, 0.0f, 0) == range(4, 132));
     f.accept(4);
-    GGML_ASSERT(f.draft(131, 12, 63, 0.0f, 2) == range(7, 132));
-    f.accept(7);
+    GGML_ASSERT(f.draft(131, copy::min_match, max_draft, 0.0f, 2) == range(first_draft, 132));
+    f.accept(first_draft);
 }
 
 static void test_stateful_drafters() {

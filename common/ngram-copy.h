@@ -12,6 +12,12 @@
 class common_ngram_copy {
 public:
     static constexpr int32_t max_rows = 64;
+    static constexpr int32_t initial_rows = 8;
+    static constexpr int32_t grow_after = 2;
+    static constexpr size_t min_match = 12;
+    static constexpr size_t low_trust_match = 24;
+    static constexpr size_t resume_match = 5;
+    static constexpr size_t min_draft = 3;
 
     void begin(const llama_tokens & prompt) {
         source = prompt;
@@ -72,19 +78,13 @@ public:
 
 private:
     static constexpr size_t key_tokens = 3;
-    static constexpr size_t min_match = 12;
-    static constexpr size_t low_trust_match = 24;
     static constexpr size_t max_match = 64;
     static constexpr size_t max_candidates = 16;
-    static constexpr size_t min_draft = 3;
-    static constexpr size_t resume_match = 5;
     static constexpr size_t resume_back = 8;
     static constexpr size_t resume_window = 512;
     static constexpr size_t none = std::numeric_limits<size_t>::max();
     static constexpr float low_trust = 0.5f;
     static constexpr float trust_weight = 0.3f;
-    static constexpr int32_t initial_rows = 8;
-    static constexpr int32_t grow_after = 2;
     static constexpr size_t hash_mix = 0x9e3779b9U;
 
     using key = std::array<llama_token, key_tokens>;
