@@ -220,11 +220,12 @@ the encoder from an empty cache; the others run after it on the same cache:
   RNN-T split a longer input into 15 s windows), with a token similarity to
   ggml's single pass of at least 0.95 (CTC) or 0.90 (Unified).
 
-The `tdt` and `ctc` entries also register
-`test-fit-coreml-generated-tdt-encoder` and
-`test-fit-coreml-generated-ctc-encoder`, the EOU fit test above on their GGUF
-and in a cache of its own: the charge is the template's envelope under its
-default `cpu_and_ane` units.
+The `tdt`, `ctc` and `unified` entries also register
+`test-fit-coreml-generated-tdt-encoder`,
+`test-fit-coreml-generated-ctc-encoder` and
+`test-fit-coreml-generated-unified-encoder`, the EOU fit test above on their
+GGUF and in a cache of its own: the charge is the template's envelope under
+its default `cpu_and_ane` units.
 
 Each first gate removes and recreates its family's cache directory under the
 build tree (`coreml-generated-encoder-cache/`) before it runs. The gates that

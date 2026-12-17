@@ -2680,8 +2680,9 @@ if (PARAKEET_BUILD_TESTS)
         parakeet_apply_ccache(test-parakeet-coreml-stream-window-gate)
 
         # fit_params on a generated encoder (test_fit_coreml_generated_encoder.cpp),
-        # registered for the EOU, TDT 0.6B and CTC 0.6B entries below.
-        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_tdt_gguf OR _qvp_gen_ctc_gguf))
+        # registered for the EOU, TDT 0.6B, CTC 0.6B and Unified entries below.
+        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_tdt_gguf OR _qvp_gen_ctc_gguf OR
+                                 _qvp_gen_unified_gguf))
             add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
             target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
             target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
@@ -2855,17 +2856,20 @@ if (PARAKEET_BUILD_TESTS)
                     DEPENDS ${_qvp_gen_first}
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
             endforeach()
-            # fit_params charges the generated CTC encoder's envelope (the
-            # engine's family check and the fit's copy of it agree), the same
+            # fit_params charges each generated encoder's envelope, the same
             # with an empty and a full cache and with fresh and stale hints,
             # and an Engine near the budget memory-degrades. Its own cache.
-            if (_qvp_gen_ctc_gguf)
-                add_test(NAME test-fit-coreml-generated-ctc-encoder
-                    COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_ctc_gguf}"
-                            "${_qvp_gen_cache_root}/ctc-fit" parakeet-ctc-600m-f1501-p6)
-                set_tests_properties(test-fit-coreml-generated-ctc-encoder PROPERTIES
+            foreach (_qvp_gen_family ctc unified)
+                if (NOT _qvp_gen_${_qvp_gen_family}_gguf)
+                    continue()
+                endif()
+                add_test(NAME test-fit-coreml-generated-${_qvp_gen_family}-encoder
+                    COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_${_qvp_gen_family}_gguf}"
+                            "${_qvp_gen_cache_root}/${_qvp_gen_family}-fit"
+                            parakeet-${_qvp_gen_family}-600m-f1501-p6)
+                set_tests_properties(test-fit-coreml-generated-${_qvp_gen_family}-encoder PROPERTIES
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400)
-            endif()
+            endforeach()
         endif()
 
         add_executable(test-diarize-coreml-short-parity
