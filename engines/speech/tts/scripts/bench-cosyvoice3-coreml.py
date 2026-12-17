@@ -26,26 +26,28 @@ vocoder, the stages Core ML serves), seed 42, ggml on Metal.
 The Metal and cold runs alternate round by round (Metal, cold prebuilt, cold
 generated), so a change in the machine's load during the benchmark reaches the
 baseline and the cold arms alike. Each Metal and cold run waits until
-ANECompilerService stays below 5 % CPU; each cold run uses its own codesign
-identity (scripts/coreml/fresh-host.sh) and deletes it and its e5rt
-cache afterwards. Every run records the power source, its
---coreml-status-json (route and state per stage; a stage disabled for memory
-fails the run, so memory-degrade never makes a Core ML run measure ggml) and
-cosyvoice-bench's --json-out (per-stage times and the backend of each stage).
+ANECompilerService stays below 5 % CPU (a wait that times out fails the run);
+each cold run uses its own codesign identity (scripts/coreml/fresh-host.sh)
+and deletes it and its e5rt cache afterwards. Every run records the power
+source, its --coreml-status-json (route and state per stage; a stage disabled
+for memory fails the run, so memory-degrade never makes a Core ML run measure
+ggml) and cosyvoice-bench's --json-out (per-stage times and the backend of
+each stage).
 The report gives first-call time (median and MAD), construction time, the
 three Core ML stages' times, peak memory footprint (phys_footprint), max RSS,
 the cache's bytes on disk and the bytes of the identity's e5rt bundle cache.
 Pass rules: the cold first-call median is at most 1.05 x Metal's, and the warm
 generated stages (front-end + F0 + HiFT decode) are within 5 % of the
 exporter's sidecars. A comparison the requested arms make that is missing
-fails, and so does any run that does not count: off AC power, the ggml
-baseline off Metal, an incomplete sample, other work than the other runs, a
-Core ML arm without the three stages or with a stage disabled (memory
-included), unsupported, absent, without a template, failed, retired or
-deferred for memory, a route other than the arm's (prebuilt, cached,
-generated), a wait=construct run whose construction group did not prepare
-and succeed with every stage ready, or a cached or warm Core ML run whose
-calls did not all run on Core ML. The exit status is 0 only on a pass.
+fails, and so does any run that does not count: off AC power, started while
+ANECompilerService was still busy, the ggml baseline off Metal, an incomplete
+sample, other work than the other runs, a Core ML arm without the three stages
+or with a stage disabled (memory included), unsupported, absent, without a
+template, failed, retired or deferred for memory, a route other than the arm's
+(prebuilt, cached, generated), a wait=construct run whose construction group
+did not prepare and succeed with every stage ready, or a cached or warm Core
+ML run whose calls did not all run on Core ML. The exit status is 0 only on a
+pass.
 
 usage: bench-cosyvoice3-coreml.py --bench build/cosyvoice-bench
            --model-dir DIR (cosyvoice3-flow-f32.gguf, cosyvoice3-hift-f32.gguf,
@@ -90,14 +92,17 @@ def power_source():
 
 
 def wait_compiler_idle(limit=5.0, settle=3, timeout=300):
+    """Whether ANECompilerService stayed below `limit` % CPU for `settle`
+    seconds before `timeout`."""
     calm, start = 0, time.time()
     while time.time() - start < timeout:
         out = subprocess.run(["ps", "-A", "-o", "%cpu=,comm="], capture_output=True, text=True).stdout
         cpu = sum(float(l.split()[0]) for l in out.splitlines() if "ANECompilerService" in l)
         calm = calm + 1 if cpu < limit else 0
         if calm >= settle:
-            return
+            return True
         time.sleep(1)
+    return False
 
 
 def fresh_identity(binary, hosts):
@@ -188,13 +193,15 @@ def row_errors(arm, row, coreml, construct, expect_routes=None, coreml_labels=Fa
     """Why a run does not count: a Core ML arm whose stages did not all reach
     Core ML's states, a wait=construct run whose construction group did not
     succeed with work to do, a run whose calls were not all on Core ML when
-    that is the point of the arm, the ggml baseline off Metal, or battery
-    power."""
+    that is the point of the arm, the ggml baseline off Metal, battery power,
+    or a Metal or cold run that started while ANECompilerService was busy."""
     errors = []
     if row.get("rc") != 0:
         errors.append(f"exit status {row.get('rc')}")
     if row.get("power") != "ac":
         errors.append(f"power source {row.get('power')}, not AC")
+    if row.get("compiler_idle") is False:
+        errors.append("ANECompilerService did not go idle before the run")
     if "first_call_ms" not in row or not row.get("work"):
         errors.append("no timings or work in --json-out")
     elif not row.get("runs") or row.get("samples") != row.get("runs"):
@@ -359,10 +366,11 @@ def main():
 
     plain = model_dir(a, out, "ggml", prebuilt=False)
     for arm, i in run_order(arms, a.runs):
-        wait_compiler_idle()
+        idle = wait_compiler_idle()
         if arm == "metal":
-            record("metal", run_bench(a.bench, a, plain, out, f"metal-{i}",
-                                      env_extra={"COSYVOICE_COREML_DISABLE": "1"}))
+            row = run_bench(a.bench, a, plain, out, f"metal-{i}", env_extra={"COSYVOICE_COREML_DISABLE": "1"})
+            row["compiler_idle"] = idle
+            record("metal", row)
             continue
         binary, e5rt = fresh_identity(a.bench, hosts)
         cache = Path(tempfile.mkdtemp(prefix=f"cosyvoice3-{arm}-cache-", dir=out))
@@ -376,6 +384,7 @@ def main():
             extra += ["--coreml-wait", "construct", "--coreml-prewarm", "all"]
         try:
             row = run_bench(binary, a, mdir, out, f"{arm}-{i}", extra)
+            row["compiler_idle"] = idle
             row["cache_bytes"] = tree_bytes(cache)
             row["e5rt_bytes"] = tree_bytes(e5rt)
             record(arm, row)
