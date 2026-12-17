@@ -218,6 +218,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_INTERNALS
     LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
 #endif
+    LOG("  --rs-seq-cap             Run only the n_rs_seq ubatch cap test (CPU only)\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
@@ -1926,6 +1927,44 @@ static int test_qsa_output_rows(size_t seed, float stdev) {
         }
     }
     printf("QSA output rows test passed\n");
+    return 0;
+}
+
+static void append_log_text(ggml_log_level, const char * text, void * user_data) {
+    static_cast<std::string *>(user_data)->append(text);
+}
+
+// a ubatch below n_rs_seq + 2 lowers the rollback budget and says so
+static int test_rs_seq_cap(size_t seed, float stdev) {
+    constexpr uint32_t n_rs_seq_requested = 7;
+    constexpr uint32_t rs_seq_ubatch_margin = 2;
+    const uint32_t ubatches[] = { 1, 2, 5, n_rs_seq_requested + rs_seq_ubatch_margin };
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+
+    for (const uint32_t n_ubatch : ubatches) {
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx = 64;
+        params.n_batch = params.n_ubatch = n_ubatch;
+        params.n_rs_seq = n_rs_seq_requested;
+        params.n_threads = params.n_threads_batch = 2;
+
+        ggml_log_callback log_old_callback = nullptr;
+        void *            log_old_data     = nullptr;
+        llama_log_get(&log_old_callback, &log_old_data);
+        std::string log_text;
+        llama_log_set(append_log_text, &log_text);
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        llama_log_set(log_old_callback, log_old_data);
+        GGML_ASSERT(ctx);
+
+        const uint32_t expected = n_ubatch > 1 ? std::min(n_rs_seq_requested, n_ubatch - rs_seq_ubatch_margin) : 0;
+        GGML_ASSERT(llama_n_rs_seq(ctx.get()) == expected);
+        GGML_ASSERT((strstr(log_text.c_str(), "n_rs_seq lowered") != nullptr) == (expected < n_rs_seq_requested));
+    }
     return 0;
 }
 
@@ -5339,6 +5378,7 @@ int main(int argc, char ** argv) {
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
     bool qsa_dense_eval_cb    = false;
+    bool rs_seq_cap           = false;
     bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -5353,6 +5393,8 @@ int main(int argc, char ** argv) {
             qsa_one_seq_rows = true;
         } else if (strcmp(argv[i], "--qsa-dense-eval-cb") == 0) {
             qsa_dense_eval_cb = true;
+        } else if (strcmp(argv[i], "--rs-seq-cap") == 0) {
+            rs_seq_cap = true;
         } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
             qsa_output_rows = true;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -5443,6 +5485,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_output_rows) {
             return test_qsa_output_rows(seed, stdev);
+        }
+        if (rs_seq_cap) {
+            return test_rs_seq_cap(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
