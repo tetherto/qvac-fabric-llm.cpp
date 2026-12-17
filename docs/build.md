@@ -640,6 +640,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_ALLOW_GRAPHICS_QUEUE` | Set: also use a graphics-capable queue family for compute; off by default |
 | `GGML_VK_ALLREDUCE_SPIN_US` | Microseconds the multi-GPU all-reduce spins before sleeping; negative values count as 0 |
 | `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` | Set: use the dedicated transfer queue for async copies on devices that do not prefer it |
+| `GGML_VK_BF16_B_F16` | 0: keep B as F32 for BF16 weights on the f16 coopmat route, so B values beyond the f16 range stay finite; default on |
 | `GGML_VK_BF16_MATVEC` | Read exactly-BF16 F32 weights as BF16 in mat-vecs; unset: RADV GFX11 only, 1: every device, 0: never |
 | `GGML_VK_BF16_WEIGHTS` | 0: read F32 weights as F32 even where a BF16 copy holds the same values; default on |
 | `GGML_VK_COUNT_EXPERTS_WG` | 0: disable the workgroup expert-count kernel; default on |

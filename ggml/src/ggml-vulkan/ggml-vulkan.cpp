@@ -10477,10 +10477,19 @@ static uint32_t ggml_vk_bf16_weight_exp_slot(ggml_backend_vk_context * ctx, vk_c
                                             const vk_subbuffer & values);
 
 // BF16 A reads as f16, scaled by a power of two from its largest exponent, which the GPU scans. B goes to f16 as on the other
-// coopmat f16 routes, so |B| must stay below the f16 range. f16 B converted right before the GEMM beat f32 B read in place
+// coopmat f16 routes, so |B| must stay below the f16 range; GGML_VK_BF16_B_F16=0 keeps B as F32. f16 B converted right before the GEMM beat f32 B read in place
 // in-model on gfx1151 (bf16 GEMMs of a Qwen4-35B-A3B ubatch 31.6 vs 38.1 ms)
+// GGML_VK_BF16_B_F16=0 keeps B as F32 for BF16 weights, so activations beyond the f16 range stay finite
+static bool ggml_vk_bf16_b_f16_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_BF16_B_F16");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 static ggml_type ggml_vk_bf16_b_type(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b, ggml_prec prec) {
-    const bool f16_route = b->type == GGML_TYPE_F32 &&
+    const bool f16_route = ggml_vk_bf16_b_f16_enabled() && b->type == GGML_TYPE_F32 &&
                            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_BF16, GGML_TYPE_F16, prec) != nullptr &&
                            ggml_vk_bf16_f16_eligible(ctx, w);
     return f16_route ? GGML_TYPE_F16 : GGML_TYPE_BF16;
