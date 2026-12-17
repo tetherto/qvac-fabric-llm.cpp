@@ -9,9 +9,9 @@ static void check(bool ok, const char * message) {
 }
 
 // chunk plan of an n-row batch as "first+count/size ..."; "" when the batch keeps the normal FFN
-static std::string plan(int64_t n, int64_t min_tokens, bool large, bool small) {
+static std::string plan(int64_t n, int64_t min_tokens, bool large, bool small, size_t max_chunks = llama_coreml_ffn_max_chunks) {
     std::string out;
-    for (const auto & c : llama_coreml_ffn_plan(n, min_tokens, large, small, 512, 64)) {
+    for (const auto & c : llama_coreml_ffn_plan(n, min_tokens, large, small, 512, 64, max_chunks)) {
         out += (out.empty() ? "" : " ") + std::to_string(c.first) + "+" + std::to_string(c.count) + "/" + std::to_string(c.size);
     }
     return out;
@@ -50,6 +50,8 @@ int main() {
         check(plan(768, 256, true, false) == "0+512/512 512+256/512", "a rest of min_tokens is padded");
         check(plan(32768, 256, true, false) == repeat(0, 512, 512, 64) && plan(32768 + 256, 256, true, false).empty(),
             "64-chunk cap on 512-row chunks");
+        check(plan(16384 + 255, 256, true, false, 32) == repeat(0, 512, 512, 32) && plan(16384 + 256, 256, true, false, 32).empty(),
+            "32-chunk cap with two packages");
 
         const _Float16 weights[] = {-2, 0, 2, 1, 0, 0, 0, 0};
         int8_t q[8], scaled[8];

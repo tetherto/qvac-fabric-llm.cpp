@@ -380,12 +380,13 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
     const int64_t channels = runtime->channels;
     const int64_t m = runtime->metal_channels;
     const int64_t n = input->ne[1];
-    const auto chunks = llama_coreml_ffn_plan(n, runtime->min_tokens, runtime->large, runtime->small, rows, small_rows);
+    const size_t max_chunks = llama_coreml_ffn_max_chunks / size_t(runtime->packages);
+    const auto chunks = llama_coreml_ffn_plan(n, runtime->min_tokens, runtime->large, runtime->small, rows, small_rows, max_chunks);
     if (chunks.empty()) {
         if (!runtime->warned_chunks) {
             runtime->warned_chunks = true;
             LLAMA_LOG_WARN("Core ML FFN: a %lld-token batch needs more than %zu chunks per layer; such batches use Metal\n",
-                (long long) n, llama_coreml_ffn_max_chunks);
+                (long long) n, max_chunks);
         }
         return nullptr;
     }
