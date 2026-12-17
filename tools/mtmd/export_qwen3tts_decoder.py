@@ -2,10 +2,9 @@
 """Export the streaming Qwen3-TTS waveform decoder from the libmtmd projector."""
 
 import argparse
-import hashlib
 from pathlib import Path
 
-from export_qwen3tts_coreml import F, GGUFReader, ct, dequantize, np, torch
+from export_qwen3tts_coreml import F, GGUFReader, ct, dequantize, np, projector_sha256, torch
 
 
 BLOCKS = ((8, 768), (5, 384), (4, 192), (3, 96))
@@ -105,8 +104,7 @@ def export_model(mmproj: Path, output: Path):
         compute_precision=ct.precision.FLOAT16,
         skip_model_load=True,
     )
-    with mmproj.open("rb") as f:
-        ml.user_defined_metadata["qwen3tts_mmproj_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+    ml.user_defined_metadata["qwen3tts_mmproj_sha256"] = projector_sha256(mmproj)
     ml.user_defined_metadata["qwen3tts_decoder_contract"] = "1"
     ml.save(str(output))
 
