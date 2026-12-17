@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,8 +26,8 @@ using json = nlohmann::json;
 // Eligibility resolves a family's options as its engine does: CosyVoice's
 // legacy COSYVOICE_COREML_COMPUTE_UNITS=disabled turns Core ML off, and
 // Pocket's step keeps its cpu_and_gpu default when the environment asks for
-// cpu_and_ane (Core ML state cannot run on the Neural Engine). Builds with
-// the generator only.
+// cpu_and_ane (Core ML state cannot run on the Neural Engine), while an
+// explicit cpu_and_ane throws. Builds with the generator only.
 int engine_resolution() {
     int failures = 0;
     auto check = [&](bool ok, const std::string & what) {
@@ -83,6 +84,15 @@ int engine_resolution() {
                   step.dump());
         check(mimi.value("compute_units", "") == "cpu_and_ane" && mimi.value("generate", false) == os_ok["pocket-mimi"],
               "eligibility pocket, POCKET_COREML_COMPUTE_UNITS=cpu_and_ane: Mimi takes it: " + mimi.dump());
+        tts_cpp::CoremlOptions ane;
+        ane.compute_units = "cpu_and_ane";
+        bool threw = false;
+        try {
+            (void) tts_cpp::coreml_eligibility_json(cache.string(), ane, "pocket");
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "eligibility pocket, compute_units = cpu_and_ane: throws, as the engine");
     }
     std::error_code ec;
     check(!fs::exists(cache, ec), "eligibility creates no cache directory");

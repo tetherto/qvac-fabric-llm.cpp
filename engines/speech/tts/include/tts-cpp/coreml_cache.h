@@ -40,8 +40,10 @@ TTS_CPP_API std::string coreml_capabilities_json();
 //   {schema, generate, state, reason, template_id, cache_dir,
 //    templates: [{id, stage, generate, state, reason, compute_units}]}
 // Without `gguf_path` only a stage with a single template can generate;
-// otherwise the reason is gguf_required. Throws std::invalid_argument for an
-// empty family and for options the engines reject.
+// otherwise the reason is gguf_required. Pocket's stages match different
+// GGUFs (the step the flow LM's, Mimi the codec's): ask once with each; the
+// other stage answers no_template. Throws std::invalid_argument for an empty
+// family and for options the engines reject.
 TTS_CPP_API std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlOptions & options,
                                                 const std::string & family, const std::string & gguf_path = {});
 

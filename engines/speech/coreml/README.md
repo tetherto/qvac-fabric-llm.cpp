@@ -414,18 +414,21 @@ or free space.
                 "state": "", "reason": "", "compute_units": "all"}]}
 ```
 
-`templates` has one entry per template of the family; `state` and `reason`
-are the slot state and reason the engine would report: `disabled` (`use=off`,
+`templates` has one entry per template of the family; `state` and `reason` are
+the slot state and reason the engine would report: `disabled` (`use=off`,
 `<P>_COREML_DISABLE`, `generate=never`), `unsupported` (`build`, `platform`,
 `no_cache_dir`, `os`, `device`, `unvalidated_units`, `cache_fs: ...`),
 `absent` (`no sidecar`) or `no_template` (with the match failure); both are
 empty when the template would generate. Without `gguf_path`, a stage with a
 single template counts as matched and a stage with several answers
-`no_template` / `gguf_required`. The top level is the first template that
-would generate, else the first that matched, else the first; `template_id` is
-set only when it generates. A family the library does not embed answers
-`absent` / `no sidecar`. It throws `std::invalid_argument` for an empty family
-and for options the engine rejects (an unknown `compute_units`).
+`no_template` / `gguf_required`. A family whose stages match different GGUFs
+(Pocket: the step the flow LM's, Mimi the codec's) is asked once per GGUF; the
+other stage answers `no_template` with its match failure. The top level is the
+first template that would generate, else the first that matched, else the
+first; `template_id` is set only when it generates. A family the library does
+not embed answers `absent` / `no sidecar`. It throws `std::invalid_argument`
+for an empty family and for options the engine rejects (an unknown
+`compute_units`).
 
 | Engine | Family | Environment prefix |
 |---|---|---|
