@@ -1047,12 +1047,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // ubatch's pools, so prompt ubatches and steps of several sequences (whose pools add up in a unified cache) lose to
     // top_k (M5 Ultra, Qwen4-35B-A3B DFlash2, 8 slots of 67584: 16k prompt 2.95 -> 2.17 s, 64k at 8 users 174 -> 120
     // ms/step with the select off)
-    // Only in graphs with a scheduler of their own shape (the graph cache), as the dense lists: the main scheduler plans
-    // one worst-case graph of each kind, and a select it planned for one sequence would be planned again for the top_k
-    // of several
+    // and at most LLAMA_TOP_K_SEL_MAXP pools (65536, Metal's kernel_top_k_rows_sel): past that the scheduler would run
+    // the select on the CPU. Only in graphs with a scheduler of their own shape (the graph cache), as the dense lists:
+    // the main scheduler plans one worst-case graph of each kind, and a select it planned for one sequence would be
+    // planned again for the top_k of several
     static const int64_t sel_maxt = getenv("LLAMA_TOP_K_SEL_MAXT") ? atoll(getenv("LLAMA_TOP_K_SEL_MAXT")) : 64;
+    static const int64_t sel_maxp = getenv("LLAMA_TOP_K_SEL_MAXP") ? atoll(getenv("LLAMA_TOP_K_SEL_MAXP")) : 65536;
     if (inp_kpool->n_group == 1 && cparams.fused_top_k_sel && sched_per_shape && ubatch.n_seqs_unq == 1 &&
-            n_tokens <= sel_maxt) {
+            n_tokens <= sel_maxt && n_pool <= sel_maxp) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, 1);
