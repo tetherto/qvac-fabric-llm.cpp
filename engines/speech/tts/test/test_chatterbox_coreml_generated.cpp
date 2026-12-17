@@ -816,6 +816,17 @@ void rebound_on_replacement(const std::string & twin) {
     cb::s3gen_sidecars::release_all();
 }
 
+// A load the runner refuses before Core ML sees it (a path that is not
+// UTF-8) says why: a null load never reports kind OK.
+void runner_path_refusal() {
+    const std::string not_utf8 = test_tmpdir() + "/\xff\xfe.mlmodelc";
+    moss_coreml_load_error error{};
+    moss_coreml_model * model = moss_coreml_load_function_ex(not_utf8.c_str(), "cpu_and_ane", nullptr, &error);
+    check(model == nullptr && error.kind != MOSS_COREML_LOAD_OK,
+          "the runner refuses a path that is not UTF-8 with a reason (kind " + std::to_string(error.kind) + ")");
+    if (model) moss_coreml_free(model);
+}
+
 // A copy of `twin` at `out` with tensor `name` retyped to another type of the
 // same element size (f16 to bf16, f32 to i32): a recipe that allows only f32
 // and f16 for it then refuses the GGUF on that tensor alone.
@@ -1524,6 +1535,7 @@ int hermetic(const std::vector<std::string> & twins) {
     for (const std::string & t : twins) refused_match_replanned(t);
     for (const std::string & t : twins) loaded_file_matched(t);
     mtl_mismatch_reason(twins);
+    runner_path_refusal();
     if (!twins.empty()) {
         status_os_floor(twins.front());
         fit_json_error_unassessed(twins.front());

@@ -208,7 +208,9 @@ int64_t expected_warm_load_ms(s3gen_stage stage, int width, size_t functions, bo
 // resource code never counts against the artifact, and only the same failure
 // in another process makes it deterministic. A loaded model whose binding
 // buffers could not be allocated is transient with a resource code (the
-// runner's NSError, else NSPOSIXErrorDomain ENOMEM): never quarantined.
+// runner's NSError, else NSPOSIXErrorDomain ENOMEM): never quarantined. A
+// path the runner cannot pass to Core ML, and a null load with no kind, are
+// deterministic: retrying cannot change them.
 pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest & req) {
     const std::string what =
         "chatterbox: cannot load Core ML " + req.stage + " " + req.artifact_path + " (" + req.function + ")";
@@ -224,7 +226,12 @@ pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest &
                                          std::to_string(e.code) + ")",
                                      "NSPOSIXErrorDomain", ENOMEM);
     }
-    return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
+    if (e.kind == MOSS_COREML_LOAD_PATH) return pcm::Error::deterministic(what + ": the path is not valid UTF-8");
+    if (e.kind == MOSS_COREML_LOAD_FRAMEWORK) {
+        if (e.domain[0] == '\0') return pcm::Error::transient(what + ": Core ML returned no model and no error");
+        return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
+    }
+    return pcm::Error::deterministic(what + ": the runner returned no model and no reason");
 }
 
 // The runtime's loader for every Chatterbox function (a plain function
