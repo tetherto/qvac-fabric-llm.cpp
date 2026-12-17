@@ -455,6 +455,8 @@ jobs:
       # check the generated charge is the same with an empty and a full cache
       # and with fresh and stale hints, the memory-degrade near the budget,
       # and the status of compute units the templates were not validated for.
+      # A generated EOU encoder that Core ML refuses is quarantined and
+      # generated again.
       - name: Test (generated diarizers, MOSS-Transcribe and EOU encoders on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -471,7 +473,8 @@ jobs:
             --require test-sortformer-diarizer-coreml-require \
             --require test-parakeet-coreml-stream-window-gate-generated-eou \
             --require test-parakeet-coreml-stream-wer-generated-eou \
-            --require test-fit-coreml-generated-eou-encoder
+            --require test-fit-coreml-generated-eou-encoder \
+            --require test-parakeet-coreml-refused-generated-eou
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
