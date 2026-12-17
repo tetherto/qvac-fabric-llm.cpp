@@ -10,7 +10,9 @@
 #
 # Needs these repository secrets:
 #   AWS_OIDC_ROLE_ARN                         a role this repository may assume, allowed to use the Device Farm
-#                                             project and to read the model bucket
+#                                             project and to read the model bucket. Its maximum session duration
+#                                             (MaxSessionDuration) must be at least 7200 seconds: IAM's default of
+#                                             one hour refuses the two-hour session a shard asks for
 #   AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH  the Device Farm project the runs are scheduled in
 #   MODEL_S3_BUCKET                           the bucket of the model registry
 # and, to sign the iPhone app with a team's own identity instead of ad hoc:
@@ -61,6 +63,7 @@ env:
   JQ_MACOS_SHA256: a9fe3ea2f86dfc72f6728417521ec9067b343277152b114f4e98d8cb0e263603
   DEVICE_FARM_REGION: us-west-2
   MODEL_REGION: eu-central-1
+  SESSION_SECONDS: "7200"
   JOB_TIMEOUT_MINUTES: "100"
   BENCH_BUDGET_MINUTES: "80"
   WAIT_SECONDS: "6600"
@@ -122,17 +125,14 @@ jobs:
         working-directory: speech-bench/src/speech
         env:
           FAMILIES: ${{ needs.plan.outputs.android-families }}
-          QUICK: ${{ inputs.quick && '--quick' || '' }}
+          QUICK: ${{ inputs.quick }}
         run: |
           set -euo pipefail
           bash "$BENCH_TOOLS/build-opencl-android.sh" --out "$RUNNER_TEMP/opencl-android"
-          {
-            echo "TARGET=android"
-            echo "ENGINE_BRANCH=$GITHUB_REF_NAME"
-            echo "ANDROID_OPENCL_DIR=$RUNNER_TEMP/opencl-android"
-          } > "$BENCH_HOME/config.env"
-          chmod 600 "$BENCH_HOME/config.env"
-          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" $QUICK
+          bash "$BENCH_TOOLS/write-config.sh" --out "$BENCH_HOME/config.env" TARGET=android "ENGINE_BRANCH=$GITHUB_REF_NAME" \
+            "ANDROID_OPENCL_DIR=$RUNNER_TEMP/opencl-android"
+          if [ "$QUICK" = "true" ]; then set -- --quick; else set --; fi
+          bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" "$@"
           bash "$BENCH_TOOLS/build-stub-app.sh" --out "$RUNNER_TEMP/package/speech-bench-host.apk"
           cp "$BENCH_TOOLS/devicefarm/android-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
           tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
@@ -150,10 +150,14 @@ jobs:
     timeout-minutes: 90
     env:
       BENCH_HOME: ${{ github.workspace }}/speech-bench
-      KEYCHAIN: ${{ runner.temp }}/speech-bench.keychain-db
-      PROFILE: ${{ runner.temp }}/speech-bench.mobileprovision
       BUNDLE_ID: ${{ vars.SPEECH_BENCH_IOS_BUNDLE_ID }}
     steps:
+      - name: Place the signing files
+        run: |
+          {
+            echo "KEYCHAIN=$RUNNER_TEMP/speech-bench.keychain-db"
+            echo "PROFILE=$RUNNER_TEMP/speech-bench.mobileprovision"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: speech-bench/src/speech
@@ -192,23 +196,17 @@ jobs:
         working-directory: speech-bench/src/speech
         env:
           FAMILIES: ${{ needs.plan.outputs.ios-families }}
-          QUICK: ${{ inputs.quick && '--quick' || '' }}
+          QUICK: ${{ inputs.quick }}
           IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           set -euo pipefail
-          {
-            echo "TARGET=ios"
-            echo "IOS_PLATFORM=device"
-            echo "ENGINE_BRANCH=$GITHUB_REF_NAME"
-            if [ -n "$BUNDLE_ID" ]; then echo "IOS_BENCH_BUNDLE_ID=$BUNDLE_ID"; fi
-            if [ -n "$IDENTITY" ]; then
-              echo "IOS_SIGN_IDENTITY=$IDENTITY"
-              echo "IOS_PROVISIONING_PROFILE=$PROFILE"
-            fi
-          } > "$BENCH_HOME/config.env"
-          chmod 600 "$BENCH_HOME/config.env"
+          set -- TARGET=ios IOS_PLATFORM=device "ENGINE_BRANCH=$GITHUB_REF_NAME"
+          if [ -n "$BUNDLE_ID" ]; then set -- "$@" "IOS_BENCH_BUNDLE_ID=$BUNDLE_ID"; fi
+          if [ -n "$IDENTITY" ]; then set -- "$@" "IOS_SIGN_IDENTITY=$IDENTITY" "IOS_PROVISIONING_PROFILE=$PROFILE"; fi
+          bash "$BENCH_TOOLS/write-config.sh" --out "$BENCH_HOME/config.env" "$@"
+          if [ "$QUICK" = "true" ]; then set -- --quick; else set --; fi
           bash "$BENCH_TOOLS/make-bundle.sh" --out "$RUNNER_TEMP/package/bundle" --families "$FAMILIES" --jq "$RUNNER_TEMP/jq" \
-            --host-app "$RUNNER_TEMP/package/speech-bench-host.ipa" $QUICK
+            --host-app "$RUNNER_TEMP/package/speech-bench-host.ipa" "$@"
           cp "$BENCH_TOOLS/devicefarm/ios-test-spec.yml" "$RUNNER_TEMP/package/test-spec.yml"
           tar -czf "$RUNNER_TEMP/speech-bench-bundle.tar.gz" -C "$RUNNER_TEMP/package" .
       - name: Remove the signing identity
@@ -239,11 +237,11 @@ jobs:
     env:
       PROJECT_ARN: ${{ secrets.AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH }}
       SHARD: ${{ matrix.row.machine }}-shard-${{ matrix.row.shard }}
-      PACKAGE: ${{ runner.temp }}/package
     steps:
       - name: Require the Device Farm project
         run: |
           [ -n "$PROJECT_ARN" ] || { echo "::error::the secret AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH is not set"; exit 1; }
+          echo "PACKAGE=$RUNNER_TEMP/package" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: speech-bench-bundle-${{ matrix.row.target }}
@@ -258,7 +256,7 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
           aws-region: ${{ env.DEVICE_FARM_REGION }}
-          role-duration-seconds: 7200
+          role-duration-seconds: ${{ env.SESSION_SECONDS }}
       - name: Presign the shard's models
         env:
           BUCKET: ${{ secrets.MODEL_S3_BUCKET }}
@@ -370,11 +368,19 @@ jobs:
         with:
           pattern: speech-bench-shard-*
           path: ${{ runner.temp }}/shards
+      # The plan tells the collection which shards were expected, so one that returned nothing is reported, not dropped.
       - name: Merge the shards per phone
+        env:
+          PLAN: ${{ needs.plan.outputs.matrix }}
         run: |
           set -euo pipefail
-          bash "$BENCH_TOOLS/collect-results.sh" --from "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/results"
-          jq -r '"- \(.machine): \(.families) on \(.backends)"' "$RUNNER_TEMP"/results/*/run.json >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/shards"
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          bash "$BENCH_TOOLS/collect-results.sh" --from "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/results" \
+            --plan "$RUNNER_TEMP/plan.json" --families-json "$BENCH_TOOLS/../desktop-weekly/families.json"
+          jq -r '"- \(.machine): \(.families) on \(.backends)" + (if (.missing_shards | length) > 0
+            then ", no results from shard " + ([.missing_shards[].shard | tostring] | join(", ")) else "" end)' \
+            "$RUNNER_TEMP"/results/*/run.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: speech-bench-mobile-results

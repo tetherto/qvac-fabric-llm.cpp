@@ -117,6 +117,16 @@ require_reachable_target() {
   target_is_reachable || fail "$(unreachable_target_message)"
 }
 
+hold_phone() {
+  target_is_phone || return 0
+  acquire_gpu_lock || fail "$(on_phone device_id) is in use by another benchmark ($(lock_holder)); waited $LOCK_WAIT_HOURS hours"
+}
+
+hold_host_gpu() {
+  target_is_host || return 0
+  acquire_gpu_lock || fail "GPU busy for $LOCK_WAIT_HOURS hours"
+}
+
 run_under_gpu_lease() {
   exec "$GPU_LEASE_TOOL" -n 1 --timeout "$(gpu_lease_timeout_seconds)" -- /bin/bash "${BASH_SOURCE[0]}" "$@"
 }
@@ -170,9 +180,10 @@ main() {
   prepare_run_dir
   STARTED="$(utc_now)"
   log "start $(run_name) backends=$(resolve_backends)"
-  require_reachable_target
   take_run_lock || fail "another weekly.sh run holds $(run_lock_dir) ($(run_lock_holder))"
   keep_awake
+  hold_phone
+  require_reachable_target
   if [ "$UPDATE" = 1 ]; then update_sources || fail "source update failed"; fi
   [ -d "$ENGINE_CHECKOUT/.git" ] || fail "no engine checkout at $ENGINE_CHECKOUT"
   engine_source_present || fail "no engine sources at $ENGINE_SRC"
@@ -187,7 +198,7 @@ main() {
   FAMILIES="$(families_fitting_target "$FAMILIES")"
   export SELECTED_FAMILIES="$FAMILIES"
   bash "$TOOLS_DIR/machine-info.sh" > "$RUN_DIR/machine.json"
-  acquire_gpu_lock || fail "GPU busy for $LOCK_WAIT_HOURS hours"
+  hold_host_gpu
   bench_all_backends "$FAMILIES" "$RUN_DIR"
   release_gpu_lock
   bash "$TOOLS_DIR/collect-pins.sh" "$FAMILIES" > "$RUN_DIR/pins.json"

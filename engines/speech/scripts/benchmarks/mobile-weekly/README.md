@@ -64,7 +64,8 @@ ANDROID_OPENCL_DIR=/path/to/opencl-android
 
 `build-opencl-android.sh --out /path/to/opencl-android` writes the OpenCL headers and the link stub once. Then
 `weekly.sh --quick --no-mail` is the smoke run and `weekly.sh` the full one. The run locks the phone
-(`/tmp/phone-bench-<serial>.lock`), not the host GPU.
+(`/tmp/phone-bench-<serial>.lock`), not the host GPU, and takes that lock before it first contacts the phone: a
+second run against the same phone waits instead of restarting the app the first one is measuring.
 
 ## An iPhone or a simulator on a Mac
 
@@ -106,12 +107,15 @@ saves <phone>/runs/<date>, writes summary.json and report.md, mails when configu
   (`registry-urls.json` in the package). Hugging Face files are fetched by their pinned URL and checked against
   their pinned sha256 on the test host.
 - `presign-models.sh` gives each of those registry files its URL; a file the bucket lacks gets a warning and only
-  the families that need it fail.
+  the families that need it fail. On the test host a download is retried only after a transient failure and never
+  past the shard's time budget, so a refused URL costs one request, not the shard.
 - `devicefarm/android-test-spec.yml` and `devicefarm/ios-test-spec.yml` run `run-bundle.sh` on the test host. It
   provisions the models, runs the shard and leaves `speech-bench-results.tar.gz` in the Device Farm artifacts.
   Cells that would start after the time budget are reported with status `budget` instead of being cut off by
   Device Farm.
-- `collect-results.sh` merges the shard archives into one result tree per phone.
+- `collect-results.sh` merges the shard archives into one result tree per phone. It reads the plan, so a shard
+  that returned no archive keeps its cells in the report with status `incomplete` and is listed under
+  `missing_shards` in `run.json`; a phone none of whose shards returned still gets a report.
 - `trigger.sh` starts the workflow, waits, downloads the result tree and writes the report on the machine that
   started it: `~/speech-bench-mobile/<phone>/runs/<date>/` has the same layout as a desktop run directory.
 
@@ -140,12 +144,13 @@ repository secrets, which this repository does not have yet:
 
 | secret | what it is |
 |---|---|
-| `AWS_OIDC_ROLE_ARN` | a role this repository may assume, allowed to use the Device Farm project and to read the model bucket |
+| `AWS_OIDC_ROLE_ARN` | a role this repository may assume, allowed to use the Device Farm project and to read the model bucket. Its maximum session duration (`MaxSessionDuration`) must be at least 7200 seconds: a shard asks for a two-hour session, and IAM's default of one hour refuses it before anything is scheduled |
 | `AWS_DEVICE_FARM_PROJECT_ARN_SPEECH_BENCH` | the Device Farm project the runs are scheduled in |
 | `MODEL_S3_BUCKET` | the bucket of the model registry |
 | `SPEECH_BENCH_IOS_CERTIFICATE_P12`, `SPEECH_BENCH_IOS_CERTIFICATE_PASSWORD`, `SPEECH_BENCH_IOS_PROVISIONING_PROFILE` | optional: a signing identity and profile for the iPhone app, base64 for the two files; the variable `SPEECH_BENCH_IOS_BUNDLE_ID` is the bundle id the profile covers |
 
 A `workflow_dispatch` workflow can only be started once its file is on the default branch, `master`.
+`speech-benchmark-mobile-lint.yml` runs actionlint on it in every pull request that changes it.
 
 The phones in `devices.json` are Device Farm model names (`Samsung Galaxy S25`, `Apple iPhone 17`). A name the
 fleet does not have fails when the run is scheduled.
@@ -193,12 +198,13 @@ Mail uses the same `MAIL_TO` and SMTP settings as the desktop report, one messag
 | `plan-shards.sh` | phones and families to a shard matrix |
 | `make-bundle.sh`, `run-bundle.sh` | pack a prebuilt bench home, and run it on the host the phone is attached to |
 | `presign-models.sh` | download URLs for a shard's registry model files |
+| `write-config.sh` | writes a `config.env` with every value quoted for the shell |
 | `build-stub-app.sh` | the placeholder app Device Farm installs on Android |
 | `devicefarm/android-test-spec.yml`, `devicefarm/ios-test-spec.yml` | the Device Farm test specs |
 | `devicefarm/open-appium-session.sh` | opens the Appium session the iPhone app is started through |
 | `collect-results.sh` | shard archives to one result tree per phone |
 | `trigger.sh` | start the workflow from a lab machine and save the results there |
-| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `xcrun`, `gh`, `pymobiledevice3`, Appium and `aws` |
+| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `xcrun`, `gh`, `pymobiledevice3`, Appium, `aws` and a failing `curl` |
 
 ## Tests
 

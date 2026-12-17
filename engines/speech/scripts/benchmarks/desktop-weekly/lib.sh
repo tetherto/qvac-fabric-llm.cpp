@@ -786,6 +786,7 @@ device_is_cool() { [ "$(device_thermal_status)" = "$DEVICE_COOL_THERMAL_STATUS" 
 wait_for_cool_device() {
   local deadline=$(( $(epoch_now) + DEVICE_COOL_WAIT_MINUTES * SECONDS_PER_MINUTE ))
   until device_is_cool; do
+    if run_budget_spent; then log "device still warm when the run's time budget ran out (thermal status $(device_thermal_status))"; return 0; fi
     if [ "$(epoch_now)" -ge "$deadline" ]; then log "device still warm after $DEVICE_COOL_WAIT_MINUTES minutes (thermal status $(device_thermal_status))"; return 0; fi
     sleep "$DEVICE_COOL_POLL_SECONDS"
   done
@@ -955,6 +956,7 @@ run_family() {
   if run_budget_spent; then skip_cell_over_budget "$family" "$backend" "$out"; return 0; fi
   evict_page_cache
   wait_for_target_ready
+  if run_budget_spent; then skip_cell_over_budget "$family" "$backend" "$out"; return 0; fi
   log "run $family on $backend"
   write_host_load "$(host_load_file "$out")"
   start_gpu_sampler "$results/$family.gpu.csv"

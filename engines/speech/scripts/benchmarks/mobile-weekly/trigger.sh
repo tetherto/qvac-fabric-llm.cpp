@@ -5,6 +5,8 @@ readonly MOBILE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DEFAULT_GITHUB_REPO="tetherto/qvac-fabric"
 readonly DEFAULT_WORKFLOW="speech-benchmark-mobile.yml"
 readonly RESULTS_ARTIFACT="speech-bench-mobile-results"
+readonly RUN_TITLE_PREFIX="speech-benchmark-mobile"
+readonly RUN_LIST_LIMIT=50
 readonly RUN_LOOKUP_ATTEMPTS=30
 readonly RUN_LOOKUP_SECONDS="${RUN_LOOKUP_SECONDS:-10}"
 readonly RUN_WATCH_SECONDS="${RUN_WATCH_SECONDS:-60}"
@@ -61,9 +63,12 @@ dispatch_workflow() {
     -f families="$FAMILIES_REQUEST" -f quick="$(quick_flag)" -f request_id="$1"
 }
 
+run_title() { echo "$RUN_TITLE_PREFIX $1"; }
+
 lookup_run() {
-  gh run list --repo "$GITHUB_REPO" --workflow "$WORKFLOW" --limit 20 --json databaseId,displayTitle \
-    --jq "map(select(.displayTitle | contains(\"$1\"))) | first | .databaseId // empty"
+  gh run list --repo "$GITHUB_REPO" --workflow "$WORKFLOW" --limit "$RUN_LIST_LIMIT" --json databaseId,displayTitle,headBranch |
+    jq -r --arg title "$(run_title "$1")" --arg ref "$FABRIC_REF" \
+      'map(select(.displayTitle == $title and .headBranch == $ref)) | first | .databaseId // empty'
 }
 
 find_run() {

@@ -76,6 +76,7 @@ make_repo() {
 
 setup_home() {
   export BENCH_HOME="$TMP/home" CONFIG_FILE="$TMP/none" KILL_GRACE_SECONDS=1 DEADLINE_POLL_SECONDS=1 LOCK_POLL_SECONDS=1
+  export DEVICE_COOL_POLL_SECONDS=1
   mkdir -p "$BENCH_HOME/runs"
   make_repo "$BENCH_HOME/src/speech"
   mkdir -p "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/parakeet/test/samples"
@@ -869,6 +870,43 @@ check_ios_target() {
   ok "an iOS target builds and runs through the host app, asks it for memory, heat and the device description, and reports no load"
 }
 
+run_weekly_against_busy_iphone() {
+  GPU_LOCK="$TMP/busy-iphone.lock" LOCK_WAIT_HOURS=0 FAKE_XCRUN_LOG="$TMP/busy-iphone-xcrun.log" \
+    bash "$HERE/weekly.sh" --no-update --no-mail --label busy-iphone > /dev/null 2>&1
+}
+
+check_busy_iphone_is_left_alone() {
+  local status=0 run="$BENCH_HOME/runs/$(date +%F)-busy-iphone"
+  echo "another benchmark" > "$TMP/busy-iphone.lock"
+  : > "$TMP/busy-iphone-xcrun.log"
+  ( use_fake_iphone "$TMP/iphone"
+    link_mobile_tools
+    run_weekly_against_busy_iphone ) || status=$?
+  rm -f "$(mobile_tools_dir)"
+  [ "$status" = 1 ] || fail "a weekly.sh run against an iPhone another run holds did not stop (exit $status)"
+  grep -q "IPHONE1 is in use by another benchmark (another benchmark)" "$run/FAILED" || fail "the busy iPhone was not named: $(cat "$run/FAILED" 2> /dev/null)"
+  [ ! -s "$TMP/busy-iphone-xcrun.log" ] || fail "the held iPhone was touched before its lock was taken: $(cat "$TMP/busy-iphone-xcrun.log")"
+  [ "$(cat "$TMP/busy-iphone.lock")" = "another benchmark" ] || fail "the other run's lock was changed"
+  [ ! -e "$BENCH_HOME/run.lock" ] || fail "the stopped run left its run lock"
+  rm -rf "${run:?}"
+  ok "a run against a phone another run holds stops before it probes the phone, so the running app is not restarted"
+}
+
+check_cooldown_stops_at_run_budget() {
+  make_fake_phone "$TMP/warm-phone"
+  ( use_fake_phone "$TMP/warm-phone"
+    export FAKE_THERMAL_STATUS=2
+    DEVICE_COOL_WAIT_MINUTES=20
+    RUN_DEADLINE_EPOCH=$(( $(epoch_now) + MIN_CELL_MINUTES * SECONDS_PER_MINUTE + 2 ))
+    mkdir -p "$TMP/warm-budget"
+    run_family parakeet-tdt cpu "$TMP/warm-budget" > "$TMP/warm-budget.log" 2>&1
+    [ "$(jq -r .status "$TMP/warm-budget/parakeet-tdt.json")" = "budget" ] ||
+      fail "a cell whose budget ran out while the phone cooled was recorded as $(jq -r .status "$TMP/warm-budget/parakeet-tdt.json")"
+    grep -q "still warm when the run's time budget ran out" "$TMP/warm-budget.log" || fail "the cut cooling wait was not logged: $(cat "$TMP/warm-budget.log")"
+    if grep -q "run parakeet-tdt on cpu" "$TMP/warm-budget.log"; then fail "the cell was started after its budget ran out"; fi ) || exit 1
+  ok "cooling stops when the run's time budget is spent and the cell is reported as over budget instead of started"
+}
+
 check_run_budget() {
   ( [ "$(cell_timeout_minutes parakeet-tdt)" = 20 ] || fail "cell timeout without a run deadline"
     if run_budget_spent; then fail "a run without a deadline reported a spent budget"; fi
@@ -998,7 +1036,9 @@ main() {
   check_info_scripts
   check_phone_target
   check_ios_target
+  check_busy_iphone_is_left_alone
   check_run_budget
+  check_cooldown_stops_at_run_budget
   check_override_pins
   check_nvcc_release
   check_input_validation

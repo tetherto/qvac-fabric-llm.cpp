@@ -18,6 +18,9 @@ readonly IOS_WORK_DIR="Documents/speech-bench"
 readonly IOS_BUNDLE_ID="to.tether.qvac.SpeechBenchHost"
 readonly FARM_SESSION_URL="http://appium.test/wd/hub/session/fake-session"
 readonly FARM_RUNNING_POLLS=2
+readonly WORKFLOW_FILE="$ENGINE/../../.github/workflows/speech-benchmark-mobile.yml"
+readonly AWKWARD_REF="bench/o'connor \$(id)"
+readonly TRANSIENT_FAILURES=2
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
@@ -150,6 +153,8 @@ check_plan_packs_shards() {
   [ "$(plan --devices phone-three --shard-minutes 70 | jq -c '[.[].families]')" = '["a,b,c"]' ] ||
     fail "a device without measurements did not pack with the minutes of the device it names"
   [ "$(jq -c '[.[] | .platform + ":" + .target] | unique' "$TMP/plan.json")" = '["Android:android","iOS:ios"]' ] || fail "platforms of the plan rows"
+  [ "$(jq -c '[.[] | .target + " " + .backends] | unique' "$TMP/plan.json")" = '["android cpu,opencl","ios cpu,metal"]' ] ||
+    fail "backends of the plan rows: $(cat "$TMP/plan.json")"
   jq -e 'all(.[]; .model != null and (has("skip_families") or has("family_minutes") or has("minutes_like") | not))' "$TMP/plan.json" > /dev/null ||
     fail "plan rows lack the device fields"
   [ "$(plan --devices phone-one --families c | jq -c '[.[].families]')" = '["c"]' ] || fail "--devices and --families were not applied"
@@ -175,6 +180,54 @@ check_models_download_from_urls() {
   ok "with a URL list, registry files are downloaded from it and the URLs stay out of the log"
 }
 
+fetch_from_url_list() {
+  CONFIG_FILE="$TMP/none" BENCH_HOME="$TMP/retry-home" FAMILIES_JSON="$TMP/retry-families.json" REGISTRY_URLS_FILE="$TMP/retry-urls.json" \
+    DOWNLOAD_CURL="$SUPPORT/failing-curl" FAKE_CURL_LOG="$TMP/curl.log" DOWNLOAD_FIRST_BACKOFF_SECONDS=0 \
+    bash "$DESKTOP/fetch-models.sh" a > "$TMP/retry.log" 2>&1
+}
+
+curl_calls() { wc -l < "$TMP/curl.log" | tr -d ' '; }
+
+check_downloads_retry_transient_failures_only() {
+  mkdir -p "$TMP/retry-home"
+  jq -n --argjson spec "$(family_spec bin/a 20)" '{a: ($spec + {provision: [{registry: "group/2026/a.gguf"}]})}' > "$TMP/retry-families.json"
+  echo '{"group/2026/a.gguf": "https://models.example/a.gguf?signature=secret"}' > "$TMP/retry-urls.json"
+  : > "$TMP/curl.log"
+  if fetch_from_url_list; then fail "a refused download did not count as a failure"; fi
+  [ "$(curl_calls)" = 1 ] || fail "a download the server refuses was tried $(curl_calls) times"
+  grep -q "failed for good (curl exit 22, HTTP 403)" "$TMP/retry.log" || fail "the refusal was not logged: $(cat "$TMP/retry.log")"
+  if grep -q "max-time" "$TMP/curl.log"; then fail "a run without a deadline limited its download time"; fi
+  if grep -q "signature=secret" "$TMP/retry.log"; then fail "a download URL was written to the log"; fi
+  : > "$TMP/curl.log"
+  FAKE_CURL_HTTP_STATUS=503 FAKE_CURL_FAILURES="$TRANSIENT_FAILURES" RUN_DEADLINE_EPOCH=$(( $(date +%s) + 600 )) fetch_from_url_list ||
+    fail "a download that fails twice with a transient status was given up: $(cat "$TMP/retry.log")"
+  [ "$(curl_calls)" = $(( TRANSIENT_FAILURES + 1 )) ] || fail "transient failures were retried $(curl_calls) times"
+  [ "$(cat "$TMP/retry-home/models/store/a.gguf")" = "weights" ] || fail "the retried download was not stored"
+  grep -Eq -- "--max-time (5[0-9][0-9]|600) " "$TMP/curl.log" || fail "a download was not limited to the time the run has left: $(cat "$TMP/curl.log")"
+  rm -rf "$TMP/retry-home/models"
+  : > "$TMP/curl.log"
+  if RUN_DEADLINE_EPOCH=$(( $(date +%s) - 1 )) fetch_from_url_list; then fail "a download past the run's deadline did not count as a failure"; fi
+  [ "$(curl_calls)" = 0 ] || fail "a download started after the run's deadline"
+  grep -q "time budget ran out before a.gguf was downloaded" "$TMP/retry.log" || fail "the spent budget was not logged: $(cat "$TMP/retry.log")"
+  ok "a download is retried only after a transient failure, stops at a refusal, and never runs past the run's deadline"
+}
+
+check_config_writer_quotes_values() {
+  local config="$TMP/quoted/config.env"
+  bash "$HERE/write-config.sh" --out "$config" TARGET=android "ENGINE_BRANCH=$AWKWARD_REF" "ANDROID_OPENCL_DIR=$TMP/open cl" ||
+    fail "write-config.sh failed"
+  ( . "$DESKTOP/lib.sh"
+    CONFIG_FILE="$config" BENCH_HOME="$TMP/quoted" load_config
+    [ "$ENGINE_BRANCH" = "$AWKWARD_REF" ] || fail "a branch name with an apostrophe was read back as: $ENGINE_BRANCH"
+    [ "$ANDROID_OPENCL_DIR" = "$TMP/open cl" ] || fail "the setting after the branch name was lost: $ANDROID_OPENCL_DIR" ) || exit 1
+  [ "$(ls -l "$config" | cut -c5-10)" = "------" ] || fail "the written config is not private"
+  if bash "$HERE/write-config.sh" --out "$config" "NOT A NAME=1" 2> /dev/null; then fail "a malformed setting name was accepted"; fi
+  if bash "$HERE/write-config.sh" --out "$config" 2> /dev/null; then fail "an empty config was accepted"; fi
+  [ "$(grep -c 'write-config.sh' "$WORKFLOW_FILE")" = 2 ] || fail "the workflow does not write both bundle configs through write-config.sh"
+  if grep -q 'echo "ENGINE_BRANCH=' "$WORKFLOW_FILE"; then fail "the workflow writes the branch name unquoted"; fi
+  ok "the bundle config keeps a branch name with an apostrophe intact and the settings after it readable"
+}
+
 make_fake_device() {
   mkdir -p "$TMP/device-bin" "$TMP/tmp"
   printf '#!/bin/sh\necho "Thermal Status: 0"\necho "GLES: Test GPU"\n' > "$TMP/device-bin/dumpsys"
@@ -196,7 +249,7 @@ make_fake_bundle() {
 
 run_bundle() {
   env -u CONFIG_FILE -u BENCH_HOME TMPDIR="$TMP/tmp" ADB="$SUPPORT/adb" FAKE_DEVICE_BIN="$TMP/device-bin" ANDROID_BENCH_DIR="$TMP/device" \
-    bash "$HERE/run-bundle.sh" --bundle "$TMP/bundle" "$@"
+    bash "$HERE/run-bundle.sh" --bundle "${FAKE_BUNDLE:-$TMP/bundle}" "$@"
 }
 
 check_bundle_runs_on_a_device() {
@@ -231,6 +284,24 @@ check_bundle_skips_shard_cells() {
   ok "a shard file's skipped cells are not run and are recorded with the results"
 }
 
+check_bundle_survives_refused_model() {
+  local bundle="$TMP/refused-bundle" out="$TMP/refused-out"
+  make_fake_bundle "$bundle"
+  jq '."tool-family".provision = [{registry: "group/2026/refused.gguf"}]' "$TMP/bundle/home/families.json" > "$bundle/home/families.json"
+  echo '{"group/2026/refused.gguf": "https://models.example/refused.gguf?signature=secret"}' > "$TMP/refused-urls.json"
+  echo '{"machine": "refused-phone", "families": "tool-family", "budget_minutes": 10}' > "$TMP/refused-shard.json"
+  : > "$TMP/refused-curl.log"
+  FAKE_BUNDLE="$bundle" DOWNLOAD_CURL="$SUPPORT/failing-curl" FAKE_CURL_LOG="$TMP/refused-curl.log" \
+    run_bundle --shard "$TMP/refused-shard.json" --registry-urls "$TMP/refused-urls.json" --out "$out" > "$TMP/refused.log" 2>&1 ||
+    fail "a refused model download stopped the shard: $(cat "$TMP/refused.log")"
+  [ "$(wc -l < "$TMP/refused-curl.log" | tr -d ' ')" = 1 ] || fail "the refused download was retried: $(cat "$TMP/refused-curl.log")"
+  grep -Eq -- "--max-time [1-9][0-9]* " "$TMP/refused-curl.log" || fail "the shard's download was not limited to its budget: $(cat "$TMP/refused-curl.log")"
+  tar -xzf "$out/speech-bench-results.tar.gz" -C "$TMP" ./run.json ./logs/fetch-models.log || fail "the shard wrote no results archive"
+  grep -q "failed for good" "$TMP/logs/fetch-models.log" || fail "the archive does not say why the model is missing"
+  [ -f "$out/results/cpu/tool-family.json" ] || fail "the shard did not go on to its cells"
+  ok "a model download the server refuses is tried once and the shard still writes its results archive"
+}
+
 archive_shard() {
   local name="$1" family="$2" shard="$TMP/shard-$1"
   mkdir -p "$shard/results/cpu" "$shard/logs" "$TMP/downloads/$name"
@@ -242,6 +313,48 @@ archive_shard() {
   jq -n --arg family "$family" --arg started "$3" --arg finished "$4" \
     '{machine: "phone", started: $started, finished: $finished, backends: "cpu", requested_families: $family, families: $family}' > "$shard/run.json"
   tar -czf "$TMP/downloads/$name/run_speech-bench-results.tar.gz" -C "$shard" .
+}
+
+plan_row() {
+  jq -cn --arg machine "$1" --argjson shard "$2" --arg families "$3" \
+    '{machine: $machine, shard: $shard, families: $families, backends: "cpu,opencl", skip_cells: "c:opencl"}'
+}
+
+summarize_collected() {
+  local tree="$1"
+  python3 "$DESKTOP/summarize.py" --run-dir "$tree" --families "$TMP/collect-families.json" --backends "$(jq -r .backends "$tree/run.json")" \
+    --families-selected "$(jq -r .families "$tree/run.json")" --skip-cells "$(jq -r '.skipped_cells // ""' "$tree/run.json")" > /dev/null
+}
+
+check_collect_reports_missing_shards() {
+  local out="$TMP/collected-plan"
+  jq -n --argjson spec "$(family_spec bin/a 20)" '{a: $spec, b: $spec, c: $spec}' > "$TMP/collect-families.json"
+  jq -s -c '.' <(plan_row phone 1 a) <(plan_row phone 2 b) <(plan_row lost-phone 1 c) > "$TMP/collect-plan.json"
+  mkdir -p "$TMP/one-download"
+  cp -R "$TMP/downloads/one" "$TMP/one-download/one"
+  bash "$HERE/collect-results.sh" --from "$TMP/one-download" --out "$out" --plan "$TMP/collect-plan.json" \
+    --families-json "$TMP/collect-families.json" 2> "$TMP/collect-plan.err" || fail "collect-results.sh --plan failed: $(cat "$TMP/collect-plan.err")"
+  jq -e '.families == "a,b" and .requested_families == "a,b" and .missing_shards == [{shard: 2, families: "b"}]' "$out/phone/run.json" > /dev/null ||
+    fail "run.json with a missing shard: $(cat "$out/phone/run.json")"
+  jq -e '.status == "incomplete" and (.notes | contains("shard 2"))' "$out/phone/results/cpu/b.json" > /dev/null || fail "the missing shard's cell"
+  [ "$(jq -r .status "$out/phone/results/cpu/a.json")" = "ok" ] || fail "the returned shard's result was replaced"
+  grep -q "phone shard 2 returned no results (b)" "$TMP/collect-plan.err" || fail "the missing shard was not reported: $(cat "$TMP/collect-plan.err")"
+  jq '. + {backends: "cpu"}' "$out/phone/run.json" > "$out/phone/run.next" && mv "$out/phone/run.next" "$out/phone/run.json"
+  cp "$TMP/collect-families.json" "$out/phone/families.json"
+  summarize_collected "$out/phone" || fail "summarize.py failed on a tree with a missing shard"
+  jq -e '.run.status == "partial" and .counts.expected == 2 and .counts.ok == 1' "$out/phone/summary.json" > /dev/null ||
+    fail "a phone with a missing shard counts as: $(jq -c '[.run.status, .counts]' "$out/phone/summary.json")"
+  jq -e '.problems | any(contains("b on cpu incomplete: shard 2 returned no results"))' "$out/phone/summary.json" > /dev/null ||
+    fail "the report does not name the missing shard: $(jq -c .problems "$out/phone/summary.json")"
+  jq -e '.machine == "lost-phone" and .families == "c" and .backends == "cpu,opencl" and .skipped_cells == "c:opencl"
+    and .missing_shards == [{shard: 1, families: "c"}]' "$out/lost-phone/run.json" > /dev/null || fail "run.json of a phone without any archive"
+  summarize_collected "$out/lost-phone" || fail "summarize.py failed on a phone without any archive"
+  jq -e '.run.status == "failed" and .counts.expected == 1 and .counts.ok == 0' "$out/lost-phone/summary.json" > /dev/null ||
+    fail "a phone without any archive counts as: $(jq -c '[.run.status, .counts]' "$out/lost-phone/summary.json")"
+  if bash "$HERE/collect-results.sh" --from "$TMP/one-download" --out "$TMP/collected-bad" --plan "$TMP/collect-plan.json" 2> /dev/null; then
+    fail "a plan without family specs was accepted"
+  fi
+  ok "a planned shard that returns nothing stays in the expected cells as incomplete, for a phone with and without other results"
 }
 
 check_collect_merges_shards() {
@@ -271,8 +384,10 @@ check_trigger_saves_reports() {
   grep -q "test-phone" "$run/report.md" || fail "the report does not name the phone"
   grep -q "workflow run speech-benchmark-mobile.yml --repo tetherto/qvac-fabric --ref temp-12429 -f devices=all -f families=tool-family -f quick=false -f request_id=" "$TMP/gh.log" ||
     fail "dispatch arguments: $(cat "$TMP/gh.log")"
-  grep -q "run download 4242" "$TMP/gh.log" || fail "the run found by its request id was not downloaded"
-  ok "the trigger starts the workflow, downloads its results and saves a report per phone on this machine"
+  grep -q "run download 4242" "$TMP/gh.log" ||
+    fail "the run was not picked by its whole title and ref among runs that share the request's prefix: $(grep "run download" "$TMP/gh.log")"
+  grep -q '^run-name: speech-benchmark-mobile \${{ inputs.request_id }}$' "$WORKFLOW_FILE" || fail "the workflow's run name is not the title the trigger looks for"
+  ok "the trigger starts the workflow, finds its own run by title and ref, downloads its results and saves a report per phone"
 }
 
 make_fake_ios_app() {
@@ -580,10 +695,14 @@ main() {
   check_plan_packs_shards
   check_models_download_from_urls
   check_models_are_presigned
+  check_downloads_retry_transient_failures_only
+  check_config_writer_quotes_values
   check_bundle_runs_on_a_device
   check_bundle_honours_shard_and_budget
   check_bundle_skips_shard_cells
+  check_bundle_survives_refused_model
   check_collect_merges_shards
+  check_collect_reports_missing_shards
   check_trigger_saves_reports
   check_ios_wrapper_mirrors_paths
   check_ios_wrapper_accepts_darwin_time_flag
