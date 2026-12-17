@@ -19,7 +19,7 @@ option(TTS_CPP_BUILD_SHARED      "tts-cpp: build tts-cpp as a SHARED library (ot
 option(TTS_CPP_BUILD_EXECUTABLES "tts-cpp: build tts-cli, mel2wav, CosyVoice, Supertonic, Parler, LavaSR, and Audio8 command-line tools" ${TTS_CPP_STANDALONE_DEFAULT})
 option(TTS_CPP_BUILD_TESTS       "tts-cpp: build per-stage numerical validation harnesses"   ${TTS_CPP_STANDALONE_DEFAULT})
 option(TTS_CPP_INSTALL           "tts-cpp: generate install rules"                           ON)
-option(TTS_CPP_USE_SYSTEM_GGML   "tts-cpp: use find_package(ggml) instead of add_subdirectory(ggml). Defaults to ON for qvac-fabric-speech.cpp and vcpkg builds. OFF requires tts/ggml to be the ggml/ tree of qvac-fabric-llm.cpp, staged via scripts/setup-ggml.sh (or by hand); no patches overlay — that tree is patched at the commit level." ON)
+option(TTS_CPP_USE_SYSTEM_GGML   "tts-cpp: use find_package(ggml) instead of add_subdirectory(ggml). Defaults to ON for qvac-fabric and vcpkg builds. OFF requires tts/ggml to be the ggml/ tree of qvac-fabric, staged via scripts/setup-ggml.sh (or by hand); no patches overlay — that tree is patched at the commit level." ON)
 # Note: the standalone chatterbox.cpp repo carries a TTS_CPP_GGML_LIB_PREFIX
 # option here that controls renaming of bundled libggml-*.so to
 # libspeech-ggml-*.so when add_subdirectory(ggml) builds it locally. This
@@ -166,14 +166,14 @@ if (NOT TARGET ggml)
         if (NOT ggml_FOUND)
             message(FATAL_ERROR
                 "tts-cpp: system-installed GGML library not found.  Install the "
-                "`qvac-fabric` vcpkg port (the ggml of qvac-fabric-llm.cpp) "
+                "`qvac-fabric` vcpkg port "
                 "and re-run cmake.")
         endif()
         add_library(ggml ALIAS ggml::ggml)
     else()
         # Bundled-ggml dev build path (TTS_CPP_USE_SYSTEM_GGML=OFF).
         # Expects `tts-cpp/ggml/` to be the ggml/ tree of
-        # tetherto/qvac-fabric-llm.cpp — the shared QVAC ggml carrying every
+        # tetherto/qvac-fabric — the shared QVAC ggml carrying every
         # infrastructure patch + the fused speech op family as commits (not
         # as a patches/ overlay).
         #
@@ -184,7 +184,7 @@ if (NOT TARGET ggml)
         if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ggml/CMakeLists.txt")
             message(FATAL_ERROR
                 "tts-cpp: bundled-ggml build requires tts/ggml/ to be "
-                "the ggml/ tree of tetherto/qvac-fabric-llm.cpp. Run "
+                "the ggml/ tree of tetherto/qvac-fabric. Run "
                 "scripts/setup-ggml.sh to stage it, or pass "
                 "-DTTS_CPP_USE_SYSTEM_GGML=ON to consume the "
                 "`qvac-fabric` vcpkg port.")
@@ -545,8 +545,8 @@ if (TTS_CPP_BUILD_LIBRARY)
             if (TARGET llama::mtmd)
                 get_target_property(mtmd_qwen3tts_abi llama::mtmd LLAMA_MTMD_QWEN3TTS_ABI)
             endif()
-            if (NOT TARGET llama::mtmd OR NOT mtmd_qwen3tts_abi STREQUAL "2")
-                message(FATAL_ERROR "TTS_CPP_QWEN3_TTS requires Fabric libmtmd with Qwen3-TTS ABI 2")
+            if (NOT TARGET llama::mtmd OR NOT mtmd_qwen3tts_abi STREQUAL "3")
+                message(FATAL_ERROR "TTS_CPP_QWEN3_TTS requires Fabric libmtmd with Qwen3-TTS ABI 3")
             endif()
             target_link_libraries(tts-cpp PRIVATE llama::mtmd)
         endif()

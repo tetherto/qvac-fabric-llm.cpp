@@ -11,8 +11,8 @@ when building those ggml backends.
 
 ### In-tree build
 
-This tree lives in `engines/speech/` of qvac-fabric-llm.cpp and builds against the
-`ggml/` beside it. From the qvac-fabric-llm.cpp root:
+The speech engines use the shared [ggml](../../../ggml/) at the repository root.
+Run these commands from that root:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -30,7 +30,7 @@ The steps below configure `engines/speech/` on its own (`cmake -S engines/speech
 ggml install prefix; paths are relative to `engines/speech/`.
 
 From the repository root, build and install the shared fabric ggml, the
-`ggml/` tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp)
+`ggml/` tree of [qvac-fabric](https://github.com/tetherto/qvac-fabric)
 (the same ggml the LLM stack ships), then configure the umbrella against its
 install prefix. Use the commit the engines pin (`GGML_REF` in
 `tts/scripts/setup-ggml.sh`) and record it with your build. To
@@ -41,7 +41,7 @@ pins instead.
 ```sh
 GGML_REF=<commit from tts/scripts/setup-ggml.sh>
 git init -q ggml-src
-git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp "$GGML_REF"
+git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric "$GGML_REF"
 git -C ggml-src checkout -q FETCH_HEAD
 cmake -S ggml-src/ggml -B ggml-src/build -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=ON -DGGML_LLAMAFILE=ON \
@@ -67,7 +67,7 @@ Visual Studio generator and a Release configuration:
 ```powershell
 $ggmlRef = "<commit from tts/scripts/setup-ggml.sh>"
 git init -q ggml-src
-git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp $ggmlRef
+git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric $ggmlRef
 git -C ggml-src checkout -q FETCH_HEAD
 $speechGgmlInstall = Join-Path (Get-Location) "ggml-install"
 cmake -S ggml-src/ggml -B ggml-src/build `

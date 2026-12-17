@@ -394,9 +394,10 @@ struct mtmd_graph_qwen3tts_spkenc : mtmd_graph {
 
 struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
-                          int top_k, float top_p, float temp, int64_t wav_frames, std::vector<uint8_t> * compute_meta)
+                          int top_k, float top_p, float temp, int64_t wav_frames, bool split_dac,
+                          std::vector<uint8_t> * compute_meta)
         : mtmd_graph(ctx, img, compute_meta), gen_process(gen_process), top_k(top_k), top_p(top_p), temp(temp),
-          wav_frames(wav_frames), backend(ctx->backends.backend) {}
+          wav_frames(wav_frames), split_dac(split_dac), backend(ctx->backends.backend) {}
     ggml_cgraph * build() override;
 
     // which sub-graph build() constructs, fixed at graph-build time
@@ -419,6 +420,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     float top_p;
     float temp;
     int64_t wav_frames;
+    bool split_dac;
     ggml_backend_t backend;
 
     //
@@ -503,7 +505,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         bool gelu_erf = false;
 
         // inp_codes [1, n_codes] I32 -> this frame's audio samples [n_samples] F32, clamped to [-1, 1]
-        ggml_tensor * decode(ggml_tensor * inp_codes) const;
+        ggml_tensor * decode(ggml_tensor * inp_codes, bool split_dac = false) const;
     };
 };
 
@@ -582,7 +584,7 @@ struct c2w_state_slot {
     int64_t     ne1;
     bool        in_place = false; // graph writes the slot directly, no state_in/state_out copy
 };
-std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model, bool split_dac = false);
 
 // drama3: tower KV slots, then list_c2w_state_slots()
 std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
