@@ -630,11 +630,13 @@ struct server_slot {
             common_speculative_last_type(spec, id) == COMMON_SPECULATIVE_TYPE_NGRAM_COPY;
     }
 
+    void build_spec_prompt() {
+        spec_prompt = prompt.tokens.get_text_tokens();
+    }
+
+    // for a multimodal prompt the caller has called build_spec_prompt() for this step
     bool match_prompt_copy(int32_t cap) {
         GGML_ASSERT(spec_draft.empty());
-        if (prompt.tokens.has_mtmd) {
-            spec_prompt = prompt.tokens.get_text_tokens();
-        }
         const auto & history = prompt.tokens.has_mtmd ? spec_prompt : prompt.tokens.get_tokens();
         return common_speculative_match_prompt(spec, id, history, sampled, cap, task->params.sampling.temp);
     }
@@ -4191,9 +4193,14 @@ private:
 
                 const bool reuse = !slot.spec_draft.empty();
                 bool copied = false;
+                bool spec_prompt_built = false;
                 if (!reuse && n_copy_max > 0) {
                     const bool timed = spec_n_auto_rows > 0;
                     const int64_t before = timed ? spec_time_us(server_spec_time_point::lookup_begin, spec_n_auto_rows) : 0;
+                    if (slot.prompt.tokens.has_mtmd) {
+                        slot.build_spec_prompt();
+                        spec_prompt_built = true;
+                    }
                     copied = slot.match_prompt_copy(n_copy_max);
                     if (timed) {
                         t_step_start += spec_time_us(server_spec_time_point::lookup_end, spec_n_auto_rows) - before;
@@ -4226,7 +4233,9 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (!spec_prompt_built) {
+                            slot.build_spec_prompt();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
                         auto * rate = spec_width.rate ? &*spec_width.rate : nullptr;
