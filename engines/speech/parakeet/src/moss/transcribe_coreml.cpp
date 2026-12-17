@@ -163,12 +163,13 @@ std::string TranscribeCoremlEncoder::status_json() const { return impl_->sidecar
 
 std::string TranscribeCoremlEncoder::construction_json() const { return impl_->sidecars.construction_json(); }
 
-bool TranscribeCoremlEncoder::wait(int64_t timeout_ms) {
-    return impl_->sidecars.wait_construction(timeout_ms, impl_->cancel);
+bool TranscribeCoremlEncoder::wait(int64_t timeout_ms, const std::atomic<uint64_t> & cancels) {
+    return impl_->sidecars.wait_construction(timeout_ms, cancels);
 }
 
-std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait) {
-    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, impl_->cancel));
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait,
+                                             const std::atomic<uint64_t> & cancels) {
+    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, cancels));
 }
 #else
 namespace {
@@ -215,9 +216,11 @@ std::string TranscribeCoremlEncoder::status_json() const { return "{}"; }
 
 std::string TranscribeCoremlEncoder::construction_json() const { return empty_group_json("construction"); }
 
-bool TranscribeCoremlEncoder::wait(int64_t) { return true; }
+bool TranscribeCoremlEncoder::wait(int64_t, const std::atomic<uint64_t> &) { return true; }
 
-std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool) { return empty_group_json("prewarm"); }
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) {
+    return empty_group_json("prewarm");
+}
 #endif
 
 // Drops the slot; never waits for a load in flight.

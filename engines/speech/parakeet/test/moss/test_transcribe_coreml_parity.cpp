@@ -1,6 +1,7 @@
 // First, on a tiny model (every Core ML build): fit's charge for an adjacent
-// sidecar and its verdicts at a memory budget, an unknown compute_units, and
-// coreml_prewarm after an empty construction group.
+// sidecar and its verdicts at a memory budget, an unknown compute_units,
+// coreml_prewarm after an empty construction group, and coreml_wait and
+// coreml_prewarm after a cancel().
 // Then the prebuilt Core ML encoder sidecar on the device: a GGUF with its
 // -encoder.mlmodelc beside it (MOSS_TRANSCRIBE_COREML_MODEL), loaded through
 // the engine's runtime path. Window parity against the ggml encoder, a
@@ -19,14 +20,19 @@
 #include "gguf.h"
 #ifdef PARAKEET_USE_COREML
 #include "coreml/parakeet-encoder.h"
+#include "coreml/parakeet_coreml_sidecars.h"
 #endif
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace parakeet::moss::detail;
@@ -42,6 +48,12 @@ constexpr int PARITY_THREADS = 8;
 constexpr double SHORT_WINDOW_SECONDS = 3.0;
 constexpr const char * MODEL_ENV = "MOSS_TRANSCRIBE_COREML_MODEL";
 constexpr const char * GPU_ENV = "MOSS_TRANSCRIBE_GPU";
+constexpr uint32_t TINY_SEED = 26493;
+// How long a wait is probed while the encoder's load is held back, and when
+// the hold is released during a blocking prewarm.
+constexpr int64_t HELD_WAIT_MS = 300;
+constexpr int64_t RELEASE_AFTER_MS = 300;
+constexpr int LANE_START_POLLS = 500;
 
 int failures = 0;
 
@@ -363,6 +375,90 @@ void test_prewarm_after_empty_construction() {
     std::filesystem::remove(model_path);
 }
 
+#ifdef PARAKEET_USE_COREML
+// The runtime loads one slot at a time. A slot whose load is held here keeps
+// every later load queued until the hold is released.
+std::mutex lane_mutex;
+std::condition_variable lane_cv;
+bool lane_open = false;
+
+parakeet::pcm::LoadResult held_load(const parakeet::pcm::LoadRequest &) {
+    std::unique_lock<std::mutex> lock(lane_mutex);
+    lane_cv.wait(lock, [] { return lane_open; });
+    parakeet::pcm::LoadResult result;
+    result.model = std::make_shared<int>(0);
+    return result;
+}
+
+void open_lane() {
+    std::lock_guard<std::mutex> lock(lane_mutex);
+    lane_open = true;
+    lane_cv.notify_all();
+}
+
+// Released on every exit, so a failed check never leaves the lane held.
+struct LaneHold {
+    std::shared_ptr<parakeet::pcm::Slot> slot;
+    explicit LaneHold(const std::filesystem::path & dir) {
+        parakeet::pcm::SlotSpec spec;
+        spec.engine = "moss-transcribe-test";
+        spec.stage = "lane-hold";
+        spec.units = parakeet::pcm::ComputeUnits::cpu_only;
+        spec.route = parakeet::pcm::Route::prebuilt;
+        spec.artifact_path = (dir / "lane-hold.mlmodelc").string();
+        spec.load_fn = &held_load;
+        slot = parakeet::pcm::Manager::instance()->make_slot(spec, parakeet::pcm::SlotPolicy{});
+        slot->request(parakeet::pcm::Priority::minimal);
+    }
+    ~LaneHold() {
+        open_lane();
+        slot.reset();
+    }
+    bool loading() const {
+        for (int i = 0; i < LANE_START_POLLS && slot->state() != parakeet::pcm::SlotState::loading; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return slot->state() == parakeet::pcm::SlotState::loading;
+    }
+};
+
+// cancel() stops a transcription; it does not end a later coreml_wait or a
+// blocking coreml_prewarm. The encoder's load (a bundle directory that is
+// not a model, so it fails) is queued behind a held slot: the wait runs to
+// its timeout, and the prewarm returns once the encoder's load has failed.
+void test_waits_after_cancel() {
+    const auto model_path = moss_transcribe_fixtures::write_transcribe_model("moss-coreml-cancel", TINY_SEED);
+    const auto sidecar = transcribe_encoder_sidecar_path(model_path.string());
+    std::filesystem::create_directories(sidecar);
+    parakeet::moss::TranscribeOptions options;
+    options.model_path = model_path.string();
+    options.n_threads = 1;
+    {
+        LaneHold hold(model_path.parent_path());
+        check(hold.loading(), "the held slot occupies the load lane");
+        parakeet::moss::TranscribeEngine engine(options);
+        engine.cancel();
+        const auto start = std::chrono::steady_clock::now();
+        const bool ready = engine.coreml_wait(HELD_WAIT_MS);
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        check(!ready && waited >= HELD_WAIT_MS,
+              "coreml_wait after cancel() waits for the queued encoder until its timeout (" +
+                  std::to_string(waited) + " ms)");
+        std::thread release([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(RELEASE_AFTER_MS));
+            open_lane();
+        });
+        const std::string group = engine.coreml_prewarm(parakeet::CoremlOptions::Prewarm::minimal, true);
+        release.join();
+        check(contains(group, "\"state\":\"failed") && contains(group, "\"success\":false"),
+              "coreml_prewarm(wait) after cancel() returns once the encoder's load finished: " + group);
+    }
+    std::filesystem::remove_all(sidecar);
+    std::filesystem::remove(model_path);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -372,6 +468,9 @@ int main(int argc, char ** argv) {
 #endif
     test_fit_sidecar_route();
     test_prewarm_after_empty_construction();
+#ifdef PARAKEET_USE_COREML
+    test_waits_after_cancel();
+#endif
     if (failures) return 1;
     const char * model_path = std::getenv(MODEL_ENV);
     if (!model_path || argc < 2) {

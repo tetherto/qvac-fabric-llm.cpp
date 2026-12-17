@@ -79,6 +79,10 @@ struct TranscribeEngine::Impl {
     std::unique_ptr<TranscribeMel> mel;
     std::unique_ptr<detail::TranscribeAudioEncoder> audio_encoder;
     std::atomic<bool> cancel_requested{false};
+    // Counts cancel() calls. A blocking coreml_wait() or coreml_prewarm()
+    // ends when it moves past the value seen when the wait started, so a
+    // cancel left set by an earlier transcription does not end it.
+    std::atomic<uint64_t> coreml_cancels{0};
     std::mutex transcription_mutex;
     // Declared last: destroyed first, so no window holds the sidecar while
     // the model goes away.
@@ -242,6 +246,7 @@ TranscribeResult TranscribeEngine::transcribe(const float * pcm, size_t samples,
 
 void TranscribeEngine::cancel() noexcept {
     impl_->cancel_requested = true;
+    impl_->coreml_cancels.fetch_add(1, std::memory_order_relaxed);
 }
 
 int TranscribeEngine::sample_rate() const noexcept {
@@ -265,11 +270,11 @@ std::string TranscribeEngine::coreml_construction_json() const {
 }
 
 bool TranscribeEngine::coreml_wait(int64_t timeout_ms) {
-    return impl_->coreml->wait(timeout_ms);
+    return impl_->coreml->wait(timeout_ms, impl_->coreml_cancels);
 }
 
 std::string TranscribeEngine::coreml_prewarm(CoremlOptions::Prewarm scope, bool wait) {
-    return impl_->coreml->prewarm(scope, wait);
+    return impl_->coreml->prewarm(scope, wait, impl_->coreml_cancels);
 }
 
 } // namespace parakeet::moss

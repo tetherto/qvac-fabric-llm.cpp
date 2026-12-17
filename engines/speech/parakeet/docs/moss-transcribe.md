@@ -272,7 +272,10 @@ wait for the construction load. `coreml_prewarm(scope, wait)` requests the
 sidecar as its own group (it is the minimal set and the whole set, so any
 scope but `none` requests it) and, with `wait`, returns once it is ready or
 has failed, with the group's result as JSON; after constructing with
-`prewarm = none` it loads the sidecar before the first transcription. The CLI takes the same options as
+`prewarm = none` it loads the sidecar before the first transcription.
+`cancel()` also ends a `coreml_wait()` or blocking `coreml_prewarm()` running
+at the time; a cancel made before either one starts does not. The CLI takes
+the same options as
 `--coreml-use`, `--coreml-wait`, `--coreml-generate`, `--coreml-prewarm`,
 `--coreml-compute-units` and `--coreml-cache-dir` (default
 `~/Library/Application Support/qvac-speech/coreml`), writes the status with
@@ -607,8 +610,9 @@ Whisper encoder and adaptor on tiny random weights, the sidecar name rule, and,
 with `coremltools`, the converted program's input and output.
 `test-moss-transcribe-coreml-parity` first checks, on a tiny model, the fit's
 charge for an adjacent sidecar, its verdicts at a memory budget at, one byte
-under and below the Core ML-inclusive total, an unknown `compute_units`, and
-`coreml_prewarm` after constructing with `prewarm = none`. Then it runs on a
+under and below the Core ML-inclusive total, an unknown `compute_units`,
+`coreml_prewarm` after constructing with `prewarm = none`, and `coreml_wait`
+and `coreml_prewarm` after a `cancel()`. Then it runs on a
 Mac with a compiled sidecar: set `MOSS_TRANSCRIBE_COREML_MODEL` to the GGUF and
 pass a 16 kHz WAV (otherwise it skips there). It loads the sidecar through the
 engine's runtime path, compares a full window (the sample repeated to 30 s, so

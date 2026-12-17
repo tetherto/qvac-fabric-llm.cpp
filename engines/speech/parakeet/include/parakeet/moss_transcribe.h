@@ -79,6 +79,9 @@ public:
     TranscribeEngine & operator=(const TranscribeEngine &) = delete;
     TranscribeResult transcribe(const float * pcm, size_t samples, int sample_rate,
                                 const TranscribeRequest & request = {}, const TranscribeProgress & progress = {});
+    // Stops the transcription in progress, and a coreml_wait() or blocking
+    // coreml_prewarm() running at the time. A cancel made before either one
+    // starts does not end it.
     void cancel() noexcept;
     int sample_rate() const noexcept;
     const char * backend_name() const noexcept;
