@@ -86,7 +86,7 @@ Install GoogleTest with its CMake config and enable the tests in the same build.
 ```sh
 cmake -S . -B build -DVISION_BUILD_TESTS=ON
 cmake --build build --config Release --target test-vision -j
-ctest --test-dir build -C Release -R '^test-vision$' --output-on-failure
+ctest --test-dir build -C Release -R '^test-vision(-worldground3d)?$' --output-on-failure
 ```
 
 The default suite uses the bundled three-class MobileNet weights and builds a
@@ -122,7 +122,10 @@ For full model tests, set `QVAC_WORLDGROUND3D_HEAD`, `QVAC_WORLDGROUND3D_TEXT`
 and `QVAC_WORLDGROUND3D_MMPROJ` to the three GGUF paths. Set
 `QVAC_WORLDGROUND3D_PACK` to the [reference pack](test/unit/worldground3d_reference.hpp)
 directory for comparisons and `QVAC_WORLDGROUND3D_BACKEND` to select a device.
-These optional files are separate from the six checkpoints above.
+These optional files are separate from the six checkpoints above. Run just
+the bundle and reference checks with `ctest --test-dir build -C Release -R
+'^test-vision-worldground3d$' --output-on-failure`. They have a 30-minute
+timeout for CPU inference. The regular suite retains its 10-minute timeout.
 
 With Clang and libFuzzer, configure with `-DVISION_BUILD_FUZZING=ON` and build
 `vision-preprocess-fuzz`. It accepts a corpus of JPEG and PNG files or RGB

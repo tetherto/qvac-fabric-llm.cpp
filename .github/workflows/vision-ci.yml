@@ -84,7 +84,7 @@ jobs:
       - name: Provision public MegaLoc and RTMDet checkpoints
         if: matrix.mode == 'Linux DL'
         run: bash engines/vision/test/prepare-checkpoints.sh public
-      - run: ctest --test-dir build -C Release -R '^test-vision$' --no-tests=error --verbose
+      - run: ctest --test-dir build -C Release -R '^test-vision(-worldground3d)?$' --no-tests=error --verbose
       - name: Fuzz JPEG, PNG and raw RGB preprocessing
         if: matrix.mode == 'Linux ASan'
         run: |
