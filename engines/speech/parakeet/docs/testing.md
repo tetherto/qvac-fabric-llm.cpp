@@ -166,7 +166,12 @@ registers (label `coreml-generated`, never skipped):
   one byte under the Core ML-inclusive total (or between it and the ggml-only
   total) resolves Core ML off for memory and generates nothing, one at the
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
-  charge nothing.
+  charge nothing;
+- `test-parakeet-coreml-refused-generated-eou`: the encoder generated into an
+  empty cache loads; with its `coremldata.bin` overwritten by garbage of the
+  same size, the next Engine's load is refused, the bundle moves to the
+  cache's quarantine, and the encoder is generated again and ready on the
+  `generated` route.
 
 Each gate removes and recreates its own cache directory under the build tree
 (`coreml-generated-encoder-cache/`) before it runs.
