@@ -1,6 +1,7 @@
 #include "audiogen-cpp/coreml_cache.h"
 
 #if defined(QVAC_COREML_NS)
+#include "acestep/vae_coreml.h"
 #include "qvac_coreml/host.h"
 #endif
 
@@ -10,6 +11,27 @@ namespace tts_cpp::acestep {
 namespace {
 
 namespace host = QVAC_COREML_NS::host;
+
+template <typename To, typename From> To map_enum(From v) { return static_cast<To>(static_cast<int>(v)); }
+
+QVAC_COREML_NS::Options to_runtime_options(const CoremlOptions & o) {
+    namespace rt = QVAC_COREML_NS;
+    static_assert(static_cast<int>(CoremlOptions::Use::require) == static_cast<int>(rt::Use::require), "Use");
+    static_assert(static_cast<int>(CoremlOptions::Generate::background) == static_cast<int>(rt::Generate::background),
+                  "Generate");
+    static_assert(static_cast<int>(CoremlOptions::Wait::call) == static_cast<int>(rt::Wait::call), "Wait");
+    static_assert(static_cast<int>(CoremlOptions::Prewarm::all) == static_cast<int>(rt::Prewarm::all), "Prewarm");
+    rt::Options r;
+    r.use = map_enum<rt::Use>(o.use);
+    r.generate = map_enum<rt::Generate>(o.generate);
+    r.wait = map_enum<rt::Wait>(o.wait);
+    r.prewarm = map_enum<rt::Prewarm>(o.prewarm);
+    r.cache_dir = o.cache_dir;
+    r.compute_units = o.compute_units;
+    r.strict_wait_ms = o.strict_wait_ms;
+    r.memory_budget_bytes = o.memory_budget_bytes;
+    return r;
+}
 
 // The <P>_COREML_* prefix each family's engine resolves its options with.
 std::string env_prefix(const std::string & family) { return host::env_prefix_of(family); }
@@ -26,17 +48,20 @@ std::string coreml_capabilities_json() {
 #endif
 }
 
-std::string coreml_eligibility_json(const std::string & cache_dir, const std::string & family,
-                                    const std::string & gguf_path) {
+std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlOptions & options,
+                                    const std::string & family, const std::string & gguf_path) {
 #if defined(QVAC_COREML_NS)
+    detail::vae_coreml_validate_options(options);
     host::EligibilityRequest req;
     req.cache_dir = cache_dir;
+    req.options = to_runtime_options(options);
     req.env_prefix = env_prefix(family);
     req.family = family;
     req.gguf_path = gguf_path;
     return host::eligibility_json(req);
 #else
     (void) cache_dir;
+    (void) options;
     (void) family;
     (void) gguf_path;
     return R"({"schema":1,"generate":false,"state":"unsupported","reason":"build","template_id":"",)"

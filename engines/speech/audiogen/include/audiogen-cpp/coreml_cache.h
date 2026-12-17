@@ -11,6 +11,7 @@
 // eligibility never says generate, and prune deletes nothing, without
 // checking the arguments.
 
+#include "audiogen-cpp/coreml_options.h"
 #include "audiogen-cpp/export.h"
 
 #include <cstdint>
@@ -26,21 +27,22 @@ namespace tts_cpp::acestep {
 // OS, and the templates it embeds with the macOS each needs.
 AUDIOGEN_API std::string coreml_capabilities_json();
 
-// Whether a model of `family` (a template's family) would generate its
-// sidecar with the Core ML cache directory `cache_dir`, decided as the engine
-// decides at construction (the options resolved from the family's
-// environment, <FAMILY>_COREML_* and QVAC_COREML_CACHE_DIR, and the defaults;
-// the OS, the build, the template match), with no prebuilt sidecar next to
-// the GGUF, plus the check that the cache directory's volume supports
-// generation. It reads only the GGUF header, never the cache, and does not
-// assess memory (fit does).
+// Whether a model of `family` (a template's family: "acestep") would generate
+// its sidecar with `options` (EngineOptions::coreml) and `cache_dir`
+// (non-empty: replaces options.cache_dir), decided as the engine decides at
+// construction (the options resolved with the family's environment,
+// <FAMILY>_COREML_* and QVAC_COREML_CACHE_DIR; the OS, the build, the
+// template match), with no prebuilt sidecar next to the GGUF, plus the check
+// that the cache directory's volume supports generation. It reads only the
+// GGUF header, never the cache, and does not assess memory (fit does).
 //   {schema, generate, state, reason, template_id, cache_dir,
 //    templates: [{id, stage, generate, state, reason, compute_units}]}
 // Without `gguf_path` only a stage with a single template can generate;
 // otherwise the reason is gguf_required. Throws std::invalid_argument for an
-// empty family and for environment values the engines reject.
-AUDIOGEN_API std::string coreml_eligibility_json(const std::string & cache_dir, const std::string & family,
-                                                 const std::string & gguf_path = {});
+// empty family and for options the engine rejects (an invalid compute_units,
+// a negative strict_wait_ms or memory budget).
+AUDIOGEN_API std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlOptions & options,
+                                                 const std::string & family, const std::string & gguf_path = {});
 
 // Sweeps `cache_dir` of this library's generated sidecars (the templates it
 // embeds or retired; other libraries' entries are left alone):

@@ -363,16 +363,15 @@ std::string coreml_prune_cache_json(const std::string & cache_dir, const std::st
                                     const std::vector<std::string> & dead_paths = {});
 ```
 
-audiogen's eligibility takes no `options` (the engine has none yet): it
-resolves the defaults and the family's environment. Each call answers for the
-templates its own library embeds, so a host that links several engines asks
-each one. Each returns one JSON object with `"schema": 1`. In a build without
-Core ML (the engine's Core ML option off, and every non-Apple build) the
-functions do nothing: capabilities report `coreml_build` and
-`generation_build` false, eligibility answers `unsupported` / `build`, and
-prune deletes nothing, without checking the arguments. The runtime half lives
-in `include/qvac_coreml/host.h` and `src/host.cpp`; its overloads that take a
-`Library` and `Facts` are for tests.
+`options` is the engine's own `CoremlOptions` (for audiogen, ACE-Step's
+`EngineOptions::coreml`). Each call answers for the templates its own library
+embeds, so a host that links several engines asks each one. Each returns one
+JSON object with `"schema": 1`. In a build without Core ML (the engine's Core
+ML option off, and every non-Apple build) the functions do nothing:
+capabilities report `coreml_build` and `generation_build` false, eligibility
+answers `unsupported` / `build`, and prune deletes nothing, without checking
+the arguments. The runtime half lives in `include/qvac_coreml/host.h` and
+`src/host.cpp`; its overloads that take a `Library` and `Facts` are for tests.
 
 **Capabilities.**
 
