@@ -412,6 +412,38 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
                                           size_t n_parts,
                                           bool add_special);
 
+struct mtmd_audio_alignment;
+typedef struct mtmd_audio_alignment mtmd_audio_alignment;
+
+struct mtmd_audio_alignment_view {
+    const float * ctc;
+    const float * boundaries;
+    size_t ctc_frames;
+    size_t ctc_classes;
+    size_t mel_frames;
+};
+
+MTMD_API mtmd_audio_alignment * mtmd_audio_alignment_encode(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                                           bool output_embeddings);
+MTMD_API struct mtmd_audio_alignment_view mtmd_audio_alignment_get_view(const mtmd_audio_alignment * alignment);
+MTMD_API void mtmd_audio_alignment_free(mtmd_audio_alignment * alignment);
+
+struct mtmd_audio_word_span {
+    int64_t start_frame;
+    int64_t end_frame;
+};
+
+MTMD_API int32_t mtmd_audio_alignment_decode(struct mtmd_audio_alignment_view view,
+                                            const int32_t * labels, size_t n_labels,
+                                            const size_t * word_label_counts, size_t n_words,
+                                            struct mtmd_audio_word_span * out_ctc,
+                                            struct mtmd_audio_word_span * out_refined);
+MTMD_API int32_t mtmd_audio_alignment_decode_chunks(const struct mtmd_audio_alignment_view * chunks, size_t n_chunks,
+                                                   const int32_t * labels, size_t n_labels,
+                                                   const size_t * word_label_counts, size_t n_words,
+                                                   struct mtmd_audio_word_span * out_ctc,
+                                                   struct mtmd_audio_word_span * out_refined);
+
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
@@ -566,6 +598,8 @@ MTMD_API bool mtmd_audio_decoder_wait_for_coreml(mtmd_context * ctx);
 MTMD_API bool mtmd_audio_decoder_used_coreml(const mtmd_context * ctx);
 
 MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
+
+MTMD_API ggml_backend_dev_t mtmd_get_backend_device(const mtmd_context * ctx);
 
 // read a named tensor of the gen audio model as F32, returns the element count (0 if not found), out may be null to query the size
 MTMD_API size_t mtmd_gen_audio_read_tensor(mtmd_context * ctx, const char * name, float * out, size_t n_max);

@@ -12,9 +12,14 @@ endif()
 
 find_package(Threads REQUIRED)
 
+set(MTMD_UTF8PROC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../engines/diffusion/thirdparty/utf8proc")
 set(MTMD_CORE_SOURCES
     mtmd.cpp
     mtmd-audio.cpp
+    mtmd-audio-alignment.cpp
+    mtmd-cohere.cpp
+    mtmd-cohere.h
+    "${MTMD_UTF8PROC_DIR}/utf8proc.c"
     mtmd-image.cpp
     mtmd.h
     mtmd-internal.h
@@ -101,6 +106,7 @@ add_library(mtmd
             models/youtuvl.cpp
             models/yasa2.cpp
             models/parakeet.cpp
+            models/cohere-asr-v2.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
@@ -117,6 +123,9 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE $<BUILD_INTERFACE:vendor::nlohmann>)
+target_include_directories(mtmd PRIVATE "${MTMD_UTF8PROC_DIR}")
+target_compile_definitions(mtmd PRIVATE UTF8PROC_STATIC)
 set_property(TARGET mtmd PROPERTY LLAMA_MTMD_QWEN3TTS_ABI 3)
 set_property(TARGET mtmd APPEND PROPERTY EXPORT_PROPERTIES LLAMA_MTMD_QWEN3TTS_ABI)
 
@@ -227,6 +236,13 @@ if (LLAMA_BUILD_TOOLS)
     endif()
     target_link_libraries  (${TARGET} PRIVATE llama-common mtmd Threads::Threads)
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+    add_executable(cohere-cli mtmd-cohere-align.cpp)
+    target_compile_features(cohere-cli PRIVATE cxx_std_17)
+    target_link_libraries(cohere-cli PRIVATE mtmd vendor::nlohmann)
+    if(LLAMA_TOOLS_INSTALL)
+        install(TARGETS cohere-cli RUNTIME)
+    endif()
 
     # mtmd-debug tool
     add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)

@@ -18,6 +18,134 @@ The naming and structure related to multimodal support have evolved, which might
 
 See the list of pre-quantized model [here](../../docs/multimodal.md)
 
+## Cohere Transcribe 2.0
+
+Convert the checkpoint into a decoder GGUF and an audio encoder GGUF. Both files
+must come from the same checkpoint.
+
+```sh
+python convert_hf_to_gguf.py /path/to/cohere-transcribe-2.0 --outtype bf16 --outfile cohere-decoder.gguf
+python convert_hf_to_gguf.py /path/to/cohere-transcribe-2.0 --mmproj --outtype bf16 --outfile cohere-encoder.gguf
+cmake --build build --target llama-mtmd-cli
+build/bin/llama-mtmd-cli -m cohere-decoder.gguf --mmproj cohere-encoder.gguf \
+  --audio sample.wav -p '<__media__>' --jinja --temp 0 -n 512 \
+  -sys '<|verbatim|><|en|>'
+```
+
+Omit `-sys` for verbatim transcription with automatic language selection. Use
+`<|clean|>` to remove disfluencies and `<|unklang|>` for automatic language
+selection with either mode. To run both model components on CPU, pass
+`-ngl 0 --no-mmproj-offload`. The CLI returns text from each audio chunk.
+The decoder and encoder graphs are based on [llama.cpp #34034](https://github.com/ggml-org/llama.cpp/pull/34034).
+
+### Word timestamps and forced alignment
+
+Reconvert the audio encoder GGUF to include the two alignment heads. Use
+`alignment_tokenizer/tokenizer.json` from the same checkpoint.
+
+```sh
+cmake --build build --target cohere-cli
+build/bin/cohere-cli cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim
+build/bin/cohere-cli --json cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim --reference-file transcript.txt
+```
+
+The first command transcribes and times the generated text using the same encoder
+pass. The second aligns a supplied transcript and loads only the text vocabulary
+from the decoder GGUF. Use `ja` or `zh` for piece-level timestamps, or `auto`
+to infer segmentation from the transcript. Prefix the arguments with `--cpu` to
+run on CPU, or with `--device NAME` to run the encoder and the decoder on one
+ggml device. An unknown name fails and lists the available devices, and so
+does a named device that cannot hold the encoder. Without either flag the
+default GPU device runs both, and the encoder moves to the CPU when it does not
+fit there.
+
+The terminal output lists each word with its time in seconds. With `--json`,
+each entry includes both the CTC span and the final span. The `refined` flag
+reports whether boundary refinement succeeded.
+
+`mtmd_cohere_run_file` exposes the same operation to native callers. Load the
+backends before calling it. Set `reference_text` to `NULL` to transcribe or
+provide the transcript to align. The function returns 0 with JSON output or 1
+with an error message. Release the returned string with
+`mtmd_cohere_free_string`. Set `device` to a ggml device name to select the
+backend, or leave it `NULL` for the default GPU device. `use_gpu=false` keeps
+both components on CPU.
+
+The libmtmd C API accepts text prepared by the alignment tokenizer. Call
+`mtmd_audio_alignment_encode` for each chunk and keep the returned object alive
+while reading its borrowed logit view. The CTC scores are frame-major at 80 ms
+intervals, and the boundary scores contain a start and an end logit per 10 ms
+frame. Pass `output_embeddings=true` to populate `mtmd_get_output_embd` for
+transcription from the same encoder pass. A failed encode returns `NULL`.
+
+Pass the views in audio order to `mtmd_audio_alignment_decode_chunks`, along
+with the CTC labels excluding the blank and the number of labels per word.
+Allocate one output span per word in each result buffer. Spans are expressed in
+10 ms frames with exclusive ends. The decode function returns 1 for refined
+spans, 0 when both buffers contain the CTC spans, or -1 on error.
+The CTC traceback uses one byte per time step and state. Decoding rejects
+a traceback above 64 MiB before allocating it. The file API also checks
+that the CTC logits retained for forced alignment fit within 256 MiB before
+encoding the chunks. For longer inputs, split the audio and reference text
+into matching sections.
+
+### Adreno GPU and Hexagon NPU
+
+On Snapdragon devices the encoder and the decoder both run on the Adreno GPU
+(`GPUOpenCL`) or on the Hexagon NPU (`HTP0`). Build with
+`scripts/snapdragon/build.py` as described in the
+[Snapdragon guide](../../docs/backend/snapdragon/README.md) and convert both
+GGUF files with `--outtype f16`.
+
+```sh
+llama-mtmd-cli -m cohere-decoder.gguf --mmproj cohere-encoder.gguf \
+  --audio sample.wav -p '<__media__>' --jinja --temp 0 -n 512 \
+  -sys '<|verbatim|><|en|>' --device HTP0 -ngl 99
+cohere-cli --device GPUOpenCL cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim
+```
+
+Name one device. Both tools list the GPU and the NPU as GPU devices, and a
+decoder spread over the two is slower than either alone.
+
+Measured on a Galaxy S25 (Snapdragon 8 Elite, 6 threads) with F16 weights and a
+97-second English clip, which the encoder takes in chunks of 35, 34 and 28
+seconds. Encoder times are for the second and third chunk.
+
+| Model | Device | Encoder per chunk | Decoder per token | Whole clip |
+| --- | --- | --- | --- | --- |
+| Nano | CPU | 3.6 s, 2.9 s | 67 ms | 27.9 s |
+| Nano | `GPUOpenCL` | 0.48 s, 0.40 s | 14 ms | 7.6 s |
+| Nano | `HTP0` | 0.35 s, 0.23 s | 5.6 ms | 3.5 s |
+| Full | CPU | 20.1 s, 17.9 s | 170 ms | 102 s |
+| Full | `GPUOpenCL` | 2.5 s, 2.0 s | 27 ms | 19.4 s |
+| Full | `HTP0` | 0.62 s, 0.48 s | 12 ms | 11.0 s |
+
+The first chunk takes longer on the GPU, 1.8 s for Nano and 2.6 s for the full
+model, because OpenCL compiles its attention kernels on first use.
+
+On OpenCL the first subsampling convolution uses the direct convolution
+operator. Its im2col form has nine taps per output, which Adreno multiplies on
+its slowest kernel at 180 ms per chunk. Every other backend keeps the im2col
+form: Hexagon computes direct convolutions in half precision, and with it one
+of the 28 fixture clips of the full model lost a comma.
+
+The full model's encoder has 160-wide attention heads, a size the OpenCL flash
+attention kernels do not cover, so those layers run the explicit attention
+path. Adding the head size was measured and left out: it saved 7% on a warm
+chunk and added 2 s of kernel compilation to the first one.
+
+The 28 fixture clips of each checkpoint give the same text on CPU, GPU and NPU,
+56 transcripts per device. Word times agree to one 10 ms frame, apart from one
+Japanese character that moves by one 80 ms CTC frame, for Nano on the NPU and
+for the full model on the GPU.
+
+Run the CLI regression test with the full Transcribe 2.0 model, a 30-second WAV file, jq and FFmpeg.
+
+    tests/test-cohere-cli.sh build/bin cohere-decoder.gguf cohere-encoder.gguf alignment_tokenizer/tokenizer.json sample-30s.wav
+
 ## How it works and what is `mmproj`?
 
 Multimodal support in `llama.cpp` works by encoding images into embeddings using a separate model component, and then feeding these embeddings into the language model.

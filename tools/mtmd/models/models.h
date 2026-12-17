@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -718,6 +719,23 @@ struct mtmd_graph_kimik25 : mtmd_graph {
 struct mtmd_graph_parakeet : mtmd_graph {
     mtmd_graph_parakeet(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+};
+
+struct mtmd_graph_cohere_asr_v2 : mtmd_graph {
+    // full attention over the clip, longer audio is cut at a quiet point before this length
+    static constexpr int max_chunk_seconds = 35;
+
+    const bool align;
+    const bool embeddings;
+    const bool direct_subsampling;
+    mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img,
+                            bool align, bool embeddings);
+    ggml_cgraph * build() override;
+    static bool uses_direct_subsampling(std::string_view backend_registry);
+    ggml_tensor * subsampling_conv(ggml_tensor * input) const;
+    ggml_tensor * boundary_logits(ggml_tensor * mel, ggml_tensor * encoder) const;
+    ggml_tensor * boundary_conv(ggml_tensor * input, const mtmd_model::cohere_alignment_head::affine & layer,
+                                int dilation) const;
 };
 
 struct mtmd_graph_exaone4_5 : mtmd_graph {
