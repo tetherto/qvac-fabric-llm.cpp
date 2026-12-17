@@ -47,10 +47,13 @@ void check_cpu_lists() {
 }
 
 void check_default_rule() {
-    check(ggml_vk_irq_keeper_wanted(nullptr, true), "unset: on for AMD integrated GPUs");
-    check(!ggml_vk_irq_keeper_wanted(nullptr, false), "unset: off for other GPUs");
+    check(ggml_vk_irq_keeper_wanted(nullptr, true), "unset: on when the default says so");
+    check(!ggml_vk_irq_keeper_wanted(nullptr, false), "unset: off when the default says so");
     check(!ggml_vk_irq_keeper_wanted("0", true), "0 turns it off");
     check(ggml_vk_irq_keeper_wanted("1", false), "1 turns it on");
+    check(ggml_vk_irq_keeper_measured_part(true, "AMD Radeon Graphics (RADV GFX1151)"), "gfx1151 is the measured part");
+    check(!ggml_vk_irq_keeper_measured_part(true, "AMD Radeon Graphics (RADV GFX1100)"), "other AMD parts default off");
+    check(!ggml_vk_irq_keeper_measured_part(false, "GFX1151"), "a non-AMD vendor never matches");
 }
 
 bool busy(int waiters, int pollers, int64_t now, int64_t start, int64_t last_end) {

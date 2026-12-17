@@ -24786,9 +24786,10 @@ struct test_lightning_indexer_rows : public test_case {
     const int64_t nb;      // batch size
     const int64_t ns;      // q slices sharing the rows
     const ggml_type type_K;
+    const int64_t rows_skew; // elements the row list starts into its tensor; a misaligned view is not supported on Vulkan
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, n_store, nb, ns, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, n_store, nb, ns, type_K, rows_skew);
     }
 
     double max_nmse_err() override {
@@ -24796,8 +24797,8 @@ struct test_lightning_indexer_rows : public test_case {
     }
 
     test_lightning_indexer_rows(int64_t hsk = 128, int64_t nh = 4, int64_t kv = 256, int64_t n_store = 1024,
-            int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), n_store(n_store), nb(nb), ns(ns), type_K(type_K) {}
+            int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_F16, int64_t rows_skew = 0)
+        : hsk(hsk), nh(nh), kv(kv), n_store(n_store), nb(nb), ns(ns), type_K(type_K), rows_skew(rows_skew) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -24813,6 +24814,12 @@ struct test_lightning_indexer_rows : public test_case {
 
         ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
         ggml_set_name(rows, "rows");
+        if (rows_skew > 0) {
+            ggml_tensor * rows_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows_skew + kv);
+            ggml_set_name(rows_tensor, "rows_tensor");
+            rows = ggml_view_1d(ctx, rows_tensor, kv, rows_skew * sizeof(int32_t));
+            ggml_set_name(rows, "rows");
+        }
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
         ggml_set_param(w);
@@ -32699,6 +32706,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F32));
+    // a row list that starts a single element into its tensor: Vulkan declines it, the CPU result is the reference
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16, 1));
     for (bool strided : {true, false}) {
         for (int nb : {1, 2, 4, 8, 63}) {
             for (int kv : {64, 1000, 4096}) {
