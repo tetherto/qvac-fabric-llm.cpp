@@ -14,7 +14,8 @@ usage() {
 usage: weekly.sh [--quick] [--families a,b] [--backends a,b] [--no-update] [--no-mail] [--label NAME]
   --quick       run the QUICK_FAMILIES subset with one timed iteration per family
   --families    comma-separated family names from families.json (default: all)
-  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS)
+  --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS; cpu,opencl with TARGET=android;
+                cpu,metal with TARGET=ios)
   --no-update   keep the current source checkouts
   --no-mail     write the report but do not e-mail it
   --label NAME  suffix for the run directory (runs/<date>-NAME)
@@ -59,7 +60,13 @@ family_skipped() {
 
 family_platform() { family_field "$1" platform; }
 
-host_platform() { echo "${BENCH_TEST_PLATFORM:-$OS_NAME}"; }
+android_platform_name() { echo "$ANDROID_PLATFORM_NAME"; }
+
+ios_platform_name() { echo "$IOS_PLATFORM_NAME"; }
+
+target_platform() { if target_is_phone; then on_phone platform_name; else echo "$OS_NAME"; fi; }
+
+host_platform() { echo "${BENCH_TEST_PLATFORM:-$(target_platform)}"; }
 
 family_off_platform() {
   local platform; platform="$(family_platform "$1")"
@@ -102,8 +109,22 @@ fail() {
   log "FAILED: $1"
   echo "$1" > "$RUN_DIR/FAILED"
   printf '%s\n\nlog: %s\n' "$1" "$RUN_DIR/weekly.log" > "$RUN_DIR/failure.txt"
-  mail_report "[speech-bench] $(hostname -s) $(run_name): FAILED" "$RUN_DIR/failure.txt"
+  mail_report "[speech-bench] $(machine_name) $(run_name): FAILED" "$RUN_DIR/failure.txt"
   exit 1
+}
+
+require_reachable_target() {
+  target_is_reachable || fail "$(unreachable_target_message)"
+}
+
+hold_phone() {
+  target_is_phone || return 0
+  acquire_gpu_lock || fail "$(on_phone device_id) is in use by another benchmark ($(lock_holder)); waited $LOCK_WAIT_HOURS hours"
+}
+
+hold_host_gpu() {
+  target_is_host || return 0
+  acquire_gpu_lock || fail "GPU busy for $LOCK_WAIT_HOURS hours"
 }
 
 run_under_gpu_lease() {
@@ -121,7 +142,7 @@ compose_mail_body() {
 }
 
 summary_subject() {
-  jq -r --arg host "$(hostname -s)" --arg run "$(run_name)" \
+  jq -r --arg host "$(machine_name)" --arg run "$(run_name)" \
     '"[speech-bench] \($host) \($run): \(.run.status) (\(.counts.ok)/\(.counts.expected) ok)"' "$RUN_DIR/summary.json"
 }
 
@@ -161,18 +182,23 @@ main() {
   log "start $(run_name) backends=$(resolve_backends)"
   take_run_lock || fail "another weekly.sh run holds $(run_lock_dir) ($(run_lock_holder))"
   keep_awake
+  hold_phone
+  require_reachable_target
   if [ "$UPDATE" = 1 ]; then update_sources || fail "source update failed"; fi
   [ -d "$ENGINE_CHECKOUT/.git" ] || fail "no engine checkout at $ENGINE_CHECKOUT"
   engine_source_present || fail "no engine sources at $ENGINE_SRC"
   if [ "$UPDATE" = 0 ] && ! ggml_is_overridden; then
     in_tree_ggml_present || fail "missing in-tree ggml at $(ggml_cmake_source). Set GGML_PIN or GGML_BRANCH to use another checkout."
   fi
+  if target_answers_through_host_app; then require_reachable_target; fi
   FAMILIES="$(selected_families)"
   export SELECTED_FAMILIES="$FAMILIES"
   apply_quick_iterations
   bash "$TOOLS_DIR/fetch-models.sh" "$FAMILIES" > "$RUN_DIR/logs/fetch-models.log" 2>&1 || log "fetch-models.sh reported errors"
+  FAMILIES="$(families_fitting_target "$FAMILIES")"
+  export SELECTED_FAMILIES="$FAMILIES"
   bash "$TOOLS_DIR/machine-info.sh" > "$RUN_DIR/machine.json"
-  acquire_gpu_lock || fail "GPU busy for $LOCK_WAIT_HOURS hours"
+  hold_host_gpu
   bench_all_backends "$FAMILIES" "$RUN_DIR"
   release_gpu_lock
   bash "$TOOLS_DIR/collect-pins.sh" "$FAMILIES" > "$RUN_DIR/pins.json"

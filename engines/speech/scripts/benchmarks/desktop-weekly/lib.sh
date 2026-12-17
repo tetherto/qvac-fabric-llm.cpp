@@ -7,6 +7,37 @@ readonly TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly OS_NAME="$(uname -s)"
 readonly DEFAULT_LINUX_BACKENDS="cpu,cuda,vulkan"
 readonly DEFAULT_DARWIN_BACKENDS="cpu,metal"
+readonly DEFAULT_ANDROID_BACKENDS="cpu,opencl"
+readonly DEFAULT_IOS_BACKENDS="cpu,metal"
+readonly TARGET_HOST="host"
+readonly TARGET_ANDROID="android"
+readonly TARGET_IOS="ios"
+readonly ANDROID_PLATFORM_NAME="Android"
+readonly IOS_PLATFORM_NAME="iOS"
+readonly DEFAULT_IOS_PLATFORM="simulator"
+readonly DEFAULT_IOS_DEVICE="booted"
+readonly IOS_HOST_APP="SpeechBenchHost.app"
+readonly IOS_PROBE_BUILD="ios-probe"
+readonly IOS_PROBE_FILE="ios-probe.txt"
+readonly IOS_FARM_TRANSPORT="devicefarm"
+readonly UNSAMPLED_LOAD="null"
+readonly MOBILE_TOOLS_SUBDIR="scripts/benchmarks/mobile-weekly"
+readonly DEFAULT_DEVICE_COOL_WAIT_MINUTES=20
+readonly DEFAULT_GPU_LOCK="/tmp/gpu-bench.lock"
+readonly DEVICE_LOCK_PREFIX="/tmp/phone-bench"
+readonly DEFAULT_DEVICE_NAME="default"
+readonly MEMORY_SAMPLER_NONE="none"
+readonly DEFAULT_DEVICE_MODEL_MEMORY_PERCENT=50
+readonly DEFAULT_ANDROID_BENCH_DIR="/data/local/tmp/speech-bench"
+readonly PERCENT=100
+readonly DEFAULT_ADB="adb"
+readonly REGISTRY_PREFIX="qvac_models_compiled/ggml"
+readonly MIN_CELL_MINUTES=5
+readonly BUDGET_STATUS="budget"
+readonly DEVICE_COOL_POLL_SECONDS="${DEVICE_COOL_POLL_SECONDS:-20}"
+readonly DEVICE_COOL_THERMAL_STATUS=0
+readonly REFERENCE_ASR_BUILD="reference-asr"
+readonly REFERENCE_ASR_TARGET="whisper-cli"
 readonly DEFAULT_QUICK_FAMILIES="parakeet-tdt,supertonic3,audio8-lm-q8_0-dec-q8_0"
 readonly DEFAULT_LOCK_WAIT_HOURS=12
 readonly DEFAULT_KEEP_RUNS=12
@@ -44,7 +75,6 @@ load_config() {
   fi
   if [ -n "$backends_override" ]; then BACKENDS="$backends_override"; fi
   MODELS_DIR="${MODELS_DIR:-$BENCH_HOME/models}"
-  GPU_LOCK="${GPU_LOCK:-/tmp/gpu-bench.lock}"
   LOCK_WAIT_HOURS="${LOCK_WAIT_HOURS:-$DEFAULT_LOCK_WAIT_HOURS}"
   ENGINE_REPO="${ENGINE_REPO:-$DEFAULT_ENGINE_REPO}"
   ENGINE_BRANCH="${ENGINE_BRANCH:-$DEFAULT_ENGINE_BRANCH}"
@@ -63,6 +93,19 @@ load_config() {
   CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
   COREML_PYTHON="${COREML_PYTHON:-}"
   FAMILIES_JSON="${FAMILIES_JSON:-$TOOLS_DIR/families.json}"
+  TARGET="${TARGET:-$TARGET_HOST}"
+  REFERENCE_ASR_STATIC="${REFERENCE_ASR_STATIC:-0}"
+  EXTRA_PATH="${EXTRA_PATH:-}"
+  GPU_LOCK="${GPU_LOCK:-$(default_bench_lock)}"
+  MACHINE_NAME="${MACHINE_NAME:-$(hostname -s)}"
+  ANDROID_OPENCL_DIR="${ANDROID_OPENCL_DIR:-}"
+  DEVICE_COOL_WAIT_MINUTES="${DEVICE_COOL_WAIT_MINUTES:-$DEFAULT_DEVICE_COOL_WAIT_MINUTES}"
+  DEVICE_MODEL_MEMORY_PERCENT="${DEVICE_MODEL_MEMORY_PERCENT:-$DEFAULT_DEVICE_MODEL_MEMORY_PERCENT}"
+  ANDROID_BENCH_DIR="${ANDROID_BENCH_DIR:-$DEFAULT_ANDROID_BENCH_DIR}"
+  ADB="${ADB:-$DEFAULT_ADB}"
+  IOS_PLATFORM="${IOS_PLATFORM:-$DEFAULT_IOS_PLATFORM}"
+  IOS_BENCH_TRANSPORT="${IOS_BENCH_TRANSPORT:-$IOS_PLATFORM}"
+  IOS_BENCH_DEVICE="${IOS_BENCH_DEVICE:-$DEFAULT_IOS_DEVICE}"
   SRC_DIR="$BENCH_HOME/src"
   BUILDS_DIR="$BENCH_HOME/builds"
   RUNS_DIR="$BENCH_HOME/runs"
@@ -72,8 +115,35 @@ load_config() {
   REGISTRY_CLIENT_DIR="$BENCH_HOME/registry-client"
   MODELS_VENV="$BENCH_HOME/venv"
   adopt_gpu_lease
-  export BENCH_HOME CONFIG_FILE MODELS_DIR FAMILIES_JSON BACKENDS
+  export BENCH_HOME CONFIG_FILE MODELS_DIR FAMILIES_JSON BACKENDS ANDROID_BENCH_DIR ADB
+  export IOS_BENCH_TRANSPORT IOS_BENCH_DEVICE
 }
+
+target_is_android() { [ "$TARGET" = "$TARGET_ANDROID" ]; }
+
+target_is_ios() { [ "$TARGET" = "$TARGET_IOS" ]; }
+
+target_is_host() { [ "$TARGET" = "$TARGET_HOST" ]; }
+
+target_is_phone() { ! target_is_host; }
+
+on_phone() {
+  local operation="$1"
+  shift
+  "${TARGET}_$operation" "$@"
+}
+
+mobile_tools_dir() { echo "$ENGINE_SRC/$MOBILE_TOOLS_SUBDIR"; }
+
+android_device_id() { echo "${ANDROID_SERIAL:-$DEFAULT_DEVICE_NAME}"; }
+
+ios_device_id() { echo "${IOS_BENCH_DEVICE:-$DEFAULT_IOS_DEVICE}"; }
+
+device_lock() { echo "$DEVICE_LOCK_PREFIX-$(on_phone device_id).lock"; }
+
+default_bench_lock() { if target_is_host; then echo "$DEFAULT_GPU_LOCK"; else device_lock; fi; }
+
+machine_name() { echo "$MACHINE_NAME"; }
 
 inside_gpu_lease() { [ -n "${GPU_RUN_LEASE:-}" ]; }
 
@@ -105,7 +175,7 @@ gpu_backends_requested() {
 }
 
 needs_gpu_lease() {
-  ! inside_gpu_lease && command -v "$GPU_LEASE_TOOL" > /dev/null 2>&1 && gpu_backends_requested
+  target_is_host && ! inside_gpu_lease && command -v "$GPU_LEASE_TOOL" > /dev/null 2>&1 && gpu_backends_requested
 }
 
 gpu_lease_timeout_seconds() { echo $(( LOCK_WAIT_HOURS * SECONDS_PER_HOUR )); }
@@ -117,9 +187,9 @@ export_gpu_selection() {
 
 setup_path() {
   if [ "$OS_NAME" = "Darwin" ]; then
-    export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH="${EXTRA_PATH:+$EXTRA_PATH:}/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   else
-    export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$CUDA_HOME/bin"
+    export PATH="${EXTRA_PATH:+$EXTRA_PATH:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$CUDA_HOME/bin"
   fi
 }
 
@@ -135,8 +205,14 @@ cpu_count() {
 
 build_jobs() { echo "${BUILD_JOBS:-$(cpu_count)}"; }
 
+android_default_backends() { echo "$DEFAULT_ANDROID_BACKENDS"; }
+
+ios_default_backends() { echo "$DEFAULT_IOS_BACKENDS"; }
+
 default_backends() {
-  if [ "$OS_NAME" = "Darwin" ]; then echo "$DEFAULT_DARWIN_BACKENDS"; else echo "$DEFAULT_LINUX_BACKENDS"; fi
+  if target_is_phone; then on_phone default_backends
+  elif [ "$OS_NAME" = "Darwin" ]; then echo "$DEFAULT_DARWIN_BACKENDS"
+  else echo "$DEFAULT_LINUX_BACKENDS"; fi
 }
 
 resolve_backends() {
@@ -183,6 +259,7 @@ gpu_busy_darwin() {
 }
 
 gpu_busy() {
+  target_is_host || return 1
   if [ "$OS_NAME" = "Darwin" ]; then gpu_busy_darwin; else gpu_busy_linux; fi
 }
 
@@ -272,7 +349,7 @@ keep_awake() {
 }
 
 repo_head_line() {
-  git -C "$1" log -1 --format='%H %cs'
+  git -C "$1" log -1 --format='%H %cs' 2> /dev/null
 }
 
 repo_sha() { repo_head_line "$1" | cut -d' ' -f1; }
@@ -358,12 +435,28 @@ update_sources() {
   log "engine $(repo_head_line "$ENGINE_SRC") ggml $(repo_head_line "$GGML_SRC") from $(ggml_ref_source)"
 }
 
+reference_asr_is_static() { [ "$REFERENCE_ASR_STATIC" = 1 ]; }
+
+reference_asr_ggml_options() {
+  if reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF"; fi
+}
+
+static_executable_options() {
+  if [ "$OS_NAME" != "Darwin" ]; then echo " -DCMAKE_EXE_LINKER_FLAGS=-static"; fi
+}
+
+engine_build_options() {
+  if [ "$1" = "$REFERENCE_ASR_BUILD" ] && reference_asr_is_static; then echo "-DBUILD_SHARED_LIBS=OFF$(static_executable_options)"; fi
+}
+
 ggml_backend_options() {
   case "$1" in
     cpu) echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
+    "$REFERENCE_ASR_BUILD") echo "-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF $(reference_asr_ggml_options)" ;;
     cuda) echo "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     vulkan) echo "-DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_METAL=OFF" ;;
     metal) echo "-DGGML_METAL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF" ;;
+    opencl) echo "-DGGML_OPENCL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_METAL=OFF" ;;
     *) return 1 ;;
   esac
 }
@@ -371,9 +464,15 @@ ggml_backend_options() {
 build_signature() {
   echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC")" \
     "engine_source=$ENGINE_SRC ggml_source=$(ggml_cmake_source)" \
-    "backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
+    "$(target_signature)backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
     "prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
 }
+
+android_signature_details() { echo ""; }
+
+ios_signature_details() { echo " platform=$IOS_PLATFORM"; }
+
+target_signature() { if target_is_phone; then echo "target=$TARGET$(on_phone signature_details) "; fi; }
 
 build_marker() { echo "${BUILDS_DIR:?}/${1:?}/BUILT"; }
 
@@ -431,12 +530,12 @@ configure_engine() {
   local dir="$BUILDS_DIR/$1" log_dir="$2"
   discard_engine_build_of_another_source "$1"
   cmake -S "$ENGINE_SRC" -B "$dir/speech" -G "$(cmake_generator)" -DCMAKE_BUILD_TYPE=Release -DSPEECH_BUILD_TESTS=OFF \
-    -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") > "$log_dir/speech-configure.log" 2>&1
+    -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") $(engine_build_options "$1") > "$log_dir/speech-configure.log" 2>&1
 }
 
 build_engine() {
-  local dir="$BUILDS_DIR/$1" log_dir="$2"
-  cmake --build "$dir/speech" -j"$(build_jobs)" --target $(cmake_targets) > "$log_dir/speech-build.log" 2>&1
+  local dir="$BUILDS_DIR/$1" log_dir="$2" targets="${3:-$(cmake_targets)}"
+  cmake --build "$dir/speech" -j"$(build_jobs)" --target $targets > "$log_dir/speech-build.log" 2>&1
 }
 
 build_backend() {
@@ -445,9 +544,55 @@ build_backend() {
   if build_is_current "$backend"; then log "build $backend is current"; return 0; fi
   rm -f "$(build_marker "$backend")"
   log "build $backend"
-  configure_ggml "$backend" "$log_dir" && build_ggml "$backend" "$log_dir" &&
-    configure_engine "$backend" "$log_dir" && build_engine "$backend" "$log_dir" || return 1
+  build_backend_binaries "$backend" "$log_dir" || return 1
   build_signature "$backend" > "$(build_marker "$backend")"
+}
+
+build_host_backend() {
+  configure_ggml "$1" "$2" && build_ggml "$1" "$2" && configure_engine "$1" "$2" && build_engine "$1" "$2"
+}
+
+android_build_backend() {
+  discard_ggml_build_of_another_source "$1"
+  discard_engine_build_of_another_source "$1"
+  bash "$(mobile_tools_dir)/build-android.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
+    --out "$BUILDS_DIR" --backend "$1" --targets "$(cmake_targets)" --opencl-dir "$ANDROID_OPENCL_DIR" --jobs "$(build_jobs)" \
+    > "$2/android-build.log" 2>&1
+}
+
+ios_build_backend() {
+  discard_ggml_build_of_another_source "$1"
+  discard_engine_build_of_another_source "$1"
+  bash "$(mobile_tools_dir)/build-ios.sh" --ggml-source "$(ggml_cmake_source)" --engine-source "$ENGINE_SRC" \
+    --out "$BUILDS_DIR" --backend "$1" --targets "$(cmake_targets)" --platform "$IOS_PLATFORM" --jobs "$(build_jobs)" \
+    > "$2/ios-build.log" 2>&1
+}
+
+build_backend_binaries() {
+  if target_is_phone; then on_phone build_backend "$1" "$2"; else build_host_backend "$1" "$2"; fi
+}
+
+reference_asr_binary() { echo "$BUILDS_DIR/$REFERENCE_ASR_BUILD/speech/bin/$REFERENCE_ASR_TARGET"; }
+
+reference_asr_signature() { echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") source=$ENGINE_SRC static=$REFERENCE_ASR_STATIC"; }
+
+reference_asr_is_current() {
+  [ -x "$(reference_asr_binary)" ] && [ "$(cat "$(build_marker "$REFERENCE_ASR_BUILD")" 2>/dev/null)" = "$(reference_asr_signature)" ]
+}
+
+build_reference_asr() {
+  local log_dir="$1/build-$REFERENCE_ASR_BUILD"
+  if reference_asr_is_current; then return 0; fi
+  mkdir -p "$log_dir" "$BUILDS_DIR/$REFERENCE_ASR_BUILD"
+  log "build $REFERENCE_ASR_BUILD"
+  configure_ggml "$REFERENCE_ASR_BUILD" "$log_dir" && build_ggml "$REFERENCE_ASR_BUILD" "$log_dir" &&
+    configure_engine "$REFERENCE_ASR_BUILD" "$log_dir" && build_engine "$REFERENCE_ASR_BUILD" "$log_dir" "$REFERENCE_ASR_TARGET" || return 1
+  reference_asr_signature > "$(build_marker "$REFERENCE_ASR_BUILD")"
+}
+
+prepare_target_tools() {
+  target_is_phone || return 0
+  build_reference_asr "$1" || log "build $REFERENCE_ASR_BUILD FAILED: TTS intelligibility will not be scored"
 }
 
 export_backend_environment() {
@@ -498,7 +643,7 @@ sample_system_memory() {
 
 memory_sampler_kind() {
   if [ "$MEMORY_SAMPLER" != "auto" ]; then echo "$MEMORY_SAMPLER"; return; fi
-  if command -v nvidia-smi > /dev/null; then echo "nvidia-smi"; else echo "none"; fi
+  if target_is_host && command -v nvidia-smi > /dev/null; then echo "nvidia-smi"; else echo "$MEMORY_SAMPLER_NONE"; fi
 }
 
 start_gpu_sampler() {
@@ -521,7 +666,7 @@ stop_gpu_sampler() {
 
 write_failed_result() {
   local family="$1" backend="$2" status="$3" out="$4"
-  jq -n --arg family "$family" --arg runner "$(hostname -s)-$backend" --arg os "$OS_NAME" --arg status "$status" \
+  jq -n --arg family "$family" --arg runner "$(machine_name)-$backend" --arg os "$OS_NAME" --arg status "$status" \
     --arg notes "the weekly driver wrote this row: $status" \
     '{family:$family, model:$family, runner:$runner, os:$os, backend:"unknown", wall_ms_median:null, wall_ms_min:null,
       wall_ms_max:null, rtf_median:null, peak_rss_mib:null, peak_phys_footprint_mib:null,
@@ -532,9 +677,190 @@ run_family_driver() {
   local family="$1" backend="$2" out="$3" runs warmup
   runs="$(family_runs "$family" "$backend")"
   warmup="$(family_warmup "$family" "$backend")"
-  ( cd "$ENGINE_SRC" && BENCH_FAMILIES_JSON="$FAMILIES_JSON" BENCH_HOME="$BENCH_HOME" bash scripts/benchmarks/run-family.sh \
+  ( cd "$ENGINE_SRC" && export_target_environment "$backend" &&
+    BENCH_FAMILIES_JSON="$FAMILIES_JSON" BENCH_HOME="$BENCH_HOME" bash scripts/benchmarks/run-family.sh \
       --family "$family" --runs "$runs" --warmup "$warmup" --build-dir "$BUILDS_DIR/$backend/speech" \
-      --models-root "$MODELS_DIR/families" --runner "$(hostname -s)-$backend" --out "$out" )
+      --models-root "$MODELS_DIR/families" --runner "$(machine_name)-$backend" --out "$out" )
+}
+
+target_scratch_dir() { echo "$BENCH_HOME/scratch"; }
+
+android_export_wrapper() {
+  export BENCH_TIME_COMMAND="$(mobile_tools_dir)/android-exec.sh" ANDROID_BENCH_RUNTIME_DIR="$BUILDS_DIR/$1/runtime"
+}
+
+ios_app_is_preinstalled() { [ "$IOS_BENCH_TRANSPORT" = "$IOS_FARM_TRANSPORT" ]; }
+
+ios_export_wrapper() {
+  export BENCH_TIME_COMMAND="$(mobile_tools_dir)/ios-exec.sh"
+  if ios_app_is_preinstalled; then export IOS_BENCH_APP="" IOS_BENCH_PROGRAM_SET="$1"
+  else export IOS_BENCH_APP="$BUILDS_DIR/$1/$IOS_HOST_APP"; fi
+}
+
+export_target_environment() {
+  target_is_phone || return 0
+  mkdir -p "$(target_scratch_dir)"
+  export TMPDIR="$(target_scratch_dir)"
+  on_phone export_wrapper "$1"
+  export BENCH_REFERENCE_ASR_BINARY="$(reference_asr_binary)"
+  export LD_LIBRARY_PATH="$BUILDS_DIR/$REFERENCE_ASR_BUILD/ggml-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+device_shell() { "$ADB" shell "$@" < /dev/null; }
+
+ios_probe_app() { echo "$BUILDS_DIR/$IOS_PROBE_BUILD/$IOS_HOST_APP"; }
+
+ios_probe_app_signature() {
+  echo "engine=$(repo_sha "$ENGINE_SRC") platform=$IOS_PLATFORM bundle=${IOS_BENCH_BUNDLE_ID:-} identity=${IOS_SIGN_IDENTITY:-}"
+}
+
+ios_probe_app_is_current() {
+  [ -d "$(ios_probe_app)" ] && [ "$(cat "$(build_marker "$IOS_PROBE_BUILD")" 2>/dev/null)" = "$(ios_probe_app_signature)" ]
+}
+
+ios_build_probe_app() {
+  ios_probe_app_is_current && return 0
+  mkdir -p "$BUILDS_DIR/$IOS_PROBE_BUILD"
+  rm -f "$(build_marker "$IOS_PROBE_BUILD")"
+  bash "$(mobile_tools_dir)/build-ios.sh" --host-only --out "$BUILDS_DIR/$IOS_PROBE_BUILD" --platform "$IOS_PLATFORM" \
+    > "$BUILDS_DIR/$IOS_PROBE_BUILD/build.log" 2>&1 || return 1
+  ios_probe_app_signature > "$(build_marker "$IOS_PROBE_BUILD")"
+}
+
+ios_probe_file() { echo "$(target_scratch_dir)/$IOS_PROBE_FILE"; }
+
+ios_ask_host_app() {
+  local answer
+  mkdir -p "$(target_scratch_dir)"
+  answer="$(IOS_BENCH_APP="$1" TMPDIR="$(target_scratch_dir)" bash "$(mobile_tools_dir)/ios-exec.sh" --probe 2> /dev/null)" || return 1
+  echo "$answer" > "$(ios_probe_file)"
+}
+
+ios_probe_with_current_app() {
+  if ios_app_is_preinstalled; then ios_ask_host_app ""; return; fi
+  ios_build_probe_app && ios_ask_host_app "$(ios_probe_app)"
+}
+
+ios_probe_installed_app() { ios_ask_host_app "" || ios_probe_with_current_app; }
+
+ios_probe_value() { sed -n "s/^$1 //p" "$(ios_probe_file)" 2> /dev/null | head -n 1; }
+
+ios_known_value() {
+  if [ ! -f "$(ios_probe_file)" ]; then ios_probe_with_current_app || return 1; fi
+  ios_probe_value "$1"
+}
+
+ios_host_app_sources_present() { [ -f "$(mobile_tools_dir)/build-ios.sh" ]; }
+
+android_is_reachable() { [ "$(device_shell echo reachable 2>/dev/null)" = "reachable" ]; }
+
+ios_is_reachable() {
+  rm -f "$(ios_probe_file)"
+  ! ios_host_app_sources_present || ios_probe_with_current_app
+}
+
+device_is_reachable() { on_phone is_reachable; }
+
+target_is_reachable() { target_is_host || device_is_reachable; }
+
+target_answers_through_host_app() { target_is_ios; }
+
+android_unreachable_message() { echo "the phone does not answer on adb (ANDROID_SERIAL=${ANDROID_SERIAL:-unset})"; }
+
+ios_unreachable_message() {
+  echo "the host app does not answer on the iOS $IOS_BENCH_TRANSPORT (IOS_BENCH_DEVICE=$IOS_BENCH_DEVICE, see $BUILDS_DIR/$IOS_PROBE_BUILD/build.log)"
+}
+
+unreachable_target_message() { on_phone unreachable_message; }
+
+android_thermal_status() {
+  device_shell dumpsys thermalservice 2>/dev/null | sed -n 's/^Thermal Status: *\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+ios_thermal_status() { ios_probe_installed_app && ios_probe_value thermal_state; }
+
+device_thermal_status() { on_phone thermal_status; }
+
+device_is_cool() { [ "$(device_thermal_status)" = "$DEVICE_COOL_THERMAL_STATUS" ]; }
+
+wait_for_cool_device() {
+  local deadline=$(( $(epoch_now) + DEVICE_COOL_WAIT_MINUTES * SECONDS_PER_MINUTE ))
+  until device_is_cool; do
+    if run_budget_spent; then log "device still warm when the run's time budget ran out (thermal status $(device_thermal_status))"; return 0; fi
+    if [ "$(epoch_now)" -ge "$deadline" ]; then log "device still warm after $DEVICE_COOL_WAIT_MINUTES minutes (thermal status $(device_thermal_status))"; return 0; fi
+    sleep "$DEVICE_COOL_POLL_SECONDS"
+  done
+}
+
+wait_for_target_ready() {
+  if target_is_phone; then wait_for_cool_device; fi
+}
+
+android_memory_mib() { device_shell cat /proc/meminfo | awk -v kib="$KIB_PER_MIB" '/^MemTotal:/ { printf "%d", $2 / kib }'; }
+
+ios_memory_mib() { echo $(( $(ios_known_value physical_memory_kib) / KIB_PER_MIB )); }
+
+device_memory_mib() { on_phone memory_mib; }
+
+device_model_budget_mib() { echo $(( $(device_memory_mib) * DEVICE_MODEL_MEMORY_PERCENT / PERCENT )); }
+
+family_model_mib() { du -Lsm "$MODELS_DIR/families/$1" 2>/dev/null | cut -f1; }
+
+family_fits_device() {
+  local family="$1" budget="$2" size
+  size="$(family_model_mib "$family")"
+  if [ "${size:-0}" -le "$budget" ]; then return 0; fi
+  log "skip $family (models of $size MiB exceed the device budget of $budget MiB)" >&2
+  return 1
+}
+
+print_families_fitting_device() {
+  local budget="$2" family
+  for family in $(split_list "$1"); do
+    if family_fits_device "$family" "$budget"; then echo "$family"; fi
+  done
+}
+
+families_fitting_target() {
+  if target_is_host; then echo "$1"; return 0; fi
+  print_families_fitting_device "$1" "$(device_model_budget_mib)" | paste -sd, -
+}
+
+android_release_storage() { bash "$(mobile_tools_dir)/android-exec.sh" --release "$MODELS_DIR"; }
+
+ios_release_storage() {
+  TMPDIR="$(target_scratch_dir)" bash "$(mobile_tools_dir)/ios-exec.sh" --release "$MODELS_DIR" > /dev/null 2>&1 || true
+}
+
+release_target_storage() {
+  if target_is_phone; then on_phone release_storage; fi
+}
+
+android_stop_processes() { bash "$(mobile_tools_dir)/android-exec.sh" --stop || true; }
+
+ios_stop_processes() { ios_ask_host_app "" || true; }
+
+stop_target_processes() {
+  if target_is_phone; then on_phone stop_processes; fi
+}
+
+has_run_deadline() { [ -n "${RUN_DEADLINE_EPOCH:-}" ]; }
+
+run_minutes_left() { echo $(( (RUN_DEADLINE_EPOCH - $(epoch_now)) / SECONDS_PER_MINUTE )); }
+
+run_budget_spent() { has_run_deadline && [ "$(run_minutes_left)" -lt "$MIN_CELL_MINUTES" ]; }
+
+cell_timeout_minutes() {
+  local limit
+  limit="$(family_field "$1" timeout_minutes)"
+  if has_run_deadline && [ "$(run_minutes_left)" -lt "$limit" ]; then limit="$(run_minutes_left)"; fi
+  echo "$limit"
+}
+
+skip_cell_over_budget() {
+  local family="$1" backend="$2" out="$3"
+  log "skip $family on $backend (the run's time budget is spent)"
+  write_failed_result "$family" "$backend" "$BUDGET_STATUS" "$out"
 }
 
 family_spec_signature() {
@@ -565,7 +891,9 @@ discard_cell() {
   rm -f "${out:?}" "${out:?}.sig" "${out%.json}.log" "${out%.json}.gpu.csv" "$(host_load_file "$out")"
 }
 
-cpu_ticks() { awk '/^cpu /{total=0; for (i=2; i<=NF; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6}' /proc/stat; }
+read_proc() { if target_is_android; then device_shell cat "$1"; else cat "$1"; fi; }
+
+cpu_ticks() { read_proc /proc/stat | awk '/^cpu /{total=0; for (i=2; i<=NF; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6}'; }
 
 busy_percent_between() {
   awk -v a="$1" -v b="$2" 'BEGIN{split(a,x," "); split(b,y," "); dt=y[1]-x[1]; di=y[2]-x[2]; if (dt<=0) print "0.0"; else printf "%.1f\n", 100*(dt-di)/dt}'
@@ -581,11 +909,27 @@ busy_percent_from_top() { sed -n 's/.* \([0-9.]*\)% idle.*/\1/p' | awk 'END{if (
 
 darwin_busy_percent() { top -l 2 -s "$HOST_LOAD_WINDOW_SECONDS" -n 0 2>/dev/null | grep "CPU usage" | tail -n 1 | busy_percent_from_top; }
 
-host_busy_percent() { case "$OS_NAME" in Darwin) darwin_busy_percent ;; *) linux_busy_percent ;; esac; }
+reads_load_from_proc() { target_is_android || [ "$OS_NAME" != "Darwin" ]; }
 
-load_average_one() { case "$OS_NAME" in Darwin) sysctl -n vm.loadavg | awk '{print $2}' ;; *) awk '{print $1}' /proc/loadavg ;; esac; }
+load_is_unsampled() { target_is_ios; }
 
-online_cpus() { getconf _NPROCESSORS_ONLN; }
+host_busy_percent() {
+  if load_is_unsampled; then echo "$UNSAMPLED_LOAD"
+  elif reads_load_from_proc; then linux_busy_percent
+  else darwin_busy_percent; fi
+}
+
+load_average_one() {
+  if load_is_unsampled; then echo "$UNSAMPLED_LOAD"
+  elif reads_load_from_proc; then read_proc /proc/loadavg | awk '{print $1}'
+  else sysctl -n vm.loadavg | awk '{print $2}'; fi
+}
+
+android_online_cpus() { device_shell nproc; }
+
+ios_online_cpus() { ios_known_value processor_count; }
+
+online_cpus() { if target_is_phone; then on_phone online_cpus; else getconf _NPROCESSORS_ONLN; fi; }
 
 host_load_file() { echo "${1%.json}$HOST_LOAD_SUFFIX"; }
 
@@ -607,15 +951,19 @@ run_family() {
   signature="$(cell_signature "$family" "$backend")"
   if cell_is_reusable "$out" "$signature"; then log "skip $family on $backend (result present with the same inputs)"; return 0; fi
   if [ -e "$out" ]; then log "rerun $family on $backend (inputs changed)"; discard_cell "$out"; fi
+  if run_budget_spent; then skip_cell_over_budget "$family" "$backend" "$out"; return 0; fi
   evict_page_cache
+  wait_for_target_ready
+  if run_budget_spent; then skip_cell_over_budget "$family" "$backend" "$out"; return 0; fi
   log "run $family on $backend"
   write_host_load "$(host_load_file "$out")"
   start_gpu_sampler "$results/$family.gpu.csv"
-  run_with_deadline "$(family_field "$family" timeout_minutes)" run_family_driver "$family" "$backend" "$out" > "$results/$family.log" 2>&1
+  run_with_deadline "$(cell_timeout_minutes "$family")" run_family_driver "$family" "$backend" "$out" > "$results/$family.log" 2>&1
   status=$?
   stop_gpu_sampler
-  if [ "$status" -eq "$DEADLINE_EXIT_CODE" ]; then write_failed_result "$family" "$backend" "timeout" "$out"; fi
+  if [ "$status" -eq "$DEADLINE_EXIT_CODE" ]; then stop_target_processes; write_failed_result "$family" "$backend" "timeout" "$out"; fi
   if [ ! -e "$out" ]; then write_failed_result "$family" "$backend" "driver-failed" "$out"; fi
+  release_target_storage
   echo "$signature" > "$out.sig"
   log "done $family on $backend: $(jq -r '[.status, .backend, .wall_ms_median] | map(tostring) | join(" ")' "$out")"
 }
@@ -675,6 +1023,7 @@ discard_failed_results() {
 
 bench_all_backends() {
   local families="$1" run_dir="$2" backend
+  prepare_target_tools "$run_dir/logs"
   for backend in $(split_list "$(resolve_backends)"); do bench_backend "$backend" "$families" "$run_dir"; done
 }
 

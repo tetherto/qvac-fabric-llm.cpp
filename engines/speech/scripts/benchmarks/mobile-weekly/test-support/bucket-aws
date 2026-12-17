@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SIGNED_HOST="https://signed.example"
+
+KEY="" EXPIRES="" OBJECT_URL=""
+
+record_call() {
+  if [ -n "${FAKE_AWS_LOG:-}" ]; then echo "$*" >> "$FAKE_AWS_LOG"; fi
+}
+
+parse_options() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --key) KEY="$2"; shift 2 ;;
+      --expires-in) EXPIRES="$2"; shift 2 ;;
+      --region|--bucket) shift 2 ;;
+      s3://*) OBJECT_URL="$1"; shift ;;
+      *) shift ;;
+    esac
+  done
+}
+
+is_missing() {
+  case "$1" in *"${FAKE_AWS_MISSING:-no object is missing}"*) return 0 ;; *) return 1 ;; esac
+}
+
+head_object() {
+  if is_missing "$KEY"; then echo "fake bucket-aws: Not Found" >&2; return 254; fi
+}
+
+presign() { echo "$SIGNED_HOST/${OBJECT_URL#s3://}?expires=$EXPIRES"; }
+
+main() {
+  record_call "$@"
+  local command="$1 $2"
+  shift 2
+  parse_options "$@"
+  case "$command" in
+    "s3api head-object") head_object ;;
+    "s3 presign") presign ;;
+    *) echo "fake bucket-aws: unsupported command $command" >&2; return 2 ;;
+  esac
+}
+
+main "$@"
