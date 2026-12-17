@@ -5,6 +5,7 @@
 // build flags, the embedded templates, eligibility without a GGUF for each
 // embedded family, and prune of a cache directory that does not exist. It
 // also runs in builds without Core ML, where every answer says so.
+// check_wiring adds how each family reaches its engine's options.
 
 #include "nlohmann/json.hpp"
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -193,6 +195,100 @@ inline int run(const char * suite, const Api & api, const Expect & ex) {
 
     std::printf("%s: %s\n", suite, failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
+}
+
+// The options check_wiring gives eligibility; each test maps them onto its
+// engine's CoremlOptions.
+struct Options {
+    bool use_off = false;
+    bool generate_never = false;
+    std::string compute_units;
+};
+
+using EligibilityWith =
+    std::function<std::string(const std::string & cache_dir, const std::string & family, const Options & options)>;
+
+// How each family a library embeds is wired to its engine, through the
+// public eligibility without a GGUF: its <P>_COREML_DISABLE (P from
+// `env_prefixes`, which names every family) turns it off with that reason,
+// and the options reach the answer: use = off, generate = never and
+// compute_units, and an invalid compute_units throws. Builds with the
+// generator only. Returns the failures.
+inline int check_wiring(const std::function<std::string()> & capabilities, const EligibilityWith & eligibility,
+                        const std::map<std::string, std::string> & env_prefixes) {
+    namespace fs = std::filesystem;
+    int failures = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    };
+    std::random_device rd;
+    const fs::path cache = fs::temp_directory_path() / ("qvac-coreml-wiring-" + std::to_string(rd()));
+    // The answer, or {"error": ...} when eligibility throws.
+    auto ask = [&](const std::string & family, const Options & o) {
+        try {
+            return json::parse(eligibility(cache.string(), family, o));
+        } catch (const std::exception & e) {
+            return json{{"error", e.what()}};
+        }
+    };
+    std::map<std::string, bool> families;
+    for (const json & t : json::parse(capabilities()).value("templates", json::array())) {
+        families[t.value("family", "")] = true;
+    }
+    check(!families.empty(), "wiring: the library embeds templates");
+    for (const auto & fam : families) {
+        const std::string & family = fam.first;
+        const auto prefix = env_prefixes.find(family);
+        check(prefix != env_prefixes.end(), "wiring " + family + ": the test names its environment prefix");
+        if (prefix == env_prefixes.end()) continue;
+
+        const std::string disable = prefix->second + "_COREML_DISABLE";
+        ::setenv(disable.c_str(), "1", 1);
+        json j = ask(family, Options{});
+        ::unsetenv(disable.c_str());
+        check(!j.value("generate", true) && j.value("state", "") == "disabled" && j.value("reason", "") == disable,
+              "wiring " + family + ": " + disable + " disables it: " + j.dump());
+
+        Options o;
+        o.use_off = true;
+        j = ask(family, o);
+        check(!j.value("generate", true) && j.value("state", "") == "disabled" && j.value("reason", "") == "use=off",
+              "wiring " + family + ": use = off disables it: " + j.dump());
+
+        // generate = never is decided after the template match, so a stage
+        // with several templates still answers gguf_required.
+        o = Options{};
+        o.generate_never = true;
+        j = ask(family, o);
+        bool never = !j.value("generate", true) && !j.value("templates", json::array()).empty();
+        for (const json & e : j.value("templates", json::array())) {
+            const std::string sr = e.value("state", "") + ":" + e.value("reason", "");
+            never = never && (sr == "disabled:generate=never" || sr == "no_template:gguf_required");
+        }
+        check(never, "wiring " + family + ": generate = never generates nothing: " + j.dump());
+
+        o = Options{};
+        o.compute_units = "cpu_only";
+        j = ask(family, o);
+        bool units = !j.value("templates", json::array()).empty();
+        for (const json & e : j.value("templates", json::array())) {
+            units = units && e.value("compute_units", "") == "cpu_only";
+        }
+        check(units, "wiring " + family + ": compute_units = cpu_only reaches every template: " + j.dump());
+
+        o.compute_units = "gpu";
+        bool threw = false;
+        try {
+            (void) eligibility(cache.string(), family, o);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "wiring " + family + ": an invalid compute_units throws");
+    }
+    std::error_code ec;
+    check(!fs::exists(cache, ec), "wiring: eligibility creates no cache directory");
+    return failures;
 }
 
 }  // namespace host_api_check

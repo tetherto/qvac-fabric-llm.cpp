@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -64,6 +65,15 @@ int options_mapping() {
     return failures;
 }
 
+std::string eligibility_with(const std::string & cache_dir, const std::string & family,
+                             const host_api_check::Options & o) {
+    CoremlOptions options;
+    if (o.use_off) options.use = CoremlOptions::Use::off;
+    if (o.generate_never) options.generate = CoremlOptions::Generate::never;
+    if (!o.compute_units.empty()) options.compute_units = o.compute_units;
+    return tts_cpp::acestep::coreml_eligibility_json(cache_dir, options, family);
+}
+
 }  // namespace
 
 int main() {
@@ -82,5 +92,9 @@ int main() {
     ex.template_ids = host_api_check::split_ids(QVAC_HOST_EXPECT_TEMPLATES);
     int rc = host_api_check::run("test-audiogen-coreml-cache", api, ex);
     if (ex.generation_build && options_mapping() != 0) rc = 1;
+    if (ex.generation_build &&
+        host_api_check::check_wiring(api.capabilities, eligibility_with, {{"acestep", "ACESTEP"}}) != 0) {
+        rc = 1;
+    }
     return rc;
 }

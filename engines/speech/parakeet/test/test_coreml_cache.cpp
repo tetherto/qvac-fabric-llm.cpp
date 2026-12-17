@@ -7,9 +7,30 @@
 #include "host_api_check.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace {
+
+// The environment prefix of each family's engine.
+const std::map<std::string, std::string> ENV_PREFIXES = {
+    {"moss-transcribe", "MOSS"},         {"nemotron-diarization", "PARAKEET"}, {"parakeet-ctc", "PARAKEET"},
+    {"parakeet-eou", "PARAKEET"},        {"parakeet-rnnt", "PARAKEET"},        {"parakeet-tdt", "PARAKEET"},
+    {"sortformer-diarization", "PARAKEET"},
+};
+
+std::string eligibility_with(const std::string & cache_dir, const std::string & family,
+                             const host_api_check::Options & o) {
+    parakeet::CoremlOptions options;
+    if (o.use_off) options.use = parakeet::CoremlOptions::Use::off;
+    if (o.generate_never) options.generate = parakeet::CoremlOptions::Generate::never;
+    if (!o.compute_units.empty()) options.compute_units = o.compute_units;
+    return parakeet::coreml_eligibility_json(cache_dir, options, family);
+}
+
+}  // namespace
 
 int main() {
     host_api_check::Api api;
@@ -25,5 +46,9 @@ int main() {
     ex.coreml_build = QVAC_HOST_EXPECT_COREML != 0;
     ex.generation_build = QVAC_HOST_EXPECT_GENERATION != 0;
     ex.template_ids = host_api_check::split_ids(QVAC_HOST_EXPECT_TEMPLATES);
-    return host_api_check::run("test-parakeet-coreml-cache", api, ex);
+    int rc = host_api_check::run("test-parakeet-coreml-cache", api, ex);
+    if (ex.generation_build && host_api_check::check_wiring(api.capabilities, eligibility_with, ENV_PREFIXES) != 0) {
+        rc = 1;
+    }
+    return rc;
 }

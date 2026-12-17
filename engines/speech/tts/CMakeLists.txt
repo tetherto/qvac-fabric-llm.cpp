@@ -3957,9 +3957,19 @@ if (TTS_CPP_BUILD_TESTS)
         tts_cpp_apply_ccache(test-tts-coreml-cache)
         if (TARGET qvac-coreml-tool)
             # Eligibility against the Chatterbox encoder's twin, whose template
-            # needs a provided() implementation.
-            set_tests_properties(test-tts-coreml-cache PROPERTIES FIXTURES_REQUIRED chatterbox-twins
-                ENVIRONMENT "TTS_COREML_CACHE_CHATTERBOX_TWIN=${CMAKE_CURRENT_BINARY_DIR}/chatterbox-enc-twin.gguf")
+            # needs a provided() implementation, and the Supertonic vocoder's,
+            # whose templates prefer ggml on some devices.
+            set(_tcc_supertonic_twin "${CMAKE_CURRENT_BINARY_DIR}/supertonic-vocoder-w64-twin.gguf")
+            add_test(NAME test-tts-coreml-cache-twin-supertonic
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-w64/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_tcc_supertonic_twin}")
+            set_tests_properties(test-tts-coreml-cache-twin-supertonic PROPERTIES LABELS "unit"
+                                 FIXTURES_SETUP tts-coreml-cache-twins)
+            set(_tcc_env "TTS_COREML_CACHE_CHATTERBOX_TWIN=${CMAKE_CURRENT_BINARY_DIR}/chatterbox-enc-twin.gguf"
+                         "TTS_COREML_CACHE_SUPERTONIC_TWIN=${_tcc_supertonic_twin}")
+            set_tests_properties(test-tts-coreml-cache PROPERTIES
+                FIXTURES_REQUIRED "chatterbox-twins;tts-coreml-cache-twins" ENVIRONMENT "${_tcc_env}")
         endif()
     endif()
 

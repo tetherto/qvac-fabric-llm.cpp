@@ -18,6 +18,9 @@
 #include <vector>
 
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -124,6 +127,83 @@ int provided_keys() {
     return ok ? 0 : 1;
 }
 
+// The environment prefix of each family's engine.
+const std::map<std::string, std::string> ENV_PREFIXES = {
+    {"audio8", "AUDIO8"}, {"chatterbox", "CHATTERBOX"}, {"cosyvoice3", "COSYVOICE"}, {"moss", "MOSS"},
+    {"parler", "PARLER"}, {"pocket", "POCKET"},         {"supertonic", "SUPERTONIC"},
+};
+
+std::string eligibility_with(const std::string & cache_dir, const std::string & family,
+                             const host_api_check::Options & o) {
+    tts_cpp::CoremlOptions options;
+    if (o.use_off) options.use = tts_cpp::CoremlOptions::Use::off;
+    if (o.generate_never) options.generate = tts_cpp::CoremlOptions::Generate::never;
+    if (!o.compute_units.empty()) options.compute_units = o.compute_units;
+    return tts_cpp::coreml_eligibility_json(cache_dir, options, family);
+}
+
+// machdep.cpu.brand_string ("" where it cannot be read).
+std::string cpu_brand() {
+#if defined(__APPLE__)
+    char buf[256] = {};
+    size_t n = sizeof(buf);
+    if (::sysctlbyname("machdep.cpu.brand_string", buf, &n, nullptr, 0) == 0) return std::string(buf);
+#endif
+    return {};
+}
+
+// Supertonic skips a generated vocoder on the device classes its templates
+// list in prefer_ggml_on (Max and Ultra chips), unless use = require. Needs
+// a twin of the vocoder template (TTS_COREML_CACHE_SUPERTONIC_TWIN).
+int supertonic_device_preference() {
+    const char * twin = std::getenv("TTS_COREML_CACHE_SUPERTONIC_TWIN");
+    if (twin == nullptr || *twin == '\0') {
+        std::printf("skip: no Supertonic vocoder twin (TTS_COREML_CACHE_SUPERTONIC_TWIN)\n");
+        return 0;
+    }
+    int failures = 0;
+    auto check = [&](bool ok, const std::string & what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    };
+    bool os_ok = false;
+    for (const json & t : json::parse(tts_cpp::coreml_capabilities_json()).value("templates", json::array())) {
+        if (t.value("family", "") == "supertonic") os_ok = t.value("os_supported", false);
+    }
+    if (!os_ok) {
+        std::printf("skip: the Supertonic vocoder templates need a newer macOS\n");
+        return 0;
+    }
+    const std::string brand = cpu_brand();
+    const bool prefers_ggml = brand.rfind("Apple M", 0) == 0 &&
+                              (brand.find(" Max") != std::string::npos || brand.find(" Ultra") != std::string::npos);
+    namespace fs = std::filesystem;
+    const fs::path cache = fs::temp_directory_path() / ("tts-coreml-supertonic-" + std::to_string(::getpid()));
+    // The matched templates' reasons.
+    auto reasons = [&](const tts_cpp::CoremlOptions & o) {
+        std::vector<std::string> out;
+        const json j = json::parse(tts_cpp::coreml_eligibility_json(cache.string(), o, "supertonic", twin));
+        for (const json & t : j.value("templates", json::array())) {
+            if (t.value("state", "") != "no_template") out.push_back(t.value("reason", ""));
+        }
+        return out;
+    };
+    std::vector<std::string> r = reasons(tts_cpp::CoremlOptions{});
+    bool as_device = !r.empty();
+    for (const std::string & why : r) as_device = as_device && (why == "device") == prefers_ggml;
+    check(as_device, "eligibility supertonic on the vocoder twin (" + brand + "): " +
+                         (prefers_ggml ? "skipped on this device" : "not skipped on this device"));
+    tts_cpp::CoremlOptions require;
+    require.use = tts_cpp::CoremlOptions::Use::require;
+    r = reasons(require);
+    bool required = !r.empty();
+    for (const std::string & why : r) required = required && why != "device";
+    check(required, "eligibility supertonic on the vocoder twin, use = require: never skipped for the device");
+    std::error_code ec;
+    check(!fs::exists(cache, ec), "eligibility creates no cache directory");
+    return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -143,5 +223,9 @@ int main() {
     int rc = host_api_check::run("test-tts-coreml-cache", api, ex);
     if (ex.generation_build && engine_resolution() != 0) rc = 1;
     if (ex.generation_build && provided_keys() != 0) rc = 1;
+    if (ex.generation_build && host_api_check::check_wiring(api.capabilities, eligibility_with, ENV_PREFIXES) != 0) {
+        rc = 1;
+    }
+    if (ex.generation_build && supertonic_device_preference() != 0) rc = 1;
     return rc;
 }
