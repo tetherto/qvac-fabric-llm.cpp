@@ -23,7 +23,6 @@ using detail::SfxModel;
 using detail::SfxTokenizer;
 using detail::ResolvedRequest;
 constexpr int TENTHS_PER_SECOND = 10;
-constexpr float UNGUIDED = 1.0f;
 
 struct PromptContexts {
     std::vector<float> positive;
@@ -108,7 +107,7 @@ struct SoundEffectEngine::Impl {
                                      const std::vector<float> & positive, const std::vector<float> & negative,
                                      float guidance) {
         std::vector<float> conditioned = dit.velocity(latents, timestep, positive);
-        if (guidance == UNGUIDED) {
+        if (guidance == detail::SFX_UNGUIDED) {
             return conditioned;
         }
         return detail::guided_velocity(conditioned, dit.velocity(latents, timestep, negative), guidance);
@@ -136,7 +135,7 @@ struct SoundEffectEngine::Impl {
         const std::vector<float> sigmas = detail::flow_sigmas(request.steps, request.shift);
         SfxDitRunner dit(*model, model->config().latent_frames(), dit_sidecar,
                          dit_strict, dit_backends);
-        if (request.guidance == UNGUIDED) dit.prepare_contexts({positive});
+        if (request.guidance == detail::SFX_UNGUIDED) dit.prepare_contexts({positive});
         else dit.prepare_contexts({positive, negative});
         return run_steps(dit, latents, request, sigmas, positive, negative, progress);
     }
