@@ -39,10 +39,10 @@ QVAC_COREML_NS::Options to_runtime_options(const CoremlOptions & o) {
     return r;
 }
 
-// The <P>_COREML_* prefix each family's engine resolves its options with.
+// The <P>_COREML_* prefix each family's engine resolves its options with: the
+// family upper-cased (host::env_prefix_of), except CosyVoice's.
 std::string env_prefix(const std::string & family) {
-    if (family == "cosyvoice3") return "COSYVOICE";
-    return host::env_prefix_of(family);
+    return family == COSYVOICE_COREML_FAMILY ? COSYVOICE_COREML_ENV_PREFIX : host::env_prefix_of(family);
 }
 
 }  // namespace
@@ -74,7 +74,7 @@ std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlO
 #endif
     // Supertonic skips a generated vocoder on the device classes its template
     // lists in prefer_ggml_on (supertonic_vocoder_coreml.h).
-    if (family == "supertonic") {
+    if (family == supertonic::detail::SUPERTONIC_VOCODER_FAMILY) {
         req.prefers_ggml = [](const std::vector<std::string> & prefer_ggml_on) {
             return supertonic::detail::supertonic_prefers_ggml(prefer_ggml_on,
                                                                supertonic::detail::supertonic_cpu_brand());
@@ -85,9 +85,9 @@ std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlO
     // which keeps its default units for cpu_and_ane): ask them.
     CoremlOptions resolved = options;
     if (!cache_dir.empty()) resolved.cache_dir = cache_dir;
-    if (family == "cosyvoice3") {
+    if (family == COSYVOICE_COREML_FAMILY) {
         req.resolve_stage = [resolved](const std::string &) { return cosyvoice_resolve_coreml(resolved); };
-    } else if (family == "pocket") {
+    } else if (family == pocket::detail::COREML_FAMILY) {
         req.resolve_stage = [resolved](const std::string & stage) {
             namespace pd = pocket::detail;
             pd::CoremlEngineOptions engine;

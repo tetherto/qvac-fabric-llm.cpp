@@ -25,6 +25,10 @@ enum class cosyvoice_stage : int { frontend = 0, f0 = 1, hift = 2 };
 constexpr int COSYVOICE_STAGE_COUNT = 3;
 constexpr const char * COSYVOICE_GGML_LABEL = "ggml";
 constexpr const char * COSYVOICE_MIXED_LABEL = "mixed";
+// The family of the stages' templates, and the prefix of the environment
+// their options resolve with (COSYVOICE_COREML_*).
+constexpr const char * COSYVOICE_COREML_FAMILY = "cosyvoice3";
+constexpr const char * COSYVOICE_COREML_ENV_PREFIX = "COSYVOICE";
 
 #if defined(QVAC_COREML_NS)
 // `options` as the stages resolve them: validated (std::invalid_argument),

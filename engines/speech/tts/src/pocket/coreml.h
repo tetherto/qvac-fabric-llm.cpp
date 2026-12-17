@@ -49,6 +49,8 @@ struct moss_coreml_model;
 
 namespace tts_cpp::pocket::detail {
 
+// The family of the step and Mimi templates.
+constexpr const char * COREML_FAMILY = "pocket";
 constexpr const char * COREML_DISABLE_ENV = "POCKET_COREML_DISABLE";
 constexpr const char * COREML_STRICT_ENV = "POCKET_COREML_STRICT";
 constexpr const char * COREML_UNITS_ENV = "POCKET_COREML_COMPUTE_UNITS";

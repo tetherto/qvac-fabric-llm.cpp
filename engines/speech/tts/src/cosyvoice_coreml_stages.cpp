@@ -159,7 +159,6 @@ namespace pcm = QVAC_COREML_NS;
 namespace {
 
 constexpr const char * ENGINE_NAME = "cosyvoice";
-constexpr const char * ENV_PREFIX = "COSYVOICE";
 // CosyVoice's Core ML stages default to the CPU and the Neural Engine.
 constexpr const char * DEFAULT_UNITS = "cpu_and_ane";
 
@@ -212,7 +211,7 @@ const char * resolve_getenv(const char * name) {
 
 pcm::Resolved resolve(const tts_cpp::CoremlOptions & options) {
     validate_options(options);
-    return pcm::resolve_coreml(to_runtime_options(with_legacy_env(options)), ENV_PREFIX, &resolve_getenv);
+    return pcm::resolve_coreml(to_runtime_options(with_legacy_env(options)), COSYVOICE_COREML_ENV_PREFIX, &resolve_getenv);
 }
 
 // The loaded model a slot holds.

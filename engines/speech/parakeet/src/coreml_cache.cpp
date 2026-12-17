@@ -1,6 +1,8 @@
 #include "parakeet/coreml_cache.h"
 
 #if defined(QVAC_COREML_NS)
+#include "coreml/parakeet_coreml_sidecars.h"
+#include "moss/transcribe_coreml_slot.h"
 #include "qvac_coreml/host.h"
 #endif
 
@@ -11,30 +13,12 @@ namespace {
 
 namespace host = QVAC_COREML_NS::host;
 
-template <typename To, typename From> To map_enum(From v) { return static_cast<To>(static_cast<int>(v)); }
-
-QVAC_COREML_NS::Options to_runtime_options(const CoremlOptions & o) {
-    namespace rt = QVAC_COREML_NS;
-    static_assert(static_cast<int>(CoremlOptions::Use::require) == static_cast<int>(rt::Use::require), "Use");
-    static_assert(static_cast<int>(CoremlOptions::Generate::background) == static_cast<int>(rt::Generate::background),
-                  "Generate");
-    static_assert(static_cast<int>(CoremlOptions::Wait::call) == static_cast<int>(rt::Wait::call), "Wait");
-    static_assert(static_cast<int>(CoremlOptions::Prewarm::all) == static_cast<int>(rt::Prewarm::all), "Prewarm");
-    rt::Options r;
-    r.use = map_enum<rt::Use>(o.use);
-    r.generate = map_enum<rt::Generate>(o.generate);
-    r.wait = map_enum<rt::Wait>(o.wait);
-    r.prewarm = map_enum<rt::Prewarm>(o.prewarm);
-    r.cache_dir = o.cache_dir;
-    r.compute_units = o.compute_units;
-    r.strict_wait_ms = o.strict_wait_ms;
-    r.memory_budget_bytes = o.memory_budget_bytes;
-    return r;
-}
-
 // The <P>_COREML_* prefix each family's engine resolves its options with:
 // the library's own, except MOSS-Transcribe's.
-std::string env_prefix(const std::string & family) { return family == "moss-transcribe" ? "MOSS" : "PARAKEET"; }
+std::string env_prefix(const std::string & family) {
+    return family == moss::detail::TRANSCRIBE_COREML_FAMILY ? moss::detail::TRANSCRIBE_COREML_ENV_PREFIX
+                                                            : PARAKEET_COREML_ENV_PREFIX;
+}
 
 }  // namespace
 #endif

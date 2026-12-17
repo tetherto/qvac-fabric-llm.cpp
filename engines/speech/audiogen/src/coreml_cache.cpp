@@ -34,7 +34,9 @@ QVAC_COREML_NS::Options to_runtime_options(const CoremlOptions & o) {
 }
 
 // The <P>_COREML_* prefix each family's engine resolves its options with.
-std::string env_prefix(const std::string & family) { return host::env_prefix_of(family); }
+std::string env_prefix(const std::string & family) {
+    return family == detail::VAE_COREML_FAMILY ? detail::VAE_COREML_ENV_PREFIX : host::env_prefix_of(family);
+}
 
 }  // namespace
 #endif
