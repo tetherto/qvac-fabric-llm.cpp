@@ -4135,7 +4135,7 @@
   },
   "ci": {
     "commit": "c867588b213bec6f77601eafa3f6c764beea5a1e",
-    "macos_job": "https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/39313681234/job/118269572093",
+    "macos_job": "GitHub Actions run 39313681234, job 118269572093",
     "conclusion": "SUCCESS",
     "system": "macOS 26 / M4 Max",
     "graph_cases": 4,

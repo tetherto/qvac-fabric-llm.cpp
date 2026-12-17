@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -162,6 +163,40 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
 
     if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN) {
         init_qwen3tts_coreml(params);
+        if (!params.audio_decoder_coreml_model.empty()) {
+#ifdef MTMD_USE_QWEN3TTS_COREML
+            try {
+                // ANE compilation can take much longer than synthesis. Never block
+                // the first request, and never change routes halfway through one.
+                decoder_coreml = std::async(std::launch::async,
+                    [path = params.audio_decoder_coreml_model, projector = params.mmproj_path] {
+                        std::string error;
+                        auto decoder = mtmd_qwen3tts_decoder_load(path.c_str(), projector, error);
+                        if (!decoder) {
+                            throw std::runtime_error(error);
+                        }
+                        return decoder;
+                    }).share();
+            } catch (const std::exception & error) {
+                LOG_WRN("%s: cannot start Core ML decoder load (%s), using GGML\n", __func__, error.what());
+            }
+#else
+            LOG_WRN("%s: build with MTMD_QWEN3TTS_COREML=ON to use the decoder, using GGML\n", __func__);
+#endif
+        }
+    }
+    if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && !params.audio_speaker_coreml_model.empty()) {
+        std::string error;
+#ifdef MTMD_USE_QWEN3TTS_COREML
+        auto * speaker = mtmd_qwen3tts_speaker_load(params.audio_speaker_coreml_model.c_str(),
+                                                   params.mmproj_path, model.n_mmproj_embd(), error);
+        speaker_coreml = { speaker, mtmd_qwen3tts_speaker_free };
+#else
+        error = "build with MTMD_QWEN3TTS_COREML=ON to use the sidecar";
+#endif
+        if (!speaker_coreml) {
+            LOG_WRN("%s: Core ML speaker unavailable (%s), using GGML\n", __func__, error.c_str());
+        }
     }
 
     auto batch = get_dummy_batch();
@@ -171,6 +206,21 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
     }
     if (params.warmup) {
         warmup(batch);
+    }
+}
+
+std::shared_ptr<mtmd_qwen3tts_decoder> mtmd_subcontext::get_decoder(bool wait) {
+    auto result = decoder_coreml;
+    if (!result.valid() || (!wait && result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+        return {};
+    }
+    try {
+        return result.get();
+    } catch (const std::exception & error) {
+        if (!decoder_error_reported.exchange(true)) {
+            LOG_WRN("%s: Core ML decoder unavailable (%s), using GGML\n", __func__, error.what());
+        }
+        return {};
     }
 }
 
@@ -592,9 +642,9 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
 }
 
 // persisted state slots of the gen-audio decoders and the streaming audio encoders
-static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
+static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hparams, const mtmd_model & model, bool split_dac = false) {
     switch (model.proj_type) {
-        case PROJECTOR_TYPE_QWEN3TTS_GEN:  return list_c2w_state_slots(hparams, model);
+        case PROJECTOR_TYPE_QWEN3TTS_GEN:  return list_c2w_state_slots(hparams, model, split_dac);
         case PROJECTOR_TYPE_DRAMA3_GEN:    return list_drama3_state_slots(hparams, model);
         case PROJECTOR_TYPE_POCKETTTS_GEN: return list_pockettts_state_slots(hparams, model);
         case PROJECTOR_TYPE_LFM3A_GEN:     return list_lfm3a_gen_state_slots(hparams, model);
@@ -790,6 +840,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
         return true;
     };
+
+#ifdef MTMD_USE_QWEN3TTS_COREML
+    if (speaker_coreml) {
+        speaker_used_coreml = false;
+        if (n_batch_cur == 1 && params->out_embd && !imgs.entries[0].is_placeholder()) {
+            std::string error;
+            if (mtmd_qwen3tts_speaker_encode(*speaker_coreml, imgs.entries[0], *params->out_embd, error)) {
+                speaker_used_coreml = true;
+                return true;
+            }
+            // A length outside the model range only falls back for this request.
+            if (!error.empty()) {
+                LOG_WRN("%s: Core ML speaker failed (%s), using GGML\n", __func__, error.c_str());
+                speaker_coreml.reset();
+            }
+        }
+    }
+#endif
 
     // Explicit sequential mode.
     if (model.proj_type == PROJECTOR_TYPE_QWEN3VL && n_batch_cur > 1 && !imgs.is_video && model.hparams.image_tile_mode == MTMD_IMAGE_TILE_MODE_SEQUENTIAL) {
@@ -988,7 +1056,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         sources.reserve(slots.size());
         destinations.reserve(slots.size());
         size_t i = 0;
-        for (const auto & slot : list_gen_state_slots(hparams, model)) {
+        for (const auto & slot : list_gen_state_slots(hparams, model, params->split_dac)) {
             GGML_ASSERT(i < slots.size());
             if (slot.in_place) {
                 i++;
@@ -3136,7 +3204,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         sources.reserve(slots.size());
         destinations.reserve(slots.size());
         size_t i = 0;
-        for (const auto & slot : list_gen_state_slots(hparams, model)) {
+        for (const auto & slot : list_gen_state_slots(hparams, model, params->split_dac)) {
             if (slot.in_place) {
                 i++;
                 continue;

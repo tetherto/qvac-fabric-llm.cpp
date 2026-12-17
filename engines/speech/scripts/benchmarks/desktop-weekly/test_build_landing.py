@@ -30,16 +30,16 @@ def hub(flags=()):
                  "pins": "qvac abc", "tasks": tasks(asr=(1, ("metal",), 0))},
                 {"host": "qvac-dev-linux-x64", "machine": "RTX 5090", "url": "https://example.test/rtx", "newest_run": "2026-11-08", "status": "partial",
                  "ok": 9, "expected": 10, "pins": "qvac abc", "tasks": tasks(asr=(2, ("cpu", "cuda"), 3), tts=(1, ("cuda",), 1))}],
-            "engines": [{"engine": "qvac-fabric-speech.cpp", "role": "QVAC engine", "status": "measured", "measured_on": "RTX 5090", "details": "weekly", "source": "bench"},
+            "engines": [{"engine": "qvac-fabric", "role": "QVAC engine", "status": "measured", "measured_on": "RTX 5090", "details": "weekly", "source": "bench"},
                         {"engine": "audio.cpp", "role": "prior-report competitor", "status": "measured", "measured_on": "RTX 5090", "details": "ggml-based. <x>", "source": "report"},
                         {"engine": "SGLang-Omni", "role": "new competitor, measured", "status": "not measured", "measured_on": "", "details": "none", "source": "report"}]}
 
 
-FLAG = {"engine": "qvac-fabric-speech.cpp", "model": "Audio8 TTS Preview 0.6B", "variant": "LM Q4_0 · decoder F16", "machine": "RTX 5090", "backend": "cpu",
+FLAG = {"engine": "qvac-fabric", "model": "Audio8 TTS Preview 0.6B", "variant": "LM Q4_0 · decoder F16", "machine": "RTX 5090", "backend": "cpu",
         "task": "TTS", "wer_pct": 14.71, "speed_x": 0.721, "wer_kind": "TTS intelligibility"}
 
 
-ROW = {"engine": "qvac-fabric-speech.cpp", "is_qvac": True, "variant": "Q8_0", "model": "Parakeet TDT 0.6B v3", "task": "ASR", "backend": "cuda",
+ROW = {"engine": "qvac-fabric", "is_qvac": True, "variant": "Q8_0", "model": "Parakeet TDT 0.6B v3", "task": "ASR", "backend": "cuda",
        "scenario": "jfk", "scenario_label": "JFK clip", "timing_class": "native_excl_load", "timing_label": "Native bench", "comparison_set": "weekly",
        "group": "rtx|cuda|parakeet|ASR|weekly", "accepted": True, "status": "measured", "latency_ms": 16.9, "audio_s": 11.0, "speed_x": 648.0,
        "rtf": 0.0015, "date": "2026-11-08", "run": "2026-11-08", "precision": "Q8_0"}

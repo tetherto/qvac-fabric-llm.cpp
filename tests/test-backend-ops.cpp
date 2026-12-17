@@ -15293,19 +15293,30 @@ struct test_mean : public test_case {
     const std::array<int64_t, 4> ne;
     const bool permute;
     const bool slice;
+    const bool weights;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, permute, slice);
+        return VARS_TO_STR4(type, ne, permute, slice) + (weights ? ",weights=1" : "");
     }
 
     test_mean(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 5, 4, 3},
-            bool permute = false, bool slice = false)
-        : type(type), ne(ne), permute(permute), slice(slice) {}
+            bool permute = false, bool slice = false, bool weights = false)
+        : type(type), ne(ne), permute(permute), slice(slice), weights(weights) {}
+
+    bool use_weight_context() override {
+        return weights;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_param(a);
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor(weights ? ctx_weights : ctx, type, 4, ne.data());
+        if (!weights) {
+            ggml_set_param(a);
+        }
         ggml_set_name(a, "a");
 
         if (slice) {
@@ -15744,19 +15755,30 @@ struct test_pad_reflect_1d : public test_case {
     const int pad_0;
     const int pad_1;
     const bool view;
+    const bool weights;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, pad_0, pad_1, view);
+        return VARS_TO_STR5(type, ne_a, pad_0, pad_1, view) + (weights ? ",weights=1" : "");
     }
 
     test_pad_reflect_1d(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {512, 34, 2, 1},
-            int pad_0 = 10, int pad_1 = 9, bool view = false)
-        : type(type), ne_a(ne_a), pad_0(pad_0), pad_1(pad_1), view(view) {}
+            int pad_0 = 10, int pad_1 = 9, bool view = false, bool weights = false)
+        : type(type), ne_a(ne_a), pad_0(pad_0), pad_1(pad_1), view(view), weights(weights) {}
+
+    bool use_weight_context() override {
+        return weights;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * a;
-        if (view) {
+        if (weights) {
+            a = ggml_new_tensor(ctx_weights, type, 4, ne_a.data());
+        } else if (view) {
             const size_t nb1 = ggml_row_size(type, ne_a[0]);
             const size_t nb2 = nb1 * ne_a[1];
             const size_t nb3 = nb2 * ne_a[2];
@@ -15768,6 +15790,42 @@ struct test_pad_reflect_1d : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * out = ggml_pad_reflect_1d(ctx, a, pad_0, pad_1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// GGML_OP_PAD_REFLECT_1D of a tensor before and after an in-place op overwrites it in the same graph,
+// so the second pad must not see values left in a cache by the first
+struct test_pad_reflect_1d_rewrite : public test_case {
+    const std::array<int64_t, 4> ne_a;
+    const int pad;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne_a, pad);
+    }
+
+    test_pad_reflect_1d_rewrite(std::array<int64_t, 4> ne_a = {3000, 64, 1, 1}, int pad = 4)
+        : ne_a(ne_a), pad(pad) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_PAD_REFLECT_1D);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * x = ggml_scale(ctx, a, 1.0f);
+        ggml_tensor * first = ggml_pad_reflect_1d(ctx, x, pad, pad);
+        ggml_tensor * rewritten = ggml_scale_inplace(ctx, x, 2.0f);
+        ggml_tensor * second = ggml_pad_reflect_1d(ctx, rewritten, pad, pad);
+
+        ggml_tensor * out = ggml_add(ctx, first, ggml_scale(ctx, second, 3.0f));
         ggml_set_name(out, "out");
 
         return out;
@@ -22374,6 +22432,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 17, 65537, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 512, 1, 1, 1 }));
     test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 281, 1536, 1, 1 }));
+    test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 281, 1536, 1, 1 }, false, false, true));
+    test_cases.emplace_back(new test_mean(GGML_TYPE_F32, { 33, 256, 1, 1 }, false, false, true));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 1, 1, 1 }));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 1024, 1, 1 }));
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, { 33, 256, 1, 1 }));
@@ -22441,6 +22501,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {257, 7, 1, 1}, 0, 256));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {2, 16777217, 1, 1}, 1, 1));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 384, 4, 1}));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 64, 1, 1}, 4, 4, false, true));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {281, 128, 1, 1}, 2, 2, false, true));
+    test_cases.emplace_back(new test_pad_reflect_1d_rewrite());
+    test_cases.emplace_back(new test_pad_reflect_1d_rewrite({3000, 128, 1, 1}, 2));
     test_cases.emplace_back(new test_roll());
     test_cases.emplace_back(new test_roll(3, -2, 1, -1, true));
     test_cases.emplace_back(new test_arange());

@@ -20,6 +20,7 @@ set(MTMD_CORE_SOURCES
     mtmd-internal.h
     mtmd-helper.cpp
     mtmd-helper-gen.cpp
+    mtmd-qwen3tts-stream.h
     mtmd-helper-common.h
     mtmd-helper.h
     mtmd-model.cpp
@@ -116,7 +117,7 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
-set_property(TARGET mtmd PROPERTY LLAMA_MTMD_QWEN3TTS_ABI 2)
+set_property(TARGET mtmd PROPERTY LLAMA_MTMD_QWEN3TTS_ABI 3)
 set_property(TARGET mtmd APPEND PROPERTY EXPORT_PROPERTIES LLAMA_MTMD_QWEN3TTS_ABI)
 
 target_include_directories(

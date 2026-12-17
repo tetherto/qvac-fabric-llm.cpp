@@ -126,7 +126,7 @@ their sampled tokens diverge between backends, so waveforms are not compared.
 These are the TTS models whose automatic GPU selection admits WebGPU
 (CosyVoice3 on Windows and desktop Linux, like Vulkan and CUDA). The
 LM-based ones need a fabric ggml whose WebGPU kernels honour
-`GGML_PREC_F32` (qvac-fabric-llm.cpp `be6e387b` or later).
+`GGML_PREC_F32` (qvac-fabric `be6e387b` or later).
 
 Process exit with Core ML: a process that exits while a sidecar is still compiling or loading in the
 background waits for that load (by default at most 15 s on macOS, 2 s on iOS) when its main thread is armed.

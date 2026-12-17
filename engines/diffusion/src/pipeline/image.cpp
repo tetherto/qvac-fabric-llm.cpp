@@ -8,7 +8,6 @@
 
 #include "core/rng.hpp"
 #include "diffusion_engine.h"
-#include "model/diffusion/flux_coreml_runner.h"
 #include "model/vae/vae.hpp"
 #include "request.h"
 #include "runtime/denoiser.hpp"
@@ -17,29 +16,68 @@
 
 namespace sd::pipeline {
 
-    static bool validate_coreml_flux_reference(const StableDiffusionGGML& sd,
-                                               const GenerationRequest& request,
-                                               const RefImageParams& ref_params,
-                                               int reference_count) {
-        if (!ref_params.pass_to_dit || reference_count <= 0)
+    static std::pair<int, int> reference_vae_size(SDVersion version,
+                                                 const GenerationRequest& request,
+                                                 const RefImageParams& params,
+                                                 int64_t width,
+                                                 int64_t height,
+                                                 size_t count) {
+        const int factor = sd_version_is_qwen_image(version) ? 32 : 16;
+        double vae_width = request.width;
+        double vae_height = request.height;
+        if (!params.resize_vae_to_target && !(params.resize_single_ref_to_target && count == 1)) {
+            const int output_pixels = request.width * request.height;
+            const int default_pixels = version == VERSION_QWEN_IMAGE_2_1 ? output_pixels : 1024 * 1024;
+            const int target_pixels = params.vae_input_max_pixels > 0 ? params.vae_input_max_pixels : default_pixels;
+            if (params.vae_size_buckets) {
+                const auto size = sd::select_image_size_bucket(static_cast<int>(width), static_cast<int>(height),
+                                                              target_pixels, factor, request.width, request.height);
+                vae_width = size.first;
+                vae_height = size.second;
+            } else {
+                vae_width = sqrt(std::min(target_pixels, output_pixels) * width / height);
+                vae_height = vae_width * height / width;
+            }
+        }
+        return {static_cast<int>(round(vae_width / factor) * factor),
+                static_cast<int>(round(vae_height / factor) * factor)};
+    }
+
+    static bool select_image_backend(StableDiffusionGGML& sd,
+                                     const GenerationRequest& request,
+                                     const RefImageParams& ref_params,
+                                     const sd_img_gen_params_t& params) {
+        if (sd.version != VERSION_FLUX2_KLEIN)
             return true;
-        const auto runner = std::dynamic_pointer_cast<FluxCoreMLRunner>(sd.diffusion_model);
-        if (!runner || !runner->is_coreml_requested())
-            return true;
-        if (reference_count != 1 || ref_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
-            LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
-            return false;
+
+        const auto latent_shape = [&](int width, int height) -> FluxCoreMLShape {
+            return {width / request.vae_scale_factor, height / request.vae_scale_factor, sd.get_latent_channel(), 1};
+        };
+        FluxCoreMLInputs inputs{latent_shape(request.width, request.height), std::nullopt};
+        const bool has_reference = ref_params.pass_to_dit && params.ref_images_count > 0;
+        bool compatible = true;
+        std::optional<FluxCoreMLInputs> hires_inputs;
+        if (request.hires.enabled) {
+            hires_inputs = FluxCoreMLInputs{
+                latent_shape(request.hires.target_width, request.hires.target_height), std::nullopt};
         }
-        if (request.use_img_uncond) {
-            LOG_ERROR("Core ML FLUX.2 reference editing requires image CFG scale 1");
-            return false;
+        if (has_reference) {
+            compatible = params.ref_images_count == 1 && params.ref_images &&
+                         ref_params.ref_index_mode != Rope::RefIndexMode::DECREASE && !request.use_img_uncond &&
+                         (!hires_inputs || hires_inputs->latent == inputs.latent);
+            if (compatible) {
+                const auto& image = params.ref_images[0];
+                if (image.width == 0 || image.height == 0)
+                    return false;
+                const auto size = ref_params.resize_before_vae
+                                      ? reference_vae_size(sd.version, request, ref_params, image.width, image.height, 1)
+                                      : std::make_pair(static_cast<int>(image.width), static_cast<int>(image.height));
+                inputs.reference = latent_shape(size.first, size.second);
+                if (hires_inputs)
+                    hires_inputs->reference = inputs.reference;
+            }
         }
-        if (request.hires.enabled &&
-            (request.hires.target_width != request.width || request.hires.target_height != request.height)) {
-            LOG_ERROR("Core ML FLUX.2 reference editing does not support changing resolution in the hires pass");
-            return false;
-        }
-        return true;
+        return sd.select_flux2_image_backend(inputs, hires_inputs, compatible);
     }
 
     struct CircularAxesState {
@@ -351,34 +389,15 @@ namespace sd::pipeline {
             sd::Tensor<float> ref_latent;
             if (ref_image_params.resize_before_vae && !sd_version_is_pid(sd->version)) {
                 LOG_VERBOSE("auto resize ref images");
-                double vae_width;
-                double vae_height;
-                int factor = sd_version_is_qwen_image(sd->version) ? 32 : 16;
-                if (ref_image_params.resize_vae_to_target || (ref_image_params.resize_single_ref_to_target && ref_images.size() == 1)) {
-                    vae_width  = request->width;
-                    vae_height = request->height;
-                } else {
-                    int default_pixels = sd->version == VERSION_QWEN_IMAGE_2_1 ? request->width * request->height : 1024 * 1024;
-                    int target_pixels  = ref_image_params.vae_input_max_pixels > 0 ? ref_image_params.vae_input_max_pixels : default_pixels;
-                    if (ref_image_params.vae_size_buckets) {
-                        auto size  = sd::select_image_size_bucket(static_cast<int>(ref_images[i].shape()[0]), static_cast<int>(ref_images[i].shape()[1]), target_pixels, factor, request->width, request->height);
-                        vae_width  = size.first;
-                        vae_height = size.second;
-                    } else {
-                        int vae_image_size = std::min(target_pixels, request->width * request->height);
-                        vae_width          = sqrt(vae_image_size * ref_images[i].shape()[0] / ref_images[i].shape()[1]);
-                        vae_height         = vae_width * ref_images[i].shape()[1] / ref_images[i].shape()[0];
-                    }
-                }
-
-                vae_height = round(vae_height / factor) * factor;
-                vae_width  = round(vae_width / factor) * factor;
+                const auto [vae_width, vae_height] = reference_vae_size(sd->version, *request, ref_image_params,
+                                                                       ref_images[i].shape()[0], ref_images[i].shape()[1],
+                                                                       ref_images.size());
 
                 auto resized_ref_img = ref_image_params.vae_center_crop
-                                           ? sd::resize_and_center_crop(ref_images[i], static_cast<int>(vae_width), static_cast<int>(vae_height))
+                                           ? sd::resize_and_center_crop(ref_images[i], vae_width, vae_height)
                                            : sd::ops::interpolate(ref_images[i],
-                                                                  {static_cast<int>(vae_width),
-                                                                   static_cast<int>(vae_height),
+                                                                  {vae_width,
+                                                                   vae_height,
                                                                    ref_images[i].shape()[2],
                                                                    ref_images[i].shape()[3]});
 
@@ -897,8 +916,12 @@ namespace sd::pipeline {
         sd_img_gen_params = &processed_params;
         request.pm_params = processed_params.pm_params;
         const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_img_gen_params->ref_image_args);
-        if (!validate_coreml_flux_reference(*sd, request, ref_image_params, sd_img_gen_params->ref_images_count))
+        if (!select_image_backend(*sd, request, ref_image_params, *sd_img_gen_params))
             return false;
+        if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
+            LOG_ERROR("cancelling generation");
+            return false;
+        }
         LOG_INFO("generate_image %dx%d", request.width, request.height);
 
         sd->rng->manual_seed(request.seed);

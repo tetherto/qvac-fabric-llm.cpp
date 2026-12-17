@@ -1,6 +1,6 @@
 # audiogen-cpp
 
-Native [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) and MiniMax-Music3 text-to-music in pure C++ on [ggml](https://github.com/tetherto/qvac-fabric-llm.cpp/tree/master/ggml): caption and lyrics in, stereo audio out, no Python or PyTorch at inference time.
+Native [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) and MiniMax-Music3 text-to-music in pure C++ on [ggml](../../../ggml/): caption and lyrics in, stereo audio out, no Python or PyTorch at inference time.
 
 | Property | Value |
 |---|---|

@@ -10,7 +10,7 @@ const { conversationRuntimeDirectory, legacyRuntimeDirectory, runtimeWorkspaceRo
 
 const WORKSPACE_ROOT = path.resolve(__dirname, '../../../../..');
 const SPEECH_VAD_MODEL = 'third_party/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin';
-const LEGACY_SPEECH_REPOSITORIES = ['qvac-fabric-speech.cpp', 'qvac-ext-lib-whisper.cpp'];
+const SPEECH_DIRECTORY = path.relative(WORKSPACE_ROOT, path.resolve(__dirname, '../..'));
 const MAX_STRING_LENGTH = 16384;
 const MAX_REPLY_LANGUAGE_LENGTH = 35;
 const MAX_EXTRA_ARGUMENTS = 128;
@@ -59,7 +59,7 @@ function createDefaults(workspaceRoot = WORKSPACE_ROOT) {
     captureDevice: -1, playbackDevice: -1,
     silenceMs: 1500, maxUtteranceMs: 120000, minSpeechMs: 200,
     vadThreshold: 0.012, asrMinRms: 0.001, interruption: true, assistantInterruption: false, adaptiveThreshold: true,
-    speechVadModel: localPath(`qvac-fabric-llm.cpp/engines/speech/${SPEECH_VAD_MODEL}`),
+    speechVadModel: path.join(workspaceRoot, SPEECH_DIRECTORY, SPEECH_VAD_MODEL),
     speechVadThreshold: 0.6, interruptionSpeechMs: 200, speechPrerollMs: 1500,
     defaultsVersion: sharedDefaults.defaultsVersion,
     systemPrompt: sharedDefaults.systemPrompt,
@@ -289,9 +289,10 @@ function migrateFactorySpeechVad(input, defaults) {
   if (typeof input.speechVadModel !== 'string') return input;
   const workspaceRoot = runtimeWorkspaceRoot(path.dirname(defaults.executable));
   const comparable = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
-  const factoryPaths = LEGACY_SPEECH_REPOSITORIES.map(repository =>
-    comparable(path.join(workspaceRoot, repository, SPEECH_VAD_MODEL)));
-  if (!factoryPaths.includes(comparable(input.speechVadModel))) return input;
+  const fabric = 'qvac-fabric';
+  const factoryRoots = ['qvac-ext-lib-whisper.cpp', fabric + '-speech.cpp', fabric + '-llm.cpp/engines/speech'];
+  const selected = comparable(input.speechVadModel);
+  if (!factoryRoots.some(root => comparable(path.join(workspaceRoot, root, SPEECH_VAD_MODEL)) === selected)) return input;
   return { ...input, speechVadModel: defaults.speechVadModel };
 }
 

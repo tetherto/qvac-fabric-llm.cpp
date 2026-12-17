@@ -15,6 +15,42 @@ cmake --build build --config Release
 
 `SD_COREML` needs an Apple platform. It adds the `--coreml-diffusion` and `--coreml-tae` options to `sd-cli` (`coreml_diffusion_path` and `coreml_tae_decoder_path` in `sd_ctx_params_t`; `coreml_unet_path` is a deprecated alias of `coreml_diffusion_path`, used when that is empty). The UNet runs through `CoreMLUNetRunner` (`src/model/diffusion/coreml_unet_runner.h`), the FLUX.2 denoiser through `FluxCoreMLRunner` (`src/model/diffusion/flux_coreml_runner.h`) and the decoder through `CoreMLTinyImageAutoEncoder` (`src/model/vae/coreml_tae_runner.h`).
 
+### Estimate memory before loading
+
+With `SD_COREML=ON`, pass the same model paths, compiled sidecars and workload to
+`sd_fit_params` as for generation. The dry run reads file sizes and GGML metadata
+without loading an MLModel. It counts each compiled weights file once, including
+every numbered chunk. A multifunction bundle shares weights across resolutions.
+For chunked FLUX.2 denoisers, the last stage must expose the output of each
+function (macOS 15 or iOS 18 and later). When staging sparse files for a
+pre-download check, include the catalog's `.coreml-bundle.json` in the chunk
+directory. Its `files` array supplies each weights file's relative `key` and
+`expectedSize`. Without a complete manifest or readable final-stage metadata,
+the fitter cannot verify the last chunk and returns no estimate.
+
+The estimate replaces GGML denoiser and text encoder parameters with the corresponding
+Core ML weights. It retains the tiny autoencoder and adds its Core ML decoder. When
+FLUX.2 loads the encoder and denoiser in turn, the larger phase determines the peak.
+When both stay resident, both weight sets count. The planner reports these allocations
+as host memory, including on devices with unified memory.
+
+Workspaces use the GGML dry graphs as a proxy. For the complete FLUX.2-klein trio,
+the workspace has an empirical floor. At 512×512 the median system wired-memory
+increase across three resident runs on an M1 Ultra exceeded the compiled weights
+by about 1,241 MiB. On an iPhone 18 Pro Max the on-demand process peak exceeded
+the larger stage plus decoder weights by about 1,434 MiB. Rounding up to the next
+128 MiB gives 1,280 MiB and 1,536 MiB respectively. The planner credits only the smaller VAE
+workspace when tiling is possible. Larger graph estimates take precedence.
+A GPU upscaler retains its own GPU budget check when diffusion runs on CPU.
+These calibration points cover one workload on two devices. Core ML compilation, device-specific
+buffers and cached allocations can change the observed peak. Missing metadata or
+unsupported layouts yield no estimate. Check the device rows before reserving memory.
+
+To exercise the real-model fit tests, set `SD_TEST_FLUX2_DIR` for
+`test-coreml-fit` and `test-upscaler-fit`. The directory needs the five-chunk
+`flux2-denoiser-512.mlmodelc-set`, `flux-2-klein-4b.safetensors`,
+`qwen_3_4b.safetensors` and `flux2-vae.safetensors`.
+
 ### Regenerate the artifacts
 
 `script/coreml/export_artifacts.py` rebuilds every model file used in the measurements here from the original weights at pinned Hugging Face revisions, running the converters below one step at a time:
@@ -105,7 +141,11 @@ sd-cli -m sdxs-f16.gguf --coreml-diffusion sdxs_unet_fp16.mlmodelc --coreml-tae 
 
 The two options are independent. `-m` still has to point at the full model: the text encoder and VAE come from it, and the UNet tensors in it are skipped. `--coreml-tae` needs the image tiny autoencoder (SDXS, or `--taesd` with an SD, SDXL or FLUX.2 model); with `--vae-tiling` the decoder falls back to ggml, because the CoreML decoder has one fixed latent shape. `SD_COREML_COMPUTE_UNITS` picks where CoreML runs: `cpu_ne` (default), `all`, `cpu_gpu` or `cpu`.
 
-The sidecars run fixed graphs, so some options are rejected instead of being silently ignored. With `--coreml-diffusion`, a generation with circular padding (`--circular`, `--circularx`, `--circulary`) or any LoRA fails with an error. FLUX.2 reference editing requires its own denoiser export. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny autoencoder, which stays loaded.
+FLUX.2 [klein] uses the regular GGML pipeline when the denoiser bundle has no function for the requested output and reference shapes. This includes rectangular sizes with the square exports and reference editing with the text-to-image exports. Multiple references also use GGML. A compatible request on the same context can use Core ML again. Keep the regular denoiser, text encoder and autoencoder weights available for fallback.
+
+For FLUX.2, pass the complete image request to `sd_fit_params` so that resolution and reference checks match generation. The dry run inspects compiled denoiser metadata and measures the GGML graph without loading Core ML weights. If the selected bundle cannot be inspected without loading or compiling it, the fit check reports an error.
+
+The sidecars run fixed graphs. A generation that uses the Core ML denoiser still rejects circular padding (`--circular`, `--circularx`, `--circulary`) and LoRAs. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny autoencoder. FLUX.2 [klein] also uses the ggml decoder when the requested size is absent from the decoder bundle.
 
 CFG with a scale above 1 uses the pipeline's batched CFG (`--batched-cfg`, on by default): a UNet exported with `--batch 2` takes both passes in one call, and a batch-1 UNet runs them one after the other.
 
@@ -346,6 +386,8 @@ SD_TEST_SDXS_DIR=artifacts build/bin/test-coreml build/coreml-fixtures
 python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py
 (cd script && python -m unittest test_export_flux2_klein_coreml test_compare_flux_coreml_fixture)
 ```
+
+Set `SD_TEST_FLUX2_DIR` when running `test-coreml` to compare projected fallback bytes against GGML for a 640×512 request and a two-reference edit. The directory must contain `flux-2-klein-4b.safetensors`, `qwen_3_4b.safetensors`, `flux2-vae.safetensors`, `taef2.safetensors`, `flux2-denoiser-512.mlmodelc-set` (512×512 text-to-image only), `flux2-text-encoder.mlmodelc-set` and `taef2_decoder_512.mlmodelc`.
 
 ### Notes on accuracy
 

@@ -148,6 +148,14 @@ class CodePredictor(torch.nn.Module):
         return torch.matmul(hidden, head.transpose(-1, -2))
 
 
+def projector_sha256(mmproj: Path) -> str:
+    digest = hashlib.sha256()
+    with mmproj.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def export_model(mmproj: Path, output: Path):
     weights = PredictorWeights(GGUFReader(mmproj))
     if weights.setting("projector_type") != "qwen3tts_gen":
@@ -167,12 +175,8 @@ def export_model(mmproj: Path, output: Path):
         compute_precision=ct.precision.FLOAT16,
         skip_model_load=True,
     )
-    digest = hashlib.sha256()
-    with mmproj.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
     converted.user_defined_metadata["qwen3tts_code_predictor_contract"] = CONTRACT_VERSION
-    converted.user_defined_metadata["qwen3tts_mmproj_sha256"] = digest.hexdigest()
+    converted.user_defined_metadata["qwen3tts_mmproj_sha256"] = projector_sha256(mmproj)
     converted.save(str(output))
 
 

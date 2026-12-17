@@ -94,7 +94,7 @@ the latent cores. Each encode graph is bounded to one window.
 ## AMD XDNA NPU
 
 `EngineOptions::backend = "xdna"` or `"XDNA0"` (`--backend xdna` on
-`music-cli`) selects Fabric LLM's native GGML XDNA backend for the DiT.
+`music-cli`) selects Fabric's native GGML XDNA backend for the DiT.
 The graph cache retains a scheduler for XDNA operations and CPU fallback;
 lyric cross-attention probes use the same scheduling policy. Text and condition
 encoders, the LM, FSQ detokenizer and VAE use CPU placement. Existing explicit
@@ -138,7 +138,7 @@ Peak process RSS was 7.37 GB versus 4.18 GB on CPU, including backend packing.
 CPU/XDNA PCM cosine was 0.99873 and relative L2 error was 5.11%; this is a
 numerical comparison, not proof of perceptual equivalence. Driver tracing
 confirmed real NPU command submission. Validation used
-[Fabric LLM GGML e4df67a](https://github.com/tetherto/qvac-fabric-llm.cpp/commit/e4df67a89e430d2918f7b16ac85b044fffa4588d).
+[Fabric GGML e4df67a](https://github.com/tetherto/qvac-fabric/commit/e4df67a89e430d2918f7b16ac85b044fffa4588d).
 
 ## Hexagon NPU
 
