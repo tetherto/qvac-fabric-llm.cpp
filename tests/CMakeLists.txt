@@ -690,7 +690,7 @@ if (GGML_VULKAN)
     if (GGML_BACKEND_DL)
         add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
     endif()
-    llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL vulkan-strix
+    llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL main
         ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
     set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
@@ -765,7 +765,7 @@ if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
     # Two processes exercise the wide switch, not a toggle after Vulkan initialized. Keep the
     # large 35B CPU references opt-in; these small heads cover the snapshot boundary and vector gate.
     foreach(on IN ITEMS 0 1)
-        llama_test(test-backend-ops NAME test-vk-gdn-wide-${on} LABEL vulkan-strix
+        llama_test(test-backend-ops NAME test-vk-gdn-wide-${on} LABEL main
             ARGS -b Vulkan0 -o GATED_DELTA_NET_WIDE -p "n_tokens=4097,")
         set_tests_properties(test-vk-gdn-wide-${on} PROPERTIES
             SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'"
