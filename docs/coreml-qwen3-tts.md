@@ -26,7 +26,7 @@ QWEN3_TTS_TEST_COREML_SPEAKER="$PWD/speaker.mlmodelc" \
 
 ## Streaming waveform decoder
 
-Export the FP16 DAC from the same GGUF projector that the engine loads. Core ML may compile the model for the device at load time. The engine starts loading in the background. Streams that start before the decoder is ready stay on GGML, and later streams can use the sidecar. Reuse the engine across utterances. Destroying the engine waits for pending compilation. For benchmarks, call `Engine::wait_for_coreml_decoder()` or `mtmd_audio_decoder_wait_for_coreml()` before timing. Both return false if the decoder is unavailable.
+Export the FP16 DAC from the same GGUF projector that the engine loads. Core ML may compile the model for the device at load time. The engine starts loading in the background. Streams that start before the decoder is ready stay on GGML, and later streams can use the sidecar. Reuse the engine across utterances. Destroying the engine waits for pending compilation. If a caller needs the sidecar ready before the first request, call `Engine::wait_for_coreml_decoder()` or `mtmd_audio_decoder_wait_for_coreml()`. Both return false if the decoder is unavailable.
 
 ```sh
 python tools/mtmd/export_qwen3tts_decoder.py "$MMPROJ" decoder.mlpackage
