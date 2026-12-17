@@ -84,6 +84,16 @@ class TestQwen4VocabConversion(unittest.TestCase):
         self.assertEqual(vocab.special_token_ids.get("bos"), 1)
         self.assertEqual(vocab.special_token_ids.get("eos"), 2)
 
+    def test_config_special_tokens_fall_back_from_null_root(self):
+        config = json.loads((self.target / "config.json").read_text(encoding="utf-8"))
+        config["bos_token_id"] = None
+        config["eos_token_id"] = None
+        config["text_config"] = {"bos_token_id": 1, "eos_token_id": 2}
+        (self.target / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        vocab = gguf.SpecialVocab(self.target / "tokenizer-compat", config_dir=self.target)
+        self.assertEqual(vocab.special_token_ids.get("bos"), 1)
+        self.assertEqual(vocab.special_token_ids.get("eos"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

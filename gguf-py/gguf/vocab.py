@@ -411,7 +411,9 @@ class SpecialVocab:
             config = json.load(f)
         text_config = config.get('text_config') or {}
         for typ in self.special_token_types:
-            token_id = config.get(f'{typ}_token_id', text_config.get(f'{typ}_token_id'))
+            token_id = config.get(f'{typ}_token_id')
+            if token_id is None:
+                token_id = text_config.get(f'{typ}_token_id')
             if typ not in self.special_token_ids and isinstance(token_id, int) and token_id >= 0:
                 self._set_special_token(typ, token_id)
 
