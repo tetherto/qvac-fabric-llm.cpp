@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 
 using copy = common_ngram_copy;
 
@@ -124,6 +125,19 @@ static void test_begin_rebuilds_the_index() {
     }
 }
 
+static void test_last_type_is_safe() {
+    fixture f;
+    GGML_ASSERT(common_speculative_last_type(nullptr, 0) == COMMON_SPECULATIVE_TYPE_NONE);
+    GGML_ASSERT(common_speculative_last_type(f.spec.get(), 0) == COMMON_SPECULATIVE_TYPE_NONE);
+    bool threw = false;
+    try {
+        common_speculative_last_type(f.spec.get(), 1);
+    } catch (const std::out_of_range &) {
+        threw = true;
+    }
+    GGML_ASSERT(threw);
+}
+
 static void test_width() {
     fixture f;
     f.begin();
@@ -181,6 +195,7 @@ static void test_stateful_drafters() {
 }
 
 int main() {
+    test_last_type_is_safe();
     test_lookup();
     test_miss_forgets_resume();
     test_miss_resets_growth();

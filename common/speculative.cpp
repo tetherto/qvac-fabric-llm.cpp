@@ -4897,7 +4897,10 @@ bool common_speculative_drafted_by_model(const common_speculative * spec, llama_
 }
 
 common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id) {
-    const auto * impl = spec->impl_last[seq_id];
+    if (spec == nullptr) {
+        return COMMON_SPECULATIVE_TYPE_NONE;
+    }
+    const auto * impl = spec->impl_last.at(seq_id);
     return impl ? impl->type : COMMON_SPECULATIVE_TYPE_NONE;
 }
 
