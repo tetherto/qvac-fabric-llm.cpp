@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -242,18 +243,27 @@ struct cosyvoice_gguf_file {
     cosyvoice_gguf_file(const cosyvoice_gguf_file &) = delete;
     cosyvoice_gguf_file & operator=(const cosyvoice_gguf_file &) = delete;
 
+    // A failure to reach the open descriptor throws with its cause; nullptr
+    // means the file could not be parsed as a GGUF.
     gguf_context * init(const std::string & path, gguf_init_params gp) const {
 #ifndef _WIN32
         if (fd >= 0) {
+            const auto unreadable = [&](const char * call) {
+                return std::runtime_error("cosyvoice: cannot read " + path + " through its open descriptor (" + call +
+                                          ": " + std::strerror(errno) + ")");
+            };
             const int d = ::dup(fd);
-            FILE * f = d >= 0 ? ::fdopen(d, "rb") : nullptr;
+            if (d < 0) throw unreadable("dup");
+            FILE * f = ::fdopen(d, "rb");
             if (!f) {
-                if (d >= 0) ::close(d);
-                return nullptr;
+                const auto error = unreadable("fdopen");
+                ::close(d);
+                throw error;
             }
             if (std::fseek(f, 0, SEEK_SET) != 0) {
+                const auto error = unreadable("fseek");
                 std::fclose(f);
-                return nullptr;
+                throw error;
             }
             gguf_context * g = gguf_init_from_file_ptr(f, gp);
             std::fclose(f);
