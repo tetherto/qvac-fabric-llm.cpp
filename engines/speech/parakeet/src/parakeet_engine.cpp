@@ -767,7 +767,7 @@ struct Engine::Impl {
 //   * Metal: triggers MSL → MTLPipelineState compile.
 //   * OpenCL: triggers clBuildProgram for every kernel variant the
 //             encoder graph touches; binaries get cached via the
-//             program-binary-cache patch when GGML_OPENCL_CACHE_DIR 
+//             program-binary-cache patch when GGML_OPENCL_CACHE_DIR
 //             is set, so subsequent processes skip even this prewarm cost.
 //   * Vulkan: triggers vkCreateGraphicsPipelines.
 //   * CUDA: triggers cuGraphInstantiate.
