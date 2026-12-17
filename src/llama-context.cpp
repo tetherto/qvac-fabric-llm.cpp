@@ -1,5 +1,9 @@
 #include "llama-context.h"
 #include "llama-coreml-ffn-impl.h"
+#ifdef LLAMA_USE_COREML_FFN
+#include "llama-coreml-lin.h"
+#include "ggml-metal.h"
+#endif
 
 #ifdef LLAMA_USE_COREML
 #include "llama-coreml-impl.h"
@@ -288,7 +292,7 @@ llama_context::llama_context(
     }
 
     if (params.ctx_other_share_compute && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr &&
-        &params.ctx_other->get_model() == &model && !params.ctx_other->coreml_ffn &&
+        &params.ctx_other->get_model() == &model && !params.ctx_other->coreml_ffn && !params.ctx_other->coreml_lin &&
         cparams.n_seq_max == 1 && params.ctx_other->n_seq_max() == 1) {
         ctx_compute = params.ctx_other->compute_state;
         params.ctx_other->compute_share_source = true;
@@ -732,6 +736,22 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_auto);
         }
 
+#ifdef LLAMA_USE_COREML_FFN
+        const char * lin_dir = getenv("LLAMA_COREML_LIN_DIR");
+        if (lin_dir && *lin_dir && model.arch == LLM_ARCH_QWEN4EXP && !model.no_alloc() &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.op_offload && cparams.offload_kqv &&
+                !cparams.training && !cparams.training_ctx && !cparams.cb_eval && !moe_cache && !cparams.n_rs_seq &&
+                cparams.n_ubatch >= 512 && !cparams.pipeline_parallel) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                const auto dev = ggml_backend_get_device(backend_ptrs[i]);
+                if (dev && std::strcmp(ggml_backend_dev_name(dev), "MTL0") == 0 && ggml_backend_metal_buft_is_shared(backend_buft[i])) {
+                    coreml_lin = { llama_coreml_lin_init(model, dev, lin_dir), llama_coreml_lin_free };
+                    break;
+                }
+            }
+        }
+#endif
+
         // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream
         if (model.arch == LLM_ARCH_DFLASH && !cparams.pipeline_parallel && !cparams.training && !moe_cache) {
             int n_gpu = 0;
@@ -770,6 +790,7 @@ llama_context::~llama_context() {
     synchronize();
 
     coreml_ffn.reset();
+    coreml_lin.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -2509,6 +2530,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     embd_stream_mark(stream != nullptr);
     if (!llama_coreml_ffn_check(coreml_ffn.get())) { status = GGML_STATUS_FAILED; }
+#ifdef LLAMA_USE_COREML_FFN
+    if (coreml_lin && !llama_coreml_lin_check(coreml_lin.get())) { status = GGML_STATUS_FAILED; }
+#endif
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -4276,6 +4300,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.coreml_ffn  =*/ !cparams.training && !cparams.training_ctx && !cparams.cb_eval && ctx_compute.expired() && !compute_share_source ? coreml_ffn.get() : nullptr,
+        /*.coreml_lin  =*/ !cparams.training && !cparams.training_ctx && !cparams.cb_eval && ctx_compute.expired() && !compute_share_source ? coreml_lin.get() : nullptr,
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ hdmd->rot.empty() && hdmd->inv.empty() ? nullptr : hdmd.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,

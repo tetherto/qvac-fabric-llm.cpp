@@ -455,6 +455,7 @@ private:
     llama_memory_ptr memory;
     std::unique_ptr<llama_coreml_embedding, void (*)(llama_coreml_embedding *)> coreml{nullptr, nullptr};
     std::unique_ptr<llama_coreml_ffn, void (*)(llama_coreml_ffn *)> coreml_ffn{nullptr, nullptr};
+    std::unique_ptr<llama_coreml_lin, void (*)(llama_coreml_lin *)> coreml_lin{nullptr, nullptr};
     bool coreml_contract_matches() const;
     bool coreml_ubatch_eligible() const;
     bool run_coreml_probe(llama_coreml_embedding * candidate);
