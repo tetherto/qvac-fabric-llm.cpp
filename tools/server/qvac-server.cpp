@@ -1702,8 +1702,10 @@ void validate_cooperative_job(const qvac_fabric_server * server, uint64_t id) {
     }
 }
 
-std::string cooperative_error(const std::string & message, const char * code) {
-    return json{{"error", message}, {"code", code}}.dump();
+// The engine reports what kind of failure it is; each addon's binding turns
+// the category into its own error code.
+std::string cooperative_error(const std::string & message, const char * category) {
+    return json{{"error", message}, {"category", category}}.dump();
 }
 
 void cancel_cooperative_job(qvac_fabric_server::cooperative_job & job) {
@@ -1716,7 +1718,7 @@ void cancel_cooperative_job(qvac_fabric_server::cooperative_job & job) {
         std::any_of(job.requests.begin(), job.requests.end(), [](const auto & item) { return !*item.slot_admitted; })) {
         job.error = cooperative_error("ContinuousBatchScheduler: request cancelled before it could run "
                                       "(queued behind the parallel limit when its group was cancelled)",
-                                      "[ LLM :: Cancelled ]");
+                                      "cancelled");
     }
     for (auto & item : job.requests) {
         item.cache->cancelled = cancelled_by_host;
@@ -1824,9 +1826,9 @@ bool drain_cooperative_request(qvac_fabric_server::cooperative_request & item, b
         const auto data = result->to_json();
         if (result->is_error()) {
             const auto type = json_value(data, "type", std::string());
-            const auto code = (batch || item.cache->named) && type == "invalid_request_error" ? "[ LLM :: InvalidArgument ]" :
-                              type == "exceed_context_size_error" ? "[ LLM :: ContextLengthExeeded ]" : "INTERNAL_ERROR";
-            error = cooperative_error(json_value(data, "message", std::string("Generation failed")), code);
+            const auto category = type == "invalid_request_error"     ? "invalid_argument" :
+                                  type == "exceed_context_size_error" ? "context_length_exceeded" : "internal";
+            error = cooperative_error(json_value(data, "message", std::string("Generation failed")), category);
             return false;
         }
         stats.generated_tokens = json_value(data, "tokens_predicted", int64_t(0));
@@ -1933,11 +1935,11 @@ int qvac_fabric_server_submit_cooperative_media(qvac_fabric_server * server, uin
         try {
             job.requests.push_back(submit_cooperative_request(*server, parse(payload, size), media, media_count));
         } catch (const server_reasoning_effort_error & e) {
-            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
+            job.error = cooperative_error(e.what(), "invalid_argument");
         } catch (const server_generation_constraint_error & e) {
-            job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
+            job.error = cooperative_error(e.what(), "invalid_argument");
         } catch (const server_image_preflight_error & e) {
-            job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
+            job.error = cooperative_error(e.what(), "invalid_argument");
         }
         server->cooperative_jobs.emplace(id, std::move(job));
     });
@@ -1973,11 +1975,11 @@ int qvac_fabric_server_submit_cooperative_batch(qvac_fabric_server * server, uin
             throw;
         } catch (const server_reasoning_effort_error & e) {
             job.requests.clear();
-            job.error = cooperative_error(e.what(), "[ General :: InvalidArgument ]");
+            job.error = cooperative_error(e.what(), "invalid_argument");
         } catch (const std::invalid_argument & e) {
             // A prepared sibling has no scheduled inference until all prompts reach the admission gate.
             job.requests.clear();
-            job.error = cooperative_error(e.what(), "[ LLM :: InvalidArgument ]");
+            job.error = cooperative_error(e.what(), "invalid_argument");
         }
         const auto enqueued_at_us = ggml_time_us();
         for (auto & item : job.requests) {
