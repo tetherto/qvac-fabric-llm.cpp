@@ -6071,7 +6071,13 @@ static bool ggml_metal_op_mul_mat_sk_dense(const ggml_tensor * op) {
     static const int  maxn  = ggml_metal_sk_env("GGML_METAL_SK_MAXN", 1024);
     static const bool dense = ggml_metal_sk_env("GGML_METAL_SK_DENSE", 1) != 0;
 
-    return dense && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[1] > maxn;
+    return dense && (op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q4_0) && op->src[0]->ne[1] > maxn;
+}
+
+// q4_0 src0 on the skinny tile (mm_sk_q4_0): GGML_METAL_SK_Q4=0 keeps the other kernels
+static bool ggml_metal_op_mul_mat_sk_q4(void) {
+    static const bool on = ggml_metal_sk_env("GGML_METAL_SK_Q4", 1) != 0;
+    return on;
 }
 
 // the shape check, without the token count (the allocation reserves the partial sums for any of them)
@@ -6087,7 +6093,8 @@ static bool ggml_metal_op_mul_mat_sk_shape(const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
-    return enabled && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0) && !ggml_metal_tensor_is_r32(src0) &&
+    return enabled && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0 || (src0->type == GGML_TYPE_Q4_0 && ggml_metal_op_mul_mat_sk_q4())) &&
+        !ggml_metal_tensor_is_r32(src0) &&
         src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (src0->ne[1] <= maxn || ggml_metal_op_mul_mat_sk_dense(op)) &&
         src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 8 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -6244,7 +6251,11 @@ static bool ggml_metal_op_mul_mat_use_sk(const ggml_metal_device_props * props, 
 
     const int64_t n = op->src[1]->ne[1];
 
-    const bool ok_n = ggml_metal_op_mul_mat_sk_dense(op) ? n >= dmint || (n >= dmintw && op->src[0]->ne[1] >= 4096) :
+    // q4_0: GGML_METAL_SK_Q4_MINT tokens (5) at any shape the tile takes
+    static const int q4mint = ggml_metal_sk_env("GGML_METAL_SK_Q4_MINT", 5);
+
+    const bool ok_n = op->src[0]->type == GGML_TYPE_Q4_0 ? n >= q4mint :
+        ggml_metal_op_mul_mat_sk_dense(op) ? n >= dmint || (n >= dmintw && op->src[0]->ne[1] >= 4096) :
         op->src[0]->ne[0] >= 4096 ? n >= mint : op->src[0]->type == GGML_TYPE_BF16 && n > 48;
 
     // the kernel reads src1 in float4 loads
