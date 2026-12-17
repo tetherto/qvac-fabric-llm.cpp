@@ -1972,7 +1972,6 @@ struct ggml_backend_vk_context {
     size_t hc_residual_bytes = 0;
     const ggml_tensor * hc_residual = nullptr;
     ggml_type hc_residual_type = GGML_TYPE_F32;
-    std::atomic<uint64_t> hc_residual_count {};
     const ggml_tensor * hc_producer_consumer = nullptr;
     bool hc_producer_need_sync = false;
     vk_buffer gdn_f16b_buf;

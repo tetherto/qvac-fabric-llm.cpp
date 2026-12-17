@@ -13375,7 +13375,6 @@ static void ggml_vk_moe_hc_combine(ggml_backend_vk_context * ctx, vk_context & s
             }
             b[5] = ggml_vk_hc_residual_buffer(ctx, hc);
             residual_flags |= hc_write_packed;
-            ctx->hc_residual_count.fetch_add(1, std::memory_order_relaxed);
         }
         if (ctx->hc_residual_type == GGML_TYPE_F16) {
             residual_flags |= hc_packed_f16;
@@ -23865,11 +23864,6 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_sets.clear();
     ctx->descriptor_set_bindings.clear();
 
-    if (ctx->hc_residual_type != GGML_TYPE_F32 && getenv("GGML_VK_HC_RESIDUAL_REPORT")) {
-        GGML_LOG_INFO("ggml_vulkan: HC residual %s stores=%llu allocated=%zu bytes\n",
-                      ggml_type_name(ctx->hc_residual_type),
-                      (unsigned long long) ctx->hc_residual_count.load(std::memory_order_relaxed), ctx->hc_residual_bytes);
-    }
     ctx->compute_cmd_pool.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
