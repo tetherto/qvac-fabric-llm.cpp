@@ -1043,17 +1043,23 @@ void Runtime::requeue(const std::shared_ptr<Job> & j) {
     requeue_locked(j, gy);
 }
 
-void Runtime::requeue_locked(const std::shared_ptr<Job> & j, Graveyard & gy) {
+void Runtime::requeue_locked(const std::shared_ptr<Job> & j, Graveyard & gy, Retry retry) {
     if (auto r = retired_.find(j->retire_key); j->kind == JobKind::load && r != retired_.end()) {
         // Retired while it ran: a retired key never has a queued load.
         fail_locked(j, Error::deterministic(r->second), SlotState::retired, gy);
         return;
     }
     const Clock::time_point now = Clock::now();
-    const int64_t initial = cfg.backoff_initial.count();
-    const int64_t maxb = cfg.backoff_max.count();
-    j->backoff_ms = j->backoff_ms == 0 ? initial : std::min(j->backoff_ms * 2, maxb);
-    j->retry_at = now + std::chrono::milliseconds(j->backoff_ms);
+    if (retry == Retry::now) {
+        // Not contention: run again at once, and the next back-off starts over.
+        j->backoff_ms = 0;
+        j->retry_at = now;
+    } else {
+        const int64_t initial = cfg.backoff_initial.count();
+        const int64_t maxb = cfg.backoff_max.count();
+        j->backoff_ms = j->backoff_ms == 0 ? initial : std::min(j->backoff_ms * 2, maxb);
+        j->retry_at = now + std::chrono::milliseconds(j->backoff_ms);
+    }
     j->started = false;
     j->completing = false;
     j->phase = SlotState::queued;
@@ -1236,7 +1242,7 @@ void Runtime::run_prepare(const std::shared_ptr<Job> & j) {
         Graveyard gy;
         std::lock_guard<std::mutex> lk(mu);
         if (!exiting() && view_locked(*j, gy).live) {
-            requeue_locked(j, gy);
+            requeue_locked(j, gy, Retry::now);
         } else {
             fail_locked(j, r.error, SlotState::failed, gy);
         }

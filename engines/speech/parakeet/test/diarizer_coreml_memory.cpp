@@ -42,9 +42,11 @@
 // (counted by the capacity that served them), a ggml pass ran during a
 // prepare and one during a load or warm, and the peak increment stays within
 // the charged envelope (always 0 with --ggml-only); 1 otherwise; 2 on usage or setup
-// errors. The ANECompilerService size is also recorded at the start of each
+// errors, among them a stage that can never become ready (no matching
+// template, for one), found at the first pass. The ANECompilerService size is also recorded at the start of each
 // load, so the checker can hold each load's own compile growth to the reserve.
 
+#include "long_form.h"
 #include "mel_preprocess.h"
 #include "parakeet/fit.h"
 #include "parakeet_ctc.h"
@@ -213,12 +215,17 @@ bool load_model(const std::string & gguf, const parakeet::CoremlOptions & option
 }
 
 // True when the model's generated stage is its encoder (an encoder
-// template), not a set of diarizers.
+// template), not a set of diarizers: the families the engine probes encoder
+// templates for.
 bool encoder_mode(const parakeet::ParakeetCtcModel & model) {
-    return model.model_type == parakeet::ParakeetModelType::EOU ||
-           model.model_type == parakeet::ParakeetModelType::TDT ||
-           model.model_type == parakeet::ParakeetModelType::CTC ||
-           model.model_type == parakeet::ParakeetModelType::RNNT;
+    return parakeet::coreml_encoder_template_family(model.model_type, model.model_variant);
+}
+
+// A state the slot was planned into and never leaves: the stage has no Core
+// ML route (no matching template, no bundle, Core ML or generation off).
+bool never_ready(const std::string & state) {
+    return state.rfind("unsupported", 0) == 0 || state == "disabled" || state == "absent" ||
+           state == "no_template" || state == "retired";
 }
 
 // The capacities of the model's embedded diarizer templates, ascending:
@@ -487,6 +494,13 @@ int main(int argc, char ** argv) {
         }
         const std::map<std::string, std::string> st =
             stage_states(parakeet::model_coreml_status_json(model), encoder.load());
+        const auto never = std::find_if(st.begin(), st.end(), [](const auto & kv) { return never_ready(kv.second); });
+        if (never != st.end()) {
+            finish();
+            std::fprintf(stderr, "stage %s is %s: it can never become ready\n", never->first.c_str(),
+                         never->second.c_str());
+            return 2;
+        }
         const bool all_ready = st.size() == capacities.size() &&
                                std::all_of(st.begin(), st.end(), [](const auto & kv) {
                                    return kv.second == "ready";

@@ -168,7 +168,12 @@ family, or that names another family. The `eou` entry registers (label
   one byte under the Core ML-inclusive total (or between it and the ggml-only
   total) resolves Core ML off for memory and generates nothing, one at the
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
-  charge nothing.
+  charge nothing, and neither does the GGUF beside an encoder bundle;
+- `test-parakeet-coreml-refused-generated-eou`: the encoder generated into an
+  empty cache loads; with its `coremldata.bin` overwritten by garbage of the
+  same size, the next Engine's load is refused, the bundle moves to the
+  cache's quarantine, and the encoder is generated again and ready on the
+  `generated` route.
 
 The `tdt` entry registers two gates, the `ctc` entry seven and the `unified`
 entry six (label `coreml-generated`; a skip fails them). The first generates
@@ -215,10 +220,11 @@ the encoder from an empty cache; the others run after it on the same cache:
   RNN-T split a longer input into 15 s windows), with a token similarity to
   ggml's single pass of at least 0.95 (CTC) or 0.90 (Unified).
 
-The `ctc` entry also registers `test-fit-coreml-generated-ctc-encoder`, the
-EOU fit test above on the CTC GGUF and its own cache: the charge is the CTC
-template's envelope under its default `cpu_and_ane` units, which catches the
-fit's copy of the engine's encoder-family check drifting from the engine's.
+The `tdt` and `ctc` entries also register
+`test-fit-coreml-generated-tdt-encoder` and
+`test-fit-coreml-generated-ctc-encoder`, the EOU fit test above on their GGUF
+and in a cache of its own: the charge is the template's envelope under its
+default `cpu_and_ane` units.
 
 Each first gate removes and recreates its family's cache directory under the
 build tree (`coreml-generated-encoder-cache/`) before it runs. The gates that

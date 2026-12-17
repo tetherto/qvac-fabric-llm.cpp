@@ -24,6 +24,9 @@
 //            Runs the C++ interpreter and MILBlob writer (no compile).
 //   digest   --template <dir> --gguf <file> [--options out=fp16]
 //            template_sha256, source_digest, artifact_key and memo_id.
+//   info     --template <dir>
+//            template, template_sha256 and generator_version (no GGUF, no
+//            generation).
 //   verify   --template <dir> [--gguf <file>] [--ours <weight.bin>] --ref <weight.bin>
 //            Per blob: offset, exact|ulp, differing elements, max ulp distance.
 //            Exit 1 when any blob fails.
@@ -757,6 +760,16 @@ int cmd_digest(const Args & a) {
     return 0;
 }
 
+int cmd_info(const Args & a) {
+    auto t = load_template(a);
+    json j;
+    j["template"] = t->id();
+    j["template_sha256"] = t->sha256_hex();
+    j["generator_version"] = GENERATOR_VERSION;
+    write_text("-", j.dump(1));
+    return 0;
+}
+
 std::vector<uint8_t> read_bytes(const std::string & path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) die("cannot read " + path);
@@ -842,7 +855,7 @@ int cmd_verify(const Args & a) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: qvac-coreml-tool dump|twin|f32|generate|digest|verify ...\n");
+        std::fprintf(stderr, "usage: qvac-coreml-tool dump|twin|f32|generate|digest|info|verify ...\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -852,6 +865,7 @@ int main(int argc, char ** argv) {
     if (cmd == "f32") return cmd_f32(a);
     if (cmd == "generate") return cmd_generate(a);
     if (cmd == "digest") return cmd_digest(a);
+    if (cmd == "info") return cmd_info(a);
     if (cmd == "verify") return cmd_verify(a);
     die("unknown command " + cmd);
 }

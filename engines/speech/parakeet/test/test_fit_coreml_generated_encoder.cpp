@@ -1,14 +1,14 @@
 // fit_params on a GGUF whose encoder the engine generates (no encoder bundle
-// beside it; EOU 120M, CTC 0.6B) charges the generated encoder's Core ML envelope and
+// beside it; EOU 120M, TDT 0.6B, CTC 0.6B) charges the generated encoder's Core ML envelope and
 // reports the generate route, and the charge never depends on the cache:
 // an empty cache, a cache holding the generated encoder, and that encoder's
 // warm hint fresh or stale all give the same Core ML bytes, validation and
 // verdicts at free-memory readings at the Core ML-inclusive total and one
 // byte under it. The charge is exactly the template's envelope under its
 // default units (`all` for EOU, `cpu_and_ane` for the 0.6B encoders),
-// recomputed here from template.json. The engine's family check and the
-// fit's copy of it (coreml_generated_encoder_fit_charge) must agree for the
-// charge to appear at all.
+// recomputed here from template.json. With a bundle beside the GGUF (the
+// same file under another name, next to an empty `-encoder.mlmodelc`) no
+// generated encoder is charged.
 //
 // An Engine whose memory budget lies between the ggml-only total and the Core
 // ML-inclusive total (one byte under the latter, or half the envelope above
@@ -167,6 +167,24 @@ bool same_charge(const parakeet::FitResult & a, const parakeet::FitResult & b) {
            a.coreml.validated == b.coreml.validated && a.ggml_required_bytes == b.ggml_required_bytes;
 }
 
+// The GGUF under another name in its own directory, beside an empty encoder
+// bundle: the bundle wins over the template, so no generated encoder is
+// charged.
+void check_bundle_beside(const std::string & gguf, const std::string & cache) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(cache + "-bundle");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    bool staged = fs::create_directories(dir / "model-encoder.mlmodelc", ec);
+    fs::create_symlink(fs::absolute(gguf), dir / "model.gguf", ec);
+    staged = staged && !ec;
+    const parakeet::FitResult r = project((dir / "model.gguf").string(), coreml_options(cache));
+    print("bundle beside the GGUF", r);
+    check(staged && r.status != parakeet::FitStatus::Error && r.coreml.encoder_route != "generate",
+          "a bundle beside the GGUF: no generated encoder is charged (route " + r.coreml.encoder_route + ")");
+    fs::remove_all(dir, ec);
+}
+
 // The returned verdicts at free-memory readings at the Core ML-inclusive
 // total and one byte under it: the ggml-only verdict passes, the Core ML one
 // passes exactly when the reading covers the total.
@@ -209,6 +227,7 @@ int main(int argc, char ** argv) {
     check(before.coreml.bytes == envelope.bytes, "the Core ML bytes are the template's envelope");
     const uint64_t at_charge = before.ggml_required_bytes + before.coreml.bytes;
     check_verdicts(gguf, cache, "empty cache", at_charge);
+    check_bundle_beside(gguf, cache);
 
     // A budget one byte under the Core ML-inclusive total, and one half the
     // envelope above the ggml-only total: Core ML off for memory before any

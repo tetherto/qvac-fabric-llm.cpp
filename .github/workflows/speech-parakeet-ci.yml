@@ -801,7 +801,7 @@ jobs:
               --baseline-bytes "$base" --json "eou-memory/run-$i.json" || status=1
             rm -rf "eou-memory/cache-$i" "eou-memory/$id" "$HOME/Library/Caches/$id"
           done
-          python3 parakeet/scripts/check-coreml-memory-schedule.py \
+          python3 parakeet/scripts/check-coreml-memory-schedule.py --cold-floor-ane-only \
             --template-dir parakeet/coreml-templates/parakeet-eou-120m-f1301 \
             eou-memory/run-*.json || status=1
           exit "$status"

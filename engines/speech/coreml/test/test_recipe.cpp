@@ -2083,6 +2083,34 @@ recipe::ParseContext patch_ctx(const std::string & spec) {
     return ctx;
 }
 
+// A bad_alloc anywhere in an evaluation (an operand copy, a buffer, the sink)
+// is a resource failure, as one inside a palettization is, so a second
+// process that runs out of memory never promotes the record to deterministic.
+void case_out_of_memory_is_resource() {
+    const std::string spec = patch_spec();
+    const recipe::ParseContext ctx = patch_ctx(spec);
+    const std::string decls = "source \"a\" f32 [2,3]\nsource \"b\" f32 [2]\n";
+    MemSource s({TT{"a", T_F32, {2, 3}, {1, 2, 3, 4, 5, 6}}, TT{"b", T_F32, {2}, {0.5f, -0.0f}}}, {});
+    const std::string text =
+        recipe_text("t", zeros64(), decls,
+                    {patch_(16, "fp16", 2, "f16(neg(t(\"b\")))"), blob("fp16", 6, "f16(t(\"a\"))"),
+                     patch_(40, "fp32", 2, "f32(mul(t(\"b\"), 4))")});
+    auto expect_oom = [](const Error & e, const std::string & where) {
+        CHECK_MSG(!e.ok() && e.domain == failed::ERROR_DOMAIN && e.code == failed::OUT_OF_MEMORY &&
+                      failed::is_resource(e.domain, e.code),
+                  where + ": " + e.domain + " " + std::to_string(e.code) + " " + e.message);
+    };
+    try {
+        const recipe::Recipe r = recipe::parse(text, ctx);
+        expect_oom(recipe::evaluate(r, s, [](const recipe::BlobOut &) -> Error { throw std::bad_alloc(); }),
+                   "evaluate");
+        expect_oom(recipe::evaluate_patches(r, s, [](const recipe::PatchOut &) -> Error { throw std::bad_alloc(); }),
+                   "evaluate_patches");
+    } catch (const std::exception & e) {
+        CHECK_MSG(false, e.what());
+    }
+}
+
 void expect_patch_error(const std::string & text, const recipe::ParseContext & ctx, const std::string & needle) {
     try {
         recipe::parse(text, ctx);
@@ -3088,6 +3116,7 @@ int main(int argc, char ** argv) {
                          {"palettize-peak", case_palettize_peak},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
+                         {"out-of-memory-is-resource", case_out_of_memory_is_resource},
                          {"template-literals-patches", case_template_literals_patches},
                          {"op-meta-provided", case_op_meta_provided},
                          {"patch-str", case_patch_str},
