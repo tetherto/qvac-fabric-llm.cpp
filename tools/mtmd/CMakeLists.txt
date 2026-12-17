@@ -127,7 +127,12 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
-target_include_directories(mtmd PUBLIC  .)
+target_include_directories(
+  mtmd
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
 
 # for M_PI, set here because a unity batch can include <cmath> before the source that needs it
@@ -135,6 +140,19 @@ target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
 if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
+endif()
+
+# Core ML sidecar for the vision encoder FFN, built with the text FFN sidecar (LLAMA_COREML_FFN).
+# src/CMakeLists.txt rejects builds without a linked Metal backend and adds GGML_METAL_CUSTOM_OPS to ggml-metal;
+# the exporter header and the template come from src/.
+if (LLAMA_COREML_FFN)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/mtmd-coreml-ffn-templates.cmake)
+    target_sources(mtmd PRIVATE mtmd-coreml-ffn.mm)
+    target_compile_definitions(mtmd PRIVATE MTMD_USE_COREML_FFN GGML_METAL_CUSTOM_OPS)
+    target_include_directories(mtmd PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+    target_link_libraries(mtmd PRIVATE ggml-metal "-framework CoreML" "-framework Foundation" "-framework Metal")
+    set_source_files_properties(mtmd-coreml-ffn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_UNITY_BUILD_INCLUSION ON)
+    set_target_properties(mtmd PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
 endif()
 
 if (BUILD_SHARED_LIBS)
@@ -157,9 +175,7 @@ set_target_properties(mtmd
 
 set_target_properties(mtmd
     PROPERTIES
-    PRIVATE_HEADER debug/mtmd-debug.h)
-
-install(TARGETS mtmd LIBRARY PUBLIC_HEADER)
+    PRIVATE_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/debug/mtmd-debug.h)
 
 if (NOT MSVC)
     # for stb_image.h and miniaudio.h

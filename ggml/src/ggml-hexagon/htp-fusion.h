@@ -21,6 +21,8 @@ enum htp_fusion_flags {
     HTP_FUSE_GDN_STATE        = (1 << 15), // 32768
     HTP_FUSE_CONCAT_SSM_CONV  = (1 << 16), // 65536
     HTP_FUSE_MUL_MAT_NX_GLU   = (1 << 17), // 131072
+    HTP_FUSE_NORM_AFFINE      = (1 << 18), // 262144
+    HTP_FUSE_F16_EDGES        = (1 << 19), // 524288
 };
 
 static inline bool htp_fusion_enabled(int flag) {
@@ -33,6 +35,7 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a);
 bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor * b);
 int  htp_fusion_max(const struct ggml_cgraph * graph, int idx);
 void htp_fusion_tag_graph(struct ggml_cgraph * graph);
+bool htp_fusion_try_link(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, struct htp_opnode & cur);
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur);
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes);
 

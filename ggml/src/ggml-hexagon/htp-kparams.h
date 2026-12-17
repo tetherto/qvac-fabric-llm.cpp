@@ -8,6 +8,7 @@
 #include "htp/argsort-ops.h"
 #include "htp/binary-ops.h"
 #include "htp/concat-ops.h"
+#include "htp/conv-taps-ops.h"
 #include "htp/conv2d-ops.h"
 #include "htp/cpy-ops.h"
 #include "htp/cumsum-ops.h"
@@ -27,6 +28,7 @@
 #include "htp/roll-ops.h"
 #include "htp/rope-ops.h"
 #include "htp/set-rows-ops.h"
+#include "htp/snake-ops.h"
 #include "htp/softmax-ops.h"
 #include "htp/solve-tri-ops.h"
 #include "htp/timestep-ops.h"
@@ -50,6 +52,9 @@ static inline bool htp_kparams_check(Args &&... args) {
 }
 
 struct htp_opnode;
+
+// CPU fallback for the F32 conv-taps custom op; also identifies the op in the HTP solver.
+void htp_conv_taps_cpu(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
 bool htp_kparams_solve(
     const struct ggml_hexagon_session * sess,
@@ -78,6 +83,14 @@ bool htp_kparams_solve_allreduce(
     bool is_row_bcast,
     bool is_shard_ok,
     struct htp_allreduce_kernel_params * kparams
+);
+
+bool htp_kparams_solve_norm_affine(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * weight,
+    const struct ggml_tensor * dst,
+    struct htp_unary_kernel_params * kparams
 );
 
 bool htp_kparams_solve_rms_norm_mul(
@@ -141,6 +154,18 @@ bool htp_kparams_solve_repeat_get_rows(
     const struct ggml_tensor * dst,
     struct htp_get_rows_kernel_params * kparams
 );
+
+bool htp_kparams_solve_binary_impl(
+    const struct ggml_hexagon_session * sess,
+    uint32_t op,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src2,
+    const struct ggml_tensor * dst,
+    struct htp_binary_kernel_params * kparams
+);
+
+bool htp_opnode_is_plain_binary(const struct htp_opnode & node);
 
 bool htp_kparams_solve_unary_mul_glu(
     const struct ggml_hexagon_session * sess,

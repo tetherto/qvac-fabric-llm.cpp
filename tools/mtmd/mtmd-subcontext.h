@@ -5,10 +5,13 @@
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "mtmd-coreml-ffn.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <random>
@@ -27,10 +30,15 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+
+    // vision Core ML FFN sidecar, off when coreml_ffn_cache is empty
+    std::string coreml_ffn_cache;
+    std::string mmproj_path;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
-ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
+// backend_name (or the MTMD_BACKEND_DEVICE env var) takes precedence over device, falling back if not found
+ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device, const char * backend_name = nullptr);
 
 // shared by the subcontexts, not thread-safe
 struct mtmd_backends {
@@ -185,11 +193,31 @@ struct mtmd_subcontext {
 
     int max_nodes = 8192;
     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
+    // Whether the active backend can run GGML_OP_FLASH_ATTN_EXT at all. Probed
+    // once at warmup; in AUTO mode the per-image decision falls back to the
+    // explicit attention path when this is false.
+    bool flash_attn_supported = true;
     bool is_allocated = false;
+
+    // Inputs to the AUTO flash-attn budget decision, resolved once (getenv +
+    // Mali detection + device-memory query) and cached, since none of them
+    // change between images. Populated lazily on the first AUTO resolve.
+    bool   fa_budget_cached = false;
+    int    fa_auto_min_kv   = 0;   // explicit-attention cutoff (n_patches); <=0 disables it
+    size_t fa_mem_total     = 0;   // device total memory, stable clamp input (0 = unknown)
+    size_t fa_mem_free      = 0;   // device free memory at first resolve, hard-fit check only (0 = unknown)
+    // Set at warmup when the backend reports it lacks efficient (coopmat) FA
+    // (ggml_backend_supports_efficient_fa == false, e.g. Mali via ggml-vulkan).
+    // Turns on the AUTO cutoff default so the budget heuristic prefers the
+    // explicit path for short sequences but keeps scalar FA for huge ones.
+    bool   fa_backend_inefficient = false;
 
     bool debug_output_embeddings = false;
 
     bool support_batch = false;
+
+    // graphs built while it is set hold pointers into it
+    std::unique_ptr<mtmd_coreml_ffn, void (*)(mtmd_coreml_ffn *)> coreml_ffn{nullptr, mtmd_coreml_ffn_free};
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
@@ -233,3 +261,48 @@ private:
     // only initialize backend buffers, but do not allocate them yet
     support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
 };
+
+// QVAC-21914: pure arithmetic of the flash-attention AUTO budget decision.
+// Returns the effective explicit-attention cutoff in n_patches given the
+// configured cutoff and the device memory probe:
+//
+//  - total memory provides the STABLE fast-path clamp (session-independent —
+//    the explicit scratch, ~3*n^2*n_head*4 bytes, must fit in a quarter of
+//    total): normal-size images keep the fast explicit path regardless of
+//    momentary memory pressure.
+//  - free memory (a volatile, load-dependent number) may only LOWER the cutoff
+//    further, and only by the hard-fit requirement: when reported, the explicit
+//    scratch must also fit in what is actually free right now. It can never
+//    extend the explicit path beyond the total-memory clamp.
+//  - neither reported: fail SAFE toward memory-frugal FA with a conservative
+//    constant cap instead of the raw default.
+//
+// Defined inline here (not out-of-line in clip.cpp) so unit tests can exercise
+// it without linking an unexported symbol across the Windows mtmd.dll boundary
+// — the internal clip_* API carries no MTMD_API export decoration.
+inline int mtmd_fa_effective_min_kv(int auto_min_kv, size_t total_mem, size_t free_mem, int n_head) {
+    // Conservative cutoff cap when the device reports no memory information at
+    // all: 2048 patches keeps the explicit scratch around ~0.8 GB at n_head=16
+    // instead of trusting the raw 4096 default (~3.2 GB) blind.
+    constexpr int NO_MEMINFO_CAP = 2048;
+    if (auto_min_kv <= 0) {
+        return auto_min_kv;
+    }
+    const double heads = (double) (n_head > 0 ? n_head : 1);
+    int eff_min_kv = auto_min_kv;
+    if (total_mem > 0) {
+        // Stable clamp: explicit scratch (3 * n^2 * n_head * 4) <= total/4
+        // =>  n <= sqrt((total/2) / (24*n_head))
+        const double n_max_total = std::sqrt(((double) total_mem / 2.0) / (24.0 * heads));
+        eff_min_kv = std::min(eff_min_kv, (int) n_max_total);
+    }
+    if (free_mem > 0) {
+        // Hard fit: 3 * n^2 * n_head * 4 <= free  =>  n <= sqrt(free / (12*n_head))
+        const double n_max_free = std::sqrt((double) free_mem / (12.0 * heads));
+        eff_min_kv = std::min(eff_min_kv, (int) n_max_free);
+    }
+    if (total_mem == 0 && free_mem == 0) {
+        eff_min_kv = std::min(eff_min_kv, NO_MEMINFO_CAP);
+    }
+    return eff_min_kv;
+}

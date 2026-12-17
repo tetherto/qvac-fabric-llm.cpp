@@ -45,6 +45,18 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
 
+struct vk_op_mul_mat_scale_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
+    uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
+    uint32_t snb0; uint32_t snb1; uint32_t snb2; uint32_t snb3;
+    uint32_t per_expert;
+    uint32_t has_ids;
+    uint32_t ids_s0; uint32_t ids_s1; uint32_t ids_offset;
+    uint32_t ne_012mp; uint32_t ne_012L;
+    uint32_t ne_01mp;  uint32_t ne_01L;
+    uint32_t ne_0mp;   uint32_t ne_0L;
+};
+
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
     uint32_t stride_a;
@@ -94,6 +106,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t fusion_flags; // int8 MMQ cm1 only: bit 0 scales rows by the router weights
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -153,6 +166,32 @@ struct vk_flash_attn_push_constants {
 };
 
 static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
+struct vk_flash_attn_back_push_constants {
+    uint32_t N;
+    uint32_t KV;
+    uint32_t neq2;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t nem2;
+    uint32_t nem3;
+
+    // strides in elements of the respective tensor
+    uint32_t nbq1, nbq2, nbq3;
+    uint32_t nbk1, nbk2, nbk3;
+    uint32_t nbv1, nbv2, nbv3;
+    uint32_t nbm1, nbm2, nbm3;
+    uint32_t nbo1, nbo2, nbo3;
+    uint32_t nbd1, nbd2, nbd3;
+
+    float scale;
+    uint32_t mask_enable;
+
+    uint32_t mask_opt;
+    uint32_t mo_stride;
+    uint32_t mo_batch;
+};
+static_assert(sizeof(vk_flash_attn_back_push_constants) <= 128, "sizeof(vk_flash_attn_back_push_constants) must be <= 128");
+
 
 struct vk_xe_fa_push_constants {
     uint32_t neq1;
@@ -193,11 +232,67 @@ struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
 
-struct vk_op_fwht_push_constants {
-    uint32_t n_rows;
+struct vk_op_fps_push_constants {
+    uint32_t points;
+    uint32_t samples;
+    float min_norm_sq;
     uint32_t src_offset;
     uint32_t dst_offset;
+};
+
+struct vk_op_fwht_push_constants {
+    uint32_t n_rows;
+    uint32_t n_blk;
+    uint32_t src_offset;
+    uint32_t dst_offset;
+    uint32_t sign_offset;
     float scale;
+};
+
+struct vk_op_mul_mat_convrot_push_constants {
+    uint32_t k;
+    uint32_t ne02;
+    uint32_t a_offset;
+    uint32_t w_offset;
+    uint32_t s_offset;
+    uint32_t d_offset;
+};
+
+struct vk_op_convrot_push_constants {
+    uint32_t group_size;
+    uint32_t groups_per_row;
+    uint32_t ne01;
+    uint32_t ne02;
+    uint32_t nb00;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t nb0;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t nb3;
+    uint32_t src_offset;
+    uint32_t dst_offset;
+    uint32_t total_groups;
+};
+
+struct vk_op_rope_flux_push_constants {
+    uint32_t pairs;
+    uint32_t d_head;
+    uint32_t n_head;
+    uint32_t length;
+    uint32_t x_offset;
+    uint32_t pe_offset;
+    uint32_t dst_offset;
+    uint32_t has_pe;
+    uint32_t nb00;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t pe_nb0;
+    uint32_t pe_nb1;
+    uint32_t pe_nb2;
+    uint32_t pe_nb3;
 };
 
 struct vk_op_dsv4_hc_comb_push_constants {
@@ -505,6 +600,13 @@ struct vk_op_binary_push_constants {
     float param1; float param2; int32_t param3;
 };
 
+// the scale and bias of the four SCALE nodes of situ_pattern, in graph order
+struct vk_op_situ_push_constants {
+    vk_op_binary_push_constants bin;
+    float gate_in_scale; float gate_in_bias; float gate_out_scale; float gate_out_bias;
+    float up_in_scale;   float up_in_bias;   float up_out_scale;   float up_out_bias;
+};
+
 struct vk_op_concat_push_constants : vk_op_binary_push_constants {};
 
 static_assert(sizeof(vk_op_concat_push_constants) == sizeof(vk_op_binary_push_constants));
@@ -531,6 +633,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint32_t gating_func;
     uint32_t has_bias;
     uint32_t with_norm;
@@ -541,10 +644,37 @@ struct vk_op_topk_moe_push_constants {
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
     uint32_t s01;
     uint32_t s02;
     uint32_t s11;
     uint32_t s21;
+};
+
+struct vk_op_mul_mat_id_back_a_push_constants {
+    uint32_t K;
+    uint32_t N;
+    uint32_t n_expert;
+    uint32_t n_used;
+    uint32_t n_tok;
+    uint32_t b_ne1;
+    uint32_t g_nb1; uint32_t g_nb2;
+    uint32_t b_nb1; uint32_t b_nb2;
+    uint32_t ids_nb1;
+    uint32_t d_nb1; uint32_t d_nb2;
+};
+
+struct vk_op_mul_mat_id_back_b_push_constants {
+    uint32_t K;
+    uint32_t N;
+    uint32_t n_used;
+    uint32_t n_tok;
+    uint32_t n_expert;
+    uint32_t dst_ne1;
+    uint32_t as_nb1; uint32_t as_nb2;
+    uint32_t g_nb1;  uint32_t g_nb2;
+    uint32_t ids_nb1;
+    uint32_t d_nb1;  uint32_t d_nb2;
 };
 
 struct vk_op_rope_push_constants {
@@ -786,7 +916,7 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;
     uint32_t n_seqs;
-    uint32_t s_off;
+    uint32_t state_off; // element offset of state snapshot slot 0 in the state output binding
     uint32_t sq1, sq2, sq3;
     uint32_t sk1, sk2, sk3;
     uint32_t sv1, sv2, sv3;
@@ -798,6 +928,48 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t state_slot_stride; // snapshot slot stride in floats in the state output binding
+};
+
+struct vk_op_gated_delta_net_deferred_push_constants {
+    uint32_t H, H_k, n_tokens, K;
+    uint32_t sq1, sq2, sq3; // q and k
+    uint32_t sv1, sv2, sv3;
+    uint32_t sg1, sg2, sg3;
+    uint32_t sb1, sb2, sb3;
+    uint32_t ss1, ss2, ss3;
+    uint32_t s_rec, rec_v, rec_g, rec_b;
+    uint32_t base_off; // element offset of the new base in the base output binding
+    uint32_t gates;
+    float    scale;
+    uint32_t q_off, k_off, v_off, g_off, b_off, s_off;
+};
+
+static_assert(sizeof(vk_op_gated_delta_net_deferred_push_constants) <= 128);
+
+struct vk_op_gdn_conv_deferred_push_constants {
+    uint32_t C, n_tokens, K, n_norm;
+    float    eps;
+    uint32_t sx1, sx2;
+    uint32_t s1, s2;
+    uint32_t s_hist;
+    uint32_t x_off;
+};
+
+struct vk_op_gated_delta_net_back_push_constants {
+    uint32_t H;
+    uint32_t n_tokens;
+    uint32_t n_seqs;
+    uint32_t K;
+    uint32_t s_off;
+    uint32_t sq1, sq2, sq3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+    uint32_t neq1, rq3;
+    float scale;
+    uint32_t off_dk, off_dv, off_dg, off_db, off_ds;
+    uint32_t off_scratch;
+    uint32_t wg_stride;
 };
 
 struct vk_op_ssm_scan_push_constants {
@@ -813,6 +985,159 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb01, nb02;
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
+    uint32_t nc, ncs, nr, n_t, n_s;
+};
+
+// strides in elements (see short_conv.comp)
+struct vk_op_short_conv_push_constants {
+    uint32_t x_nb1, x_nb2;
+    uint32_t w_nb1;
+    uint32_t res_nb1;
+    uint32_t dst_nb1;
+    uint32_t nr, n_t, n_s;
+    float scale, bias;
+};
+
+// short_conv.comp WITH_STATE: x_nb1 / x_nb2 are the past strides, state_nb1 the state row stride (elements)
+struct vk_op_short_conv_state_push_constants {
+    uint32_t x_nb1, x_nb2;
+    uint32_t w_nb1;
+    uint32_t res_nb1;
+    uint32_t dst_nb1;
+    uint32_t nr, n_t, n_s;
+    float scale, bias;
+    uint32_t state_nb1;
+};
+
+// short_conv.comp WITH_STATE + DYNAMIC: taps_nb1 the taps' token stride, head_size the channels per head (elements)
+struct vk_op_short_conv_dyn_push_constants {
+    uint32_t x_nb1, x_nb2;
+    uint32_t w_nb1;
+    uint32_t res_nb1;
+    uint32_t dst_nb1;
+    uint32_t nr, n_t, n_s;
+    float scale, bias;
+    uint32_t state_nb1;
+    uint32_t taps_nb1, head_size;
+};
+
+// short_conv.comp WITH_STATE + WITH_ADD: res2_nb1 the row stride of the residual added behind the SCALE (elements)
+struct vk_op_short_conv_state_add_push_constants {
+    uint32_t x_nb1, x_nb2;
+    uint32_t w_nb1;
+    uint32_t res_nb1;
+    uint32_t dst_nb1;
+    uint32_t nr, n_t, n_s;
+    float scale, bias;
+    uint32_t state_nb1;
+    uint32_t res2_nb1;
+};
+
+// control_mix.comp: every tensor is contiguous with the shape [ne0, nrows]
+struct vk_op_control_mix_push_constants {
+    uint32_t ne0;
+    uint32_t nrows;
+};
+
+// loop_ctrl_down.comp: cur and msg [n, n_tokens], the down weights [2n, rank], the gate [rank, n_tokens]
+struct vk_op_loop_ctrl_down_push_constants {
+    uint32_t n;
+    uint32_t rank;
+    float eps;
+};
+
+// loop_ctrl_up.comp: the gain and forget weights [rank, n]
+struct vk_op_loop_ctrl_up_push_constants {
+    uint32_t n;
+    uint32_t rank;
+};
+
+// depth_mix.comp: contiguous stack [n_embd, n_stack, n_tokens], last state [n_embd, 1, n_tokens], queries [n_embd, n_queries]
+// and dst [n_embd, n_queries, n_tokens]; eps is the RMS_NORM's of the last state
+struct vk_op_depth_mix_push_constants {
+    uint32_t n_embd;
+    uint32_t n_stack;
+    uint32_t n_queries;
+    float    scale;
+    float    eps;
+};
+
+// l2_clip.comp: contiguous x and dst [ncols, ne1, ne2, ne3], the weight [ncols, w_rows] and the factor [1, 1, f_ne2, f_ne3]
+struct vk_op_l2_clip_push_constants {
+    uint32_t ncols;
+    uint32_t nrows;
+    uint32_t w_rows;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t f_ne2;
+    uint32_t f_ne3;
+    uint32_t has_w;
+    uint32_t has_f;
+    float    eps;
+    float    t;
+    float    t_bias;
+};
+
+struct vk_op_gru_push_constants {
+    uint32_t H, B, L, reverse;
+};
+
+struct vk_op_zero_upsample_push_constants {
+    uint32_t ne, F, Fu, s;
+};
+
+struct vk_op_channel_shuffle_push_constants {
+    uint32_t ne, FT, C, G;
+};
+
+struct vk_op_affine_prelu_push_constants {
+    uint32_t ne, F, FT, C;
+};
+
+struct vk_op_conv_1d_dw_direct_push_constants {
+    uint32_t ne, L, C, B, K, dilation, layout, causal, seg_len, has_bias;
+};
+
+struct vk_op_conv_1d_dw_direct_norm_channel_push_constants {
+    uint32_t L, C, B, K, dilation, layout, causal, seg_len, has_bias;
+    float eps;
+};
+
+struct vk_op_norm_channel_push_constants {
+    uint32_t L, C, B, layout;
+    float eps;
+};
+
+struct vk_op_channel_pointwise_push_constants {
+    uint32_t ne, L, C, B, layout;
+};
+
+struct vk_op_pad_replicate_1d_push_constants {
+    uint32_t ne, L_in, L_out, C, layout, pad_left;
+};
+
+struct vk_op_lstm_cell_push_constants {
+    uint32_t H, N, prev_row, c_base, mask_stride;
+    uint32_t gates_offset, prev_offset, mask_offset, dst_offset;
+};
+
+struct vk_op_tdt_step_push_constants {
+    uint32_t n_dur;
+    int32_t  blank_id, max_symbols, rnnt;
+    uint32_t token_offset, dur_idx_offset, state_offset, dur_table_offset, dst_offset;
+};
+
+struct vk_op_ssm_conv_back_sx_push_constants {
+    uint32_t grad_nb0, grad_nb1, grad_nb2;
+    uint32_t c_nb1;
+    uint32_t dst_nb0, dst_nb1, dst_nb2;
+    uint32_t nc, ncs, nr, n_t, n_s;
+};
+
+struct vk_op_ssm_conv_back_c_push_constants {
+    uint32_t grad_nb0, grad_nb1, grad_nb2;
+    uint32_t sx_nb0, sx_nb1, sx_nb2;
+    uint32_t dst_nb1;
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
@@ -929,6 +1254,7 @@ struct vk_op_sum_rows_push_constants
     uint32_t misalign_offsets;
     uint32_t ne0_12mp, ne0_12L;
     uint32_t ne0_1mp, ne0_1L;
+    uint32_t nrows;
 };
 
 static vk_op_sum_rows_push_constants vk_op_sum_rows_push_constants_init(const ggml_tensor * src, const ggml_tensor * dst, int64_t n_cols) {
@@ -938,6 +1264,7 @@ static vk_op_sum_rows_push_constants vk_op_sum_rows_push_constants_init(const gg
     p.ne01 = (uint32_t)src->ne[1];
     p.ne02 = (uint32_t)src->ne[2];
     p.ne03 = (uint32_t)src->ne[3];
+    p.nrows = (uint32_t)ggml_nrows(src);
     p.nb01 = (uint32_t)src->nb[1] / type_size;
     p.nb02 = (uint32_t)src->nb[2] / type_size;
     p.nb03 = (uint32_t)src->nb[3] / type_size;
@@ -989,6 +1316,32 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t n_kv_max;
 };
 
+struct vk_op_flash_attn_kv_rows_blocks_push_constants {
+    uint32_t KV;
+    uint32_t Bc;
+    uint32_t n_blocks;
+    uint32_t n_slices;
+    uint32_t rows_stride;
+};
+
+struct vk_op_flash_attn_kv_rows_gather_push_constants {
+    uint32_t ne0;
+    uint32_t KV;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t rows_stride;
+};
+
+struct vk_op_flash_attn_back_absmax_push_constants {
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t nb3;
+};
+
 template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, T &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     GGML_UNUSED(p);
     GGML_UNUSED(src0);
@@ -1028,11 +1381,19 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_UNUSED(src3);
 }
 
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_fps_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.src_offset = get_misalign_bytes(ctx, src0) / sizeof(float);
+    p.dst_offset = get_misalign_bytes(ctx, dst) / sizeof(int32_t);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
 template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_fwht_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     p.src_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.dst_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+    p.sign_offset = src1 ? get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type) : 0;
 
-    GGML_UNUSED(src1);
     GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }
@@ -1254,4 +1615,3 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 0.0f, (int32_t)num_partials,
     };
 }
-

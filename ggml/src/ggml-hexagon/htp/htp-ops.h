@@ -97,6 +97,7 @@ enum htp_op_code {
     HTP_OP_TRI,
     HTP_OP_PAD,
     HTP_OP_NORM,
+    HTP_OP_NORM_AFFINE,
     HTP_OP_CONCAT,
     HTP_OP_CLAMP,
     HTP_OP_LEAKY_RELU,
@@ -130,6 +131,8 @@ enum htp_op_code {
     HTP_OP_SSM_SCAN,
     HTP_OP_TIMESTEP_EMBEDDING,
     HTP_OP_MUL_MAT_NX_GLU,
+    HTP_OP_SNAKE,
+    HTP_OP_CONV_TAPS_F32,
     HTP_OP_INVALID
 };
 

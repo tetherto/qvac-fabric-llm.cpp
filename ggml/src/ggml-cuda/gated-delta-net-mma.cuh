@@ -30,6 +30,9 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb3;
     float   scale;
     bool    eligible;
+
+    // ragged: the tokens of seq s are [seq_off[s], seq_off[s + 1]) and sq3/sv3/sb3 are unused (else null)
+    const int32_t * seq_off;
 };
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args

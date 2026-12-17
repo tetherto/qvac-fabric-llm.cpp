@@ -1,0 +1,135 @@
+name: Translation CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/translation-ci.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'engines/translation/**'
+      - 'ggml/**'
+  push:
+    branches: [master, 'temp-*']
+    paths:
+      - '.github/workflows/translation-ci.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'engines/translation/**'
+      - 'ggml/**'
+
+permissions:
+  contents: read
+
+jobs:
+  marian-cpu:
+    name: Marian (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-translation -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LLAMA=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DFABRIC_BUILD_TRANSLATION=ON \
+            -DGGML_CPU=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-translation --target test-marian-graph --parallel
+
+      - name: Test
+        run: ctest --test-dir build-translation --no-tests=error --output-on-failure -R '^test-marian-graph$'
+
+  indictrans-cpu:
+    name: IndicTrans (Linux CPU parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      INDICTRANS_REGISTRY_PATH: qvac_models_compiled/ggml/indictrans2/q4_0/ggml-indictrans2-en-indic-dist-200M/2026-01-01/ggml-indictrans2-en-indic-dist-200M-q4_0.bin
+      INDICTRANS_MODEL_SHA256: d091bf149cc393689bc0cc50d2c3e38ea4fa11db327c8d26ac3316aa383c9a99
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install SentencePiece
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsentencepiece-dev libprotobuf-dev pkg-config
+
+      - name: Provision IndicTrans checkpoint
+        run: |
+          registry_dir="$RUNNER_TEMP/indictrans-registry"
+          model="$RUNNER_TEMP/${INDICTRANS_REGISTRY_PATH##*/}"
+          npm install --prefix "$registry_dir" --ignore-scripts --no-audit --no-fund @qvac/registry-client@0.8.0
+          timeout 240 "$registry_dir/node_modules/.bin/qvac-registry" download \
+            "$INDICTRANS_REGISTRY_PATH" s3 --output "$model" --timeout 180000
+          printf '%s  %s\n' "$INDICTRANS_MODEL_SHA256" "$model" | sha256sum --check
+          printf 'INDICTRANS_TEST_MODEL=%s\n' "$model" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-indictrans -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LLAMA=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DFABRIC_BUILD_TRANSLATION=ON \
+            -DTRANSLATION_BUILD_INDICTRANS=ON \
+            -DINDICTRANS_TEST_MODEL="$INDICTRANS_TEST_MODEL" \
+            -DGGML_CPU=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-indictrans --target test-indictrans-parity --parallel
+
+      - name: Test
+        run: ctest --test-dir build-indictrans --no-tests=error --output-on-failure -R '^test-indictrans-parity$'
+
+  indictrans-windows:
+    name: IndicTrans (Windows CPU build)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: google/sentencepiece
+          ref: 31646a467d2051eb904e0b45de3a73e91fe1c1e3 # v0.2.1
+          path: build-deps/sentencepiece
+          persist-credentials: false
+
+      - name: Configure SentencePiece
+        run: >
+          cmake -S build-deps/sentencepiece -B build-deps/sentencepiece-build -A x64
+          "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/sentencepiece"
+          -DSPM_ENABLE_SHARED=OFF -DSPM_ENABLE_TCMALLOC=OFF -DSPM_BUILD_TEST=OFF
+
+      - name: Install SentencePiece
+        run: cmake --build build-deps/sentencepiece-build --config Release --target install --parallel
+
+      - name: Configure IndicTrans
+        run: >
+          cmake -S . -B build-indictrans -A x64
+          "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sentencepiece"
+          -DBUILD_LLAMA=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=ON
+          -DFABRIC_BUILD_TRANSLATION=ON -DTRANSLATION_BUILD_INDICTRANS=ON
+          -DGGML_CPU=ON -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF
+
+      - name: Build IndicTrans
+        run: cmake --build build-indictrans --config Release --target test-indictrans-parity --parallel

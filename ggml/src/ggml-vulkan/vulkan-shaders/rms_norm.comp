@@ -57,7 +57,11 @@ layout (constant_id = 2) const bool do_post_multiply = false;
 
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
-void rms_norm(uint num_iters) {
+// rows of up to RMS_NORM_CACHED_ITERS blocks keep x and the weights in registers: every load is issued before the
+// reduction, and none waits behind a store to dst, which may alias them
+#define RMS_NORM_CACHED_ITERS 8
+
+void rms_norm(uint num_iters, bool cached) {
     const uint ncols     = p.ne00;
     const uint nrows     = gl_NumWorkGroups.x;
     const uint nchannels = p.ne02;
@@ -86,6 +90,9 @@ void rms_norm(uint num_iters) {
             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
 #endif
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
+            FLOAT_TYPE xc[RMS_NORM_CACHED_ITERS];
+            FLOAT_TYPE wc[RMS_NORM_CACHED_ITERS];
+            const bool cache_w = cached && do_multiply && ncols <= p.ne10;
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
@@ -97,6 +104,12 @@ void rms_norm(uint num_iters) {
                 FLOAT_TYPE xi = FLOAT_TYPE(0);
                 if (col < ncols) {
                     xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    if (cache_w) {
+                        wc[idx] = FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
+                    }
+                }
+                if (cached) {
+                    xc[idx] = xi;
                 }
                 sum += xi * xi;
             }
@@ -167,7 +180,9 @@ void rms_norm(uint num_iters) {
                         if (col >= ncols) {
                             continue;
                         }
-                        FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
+                        const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                        const FLOAT_TYPE wi = cached ? wc[idx] : FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
+                        FLOAT_TYPE value = scale * xi * wi;
 #if RMS_NORM_ADD_FUSION
                         value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
                         if (do_post_multiply) {
@@ -182,7 +197,8 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    data_d[d_offset + col] = FLOAT_TO_D(scale * xi);
                 }
             }
 #endif
@@ -204,31 +220,31 @@ void rms_norm(uint num_iters) {
 void main() {
 #if RMS_NORM_ROPE_FUSION
     const uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    rms_norm(num_blocks);
+    rms_norm(num_blocks, false);
 #else
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling
     uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     if (!UNROLL || num_blocks > 32) {
-        rms_norm(num_blocks);
+        rms_norm(num_blocks, false);
     } else if (num_blocks > 16) {
-        rms_norm(32);
+        rms_norm(32, false);
     } else if (num_blocks > 12) {
-        rms_norm(16);
+        rms_norm(16, false);
     } else if (num_blocks > 10) {
-        rms_norm(12);
+        rms_norm(12, false);
     } else if (num_blocks > 8) {
-        rms_norm(10);
+        rms_norm(10, false);
     } else if (num_blocks > 4) {
-        rms_norm(8);
+        rms_norm(8, true);
     } else if (num_blocks == 4) {
-        rms_norm(4);
+        rms_norm(4, true);
     } else if (num_blocks == 3) {
-        rms_norm(3);
+        rms_norm(3, true);
     } else if (num_blocks == 2) {
-        rms_norm(2);
+        rms_norm(2, true);
     } else if (num_blocks == 1) {
-        rms_norm(1);
+        rms_norm(1, true);
     }
 #endif
 }

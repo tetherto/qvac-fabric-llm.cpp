@@ -12,6 +12,7 @@
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MAX_FREE_BLOCKS 256
+#define MIN_ALLOC_DEPS_CAPACITY 16
 
 //#define GGML_ALLOCATOR_DEBUG
 
@@ -41,6 +42,7 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_CLAMP:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
+        case GGML_OP_CONVROT:
             return true;
 
         default:
@@ -460,6 +462,19 @@ struct hash_node {
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    bool indexed;
+    int graph_index;
+};
+
+struct alloc_dep {
+    int tensor;
+    int until;
+};
+
+struct alloc_deps {
+    struct alloc_dep * items;
+    int n;
+    int capacity;
 };
 
 struct tensor_alloc {
@@ -477,8 +492,15 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+struct ggml_gallocr_shared_buffers {
+    size_t refs;
+    int n_buffers;
+    struct vbuffer ** buffers;
+};
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
+    struct ggml_gallocr_shared_buffers * shared_buffers;
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
@@ -488,9 +510,19 @@ struct ggml_gallocr {
 
     struct node_alloc * node_allocs; // [n_nodes]
     int n_nodes;
+    size_t node_alloc_bytes;
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+    size_t leaf_alloc_bytes;
+
+    bool device_alloc_deps;
+    bool deps_indexed;
+    bool deps_collected;
+    bool merge_planned_deps;
+    struct ggml_cgraph * deps_graph;
+    struct alloc_deps deps;
+    struct alloc_deps planned_deps;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -525,6 +557,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         }
     }
     galloc->n_buffers = n_bufs;
+    galloc->device_alloc_deps = true;
 
     return galloc;
 }
@@ -533,9 +566,37 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
+static void ggml_gallocr_shared_buffers_unref(struct ggml_gallocr_shared_buffers * shared) {
+    GGML_ASSERT(shared != NULL && shared->refs > 0);
+    if (--shared->refs > 0) {
+        return;
+    }
+
+    for (int i = 0; i < shared->n_buffers; ++i) {
+        bool freed = false;
+        for (int j = 0; j < i; ++j) {
+            if (shared->buffers[j] == shared->buffers[i]) {
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            ggml_vbuffer_free(shared->buffers[i]);
+        }
+    }
+
+    free(shared->buffers);
+    free(shared);
+}
+
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;
+    }
+
+    if (galloc->shared_buffers != NULL) {
+        ggml_gallocr_shared_buffers_unref(galloc->shared_buffers);
+        galloc->buffers = NULL;
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -574,7 +635,55 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    free(galloc->deps.items);
+    free(galloc->planned_deps.items);
     free(galloc);
+}
+
+void ggml_gallocr_set_device_alloc_deps(ggml_gallocr_t galloc, bool enabled) {
+    galloc->device_alloc_deps = enabled;
+}
+
+bool ggml_gallocr_share_buffers(ggml_gallocr_t dst, ggml_gallocr_t src) {
+    if (dst == NULL || src == NULL || dst == src ||
+        dst->n_buffers != src->n_buffers || dst->shared_buffers != NULL) {
+        return false;
+    }
+
+    for (int i = 0; i < dst->n_buffers; ++i) {
+        if (dst->bufts[i] != src->bufts[i] || dst->buffers[i] != NULL || src->buffers[i] == NULL) {
+            return false;
+        }
+
+        // Reset callbacks can invalidate tensor extras still used by another scheduler's graph.
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; ++c) {
+            ggml_backend_buffer_t buffer = src->buffers[i]->chunks[c];
+            if (buffer != NULL && buffer->iface.reset != NULL) {
+                return false;
+            }
+        }
+    }
+
+    struct ggml_gallocr_shared_buffers * shared = src->shared_buffers;
+    if (shared != NULL &&
+        (shared->n_buffers != src->n_buffers || shared->buffers != src->buffers)) {
+        return false;
+    }
+
+    if (shared == NULL) {
+        shared = calloc(1, sizeof(*shared));
+        GGML_ASSERT(shared != NULL);
+        shared->refs = 1;
+        shared->n_buffers = src->n_buffers;
+        shared->buffers = src->buffers;
+        src->shared_buffers = shared;
+    }
+
+    free(dst->buffers);
+    shared->refs++;
+    dst->shared_buffers = shared;
+    dst->buffers = shared->buffers;
+    return true;
 }
 
 typedef struct ggml_gallocr * ggml_gallocr_t;
@@ -713,10 +822,276 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
 
-static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    // clear hash tables
+static void ggml_gallocr_reset_hash(ggml_gallocr_t galloc) {
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+}
+
+static void ggml_gallocr_index_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, int graph_index) {
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, tensor);
+    hn->indexed = true;
+    hn->graph_index = graph_index;
+}
+
+static void ggml_gallocr_index_nodes(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    for (int i = 0; i < graph->n_nodes; i++) {
+        ggml_gallocr_index_tensor(galloc, graph->nodes[i], i);
+    }
+}
+
+static void ggml_gallocr_index_leafs(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    for (int i = 0; i < graph->n_leafs; i++) {
+        ggml_gallocr_index_tensor(galloc, graph->leafs[i], graph->n_nodes + i);
+    }
+}
+
+static void ggml_gallocr_index_deps_graph(ggml_gallocr_t galloc) {
+    ggml_gallocr_reset_hash(galloc);
+    ggml_gallocr_index_nodes(galloc, galloc->deps_graph);
+    ggml_gallocr_index_leafs(galloc, galloc->deps_graph);
+    galloc->deps_indexed = true;
+}
+
+static int ggml_gallocr_graph_index(ggml_gallocr_t galloc, struct ggml_tensor * tensor) {
+    if (galloc->hash_set.size == 0 || !ggml_hash_contains(&galloc->hash_set, tensor)) {
+        return -1;
+    }
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, tensor);
+    return hn->indexed ? hn->graph_index : -1;
+}
+
+static struct ggml_tensor * ggml_gallocr_dep_tensor(struct ggml_cgraph * graph, int graph_index) {
+    return graph_index < graph->n_nodes ? graph->nodes[graph_index] : graph->leafs[graph_index - graph->n_nodes];
+}
+
+static void ggml_gallocr_reserve_deps(struct alloc_deps * deps, int capacity) {
+    if (capacity <= deps->capacity) {
+        return;
+    }
+    deps->items = realloc(deps->items, capacity * sizeof(struct alloc_dep));
+    GGML_ASSERT(deps->items != NULL);
+    deps->capacity = capacity;
+}
+
+static void ggml_gallocr_push_dep(struct alloc_deps * deps, struct alloc_dep dep) {
+    if (deps->n == deps->capacity) {
+        ggml_gallocr_reserve_deps(deps, MAX(2 * deps->capacity, MIN_ALLOC_DEPS_CAPACITY));
+    }
+    deps->items[deps->n++] = dep;
+}
+
+static void ggml_gallocr_append_deps(struct alloc_deps * dst, const struct alloc_deps * src) {
+    for (int i = 0; i < src->n; i++) {
+        ggml_gallocr_push_dep(dst, src->items[i]);
+    }
+}
+
+static void ggml_gallocr_copy_deps(struct alloc_deps * dst, const struct alloc_deps * src) {
+    ggml_gallocr_reserve_deps(dst, src->n);
+    if (src->n > 0) {
+        memcpy(dst->items, src->items, src->n * sizeof(struct alloc_dep));
+    }
+    dst->n = src->n;
+}
+
+static void ggml_gallocr_add_alloc_dep(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until) {
+    ggml_gallocr_t galloc = (ggml_gallocr_t) user_data;
+    if (!galloc->deps_indexed) {
+        ggml_gallocr_index_deps_graph(galloc);
+    }
+    const struct alloc_dep dep = {
+        .tensor = ggml_gallocr_graph_index(galloc, tensor),
+        .until  = ggml_gallocr_graph_index(galloc, until),
+    };
+    if (dep.tensor < 0 || dep.until < 0 || dep.until >= galloc->deps_graph->n_nodes) {
+        return;
+    }
+    ggml_gallocr_push_dep(&galloc->deps, dep);
+}
+
+static ggml_backend_dev_t ggml_gallocr_buffer_device(ggml_gallocr_t galloc, int buffer_id) {
+    ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+    ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
+    return dev != NULL && ggml_backend_dev_supports_buft(dev, buft) ? dev : NULL;
+}
+
+static ggml_backend_reg_t ggml_gallocr_buffer_reg(ggml_gallocr_t galloc, int buffer_id) {
+    ggml_backend_dev_t dev = ggml_gallocr_buffer_device(galloc, buffer_id);
+    return dev != NULL ? ggml_backend_dev_backend_reg(dev) : NULL;
+}
+
+static bool ggml_gallocr_reg_listed_before(ggml_gallocr_t galloc, int buffer_id, ggml_backend_reg_t reg) {
+    for (int i = 0; i < buffer_id; i++) {
+        if (ggml_gallocr_buffer_reg(galloc, i) == reg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// a direct gallocr user has no scheduler to reserve scratch memory: the device alloc deps proc may only add alloc deps
+static struct ggml_tensor * ggml_gallocr_add_scratch_unsupported(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last) {
+    GGML_UNUSED(user_data);
+    GGML_UNUSED(nbytes);
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    GGML_ABORT("ggml_gallocr: the device graph alloc deps proc cannot reserve scratch memory");
+}
+
+static void ggml_gallocr_add_reg_alloc_deps(ggml_gallocr_t galloc, int buffer_id, struct ggml_cgraph * graph) {
+    ggml_backend_reg_t reg = ggml_gallocr_buffer_reg(galloc, buffer_id);
+    if (reg == NULL || ggml_gallocr_reg_listed_before(galloc, buffer_id, reg)) {
+        return;
+    }
+    void * proc = ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS);
+    if (proc == NULL) {
+        return;
+    }
+    ggml_backend_dev_graph_alloc_deps_t add_deps;
+    memcpy(&add_deps, &proc, sizeof(add_deps));
+    struct ggml_backend_graph_optimize_params params = {
+        /* .add_alloc_dep = */ ggml_gallocr_add_alloc_dep,
+        /* .add_scratch   = */ ggml_gallocr_add_scratch_unsupported,
+        /* .user_data     = */ galloc,
+    };
+    add_deps(ggml_gallocr_buffer_device(galloc, buffer_id), graph, &params);
+}
+
+static int ggml_gallocr_compare_deps(const void * a, const void * b) {
+    const struct alloc_dep * dep_a = (const struct alloc_dep *) a;
+    const struct alloc_dep * dep_b = (const struct alloc_dep *) b;
+    if (dep_a->until != dep_b->until) {
+        return (dep_a->until > dep_b->until) - (dep_a->until < dep_b->until);
+    }
+    return (dep_a->tensor > dep_b->tensor) - (dep_a->tensor < dep_b->tensor);
+}
+
+static void ggml_gallocr_sort_deps(struct alloc_deps * deps) {
+    if (deps->n > 1) {
+        qsort(deps->items, deps->n, sizeof(struct alloc_dep), ggml_gallocr_compare_deps);
+    }
+}
+
+static void ggml_gallocr_drop_duplicate_deps(struct alloc_deps * deps) {
+    int n_unique = 0;
+    for (int i = 0; i < deps->n; i++) {
+        if (n_unique == 0 || ggml_gallocr_compare_deps(&deps->items[n_unique - 1], &deps->items[i]) != 0) {
+            deps->items[n_unique++] = deps->items[i];
+        }
+    }
+    deps->n = n_unique;
+}
+
+static void ggml_gallocr_collect_device_alloc_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    galloc->deps.n = 0;
+    galloc->deps_graph = graph;
+    galloc->deps_indexed = false;
+    if (!galloc->device_alloc_deps) {
+        return;
+    }
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        ggml_gallocr_add_reg_alloc_deps(galloc, i, graph);
+    }
+    ggml_gallocr_sort_deps(&galloc->deps);
+}
+
+static int ggml_gallocr_skip_deps_before(const struct alloc_deps * deps, int index, const struct alloc_dep * dep) {
+    while (index < deps->n && ggml_gallocr_compare_deps(&deps->items[index], dep) < 0) {
+        index++;
+    }
+    return index;
+}
+
+static bool ggml_gallocr_deps_covered(const struct alloc_deps * needed, const struct alloc_deps * planned) {
+    int next = 0;
+    for (int i = 0; i < needed->n; i++) {
+        next = ggml_gallocr_skip_deps_before(planned, next, &needed->items[i]);
+        if (next == planned->n || ggml_gallocr_compare_deps(&planned->items[next], &needed->items[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_gallocr_deps_need_replan(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (!galloc->device_alloc_deps) {
+        return false;
+    }
+    ggml_gallocr_collect_device_alloc_deps(galloc, graph);
+    return !ggml_gallocr_deps_covered(&galloc->deps, &galloc->planned_deps);
+}
+
+static bool ggml_gallocr_planned_same_size(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    return galloc->n_nodes == graph->n_nodes && galloc->n_leafs == graph->n_leafs;
+}
+
+static void ggml_gallocr_merge_planned_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (!galloc->merge_planned_deps || !ggml_gallocr_planned_same_size(galloc, graph)) {
+        return;
+    }
+    ggml_gallocr_append_deps(&galloc->deps, &galloc->planned_deps);
+    ggml_gallocr_sort_deps(&galloc->deps);
+    ggml_gallocr_drop_duplicate_deps(&galloc->deps);
+}
+
+static void ggml_gallocr_prepare_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (galloc->deps_collected) {
+        galloc->deps_indexed = false;
+    } else {
+        ggml_gallocr_collect_device_alloc_deps(galloc, graph);
+    }
+    ggml_gallocr_merge_planned_deps(galloc, graph);
+}
+
+static bool ggml_gallocr_reserve_with_collected_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool deps_collected) {
+    galloc->deps_collected = deps_collected;
+    const bool reserved = ggml_gallocr_reserve(galloc, graph);
+    galloc->deps_collected = false;
+    return reserved;
+}
+
+static void ggml_gallocr_count_dep_children(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    for (int i = 0; i < galloc->deps.n; i++) {
+        ggml_gallocr_hash_get(galloc, ggml_gallocr_dep_tensor(graph, galloc->deps.items[i].tensor))->n_children += 1;
+    }
+}
+
+static void ggml_gallocr_release_parent(ggml_gallocr_t galloc, struct ggml_tensor * parent) {
+    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+    p_hn->n_children -= 1;
+
+    AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
+        parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
+
+    if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+        if (ggml_impl_is_view(parent)) {
+            struct ggml_tensor * view_src = parent->view_src;
+            struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+            view_src_hn->n_views -= 1;
+            AT_PRINTF("view_src %s: %d children, %d views\n",
+                view_src->name, view_src_hn->n_children, view_src_hn->n_views);
+            if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
+                ggml_gallocr_free_node(galloc, view_src);
+            }
+        }
+        else if (p_hn->allocated) {
+            ggml_gallocr_free_node(galloc, parent);
+        }
+    }
+    AT_PRINTF("\n");
+}
+
+static int ggml_gallocr_release_deps_until(ggml_gallocr_t galloc, struct ggml_cgraph * graph, int node_index, int next_dep) {
+    while (next_dep < galloc->deps.n && galloc->deps.items[next_dep].until == node_index) {
+        ggml_gallocr_release_parent(galloc, ggml_gallocr_dep_tensor(graph, galloc->deps.items[next_dep].tensor));
+        next_dep++;
+    }
+    return next_dep;
+}
+
+static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    ggml_gallocr_reset_hash(galloc);
+    ggml_gallocr_prepare_deps(galloc, graph);
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -757,8 +1132,10 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             }
         }
     }
+    ggml_gallocr_count_dep_children(galloc, graph);
 
     // allocate tensors
+    int next_dep = 0;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
@@ -794,30 +1171,22 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             if (parent == NULL) {
                 continue;
             }
-            struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
-            p_hn->n_children -= 1;
+            ggml_gallocr_release_parent(galloc, parent);
+        }
+        next_dep = ggml_gallocr_release_deps_until(galloc, graph, i, next_dep);
+    }
+}
 
-            AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
-                parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
-
-            if (p_hn->n_children == 0 && p_hn->n_views == 0) {
-                if (ggml_impl_is_view(parent)) {
-                    struct ggml_tensor * view_src = parent->view_src;
-                    struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
-                    view_src_hn->n_views -= 1;
-                    AT_PRINTF("view_src %s: %d children, %d views\n",
-                        view_src->name, view_src_hn->n_children, view_src_hn->n_views);
-                    if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
-                        ggml_gallocr_free_node(galloc, view_src);
-                    }
-                }
-                else if (p_hn->allocated) {
-                    ggml_gallocr_free_node(galloc, parent);
-                }
+static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; ++c) {
+            const size_t current = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > current) {
+                return true;
             }
-            AT_PRINTF("\n");
         }
     }
+    return false;
 }
 
 static bool ggml_gallocr_reserve_n_impl(
@@ -844,11 +1213,14 @@ static bool ggml_gallocr_reserve_n_impl(
 
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    ggml_gallocr_copy_deps(&galloc->planned_deps, &galloc->deps);
+    galloc->merge_planned_deps = false;
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
         free(galloc->node_allocs);
         galloc->node_allocs = calloc(graph->n_nodes, sizeof(struct node_alloc));
+        galloc->node_alloc_bytes = graph->n_nodes * sizeof(struct node_alloc);
         GGML_ASSERT(galloc->node_allocs != NULL);
     }
     galloc->n_nodes = graph->n_nodes;
@@ -882,6 +1254,7 @@ static bool ggml_gallocr_reserve_n_impl(
     if (galloc->n_leafs < graph->n_leafs) {
         free(galloc->leaf_allocs);
         galloc->leaf_allocs = calloc(graph->n_leafs, sizeof(galloc->leaf_allocs[0]));
+        galloc->leaf_alloc_bytes = graph->n_leafs * sizeof(galloc->leaf_allocs[0]);
         GGML_ASSERT(galloc->leaf_allocs != NULL);
     }
     galloc->n_leafs = graph->n_leafs;
@@ -897,6 +1270,18 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
+    }
+
+    // Never resize storage still referenced by another gallocr.
+    if (galloc->shared_buffers != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
+        GGML_LOG_DEBUG("%s: detaching shared compute buffers for a larger reservation\n", __func__);
+        struct vbuffer ** buffers = calloc(galloc->n_buffers, sizeof(*buffers));
+        GGML_ASSERT(buffers != NULL);
+
+        struct ggml_gallocr_shared_buffers * shared = galloc->shared_buffers;
+        galloc->shared_buffers = NULL;
+        galloc->buffers = buffers;
+        ggml_gallocr_shared_buffers_unref(shared);
     }
 
     // reallocate buffers if needed
@@ -1044,16 +1429,31 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         }
     }
 
+    // check leafs
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+        struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
+        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &leaf_alloc->leaf)) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: leaf %s is not valid\n", __func__, leaf->name);
+#endif
+            return true;
+        }
+    }
+
     return false;
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph)) {
+    const bool needs_realloc = ggml_gallocr_needs_realloc(galloc, graph);
+    const bool deps_changed  = !needs_realloc && ggml_gallocr_deps_need_replan(galloc, graph);
+    if (needs_realloc || deps_changed) {
+        galloc->merge_planned_deps = deps_changed;
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
 #endif
-            if (!ggml_gallocr_reserve(galloc, graph)) {
+            if (!ggml_gallocr_reserve_with_collected_deps(galloc, graph, deps_changed)) {
                 return false;
             }
         } else {
@@ -1093,6 +1493,50 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+static bool ggml_gallocr_first_allocator(ggml_gallocr_t galloc, int index) {
+    for (int i = 0; i < index; ++i) {
+        if (galloc->buf_tallocs[i] == galloc->buf_tallocs[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_gallocr_first_buffer(ggml_gallocr_t galloc, int index) {
+    for (int i = 0; i < index; ++i) {
+        if (galloc->buffers[i] == galloc->buffers[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t ggml_gallocr_allocator_host_size(ggml_gallocr_t galloc) {
+    size_t size = 0;
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        if (ggml_gallocr_first_allocator(galloc, i)) {
+            size += sizeof(*galloc->buf_tallocs[i]) + galloc->buf_tallocs[i]->n_chunks * sizeof(struct tallocr_chunk);
+        }
+        if (galloc->buffers[i] && ggml_gallocr_first_buffer(galloc, i)) {
+            size += sizeof(*galloc->buffers[i]);
+        }
+    }
+    return size;
+}
+
+size_t ggml_gallocr_get_host_size(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    size_t size = sizeof(*galloc) + galloc->node_alloc_bytes + galloc->leaf_alloc_bytes;
+    size += galloc->n_buffers * (sizeof(galloc->bufts[0]) + sizeof(galloc->buffers[0]) + sizeof(galloc->buf_tallocs[0]));
+    size += galloc->hash_set.size * (sizeof(galloc->hash_set.keys[0]) + sizeof(galloc->hash_values[0]));
+    size += ggml_bitset_size(galloc->hash_set.size) * sizeof(galloc->hash_set.used[0]);
+    size += (galloc->deps.capacity + galloc->planned_deps.capacity) * sizeof(struct alloc_dep);
+    if (galloc->shared_buffers) {
+        size += sizeof(*galloc->shared_buffers);
+    }
+    return size + ggml_gallocr_allocator_host_size(galloc);
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

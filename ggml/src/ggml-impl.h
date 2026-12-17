@@ -30,7 +30,23 @@ extern "C" {
 
 void ggml_print_backtrace(void);
 
-uint64_t ggml_graph_next_uid(void);
+GGML_API uint64_t ggml_graph_next_uid(void);
+
+#define GGML_FPS_MAX_POINTS 1024
+
+static inline bool ggml_fps_valid_input(const struct ggml_tensor * points, int64_t samples) {
+    return points && points->type == GGML_TYPE_F32 && ggml_is_contiguous(points) &&
+        points->ne[0] == 3 && points->ne[1] > 0 && points->ne[1] <= GGML_FPS_MAX_POINTS &&
+        points->ne[2] > 0 && points->ne[2] <= 65535 && points->ne[3] == 1 &&
+        samples > 0 && samples <= points->ne[1];
+}
+
+static inline bool ggml_fps_supported(const struct ggml_tensor * op) {
+    const struct ggml_tensor * points = op->src[0];
+    return ggml_fps_valid_input(points, op->ne[0]) &&
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->ne[1] == points->ne[2] && op->ne[2] == 1 && op->ne[3] == 1;
+}
 
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -86,6 +102,22 @@ static bool ggml_are_same_layout(const struct ggml_tensor * a, const struct ggml
     }
     return true;
 }
+
+// GGML_OP_LSTM_CELL gate chunks along ne0 of the pre-activation tensor (PyTorch/NeMo order).
+enum ggml_lstm_gate {
+    GGML_LSTM_GATE_INPUT  = 0,
+    GGML_LSTM_GATE_FORGET = 1,
+    GGML_LSTM_GATE_CELL   = 2,
+    GGML_LSTM_GATE_OUTPUT = 3,
+    GGML_LSTM_N_GATES     = 4,
+};
+
+// GGML_OP_LSTM_CELL result chunks along ne0.
+enum ggml_lstm_out {
+    GGML_LSTM_OUT_H  = 0,
+    GGML_LSTM_OUT_C  = 1,
+    GGML_LSTM_N_OUTS = 2,
+};
 
 static bool ggml_op_is_empty(enum ggml_op op) {
     switch (op) {
@@ -146,7 +178,9 @@ GGML_API bool ggml_rope_get_truncate(const struct ggml_tensor * a);
 
 GGML_ATTRIBUTE_FORMAT(2, 3)
 GGML_API void ggml_log_internal        (enum ggml_log_level level, const char * format, ...);
-GGML_API void ggml_log_callback_default(enum ggml_log_level level, const char * text, void * user_data);
+
+GGML_API enum ggml_log_level ggml_log_get_thread_min_level(void);
+GGML_API enum ggml_log_level ggml_log_set_thread_min_level(enum ggml_log_level level);
 
 #define GGML_LOG(...)       ggml_log_internal(GGML_LOG_LEVEL_NONE , __VA_ARGS__)
 #define GGML_LOG_INFO(...)  ggml_log_internal(GGML_LOG_LEVEL_INFO , __VA_ARGS__)
@@ -394,7 +428,7 @@ struct ggml_cgraph {
 // returns a slice of cgraph with nodes [i0, i1)
 // the slice does not have leafs or gradients
 // if you need the gradients, get them from the original graph
-struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph, int i0, int i1);
+GGML_API struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph, int i0, int i1);
 
 // ggml-alloc.c: true if the operation can reuse memory from its sources
 GGML_API bool ggml_op_can_inplace(enum ggml_op op);

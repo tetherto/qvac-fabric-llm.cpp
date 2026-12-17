@@ -12,6 +12,10 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
+#if defined(DATA_A_F8_E4M3)
+#extension GL_EXT_shader_8bit_storage : require
+#endif
+
 #if defined(DATA_A_F32)
 #define QUANT_K 1
 #define QUANT_R 1
@@ -50,6 +54,18 @@
 #error unsupported
 #else
 #define A_TYPE uint16_t
+#endif
+#define A_TYPE_PACKED32 uint32_t
+#endif
+
+#if defined(DATA_A_F8_E4M3)
+#define QUANT_K 1
+#define QUANT_R 1
+
+#if LOAD_VEC_A == 4
+#define A_TYPE u8vec4
+#else
+#define A_TYPE uint8_t
 #endif
 #define A_TYPE_PACKED32 uint32_t
 #endif
@@ -212,6 +228,51 @@ struct block_q1_0
 #define A_TYPE block_q1_0
 #endif
 
+// PTQ1_0: ternary at group 128, base-3 packed five trits per byte.
+// Field order mirrors block_ptq1_0 in ggml-common.h EXACTLY -- qs, then qh, then d.
+// Unlike q1_0 the scale is LAST, and getting that wrong silently misindexes every
+// block rather than failing loudly.
+#define QUANT_K_PTQ1_0 128
+#define QUANT_R_PTQ1_0 1
+
+struct block_ptq1_0
+{
+    uint8_t qs[24];
+    uint8_t qh[2];
+    float16_t d;
+};
+
+#if defined(DATA_A_PTQ1_0)
+#define QUANT_K QUANT_K_PTQ1_0
+#define QUANT_R QUANT_R_PTQ1_0
+#define QUANT_AUXF 1
+#define A_TYPE block_ptq1_0
+#endif
+
+// PQ2_0: Prism Q2_0 at group 128 (same 2-bit codec, one fp16 scale per 128).
+#define QUANT_K_PQ2_0 128
+#define QUANT_R_PQ2_0 1
+
+struct block_pq2_0
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_PQ2_0 / 4];
+};
+
+struct block_pq2_0_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_PQ2_0 / 8];
+};
+
+#if defined(DATA_A_PQ2_0)
+#define QUANT_K QUANT_K_PQ2_0
+#define QUANT_R QUANT_R_PQ2_0
+#define QUANT_AUXF 1
+#define A_TYPE block_pq2_0
+#define A_TYPE_PACKED16 block_pq2_0_packed16
+#endif
+
 #define QUANT_K_Q2_0 64
 #define QUANT_R_Q2_0 1
 
@@ -262,6 +323,12 @@ struct block_q8_1_x4
 {
     f16vec2 ds[4];
     int32_t qs[32];
+};
+
+struct block_q8_1_x4_packed64
+{
+    f16vec2 ds[4];
+    ivec2 qs[16];
 };
 
 struct block_q8_1_x4_packed128
@@ -1824,6 +1891,8 @@ struct block_iq4_nl_packed16
 #define A_TYPE_PACKED16 block_iq4_nl_packed16
 #endif
 
+#include "turbo-quant/types.glsl"
+
 #define QUANT_K_MXFP4 32
 #define QUANT_R_MXFP4 2
 
@@ -1970,6 +2039,33 @@ float bf16_to_fp32(uint32_t u)
 {
     return uintBitsToFloat(u << 16);
 }
+
+// OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
+float e4m3_to_fp32(uint x) {
+    const uint s = (x >> 7) & 1u;
+    const uint e = (x >> 3) & 0xFu;
+    const uint m = x & 0x7u;
+    float val;
+    if (e == 0xFu && m == 0x7u) {
+        return uintBitsToFloat(0x7FC00000u | (s << 31)); // NaN
+    } else if (e == 0u) {
+        val = float(m) * (1.0 / 512.0); // 2^-6 * m/8
+    } else {
+        val = uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    }
+    return s == 1u ? -val : val;
+}
+
+#if defined(DATA_A_F8_E4M3)
+float e4m3_to_fp32(uint8_t x) {
+    return e4m3_to_fp32(uint(x));
+}
+
+vec4 e4m3_to_fp32(u8vec4 x) {
+    return vec4(e4m3_to_fp32(uint(x.x)), e4m3_to_fp32(uint(x.y)),
+                e4m3_to_fp32(uint(x.z)), e4m3_to_fp32(uint(x.w)));
+}
+#endif
 
 vec4 bf16_to_fp32(uvec4 u)
 {

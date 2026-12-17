@@ -1,0 +1,37 @@
+name: Diffusion engine
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/diffusion-ci.yml'
+      - 'engines/diffusion/**'
+      - 'ggml/**'
+      - 'CMakeLists.txt'
+  push:
+    branches: [temp-12429]
+    paths:
+      - '.github/workflows/diffusion-ci.yml'
+      - 'engines/diffusion/**'
+      - 'ggml/**'
+      - 'CMakeLists.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            options: -DGGML_BLAS=OFF
+          - os: macos-15
+            options: -DGGML_METAL=ON -DSD_COREML=ON
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure diffusion against Fabric GGML
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON ${{ matrix.options }}
+      - run: cmake --build build --config Release --parallel 3
+      - run: ctest --test-dir build/engines/diffusion -C Release --output-on-failure
