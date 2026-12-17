@@ -506,8 +506,7 @@ CoremlCharge coreml_encoder_fit_charge(const ParakeetCtcModel & model, const Fit
 CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts,
                                                  bool enabled) {
 #ifdef PARAKEET_USE_COREML
-    // The engine probes the encoder templates for EOU only (encoder_template_family).
-    if (!enabled || model.model_type != ParakeetModelType::EOU) return {};
+    if (!enabled || !coreml_encoder_template_family(model.model_type)) return {};
     // Clean Mode loads the Clean Mode function, which a generated bundle
     // lacks, so the engine never generates for it.
     if (opts.clean_mode) return {};
