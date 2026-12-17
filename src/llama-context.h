@@ -327,6 +327,7 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    uint32_t n_tokens_reserve() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -728,6 +729,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

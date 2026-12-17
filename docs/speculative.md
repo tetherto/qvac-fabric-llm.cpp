@@ -164,9 +164,37 @@ Reconvert older DFlash2 GGUFs for image or video inputs; the draft needs the tar
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+For a single greedy server slot, `--spec-draft-n-auto --spec-draft-n-auto-confidence` selects how
+many DFlash2 tokens to verify after seeing their probabilities. A preceding n-gram copy is not capped.
+`--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
+`--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
+budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
+The rule uses fixed single-slot Strix Halo costs; sampled requests and multiple slots keep `n-auto`.
+Without the confidence flag, neither fixed widths nor `n-auto` change.
+
 See:
 
 - #27816, #30663
+
+#### Qwen4-35B-A3B
+
+Convert the original [RadixArk DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) using only the Qwen4 configuration and tokenizer from the target repository. Use a matching [Qwen4-35B-A3B GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) for inference.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+    --local-dir qwen4-dflash2-hf
+hf download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer_config.json \
+    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt tokenizer-compat/tokenizer.json \
+    tokenizer-compat/tokenizer_config.json tokenizer-compat/vocab.json \
+    --local-dir qwen4-target-meta
+python convert_hf_to_gguf.py qwen4-dflash2-hf \
+    --target-model-dir qwen4-target-meta --outtype bf16 --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
+```
+
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
 
 ### DSpark (`draft-dspark`)
 

@@ -799,9 +799,10 @@ static bool check_spec_ubatch() {
     params.draft.ctx_dft = s.ctx_dft;
     params.draft.n_max = BLOCK_SIZE - 1;
     const bool rejected_two = spec_init_rejects(params, MAX_BLOCKS);
-    const bool rejected_one = spec_init_rejects(params, 1);
-    printf("%s: two sequences rejected %d, one sequence rejected %d\n", __func__, rejected_two, rejected_one);
-    return rejected_two && !rejected_one;
+    common_speculative_ptr one(common_speculative_init(params, 1));
+    printf("%s: two sequences rejected %d, single DSpine reported as DFlash2 %d\n", __func__, rejected_two,
+           common_speculative_has_dflash2(one.get()));
+    return rejected_two && one && !common_speculative_has_dflash2(one.get());
 }
 
 // --spec-draft-n-short needs a lattice drafter: the DSpine draft takes it, a config without one rejects it

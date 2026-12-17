@@ -586,7 +586,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_choose_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -809,6 +809,52 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return BEST_FATTN_KERNEL_TILE;
+}
+
+// Buffers and their tensors start aligned to more than a vector load, so only a view's offset and the strides can
+// misalign a row. Data pointers are not read: a size-only measurement may hold placeholders there.
+static bool ggml_cuda_fattn_rows_aligned(const ggml_tensor * t, size_t alignment) {
+    size_t bits = t->view_offs;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] > 1) {
+            bits |= t->nb[i];
+        }
+    }
+    return (bits & (alignment - 1)) == 0;
+}
+
+// true if the kernel's in-place loads of K and V rows are aligned; f16 rows are read with kv_bytes loads
+static bool ggml_cuda_fattn_kv_loads_aligned(const ggml_tensor * dst, best_fattn_kernel kernel, int copy_bytes, int kv_bytes) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    for (const ggml_tensor * t : {K, V}) {
+        if (t->type == GGML_TYPE_F16) {
+            if (!ggml_cuda_fattn_rows_aligned(t, kv_bytes)) {
+                return false;
+            }
+        } else if (kernel == BEST_FATTN_KERNEL_VEC && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F8_E4M3)) {
+            // An uncompiled type pair is converted to aligned f16 scratch, not read in place.
+            if (!ggml_cuda_fattn_rows_aligned(t, t->type == GGML_TYPE_BF16 ? copy_bytes : 4) &&
+                    ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], K->type, V->type) != nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_choose_fattn_kernel(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE) {
+        return kernel;
+    }
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const int copy_bytes = ggml_cuda_get_max_cpy_bytes(ggml_cuda_highest_compiled_arch(cc));
+    // The tile kernel with float shared memory widens half-sized global loads to float.
+    const bool widened = kernel == BEST_FATTN_KERNEL_TILE && !fast_fp16_available(cc);
+    const int kv_bytes = widened ? copy_bytes * (int) sizeof(half) / (int) sizeof(float) : copy_bytes;
+    return ggml_cuda_fattn_kv_loads_aligned(dst, kernel, copy_bytes, kv_bytes) ? kernel : BEST_FATTN_KERNEL_NONE;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
