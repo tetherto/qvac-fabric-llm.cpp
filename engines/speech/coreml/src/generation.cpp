@@ -76,7 +76,7 @@ uint64_t transient_bytes(const TemplateMemory & m, ComputeUnits units) {
 }
 
 uint64_t envelope_bytes(const TemplateMemory & m, ComputeUnits units) {
-    return scaled(sat_add(resident_bytes(m), transient_bytes(m, units)), m.margin > 0 ? m.margin : 1.25);
+    return scaled(sat_add(resident_bytes(m), transient_bytes(m, units)), margin_of(m));
 }
 
 uint64_t ane_compile_reserve_bytes(const TemplateMemory & m, ComputeUnits units) {
