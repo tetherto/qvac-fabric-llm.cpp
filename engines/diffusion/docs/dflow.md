@@ -27,6 +27,8 @@ Masks are contiguous additive biases: columns address keys and rows address quer
 
 Build the Fabric root with `FABRIC_BUILD_DIFFUSION=ON`; the diffusion engine consumes the existing in-tree `ggml` target. Fused RoPE is selected by the normal `SD_GGML_HAS_ROPE_FLUX` feature check. The graph uses strided Q/K/V views and existing GGML operations; no separate ext-GGML dependency is added.
 
+The opt-in [CUDA low-memory example](../examples/dflow-cuda-lowmem/README.md) includes the one-graph bridge cache, sequential CUDA residency and tiled VAE head used in the memory experiment. It builds against this integrated engine and requires local reference Python companions. It is not enabled by normal builds or exposed through the public diffusion API. Its GPU allocation figure excludes host-side RAM.
+
 The optional backend pointer enables a supported Q4_K/BF16 activation-storage projection path. Leaving it null retains the original F32 activation interface used for CUDA validation. Explicit FP32 accumulation remains required. K/V use F16 storage for the existing flash-attention implementation.
 
 ## Integration still required
@@ -50,7 +52,7 @@ The standalone engine at `7698d9346b5f44e7eefc9f0a5992fe54c109a7d7`, with that s
 
 On 16 December 2026, an external low-memory CUDA harness using that standalone consumer completed the same 1120x1664, 50-step, seed-7002 case in 52.354 seconds on an RTX 5090. All eight Q4_K fixtures passed again, and the saved image and latents were byte-identical to the previous low-memory run. Sampled whole-process GPU memory peaked at 3.014 GiB; brief peaks may be missed. The BF16 cuBLAS computation override remained unset.
 
-The memory reduction comes from an external one-graph bridge cache, sequential model residency and tiled VAE head. Those policies are not part of this Fabric component or its public options. Reference PyTorch CUDA text/adapter, sampling/guidance and VAE components remain in the harness. These measurements do not establish the peak memory of Fabric's public pipeline or broad image-quality parity.
+The memory reduction comes from an external one-graph bridge cache, sequential model residency and tiled VAE head. Those policies are now included in the opt-in CUDA example; they are not public engine options. Reference PyTorch CUDA text/adapter, sampling/guidance and VAE components remain in the harness. These measurements do not establish the peak memory of Fabric's public pipeline or broad image-quality parity.
 
 ## Runtime and sampled GPU memory (16 December 2026)
 
@@ -65,7 +67,7 @@ All rows use the same DFlow v0.7 Q4_K artifact (120 compressed projection tensor
 | Metal / M3 Ultra | Exact BF16 cast fusion, per-route graph cache | 272.539 | 8.8921 | MPS |
 | Metal / M3 Ultra | Relaxed rounding, one graph, isolated GPU stages, tiled VAE head | 227.215 | 2.1854 | MPS workers |
 
-The native denoiser and text refiner execute on the named GPU backend. Python reference components still provide text encoding/adapter, sampling/guidance and VAE. CUDA sampling remains on CUDA; Metal/Vulkan experimental sampling runs on CPU. The low-memory policies and relaxed-rounding overlay belong to external development runners, not public engine options in this PR. No full BF16 denoiser or BF16 cuBLAS computation override is substituted.
+The native denoiser and text refiner execute on the named GPU backend. Python reference components still provide text encoding/adapter, sampling/guidance and VAE. CUDA sampling remains on CUDA; Metal/Vulkan experimental sampling runs on CPU. The CUDA low-memory policies are included in the opt-in example. The Metal/Vulkan low-memory policies and relaxed-rounding overlay remain external development runners; none are public engine options in this PR. No full BF16 denoiser or BF16 cuBLAS computation override is substituted.
 
 The strict component fixtures pass the original 0.02 relative-RMSE gate on all three backends. Relaxed Metal and Vulkan modes reach 0.02018934 and 0.02041361 respectively, slightly above that gate; these modes require explicit acceptance of numerical drift. The CUDA low-memory mode preserves baseline denoising latents byte for byte; its tiled VAE changes RGB values slightly (mean absolute pixel error 0.09534 on the 0-255 scale, maximum 3). The Metal tiled VAE comparison reproduced identical float RGB for one retained latent, but the isolated mode changes the sampling device and does not promise identical noise across devices. These checks cover one prompt, not broad quality parity.
 
