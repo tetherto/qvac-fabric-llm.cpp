@@ -24,7 +24,7 @@ MAX_TOKENS = 8192
 TIMEOUT_SECONDS = 300
 STOP_REFUSAL = "refusal"
 SYSTEM_PROMPT = (
-    "You summarize a weekly performance report of the qvac-fabric-speech.cpp engines for the engineers who maintain them. "
+    "You summarize a weekly performance report of the speech engines in QVAC Fabric for the engineers who maintain them. "
     "Write at most twelve short lines of plain text: the overall state, every failed or missing cell, every metric that "
     "moved by more than the report's threshold with the most likely cause given the pins that changed, and anything a "
     "maintainer should look at this week. Quote numbers from the report. Do not restate tables, do not add headings."

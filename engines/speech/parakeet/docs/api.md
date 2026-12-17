@@ -18,6 +18,7 @@ Include `<parakeet/parakeet.h>` for the complete surface or individual headers.
 | `Engine::diarize_start` | Live Sortformer or Nemotron 3 Diarization session |
 | `transcribe_with_speakers` / `transcribe_samples_with_speakers` | CTC, RNN-T, TDT, or EOU transcription attributed with Sortformer or Nemotron 3 Diarization |
 | `EngineOptions::prewarm` / `prewarm_audio_seconds` | Run a configurable encoder-only synthetic forward during construction; Nemotron 3 Diarization runs one offline pass and one chunk at the default live geometry |
+| `EngineOptions::clean_mode` | TranscribePsy2 Clean Mode: load a GGUF that carries the adapter so it drops fillers, repeated words and false starts instead of transcribing verbatim; fixed for the life of the engine, rejected for a GGUF without the adapter; a Core ML sidecar serves it only when exported with `--clean-mode` (others stay on ggml, and `use = require` is rejected without such an encoder sidecar); see [Clean Mode on Core ML](models.md#clean-mode-on-core-ml) |
 | `Engine::encoder_on_coreml` / `encoder_backend` | Whether an Apple Core ML encoder or diarizer sidecar loaded (`encoder_backend()` returns the Core ML label, otherwise `backend_name()`); see [Core ML encoder sidecar](backends.md#core-ml-encoder-sidecar) and [diarizer sidecars](backends.md#core-ml-diarizer-sidecars) |
 | `EngineResult::encoder_used_coreml` | Whether every encoder invocation of this transcription ran on the Core ML sidecar |
 | `DiarizationResult::encoder_used_coreml` | Whether every network pass of this diarization ran its encoder on Core ML: a diarizer sidecar, or Sortformer v2.1's encoder sidecar. False for calls above the staged capacities, which run on ggml |
@@ -55,10 +56,14 @@ streaming. Unified selects trained chunk/right-context values and ignores
 ignores both sliding-window context knobs.
 
 `StreamingOptions::chunk_ms = 0` (the default) resolves to 2000 ms for full
-TranscribePsy EU, 30000 ms for other TDT push streams, and 1000 ms for other
-ASR families and encode-once callback streams. Standard TDT push streams reject
-explicit chunks below 30000 ms: short sliding windows can silently lose entire
-phrases, even with Core ML disabled. Keep the default 10000 ms left context and
+TranscribePsy EU and TranscribePsy2, 30000 ms for other TDT push streams, and
+1000 ms for other ASR families and encode-once callback streams. Standard TDT
+push streams reject explicit chunks below 30000 ms: short sliding windows can
+silently lose entire phrases, even with Core ML disabled. TranscribePsy2 keeps
+its phrases down to 2000 ms chunks (against its own offline transcript on two
+conversations of 160 s and 191 s: no deleted words at 2000 ms, deletions at
+1000 ms), so its minimum is 2000 ms; a GGUF can state its own minimum with
+`parakeet.streaming.min_push_chunk_ms`. Keep the default 10000 ms left context and
 2000 ms right lookahead for this conservative operating point. This is a guard
 against the known failure, not a guarantee of identical offline transcripts.
 For lower latency use a cache-aware streaming model such as Unified RNN-T.

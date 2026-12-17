@@ -1314,6 +1314,25 @@ void case_coreml_verdicts_validated() {
     apply_coreml_verdicts(r, 1000, true, "", CoremlCharge{}, true, CoremlCharge{77, 50}, CoremlCharge{400, 100});
     CHECK(r.coreml.bytes == 400 + 77 + 100 && !r.coreml.validated,
           "generated and encoder residents add up, the larger transient counts once");
+    // A decoder sidecar is charged without an encoder route, and beside one.
+    FitResult decoder_only;
+    decoder_only.device_free_bytes = uint64_t(1) << 40;
+    apply_coreml_verdicts(decoder_only, 1000, true, "", CoremlCharge{}, false, CoremlCharge{}, CoremlCharge{},
+                          CoremlCharge{30, 8});
+    CHECK(decoder_only.coreml.bytes == 30 + 8 && decoder_only.coreml.encoder_route == "none" &&
+              !decoder_only.coreml.validated,
+          "a decoder sidecar is charged with no encoder route, and is not a validated envelope");
+    FitResult with_decoder;
+    with_decoder.device_free_bytes = uint64_t(1) << 40;
+    apply_coreml_verdicts(with_decoder, 1000, true, "", CoremlCharge{}, true, CoremlCharge{77, 50}, CoremlCharge{},
+                          CoremlCharge{30, 8});
+    CHECK(with_decoder.coreml.bytes == 77 + 30 + 50,
+          "encoder and decoder residents add up, the larger transient counts once");
+    FitResult disabled;
+    disabled.device_free_bytes = uint64_t(1) << 40;
+    apply_coreml_verdicts(disabled, 1000, false, "use=off", CoremlCharge{}, false, CoremlCharge{}, CoremlCharge{},
+                          CoremlCharge{30, 8});
+    CHECK(disabled.coreml.bytes == 0, "a decoder sidecar is not charged with Core ML off");
 }
 
 }  // namespace

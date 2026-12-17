@@ -11,6 +11,7 @@
 #include <string>
 
 #include "model/diffusion/flux.hpp"
+#include "model/integrations/flux.hpp"
 #ifdef SD_USE_COREML
 #include "flux_coreml.h"
 #endif
@@ -81,10 +82,6 @@ inline bool capture_flux_call(const char* directory, const DiffusionParams& para
     return static_cast<bool>(file);
 }
 
-inline const char* flux_coreml_model_path(const char* path) {
-    return path && path[0] != '\0' ? path : std::getenv("SDCPP_FLUX2_COREML_MODEL");
-}
-
 // Keep the native runner for model metadata and the normal GGML path. When a
 // sidecar is selected, its weights are excluded from model-manager registration.
 struct FluxCoreMLRunner : public Flux::FluxRunner {
@@ -108,7 +105,7 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                      [[maybe_unused]] bool coreml_load_on_demand  = false)
         : Flux::FluxRunner(backend, tensors, prefix, version, manager, model_args) {
         // coreml_diffusion_path (--coreml-diffusion); SDCPP_FLUX2_COREML_MODEL is the older way to pass it.
-        const char* path = flux_coreml_model_path(coreml_model_path);
+        const char* path = sd_get_metadata_only_read() ? nullptr : flux_coreml_model_path(coreml_model_path);
         coreml_requested = path && path[0] != '\0';
         if (coreml_requested && version != VERSION_FLUX2_KLEIN) {
             LOG_ERROR("the Core ML FLUX denoiser (coreml_diffusion_path) only supports FLUX.2-klein");
@@ -168,6 +165,16 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
 
     bool loads_on_demand() const { return coreml_requested && load_on_demand; }
     bool is_coreml_requested() const { return coreml_requested; }
+#ifdef SD_USE_COREML
+    std::optional<std::vector<FluxCoreMLInputs>> input_shapes() {
+        if (coreml)
+            return flux_coreml_input_shapes(coreml);
+        if (coreml_requested)
+            return flux_coreml_inspect_inputs(coreml_path.c_str());
+        return std::nullopt;
+    }
+#endif
+
     bool is_coreml_ready() const {
 #ifdef SD_USE_COREML
         return coreml_requested && (coreml || (load_on_demand && std::filesystem::exists(coreml_path)));

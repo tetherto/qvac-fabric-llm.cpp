@@ -19,7 +19,7 @@ def load_module(name, filename):
 
 highlights = load_module("build_highlights", "build-highlights.py")
 
-QVAC = "qvac-fabric-speech.cpp"
+QVAC = "qvac-fabric"
 HUB = {"hub_url": "https://example.test/hub", "measured": "2026-11-04"}
 MACHINE = [{"host": "spark-d9ca", "machine": "DGX Spark", "hardware": "NVIDIA GB10"}]
 CARD = {"task": "ASR", "model": "Parakeet TDT 0.6B v3", "scenario": "abcba", "timing_class": "resident_api", "set": "report"}

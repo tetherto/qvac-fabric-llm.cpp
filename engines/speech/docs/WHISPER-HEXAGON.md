@@ -1,7 +1,7 @@
 # Native Whisper on Snapdragon Hexagon
 
 Whisper uses the Hexagon backend from the shared fabric ggml, the `ggml/`
-tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp).
+tree of [qvac-fabric](https://github.com/tetherto/qvac-fabric).
 Build the host backend and its DSP skeletons from one immutable revision. The
 Hexagon kernels were ported there from the former ggml-speech branch; the
 whisper measurements below predate that port and are due for a re-run on the
@@ -28,7 +28,7 @@ From the Speech repository root:
 ```sh
 GGML_REF=<commit from tts/scripts/setup-ggml.sh>
 git init -q ggml-src
-git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric-llm.cpp "$GGML_REF"
+git -C ggml-src fetch --depth 1 https://github.com/tetherto/qvac-fabric "$GGML_REF"
 git -C ggml-src checkout -q FETCH_HEAD
 git -C ggml-src rev-parse HEAD
 

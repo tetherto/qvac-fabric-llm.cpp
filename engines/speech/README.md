@@ -1,18 +1,24 @@
-# qvac-fabric-speech.cpp
+# Fabric speech engines
 
-On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qvac-fabric-llm.cpp/tree/master/ggml): speech-to-text, speaker diarization, end-of-utterance detection, text-to-speech, voice cloning, sound effects, speech-to-speech, enhancement, and music generation.
+On-device speech and audio AI in C++17 on [ggml](../../ggml/): speech-to-text, speaker diarization, end-of-utterance detection, text-to-speech, voice cloning, sound effects, speech-to-speech, enhancement, and music generation.
 
 | Property | Value |
 |---|---|
-| Build | Feature-gated CMake superbuild over Whisper and three native engines |
+| Build | Feature-gated CMake superbuild over Whisper and native speech, audio, and conversation engines |
 | Runtime | No Python, PyTorch, NeMo, or ONNX Runtime at inference time |
 | Model formats | Whisper/Silero GGML `.bin`; Parakeet, TTS, and AudioGen GGUF |
 | Desktop | Linux, macOS, Windows |
 | Mobile | Android arm64-v8a, iOS arm64; model and backend coverage varies by engine |
 | Backends | CPU, Metal, Vulkan, OpenCL, CUDA, WebGPU (Dawn, opt-in; see [WebGPU](#webgpu-dawn)); selected models also support explicit Hexagon placement or optional Apple Core ML sidecars |
-| Shared ggml | One `qvac-fabric` dependency: the `ggml/` tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp), the same ggml the LLM stack ships |
+| Shared ggml | The same [ggml tree](../../ggml/) as the language engine |
 
 ## Supported models
+
+The [conversation engine](conversation/README.md) adds a streaming ASR, LLM, and TTS pipeline with user interruptions, optional assistant interjections, playback feedback, and explicit model paths. Enable `FABRIC_BUILD_SPEECH=ON` and `SPEECH_BUILD_CONVERSATION=ON` from the Fabric root, with `BUILD_LLAMA=ON`. Its native executable and dependency-free Node.js terminal view expose the same pipeline; external frontends can consume the JSON event interface. Conversation is opt-in and reuses the in-tree speech, llama, and ggml targets.
+
+The dedicated [conversation CPU lane](docs/CI.md#conversation-cpu-lane) builds the
+CLI and adapters with static and shared libraries and runs model-free native
+and terminal regression tests, including legacy streaming ABI compatibility.
 
 Parakeet mel preprocessing keeps FFT twiddle tables in worker or stream scope,
 avoiding a reproduced MinGW heap crash during dynamic thread-local cleanup while
@@ -42,8 +48,15 @@ These standard TDT sidecars retain native weights even with
 `PARAKEET_COREML_ONLY=1`; incompatible encoder-less GGUFs fail at load time.
 Standard TDT push streams default to 30-second chunks and reject smaller explicit
 chunks to prevent phrase loss. Small PCM writes and final tail flushing remain
-supported; full TranscribePsy EU retains its separate streaming policy. See the
+supported; full TranscribePsy EU retains its separate streaming policy, and
+TranscribePsy2 streams from 2-second chunks. See the
 [Parakeet streaming contract](parakeet/docs/api.md).
+
+TranscribePsy2-0.6B's optional Clean Mode, which drops fillers and repeated
+words, ships inside the GGUF as a low-rank adapter and is switched on at load
+with `--clean-mode` or `EngineOptions::clean_mode`; Core ML sidecars exported
+with `--clean-mode` serve both modes from one bundle. See
+[TranscribePsy2](parakeet/docs/models.md#transcribepsy2).
 
 The standard TDT ggml encoder masks right-padding in attention and convolution,
 so padding cannot alter valid encoder frames. Offline TDT still re-encodes
@@ -64,7 +77,7 @@ windows in push streams; accuracy can vary with the available context.
 | AudioGen | MiniMax-Music3 | Desktop music generation on CPU or GPU, optional [Core ML conditioner projection](audiogen/docs/backends.md#minimax-core-ml-conditioner), and metadata-only [memory-fit preflight](audiogen/docs/memory-fit.md); unavailable on Android/iOS |
 
 Parakeet also accepts explicit [AMD XDNA](parakeet/docs/backends.md#amd-xdna-npu)
-selection through Fabric LLM's native GGML backend. It uses the existing GGUF,
+selection through Fabric's native GGML backend. It uses the existing GGUF,
 requires matching XDNA runtime artifacts, and schedules unsupported operations
 on CPU. Q8_0 matrices stay on the host; use F16 for NPU validation.
 
@@ -260,7 +273,7 @@ Parler, CosyVoice3 and Audio8 sample their tokens, so their WebGPU and CPU
 renders diverge after the first differing token the way any two backends do;
 the transcripts are the check. They rely on ggml-webgpu computing the matmul
 and flash-attention ops they mark `GGML_PREC_F32` with f32 activations and
-f32 accumulation, which the fabric ggml provides since qvac-fabric-llm.cpp
+f32 accumulation, which the fabric ggml provides since qvac-fabric
 `be6e387b` (ported from ggml-speech 2026-10-27) and on the temp-11739 line
 since its base `ee1ccf4e3`; with an older ggml their
 decoders overflow f16 and produce NaN logits, silence or

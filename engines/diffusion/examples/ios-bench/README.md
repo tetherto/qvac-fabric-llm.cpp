@@ -8,11 +8,20 @@ sd-bench bench <model.gguf> <unet.mlmodelc|-> <out_prefix> [tae_decoder.mlmodelc
 
 Pass `-` to run the UNet with ggml Metal, or a `.mlmodelc` to run it on CoreML (`SD_COREML_COMPUTE_UNITS` picks the device, `cpu_ne` by default). The optional last argument runs the tiny decoder on CoreML too. Images are written as `<out_prefix>_<prompt>.png`.
 
-Options after the positional arguments: `--steps N`, `--cfg F`, `--sampler NAME`, `--taesd FILE` (the ggml TAESD weights, for models without a built-in tiny decoder; needed with a CoreML decoder too) and `--images N` (1-3 timed images). The defaults fit SDXS. For SD 2.1 with the `w8b` UNet and TAESD on CoreML:
+Options after the positional arguments: `--steps N`, `--cfg F`, `--sampler NAME`, `--scheduler NAME` (default: the model's), `--taesd FILE` (the ggml TAESD weights, for models without a built-in tiny decoder; needed with a CoreML decoder too) and `--images N` (1-3 timed images). The defaults fit SDXS. For SD 2.1 with the `w8b` UNet and TAESD on CoreML:
 
 ```
 sd-bench bench stable-diffusion-v2-1-Q8_0.gguf sd21_unet_w8b.mlmodelc sd21_ane taesd_decoder.mlmodelc \
          --taesd taesd.safetensors --steps 20 --cfg 7 --sampler euler
+```
+
+For SD-Turbo (4 steps, no CFG, with its own sampler: Euler with trailing timesteps), on the ANE and on the GPU:
+
+```
+sd-bench bench sdturbo-Q8_0.gguf sdturbo_unet_p8.mlmodelc turbo_ane taesd_decoder.mlmodelc \
+         --taesd taesd.safetensors --steps 4 --cfg 1 --sampler euler --scheduler simple
+SD_COREML_COMPUTE_UNITS=cpu_gpu sd-bench bench sdturbo-Q8_0.gguf sdturbo_unet_fp16.mlmodelc turbo_gpu \
+         taesd_decoder.mlmodelc --taesd taesd.safetensors --steps 4 --cfg 1 --sampler euler --scheduler simple
 ```
 
 For FLUX.2-klein 4B, whose model comes in separate files, pass `-` as the model and the files as options. The CoreML denoiser is a folder of chunks ([docs/coreml.md](../../docs/coreml.md#flux2-klein-4b)); `--diffusion-model` still has to be given for the model's metadata, but its weights are not loaded when the denoiser runs on CoreML:

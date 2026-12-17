@@ -31,7 +31,7 @@ Metal (`MTL0`).
 `—` means the benchmark artifact did not report RTF; variable output length
 does not prevent computing RTF from the generated audio duration.
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218) (2026-09-07).
+Source: workflow run 34113144218 (2026-09-07).
 
 ### Mac Studio M3 Ultra (96 GB unified memory)
 
@@ -426,4 +426,4 @@ lane and the other machines are unchanged and are not re-stated here.
 
 `—` means RTF was not reported in the artifact.
 
-Source: [workflow run 34113144218](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/34113144218).
+Source: workflow run 34113144218.
