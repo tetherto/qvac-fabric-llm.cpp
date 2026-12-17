@@ -387,7 +387,8 @@ static uint64_t ggml_backend_vk_irq_keeper_spin_count() {
     return vk_irq_keeper_spins.load();
 }
 
-#if defined(__linux__)
+// Bionic defines __linux__ but has no pthread_setaffinity_np
+#if defined(__linux__) && !defined(__ANDROID__)
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx);
 
 static constexpr int64_t VK_IRQ_KEEPER_SPIN_CAP_US = 50000;
@@ -435,7 +436,7 @@ static void ggml_vk_start_irq_keeper(vk_device & device) {
 #else
 static void ggml_vk_start_irq_keeper(vk_device & device) {
     if (getenv("GGML_VK_IRQ_KEEPER")) {
-        GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER is only supported on Linux, off for %s\n", device->name.c_str());
+        GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER is only supported on desktop Linux, off for %s\n", device->name.c_str());
     }
 }
 #endif
