@@ -167,7 +167,7 @@ family, or that names another family. The `eou` entry registers (label
   one byte under the Core ML-inclusive total (or between it and the ggml-only
   total) resolves Core ML off for memory and generates nothing, one at the
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
-  charge nothing;
+  charge nothing, and neither does the GGUF beside an encoder bundle;
 - `test-parakeet-coreml-refused-generated-eou`: the encoder generated into an
   empty cache loads; with its `coremldata.bin` overwritten by garbage of the
   same size, the next Engine's load is refused, the bundle moves to the
@@ -182,7 +182,10 @@ The `tdt` entry registers (label `coreml-generated`, never skipped):
 - `test-parakeet-coreml-long-form-gate-generated-tdt`: on the encoder that run
   generated, `jfk.wav` runs on Core ML and the 160 s `abcba.wav` (over the
   15 s capacity) runs on the ggml encoder alone (no Core ML dispatch) with
-  the ggml tokens.
+  the ggml tokens;
+- `test-fit-coreml-generated-tdt-encoder`: the fit checks of
+  `test-fit-coreml-generated-eou-encoder` on the TDT template, whose
+  envelope is charged under its default units, `cpu_and_ane`.
 
 Each gate removes and recreates its own cache directory under the build tree
 (`coreml-generated-encoder-cache/`) before it runs, except the TDT long-form

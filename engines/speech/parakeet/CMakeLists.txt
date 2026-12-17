@@ -2654,6 +2654,19 @@ if (PARAKEET_BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         parakeet_apply_ccache(test-parakeet-coreml-stream-window-gate)
 
+        # fit_params on a generated encoder (test_fit_coreml_generated_encoder.cpp),
+        # registered for the EOU and TDT 0.6B entries below.
+        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_tdt_gguf))
+            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
+            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
+            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+            # The expected charge is recomputed from the embedded template's memory section.
+            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
+                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
+            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
+        endif()
+
         # The EOU encoder generated from the GGUF alone (the `eou` entry of
         # PARAKEET_TEST_GENERATED_ENCODER_GGUFS). Each gate starts from its own
         # empty cache and fails unless the encoder stage was generated into it:
@@ -2688,14 +2701,6 @@ if (PARAKEET_BUILD_TESTS)
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gate_cache}")
             endforeach()
 
-            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
-            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
-            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
-                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
-            # The expected charge is recomputed from the embedded template's memory section.
-            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
-                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
-            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
             add_test(NAME test-fit-coreml-generated-eou-encoder
                 COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_eou_gguf}"
                         "${_qvp_gen_cache_root}/eou-fit" ${_qvp_gen_eou_template})
@@ -2720,7 +2725,8 @@ if (PARAKEET_BUILD_TESTS)
         # of PARAKEET_TEST_GENERATED_ENCODER_GGUFS): the transcript parity gate
         # (batch and streaming tokens equal to ggml) from an empty cache, then
         # the long-form token gate on the encoder that run generated. A skip
-        # fails both: the encoder must have been generated and active.
+        # fails both: the encoder must have been generated and active. Fit:
+        # the generated encoder's charge, as for EOU, in its own cache.
         if (PARAKEET_COREML AND _qvp_gen_tdt_gguf)
             set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
             set(_qvp_gen_tdt_cache "${_qvp_gen_cache_root}/tdt")
@@ -2738,6 +2744,11 @@ if (PARAKEET_BUILD_TESTS)
                 LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
                 DEPENDS test-transcribe-coreml-parity-generated-tdt
                 ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_tdt_cache}")
+            add_test(NAME test-fit-coreml-generated-tdt-encoder
+                COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_tdt_gguf}"
+                        "${_qvp_gen_cache_root}/tdt-fit" parakeet-tdt-600m-f1501-p6)
+            set_tests_properties(test-fit-coreml-generated-tdt-encoder PROPERTIES
+                LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400)
         endif()
 
         add_executable(test-diarize-coreml-short-parity
