@@ -4680,9 +4680,14 @@ private:
                             if (slot.task->n_tokens() > slot.n_ctx || (!prefill_only && slot.task->n_tokens() == slot.n_ctx)) {
                                 send_error(slot,
                                            slot.task->params.qvac_contract ? [&] {
+                                               // KV cells and positions both, as M-RoPE media spans fewer positions than cells.
                                                const auto cached = slot.prompt.tokens.get_common_prefix(input_tokens);
-                                               if (cached > 0 && slot.task->params.qvac_restored_conversation) return string_format("context overflow: cached tokens %d plus prompt tokens %d exceeds the max context tokens %d", int(cached), slot.task->n_tokens() - int(cached), slot.n_ctx);
-                                               return string_format("context overflow: prompt tokens %d, max context tokens %d", slot.task->n_tokens(), slot.n_ctx);
+                                               const int n_pos = input_tokens.pos_next();
+                                               if (cached > 0 && slot.task->params.qvac_restored_conversation) {
+                                                   const int cached_pos = input_tokens.pos_next(cached);
+                                                   return string_format("context overflow: cached tokens %d (%d positions) plus prompt tokens %d (%d positions) exceed the max context tokens %d", int(cached), cached_pos, slot.task->n_tokens() - int(cached), n_pos - cached_pos, slot.n_ctx);
+                                               }
+                                               return string_format("context overflow: prompt tokens %d (%d positions), max context tokens %d", slot.task->n_tokens(), n_pos, slot.n_ctx);
                                            }() : string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",
                                                          slot.task->n_tokens(), slot.n_ctx),
