@@ -49,6 +49,7 @@ constexpr int PARITY_THREADS = 8;
 constexpr double SHORT_WINDOW_SECONDS = 3.0;
 constexpr const char * MODEL_ENV = "MOSS_TRANSCRIBE_COREML_MODEL";
 constexpr const char * GPU_ENV = "MOSS_TRANSCRIBE_GPU";
+constexpr const char * STRICT_REFUSAL_PREFIX = "coreml: encoder/";
 constexpr uint32_t TINY_SEED = 26493;
 // How long a wait is probed while the encoder's load is held back, and when
 // the hold is released during a blocking prewarm.
@@ -174,16 +175,20 @@ void test_strict_without_sidecar(const std::string & model_path, const std::vect
     const auto dir = scratch_dir("strict");
     const auto bare = linked_model(dir, model_path);
     set_env(COREML_STRICT_ENV, "1");
-    bool failed = false;
+    std::string refusal;
     try {
         parakeet::moss::TranscribeEngine engine(engine_options(bare.string()));
         transcribe(engine, audio);
     } catch (const std::runtime_error & e) {
         std::printf("refused: %s\n", e.what());
-        failed = true;
+        refusal = e.what();
     }
     clear_env(COREML_STRICT_ENV);
-    check(failed, "MOSS_COREML_STRICT (use = require) fails a transcription without a sidecar");
+    // The runtime's refusal names the slot (stage/function) it could not
+    // serve; a model or backend failure would not.
+    check(contains(refusal, STRICT_REFUSAL_PREFIX),
+          "MOSS_COREML_STRICT (use = require) fails a transcription without a sidecar, refused by the Core ML "
+          "encoder slot");
     std::filesystem::remove_all(dir);
 }
 
