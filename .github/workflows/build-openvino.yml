@@ -68,6 +68,10 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
+      # ccache-action unpacks ccache with unzip, which the runner image may not have
+      - name: Install unzip
+        run: choco install unzip -y
+
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
