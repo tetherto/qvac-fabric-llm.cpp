@@ -89,6 +89,31 @@ int engine_resolution() {
     return failures;
 }
 
+// Eligibility matches a template that needs a provided() implementation
+// (the Chatterbox encoder's chatterbox.relpos) in a host that links no
+// Chatterbox engine code: the library registers the keys itself. Needs the
+// encoder's twin (TTS_COREML_CACHE_CHATTERBOX_TWIN).
+int provided_keys() {
+    const char * twin = std::getenv("TTS_COREML_CACHE_CHATTERBOX_TWIN");
+    if (twin == nullptr || *twin == '\0') {
+        std::printf("skip: no Chatterbox encoder twin (TTS_COREML_CACHE_CHATTERBOX_TWIN)\n");
+        return 0;
+    }
+    namespace fs = std::filesystem;
+    const fs::path cache = fs::temp_directory_path() / ("tts-coreml-provided-" + std::to_string(::getpid()));
+    const json j =
+        json::parse(tts_cpp::coreml_eligibility_json(cache.string(), tts_cpp::CoremlOptions{}, "chatterbox", twin));
+    json enc = json::object();
+    for (const json & t : j.value("templates", json::array())) {
+        if (t.value("id", "") == "chatterbox-enc") enc = t;
+    }
+    const bool ok = !enc.empty() && enc.value("state", "") != "no_template" &&
+                    enc.value("reason", "").find("provided(") == std::string::npos;
+    std::printf("%s eligibility chatterbox on the encoder twin: its template matches (provided keys registered): %s\n",
+                ok ? "ok  " : "FAIL", enc.dump().c_str());
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -107,5 +132,6 @@ int main() {
     ex.template_ids = host_api_check::split_ids(QVAC_HOST_EXPECT_TEMPLATES);
     int rc = host_api_check::run("test-tts-coreml-cache", api, ex);
     if (ex.generation_build && engine_resolution() != 0) rc = 1;
+    if (ex.generation_build && provided_keys() != 0) rc = 1;
     return rc;
 }

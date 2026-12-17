@@ -3955,6 +3955,12 @@ if (TTS_CPP_BUILD_TESTS)
     qvac_coreml_add_host_test(test-tts-coreml-cache tts-cpp test/test_coreml_cache.cpp)
     if (TARGET test-tts-coreml-cache)
         tts_cpp_apply_ccache(test-tts-coreml-cache)
+        if (TARGET qvac-coreml-tool)
+            # Eligibility against the Chatterbox encoder's twin, whose template
+            # needs a provided() implementation.
+            set_tests_properties(test-tts-coreml-cache PROPERTIES FIXTURES_REQUIRED chatterbox-twins
+                ENVIRONMENT "TTS_COREML_CACHE_CHATTERBOX_TWIN=${CMAKE_CURRENT_BINARY_DIR}/chatterbox-enc-twin.gguf")
+        endif()
     endif()
 
     # LavaSR enhancer GGUF round-trip: load the converted GGUF via

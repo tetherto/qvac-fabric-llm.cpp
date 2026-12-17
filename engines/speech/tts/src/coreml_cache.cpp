@@ -5,6 +5,10 @@
 #include "pocket/coreml.h"
 #include "qvac_coreml/host.h"
 #include "supertonic_vocoder_coreml.h"
+#if defined(QVAC_COREML_GENERATE)
+#include "../coreml-provided/chatterbox.h"
+#include "../coreml-provided/pocket.h"
+#endif
 #endif
 
 namespace tts_cpp {
@@ -62,6 +66,12 @@ std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlO
     req.env_prefix = env_prefix(family);
     req.family = family;
     req.gguf_path = gguf_path;
+#if defined(QVAC_COREML_GENERATE)
+    // The provided() keys of the templates, registered as the engines do
+    // before they probe, so a host that links none of their code gets them.
+    QVAC_COREML_NS::chatterbox_provided::register_all();
+    QVAC_COREML_NS::pocket_provided::register_all();
+#endif
     // Supertonic skips a generated vocoder on the device classes its template
     // lists in prefer_ggml_on (supertonic_vocoder_coreml.h).
     if (family == "supertonic") {
