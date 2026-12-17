@@ -53,7 +53,7 @@ std::string coreml_capabilities_json() {
     return host::capabilities_json();
 #else
     return R"({"schema":1,"coreml_build":false,"generation_build":false,"os":null,"templates":[],)"
-           R"("retired_template_ids":[]})";
+           R"("retired_template_ids":[],"invalid_templates":[]})";
 #endif
 }
 

@@ -198,7 +198,16 @@ cache::Catalog catalog_of(const Library & lib) {
     cache::Catalog c;
     for (const TemplatePtr & t : lib.templates) c.templates.emplace_back(t->id(), t->sha256_hex());
     c.retired_ids = lib.retired_ids;
+    // An invalid template generates nothing: its artifacts are owned as a
+    // retired template's are.
+    for (const auto & bad : lib.invalid) c.retired_ids.push_back(bad.first);
     return c;
+}
+
+json invalid_json(const Library & lib) {
+    json list = json::array();
+    for (const auto & bad : lib.invalid) list.push_back({{"id", bad.first}, {"error", bad.second}});
+    return list;
 }
 
 json templates_json(const Library & lib, const Facts & facts) {
@@ -244,17 +253,27 @@ std::string eligibility_json(const EligibilityRequest & req) {
 
 std::string prune_cache_json(const PruneRequest & req) { return prune_cache_json(embedded_library(), req); }
 
+Library library_of(const std::vector<std::string> & ids,
+                   const std::function<std::shared_ptr<const recipe::Template>(const std::string & id)> & load,
+                   std::vector<std::string> retired_ids) {
+    Library lib;
+    for (const std::string & id : ids) {
+        try {
+            if (std::shared_ptr<const recipe::Template> t = load(id)) lib.templates.push_back(std::move(t));
+        } catch (const std::exception & e) {
+            lib.invalid.emplace_back(id, e.what());
+        }
+    }
+    lib.retired_ids = std::move(retired_ids);
+    return lib;
+}
+
 #if defined(QVAC_COREML_GENERATE)
 
 Library embedded_library() {
-    Library lib;
-    for (const std::string & id : templates::embedded_ids()) {
-        if (TemplatePtr t = templates::embedded(id)) lib.templates.push_back(std::move(t));
-    }
     size_t n = 0;
     const char * const * retired = templates::retired_ids(n);
-    for (size_t i = 0; i < n; ++i) lib.retired_ids.emplace_back(retired[i]);
-    return lib;
+    return library_of(templates::embedded_ids(), &templates::embedded, std::vector<std::string>(retired, retired + n));
 }
 
 std::string capabilities_json(const Library & lib, const Facts & facts) {
@@ -263,7 +282,8 @@ std::string capabilities_json(const Library & lib, const Facts & facts) {
                      {"generation_build", true},
                      {"os", os_json(facts)},
                      {"templates", templates_json(lib, facts)},
-                     {"retired_template_ids", lib.retired_ids}});
+                     {"retired_template_ids", lib.retired_ids},
+                     {"invalid_templates", invalid_json(lib)}});
 }
 
 std::string eligibility_json(const Library & lib, const Facts & facts, const EligibilityRequest & req) {
@@ -394,7 +414,8 @@ std::string capabilities_json(const Library &, const Facts & facts) {
                      {"generation_build", false},
                      {"os", os_json(facts)},
                      {"templates", json::array()},
-                     {"retired_template_ids", json::array()}});
+                     {"retired_template_ids", json::array()},
+                     {"invalid_templates", json::array()}});
 }
 
 std::string eligibility_json(const Library &, const Facts & facts, const EligibilityRequest & req) {

@@ -2746,6 +2746,48 @@ void case_host_capabilities_floor() {
                   "capabilities " + cap.dump() + ", eligibility " + j.dump());
     }
 }
+
+// A template that does not parse leaves the rest of the library usable:
+// capabilities list it with its error, the others still generate, and prune
+// still collects its artifacts.
+void case_host_invalid_template() {
+    Env env;
+    const std::string a = env.source("a.gguf");
+    std::string ka;
+    {
+        PrepareOutcome o = env.prepare(a);
+        CHECK(ready(o));
+        ka = "toy-dac." + o.key32;
+    }  // the lease closes here
+    const auto validated = toy_copy(env.td, "toy-stateless", "toy-stateless", "validated", validate_for_all);
+    const std::string bad_error = "template.json is not valid JSON";
+    auto load = [&](const std::string & id) -> std::shared_ptr<const recipe::Template> {
+        if (id == "toy-dac") throw std::runtime_error(bad_error);
+        return validated;
+    };
+    host::Library lib;
+    try {
+        lib = host::library_of({"toy-dac", "toy-stateless"}, load, {});
+    } catch (const std::exception & e) {
+        CHECK_MSG(false, std::string("library_of threw: ") + e.what());
+        return;
+    }
+
+    const json cap = host_doc(host::capabilities_json(lib, toy_facts()));
+    CHECK_MSG(cap["templates"].size() == 1 && cap["templates"][0].value("id", "") == "toy-stateless", cap.dump());
+    CHECK_MSG(cap["invalid_templates"].size() == 1 && cap["invalid_templates"][0].value("id", "") == "toy-dac" &&
+                  cap["invalid_templates"][0].value("error", "") == bad_error,
+              cap.dump());
+
+    const std::string match = env.td / "stateless.gguf";
+    CHECK(toy_gguf::write(match, "stateless"));
+    const json j = host_doc(host::eligibility_json(lib, toy_facts(), elig(env.td / "elig-cache", match)));
+    CHECK_MSG(j.value("generate", false) && j.value("template_id", "") == "toy-stateless", j.dump());
+
+    const json pruned = host_doc(host::prune_cache_json(lib, prune_req(env, "all")));
+    CHECK_MSG(names_of(pruned["deleted"]) == std::vector<std::string>{ka}, pruned.dump());
+    CHECK(env.artifacts() == 0);
+}
 #endif
 
 }  // namespace
@@ -2810,6 +2852,7 @@ int main(int argc, char ** argv) {
 #endif
                          {"host-eligibility-toys", case_host_eligibility_toys},
                          {"host-capabilities-floor", case_host_capabilities_floor},
+                         {"host-invalid-template", case_host_invalid_template},
 #endif
                      },
                      "test-coreml-cache");

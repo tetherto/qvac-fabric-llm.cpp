@@ -19,22 +19,36 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace QVAC_COREML_NS {
 namespace host {
 
 // What a library generates from: the templates it embeds and the template
-// ids it retired. Its prune owns exactly these ids; other ids belong to
-// another library and are left alone.
+// ids it retired. Its prune owns exactly these ids (and the invalid ones);
+// other ids belong to another library and are left alone.
 struct Library {
     std::vector<std::shared_ptr<const recipe::Template>> templates;  // sorted by id
     std::vector<std::string> retired_ids;                            // sorted
+    // Embedded templates that do not parse (a build defect), with the error:
+    // capabilities list them, eligibility knows nothing of them (as engine
+    // construction, which reports them absent), and prune still owns their
+    // artifacts. Sorted by id.
+    std::vector<std::pair<std::string, std::string>> invalid;
 };
 
 // This library's: the embedded templates (src/templates.h) and the retired
 // ids its build lists. Empty without the generator.
 Library embedded_library();
+
+// The library of the templates `ids` (sorted), each made by `load` (null:
+// none), and `retired_ids`: a template whose `load` throws is listed in
+// `invalid` and the others stay usable (embedded_library() loads the
+// embedded templates this way).
+Library library_of(const std::vector<std::string> & ids,
+                   const std::function<std::shared_ptr<const recipe::Template>(const std::string & id)> & load,
+                   std::vector<std::string> retired_ids);
 
 // The device facts the answers depend on. Tests inject their own.
 struct Facts {
@@ -53,7 +67,8 @@ struct Facts {
 Facts device_facts();
 
 // {schema, coreml_build, generation_build, os: {platform, version, build},
-//  templates: [{id, family, stage, min_os, os_supported}], retired_template_ids}
+//  templates: [{id, family, stage, min_os, os_supported}], retired_template_ids,
+//  invalid_templates: [{id, error}]}
 // min_os is the macOS floor plan() applies to the template (15.0, or 15.7 for
 // a multifunction ANE template), so os_supported agrees with eligibility.
 std::string capabilities_json(const Library & lib, const Facts & facts);

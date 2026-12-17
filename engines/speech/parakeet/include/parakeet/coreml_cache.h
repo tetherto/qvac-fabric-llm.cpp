@@ -33,8 +33,9 @@ namespace parakeet {
 
 // {schema, coreml_build, generation_build, os: {platform, version, build},
 //  templates: [{id, family, stage, min_os, os_supported}],
-//  retired_template_ids}: whether this library has the generator, the device's
-// OS, and the templates it embeds with the macOS each needs.
+//  retired_template_ids, invalid_templates: [{id, error}]}: whether this
+// library has the generator, the device's OS, the templates it embeds with the
+// macOS each needs, and any embedded template that does not parse.
 PARAKEET_COREML_CACHE_API std::string coreml_capabilities_json();
 
 // Whether a model of `family` (a template's family: "nemotron-diarization",

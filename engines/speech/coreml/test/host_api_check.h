@@ -130,6 +130,11 @@ inline int run(const char * suite, const Api & api, const Expect & ex) {
     check(ids == want, "capabilities: templates " + join(ids) + " (expected " + join(want) + ")");
     check(cap.contains("retired_template_ids") && cap["retired_template_ids"].is_array(),
           "capabilities: retired_template_ids");
+    check(cap.contains("invalid_templates") && cap["invalid_templates"].is_array() &&
+              cap["invalid_templates"].empty(),
+          "capabilities: every embedded template parses " + (cap.contains("invalid_templates")
+                                                                 ? cap["invalid_templates"].dump()
+                                                                 : std::string("(no invalid_templates)")));
 
     // Eligibility without a GGUF for each family: a stage's only template
     // can generate (when the OS allows it); a stage with several needs the GGUF.

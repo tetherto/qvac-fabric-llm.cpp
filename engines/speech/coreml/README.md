@@ -380,7 +380,7 @@ the arguments. The runtime half lives in `include/qvac_coreml/host.h` and
  "os": {"platform": "macos", "version": "15.7.3", "build": "24G419"},
  "templates": [{"id": "parler-dac", "family": "parler", "stage": "dac",
                 "min_os": "15.0", "os_supported": true}],
- "retired_template_ids": []}
+ "retired_template_ids": [], "invalid_templates": []}
 ```
 
 `generation_build` is the engine's `<P>_COREML_GENERATE`. `templates` lists
@@ -389,6 +389,9 @@ applies to a template: 15.0, or 15.7 for a multifunction ANE template.
 `os_supported` holds when this device is macOS at or above it, so it agrees
 with eligibility.
 `retired_template_ids` are the ids passed as `RETIRED_TEMPLATES` (below).
+`invalid_templates` lists embedded templates that do not parse, each with
+its error (a build defect): eligibility knows nothing of them, the other
+templates stay usable, and prune still collects their artifacts.
 `os` is null only in a build without Core ML.
 
 **Eligibility.** Whether a model of `family` (a template's `family`) would
