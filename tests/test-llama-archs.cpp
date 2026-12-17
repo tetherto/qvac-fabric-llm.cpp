@@ -1647,18 +1647,17 @@ static int test_qwen4_recurrent_decode() {
     const uint32_t n_prompt = 8;
     const auto tokens = get_tokens(n_prompt + 4, n_vocab, seed);
 
-    // The batched reference gathers the state. Replay its suffix one token at a time
+    // Compare with a batched reference. Replay its suffix one token at a time
     // to check successive updates of the same cache row, including graph reuse.
     const auto reference = get_logits(model.get(), ctx.get(), tokens);
-    GGML_ASSERT(gathered);
     llama_memory_clear(llama_get_memory(ctx.get()), true);
     get_logits(model.get(), ctx.get(), { tokens.begin(), tokens.begin() + n_prompt });
-    auto check_step = [&](uint32_t i, llama_seq_id seq) {
+    auto check_step = [&, context = ctx.get()](uint32_t i, llama_seq_id seq) {
         gathered = false;
-        common_batch batch(ctx.get());
+        common_batch batch(context);
         batch.add(tokens[i], i, seq, true);
-        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
-        const float * actual = llama_get_logits_ith(ctx.get(), 0);
+        GGML_ASSERT(llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * actual = llama_get_logits_ith(context, 0);
         const float * expected = reference.data() + i*n_vocab;
         GGML_ASSERT(actual != nullptr);
         GGML_ASSERT(nmse({ expected, expected + n_vocab }, { actual, actual + n_vocab }) < 1e-6);

@@ -52,9 +52,10 @@ overlapped uploads and the number of expert misses computed on the CPU.
 
 ## Scope and checks
 
-The Qwen4 graph can read an existing recurrent state row during one-token
-decode without rollback or row remapping. To check successive updates and
-sequence copies, run `ctest --test-dir build -R test-qwen4-recurrent-decode`
+Qwen4 uses the same recurrent state layout for reservation, prefill and
+decode when rollback and deferred indexing are disabled. Displaced rows
+are moved before use. To check successive updates and sequence copies, run
+`GGML_SCHED_DEBUG_REALLOC=1 ctest --test-dir build -R test-qwen4-recurrent-decode`
 after building `test-llama-archs` on the host.
 
 The Hexagon host reuses a tensor descriptor index across batches and packs
