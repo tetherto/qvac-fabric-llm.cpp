@@ -1364,6 +1364,10 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
                                                       bool memory_degraded) {
     validate_coreml_options(options);
     if (s3gen_gguf.empty()) return nullptr;
+    int injected = 1;
+    if (coreml_test().fail_plan.compare_exchange_strong(injected, 0)) {
+        throw std::runtime_error("chatterbox: planning the Core ML sidecars failed (test hook)");
+    }
     auto p = std::make_unique<impl>();
     p->gguf = s3gen_gguf;
     p->resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);

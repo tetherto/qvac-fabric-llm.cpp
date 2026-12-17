@@ -8,9 +8,13 @@
 #include "tts-cpp/coreml_options.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace tts_cpp::chatterbox::detail {
@@ -142,5 +146,97 @@ inline const char * cli_coreml_usage() {
            "                          sidecar sat next to the S3Gen GGUF (the generated\n"
            "                          route, for benchmarks)\n";
 }
+
+// tts-cli's S3Gen Core ML sidecar set. One that generates a stage is bound to
+// the S3Gen weights this process loads, so it is made, and its construction
+// group issued, on the thread that loaded them, right after the load (bind()).
+// Every other set starts its construction group at once.
+struct cli_coreml_set {
+    std::string gguf;
+    CoremlOptions options;
+    bool wait_construct = false;  // the resolved options wait for the construction group
+
+    // Issues the construction group of a set made now, unless it must wait for
+    // the S3Gen weights.
+    void start(const std::string & s3gen_gguf, const CoremlOptions & o, bool memory_degraded = false) {
+        started = std::chrono::steady_clock::now();
+        gguf = s3gen_gguf;
+        options = o;
+        // Core ML off (use = off, the environment, memory-degrade): a set of
+        // statuses only, so --coreml-status-json lists each stage, disabled,
+        // with the reason.
+        auto early = coreml_resolves_off(options) || memory_degraded
+            ? s3gen_sidecars::create(gguf, options, memory_degraded)
+            : s3gen_sidecars::get(gguf, options);
+        if (!early) return;
+        wait_construct = early->waits_at_construction();
+        std::lock_guard<std::mutex> lock(mu);
+        if (early->needs_loaded_weights()) {
+            after_load = true;
+            return;
+        }
+        early->start_construction(nullptr, /*defer_wait=*/true);
+        set = std::move(early);
+    }
+    // The S3Gen weights were loaded through `gguf` (or the load failed): a
+    // set waiting for them is made now and its construction group issued.
+    // Never throws (it runs on the preload thread, where an exception ends the
+    // process): a set that cannot be made is reported and left unmade, and the
+    // S3Gen calls plan their own.
+    void bind() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!after_load) return;
+            after_load = false;
+        }
+        std::shared_ptr<s3gen_sidecars> bound;
+        try {
+            bound = s3gen_sidecars::get(gguf, options);
+            if (bound) bound->start_construction(nullptr, /*defer_wait=*/true);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "chatterbox: cannot make the Core ML sidecars of %s: %s\n", gguf.c_str(), e.what());
+            bound.reset();
+        } catch (...) {
+            std::fprintf(stderr, "chatterbox: cannot make the Core ML sidecars of %s\n", gguf.c_str());
+            bound.reset();
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        set = std::move(bound);
+    }
+    bool waiting_for_weights() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return after_load;
+    }
+    std::shared_ptr<s3gen_sidecars> current() const {
+        std::lock_guard<std::mutex> lock(mu);
+        return set;
+    }
+    // With wait = construct: blocks until the construction group finished,
+    // then reports when (since the sidecars were first resolved), whether it
+    // succeeded and how many of its slots are ready.
+    void wait() const {
+        auto s = current();
+        if (!s) return;
+        s->wait_construction();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        const std::string group = s->construction_json();
+        size_t ready = 0, slots = 0;
+        const size_t listed = group.find("\"slots\":");  // after skipped_route_none (keys are sorted)
+        for (size_t at = group.find("\"state\":", listed == std::string::npos ? group.size() : listed);
+             at != std::string::npos; at = group.find("\"state\":", at + 1)) {
+            ++slots;
+            static const std::string READY = "\"state\":\"ready\"";
+            ready += group.compare(at, READY.size(), READY) == 0 ? 1 : 0;
+        }
+        std::fprintf(stderr, "BENCH: COREML_CONSTRUCTION_MS=%.0f success=%d ready=%zu slots=%zu\n", ms,
+                     group.find("\"success\":true") != std::string::npos ? 1 : 0, ready, slots);
+    }
+
+private:
+    std::chrono::steady_clock::time_point started;
+    mutable std::mutex mu;
+    bool after_load = false;
+    std::shared_ptr<s3gen_sidecars> set;
+};
 
 }  // namespace tts_cpp::chatterbox::detail

@@ -487,6 +487,8 @@ struct coreml_test_hooks {
     // 1: the next sidecar function load fails as the framework reports an
     // interrupted XPC connection (a resource failure), once.
     std::atomic<int64_t> fail_load_xpc{0};
+    // 1: the next sidecar set planned (s3gen_sidecars::create) throws, once.
+    std::atomic<int> fail_plan{0};
     // While true, every sidecar function load returns a placeholder model
     // without Core ML and its warm-up does nothing (tests that need a ready
     // slot on a hermetic artifact; never predict with it).

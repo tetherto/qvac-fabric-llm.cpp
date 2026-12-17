@@ -57,6 +57,7 @@
 // The device modes report a skip (77) without Core ML, the generator or
 // macOS 15.7.
 
+#include "chatterbox_cli_coreml.h"
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
 #include "coreml_sidecar_path.h"
@@ -815,6 +816,34 @@ void rebound_on_replacement(const std::string & twin) {
     cb::s3gen_sidecars::release_all();
 }
 
+// tts-cli makes a generated set on the S3Gen preload thread, right after the
+// load (cli_coreml_set::bind): a set that cannot be planned there is
+// reported, never thrown, since an exception out of that thread terminates
+// the CLI.
+void cli_bind_never_throws(const std::string & twin) {
+    std::fprintf(stderr, "tts-cli set that cannot be planned after the load: %s\n", twin.c_str());
+    temp_dir scratch("cli-bind");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    o.prewarm = CoremlOptions::Prewarm::none;
+    cb::cli_coreml_set cli;
+    cli.start(path.string(), o);
+    require(cli.waiting_for_weights(), "a generated set waits for the S3Gen weights");
+    mark_loaded(path.string());
+    cb::coreml_test().fail_plan = 1;
+    bool threw = false;
+    try {
+        cli.bind();
+    } catch (...) {
+        threw = true;
+    }
+    cb::coreml_test().fail_plan = 0;
+    check(!threw, "a set that cannot be planned after the S3Gen load is reported, not thrown out of bind()");
+    cb::s3gen_sidecars::release_all();
+}
+
 // A copy of `twin` at `out` with `key` (a uint32) set to `value`: the same
 // file length.
 void write_u32_twin(const std::string & twin, const std::string & key, uint32_t value, const fs::path & out) {
@@ -1409,6 +1438,7 @@ int hermetic(const std::vector<std::string> & twins) {
         bound_to_load(h);
         unwind_oom_recorded(h);
         rebound_on_replacement(h);
+        cli_bind_never_throws(h);
         plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
         if (const std::string e = encoder_twin_of(twins); !e.empty()) first_demand_adopts(e, h);
