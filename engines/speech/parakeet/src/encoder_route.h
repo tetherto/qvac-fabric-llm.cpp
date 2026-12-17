@@ -241,6 +241,14 @@ inline bool short_input_skips_encoder_wait(int template_mel_frames, bool unmaske
            capacity_underfilled(template_mel_frames, subsampling_factor, signal_mel_frames(mel_valid, n_mel_frames));
 }
 
+// short_input_skips_encoder_wait for a push-stream window. Off a strict
+// route a window is not padded (stream_window_pads) and its zero last frame
+// keeps it on ggml, so every window to a generated encoder without a
+// valid-frame mask runs on ggml: it requests the encoder without waiting.
+inline bool stream_window_skips_encoder_wait(int template_mel_frames, bool unmasked_family, bool strict) {
+    return template_mel_frames > 0 && unmasked_family && !strict;
+}
+
 // Whether a push-stream window may run on Core ML zero-padded to the
 // encoder's capacity, as an offline call does. A window is a whole number of
 // hops, so its last mel frame is zero, and a window that is not padded runs

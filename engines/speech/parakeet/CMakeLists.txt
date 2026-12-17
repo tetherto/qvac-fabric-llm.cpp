@@ -2796,9 +2796,10 @@ if (PARAKEET_BUILD_TESTS)
         # generated (a cache of its own) the span neither waits for it nor
         # reports coreml_pending. For CTC, a push stream with the default
         # options runs every window on Core ML under use = require and on ggml
-        # under automatic. The 60 s gate tiles jfk.wav to 60 s, every window
-        # on Core ML. A skip fails each gate: the encoder must have been
-        # generated and active. On the M2, CTC measures 1.0 at 60 s (floor
+        # under automatic, where during the generation it does not wait for
+        # the encoder under wait = call. The 60 s gate tiles jfk.wav to 60 s,
+        # every window on Core ML. A skip fails each gate: the encoder must have
+        # been generated and active. On the M2, CTC measures 1.0 at 60 s (floor
         # 0.95); Unified 0.981 at 16 s and 0.937 at 60 s (floor 0.90), as the
         # exporter's bundle does.
         if (PARAKEET_COREML AND (_qvp_gen_ctc_gguf OR _qvp_gen_unified_gguf))

@@ -2047,6 +2047,12 @@ void case_short_input_rule() {
     const EncoderRoute failed = held(true);
     failed.fail("test");
     CHECK(!stream_window_pads(failed, true), "a failed route: never padded");
+    // Before a window acquires: off require, it does not wait for the generated encoder.
+    CHECK(stream_window_skips_encoder_wait(capacity, true, false),
+          "automatic: a CTC / RNN-T push window does not wait for the generated encoder");
+    CHECK(!stream_window_skips_encoder_wait(capacity, true, true), "require: a push window acquires (padded)");
+    CHECK(!stream_window_skips_encoder_wait(0, true, false), "a prebuilt bundle: a push window acquires");
+    CHECK(!stream_window_skips_encoder_wait(capacity, false, false), "TDT / EOU push windows acquire");
     // What run_encoder then decides for a 1301-row window, 1300 valid: the
     // shape check passes padded calls only, and the capacity fits.
     CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) && route_fits_capacity(require, 1301),

@@ -3695,6 +3695,21 @@ EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float *
     return acquire_encoder_route(m, cancel);
 }
 
+EncoderRoute acquire_stream_window_route(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
+#ifdef PARAKEET_USE_COREML
+    // Off use = require no window to a generated CTC or Unified RNN-T encoder
+    // runs on it (model_stream_window_pads), so under wait = call a window
+    // does not wait for it. It still requests the encoder.
+    if (m.impl && m.impl->coreml && m.impl->encoder_slot && m.impl->ctx_coreml == nullptr &&
+        stream_window_skips_encoder_wait(m.impl->encoder_generated_mel_frames, unmasked_generated_family(m),
+                                         m.impl->coreml->resolved().strict())) {
+        m.impl->encoder_slot->request(pcm::Priority::now);
+        return EncoderRoute::ggml(/*pending=*/false);
+    }
+#endif
+    return acquire_encoder_route(m, cancel);
+}
+
 void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
 #ifdef PARAKEET_USE_COREML
     if (!m.impl) return;

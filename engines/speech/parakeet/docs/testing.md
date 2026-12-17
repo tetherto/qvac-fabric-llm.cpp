@@ -215,7 +215,9 @@ the encoder from an empty cache; the others run after it on the same cache:
 - `test-parakeet-coreml-short-input-push-stream-generated-ctc`: a push
   stream with the default options (`stream_start`, PCM in 4 KiB pieces,
   `finalize`) runs every window on the generated encoder, zero-padded, under
-  `use = require`, and every window on ggml under `use = automatic`;
+  `use = require`, and every window on ggml under `use = automatic`. With a
+  cache of its own, so the encoder is still being generated, the stream
+  under `wait = call` runs on ggml without waiting for the encoder;
 - `test-parakeet-coreml-long-form-generated-ctc` and `-unified`: `jfk.wav`
   tiled to 60 s runs every encoder window on the generated encoder (CTC and
   RNN-T split a longer input into 15 s windows), with a token similarity to
