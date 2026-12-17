@@ -649,7 +649,17 @@ TEST(WorldGround3DReference, TokenizesLikeTheReference) {
     const auto canvas = wg3d::makeCanvas(
         readBytes(directory / "source.rgb"), transform, config.padRgb);
     const auto prepared = wg3d::prepareQuery(c.query, transform, config);
+    std::string log;
+    struct ResetLog {
+      ~ResetLog() { mtmd_log_set(nullptr, nullptr); }
+    } resetLog;
+    mtmd_log_set(
+        [](ggml_log_level, const char* text, void* data) {
+          static_cast<std::string*>(data)->append(text);
+        },
+        &log);
     const auto prompt = backbone.tokenize(canvas, prepared.promptText);
+    EXPECT_EQ(log.find(prepared.promptText), std::string::npos);
     const auto& chunks = prompt.chunks;
     // Image positions are -1 here; the reference repeats its image token.
     std::vector<int32_t> tokens;

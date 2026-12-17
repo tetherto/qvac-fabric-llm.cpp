@@ -1031,9 +1031,10 @@ struct mtmd_logger_state {
 };
 
 extern struct mtmd_logger_state g_logger_state;
+extern thread_local bool mtmd_log_suppressed;
 
 static void mtmd_log_internal_v(enum ggml_log_level level, const char * format, va_list args) {
-    if (format == NULL) {
+    if (mtmd_log_suppressed || format == NULL) {
         return;
     }
     va_list args_copy;
