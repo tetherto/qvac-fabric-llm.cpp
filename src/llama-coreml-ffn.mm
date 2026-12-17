@@ -1,5 +1,6 @@
 #include "llama-coreml-ffn-impl.h"
 #include "llama-coreml-ffn-export.h"
+#include "llama-coreml-ffn-plan.h"
 #include "llama-model.h"
 #include "llama-impl.h"
 #include "ggml-metal.h"
@@ -17,6 +18,8 @@
 
 namespace {
 constexpr int rows = 512;
+// rows of the "small" function of the one-package templates, for decode batches and the rows after the last full chunk
+constexpr int small_rows = 64;
 std::mutex registry_mutex;
 size_t registered_contexts = 0;
 
@@ -37,6 +40,7 @@ struct ffn_call {
 struct ffn_layer {
     llama_coreml_ffn * owner;
     MLModel * model[2] = {nil, nil};
+    MLModel * small = nil;
     ffn_call start{this, false};
     ffn_call finish{this, true};
     std::deque<uint64_t> started;
@@ -46,14 +50,14 @@ void coreml_op_cpu(ggml_tensor *, int, int, void *) {
     GGML_ABORT("Core ML FFN custom operations require Metal");
 }
 
-MLMultiArray * bind_array(float * data, int hidden, NSError ** failure) {
-    return [[MLMultiArray alloc] initWithDataPointer:data shape:@[@(rows), @(hidden)]
+MLMultiArray * bind_array(float * data, int n, int hidden, NSError ** failure) {
+    return [[MLMultiArray alloc] initWithDataPointer:data shape:@[@(n), @(hidden)]
         dataType:MLMultiArrayDataTypeFloat32 strides:@[@(hidden), @1] deallocator:nil error:failure];
 }
 
-void predict(MLModel * model, MLDictionaryFeatureProvider * features, float * output, int hidden) {
+void predict(MLModel * model, MLDictionaryFeatureProvider * features, float * output, int n, int hidden) {
     NSError * failure = nil;
-    MLMultiArray * backing = bind_array(output, hidden, &failure);
+    MLMultiArray * backing = bind_array(output, n, hidden, &failure);
     require(backing, failure_message(failure, "Core ML output binding failed"));
     MLPredictionOptions * options = [[MLPredictionOptions alloc] init];
     options.outputBackings = @{@"y": backing};
@@ -61,12 +65,12 @@ void predict(MLModel * model, MLDictionaryFeatureProvider * features, float * ou
     require(result, failure_message(failure, "Core ML FFN prediction failed"));
     MLMultiArray * y = [result featureValueForName:@"y"].multiArrayValue;
     require(y && y.dataType == MLMultiArrayDataTypeFloat32 && y.shape.count == 2 &&
-        y.shape[0].intValue == rows && y.shape[1].intValue == hidden, "invalid Core ML FFN output");
+        y.shape[0].intValue == n && y.shape[1].intValue == hidden, "invalid Core ML FFN output");
     if (y.dataPointer != output) {
         const float * data = static_cast<const float *>(y.dataPointer);
         const size_t s0 = y.strides[0].unsignedLongLongValue;
         const size_t s1 = y.strides[1].unsignedLongLongValue;
-        for (int r = 0; r < rows; ++r) {
+        for (int r = 0; r < n; ++r) {
             for (int c = 0; c < hidden; ++c) { output[r * hidden + c] = data[r * s0 + c * s1]; }
         }
     }
@@ -81,6 +85,9 @@ struct llama_coreml_ffn {
     int metal_channels;
     int packages;
     int min_tokens;
+    bool small = false; // every layer has a small_rows program
+    bool large = true;  // every layer has rows programs
+    bool warned_chunks = false;
     std::vector<std::unique_ptr<ffn_layer>> layers;
     id<MTLSharedEvent> ready = nil;
     id<MTLSharedEvent> done = nil;
@@ -124,8 +131,11 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
             auto * x = dst->src[0];
             require(ggml_backend_metal_tensor_is_shared(x) && ggml_backend_metal_tensor_is_shared(dst),
                 "Core ML FFN requires shared Metal tensors");
+            // the chunk's row count selects the program: rows (every package) or small_rows (one package)
+            const int n = int(dst->ne[1]);
+            require((n == rows && layer.model[0]) || (n == small_rows && layer.small && state.packages == 1), "invalid Core ML FFN chunk");
             NSError * failure = nil;
-            MLMultiArray * array = bind_array(static_cast<float *>(x->data), hidden, &failure);
+            MLMultiArray * array = bind_array(static_cast<float *>(x->data), n, hidden, &failure);
             require(array, failure_message(failure, "Core ML input binding failed"));
             MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": array} error:&failure];
             require(features, failure_message(failure, "Core ML input provider failed"));
@@ -144,18 +154,18 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
                             dispatch_group_t group = dispatch_group_create();
                             dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                                 @autoreleasepool {
-                                    try { predict(worker->model[1], features, output + rows * hidden, hidden); }
+                                    try { predict(worker->model[1], features, output + rows * hidden, rows, hidden); }
                                     catch (const std::exception & e) { second_error = e.what(); }
                                 }
                             });
                             std::string first_error;
-                            try { predict(worker->model[0], features, output, hidden); }
+                            try { predict(worker->model[0], features, output, rows, hidden); }
                             catch (const std::exception & e) { first_error = e.what(); }
                             dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
                             require(first_error.empty(), first_error);
                             require(second_error.empty(), second_error);
                         } else {
-                            predict(worker->model[0], features, output, hidden);
+                            predict(n == rows ? worker->model[0] : worker->small, features, output, n, hidden);
                         }
                     } catch (const std::exception & e) { owner->fail(e.what()); }
                     owner->done.signaledValue = value;
@@ -272,6 +282,29 @@ llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_
         require(state->ready && state->done && state->queue, "could not create Core ML FFN synchronization objects");
         MLModelConfiguration * configuration = [[MLModelConfiguration alloc] init];
         configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        // every bundled template except the Qwen3.8-27B ones also has the small function, and each loaded function
+        // takes about as much memory as its compiled cache. 4B and 9B load only the small one: with both loaded,
+        // batched decode nearly ran out of memory on a 16 GB Mac. 0.8B and 2B load it only when min_tokens lets it
+        // take whole batches; above that it would only take the short rest of a prompt.
+        const bool has_small = hidden != 5120 && state->packages == 1 &&
+            (q4b || q9b || params.min_tokens <= llama_coreml_ffn_max_small_rest);
+        const bool has_large = !q9b && !q4b;
+        MLModelConfiguration * small_configuration = nil;
+        if (has_small) {
+            small_configuration = [configuration copy];
+            if (@available(macOS 15.0, iOS 18.0, *)) { small_configuration.functionName = @"small"; }
+        }
+        auto load = [&](NSURL * url, MLModelConfiguration * config, int n) {
+            NSError * failure = nil;
+            MLModel * program = [MLModel modelWithContentsOfURL:url configuration:config error:&failure];
+            require(program, failure_message(failure, "Core ML FFN load failed"));
+            MLMultiArray * zeros = [[MLMultiArray alloc] initWithShape:@[@(n), @(hidden)] dataType:MLMultiArrayDataTypeFloat32 error:&failure];
+            require(zeros, "Core ML FFN warm-up input allocation failed");
+            memset(zeros.dataPointer, 0, size_t(n) * hidden * sizeof(float));
+            MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": zeros} error:&failure];
+            require(features && [program predictionFromFeatures:features error:&failure], failure_message(failure, "Core ML FFN warm-up failed"));
+            return program;
+        };
         for (int i = 0; i < n_layer; ++i) {
             @autoreleasepool {
                 auto layer = std::make_unique<ffn_layer>();
@@ -284,15 +317,8 @@ llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_
                         if (!read) { weights.read(model_path, i); read = true; }
                         return weights;
                     }, exported, compiled);
-                    NSError * failure = nil;
-                    layer->model[p] = [MLModel modelWithContentsOfURL:url configuration:configuration error:&failure];
-                    require(layer->model[p], failure_message(failure, "Core ML FFN load failed"));
-                    MLMultiArray * zeros = [[MLMultiArray alloc] initWithShape:@[@(rows), @(hidden)] dataType:MLMultiArrayDataTypeFloat32 error:&failure];
-                    require(zeros, "Core ML FFN warm-up input allocation failed");
-                    memset(zeros.dataPointer, 0, rows * hidden * sizeof(float));
-                    MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": zeros} error:&failure];
-                    require(features && [layer->model[p] predictionFromFeatures:features error:&failure],
-                        failure_message(failure, "Core ML FFN warm-up failed"));
+                    if (has_large) { layer->model[p] = load(url, configuration, rows); }
+                    if (has_small) { layer->small = load(url, small_configuration, small_rows); }
                 }
                 state->layers.push_back(std::move(layer));
             }
@@ -303,8 +329,12 @@ llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_
             ++registered_contexts;
             state->registered = true;
         }
-        LLAMA_LOG_INFO("Core ML FFN: %zu layers, %d Metal channels, %d packages; cache %s\n",
-            state->layers.size(), state->metal_channels, state->packages, cache.c_str());
+        state->small = has_small;
+        state->large = has_large;
+        const std::string chunk_rows = has_large && has_small ? std::to_string(rows) + " or " + std::to_string(small_rows) :
+            std::to_string(has_large ? rows : small_rows);
+        LLAMA_LOG_INFO("Core ML FFN: %zu layers, %d Metal channels, %d packages, chunks of %s rows from %d tokens; cache %s\n",
+            state->layers.size(), state->metal_channels, state->packages, chunk_rows.c_str(), state->min_tokens, cache.c_str());
         return state.release();
     }
 }
@@ -352,14 +382,23 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
     const int64_t channels = runtime->channels;
     const int64_t m = runtime->metal_channels;
     const int64_t n = input->ne[1];
-    const int64_t chunks = n / rows + (n % rows >= runtime->min_tokens ? 1 : 0);
+    const size_t max_chunks = llama_coreml_ffn_max_chunks / size_t(runtime->packages);
+    const auto chunks = llama_coreml_ffn_plan(n, runtime->min_tokens, runtime->large, runtime->small, rows, small_rows, max_chunks);
+    if (chunks.empty()) {
+        if (!runtime->warned_chunks) {
+            runtime->warned_chunks = true;
+            LLAMA_LOG_WARN("Core ML FFN: a %lld-token batch needs more than %zu chunks per layer; such batches use Metal\n",
+                (long long) n, max_chunks);
+        }
+        return nullptr;
+    }
+    const int64_t covered = chunks.back().first + chunks.back().count;
     auto & layer = *runtime->layers[il];
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> started;
-    for (int64_t c = 0; c < chunks; ++c) {
-        const int64_t count = std::min<int64_t>(rows, n - c * rows);
-        auto * x = ggml_view_2d(ctx, input, hidden, count, input->nb[1], c * rows * input->nb[1]);
-        if (count < rows) { x = ggml_pad(ctx, x, 0, rows - count, 0, 0); }
-        auto * start = ggml_custom_4d(ctx, GGML_TYPE_F32, hidden, rows, runtime->packages, 1, &x, 1, coreml_op_cpu, 1, &layer.start);
+    for (const auto & c : chunks) {
+        auto * x = ggml_view_2d(ctx, input, hidden, c.count, input->nb[1], c.first * input->nb[1]);
+        if (c.count < c.size) { x = ggml_pad(ctx, x, 0, c.size - c.count, 0, 0); }
+        auto * start = ggml_custom_4d(ctx, GGML_TYPE_F32, hidden, c.size, runtime->packages, 1, &x, 1, coreml_op_cpu, 1, &layer.start);
         ggml_build_forward_expand(graph, start);
         started.emplace_back(start, x);
     }
@@ -367,26 +406,34 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
     auto * u = ggml_mul_mat(ctx, ggml_view_2d(ctx, up, up->ne[0], m, up->nb[1], 0), input);
     auto * gpu = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, m, down->ne[1], down->nb[1], 0), ggml_swiglu_split(ctx, g, u));
     ggml_build_forward_expand(graph, gpu);
-    ggml_tensor * ane = nullptr;
-    for (int64_t c = 0; c < chunks; ++c) {
+    std::vector<ggml_tensor *> parts;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto & c = chunks[i];
         // The identity op waits on the GPU and retains the input until the worker has read it.
-        ggml_tensor * dependencies[] = {started[c].second, gpu};
-        auto * finish = ggml_custom_inplace(ctx, started[c].first, dependencies, 2, coreml_op_cpu, 1, &layer.finish);
-        auto * partial = ggml_view_2d(ctx, finish, hidden, rows, finish->nb[1], 0);
+        ggml_tensor * dependencies[] = {started[i].second, gpu};
+        auto * finish = ggml_custom_inplace(ctx, started[i].first, dependencies, 2, coreml_op_cpu, 1, &layer.finish);
+        auto * partial = ggml_view_2d(ctx, finish, hidden, c.size, finish->nb[1], 0);
         if (runtime->packages == 2) {
-            partial = ggml_add(ctx, partial, ggml_view_2d(ctx, finish, hidden, rows, finish->nb[1], finish->nb[2]));
+            partial = ggml_add(ctx, partial, ggml_view_2d(ctx, finish, hidden, c.size, finish->nb[1], finish->nb[2]));
         }
-        const int64_t count = std::min<int64_t>(rows, n - c * rows);
-        if (count < rows) { partial = ggml_view_2d(ctx, partial, hidden, count, partial->nb[1], 0); }
-        ane = ane ? ggml_concat(ctx, ane, partial, 1) : partial;
+        if (c.count < c.size) { partial = ggml_view_2d(ctx, partial, hidden, c.count, partial->nb[1], 0); }
+        parts.push_back(partial);
     }
-    if (chunks * rows < n) {
-        const int64_t first = chunks * rows, count = n - first, rest = channels - m;
+    if (covered < n) {
+        const int64_t first = covered, count = n - first, rest = channels - m;
         auto * x = ggml_view_2d(ctx, input, hidden, count, input->nb[1], first * input->nb[1]);
         auto * gt = ggml_mul_mat(ctx, ggml_view_2d(ctx, gate, hidden, rest, gate->nb[1], m * gate->nb[1]), x);
         auto * ut = ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, rest, up->nb[1], m * up->nb[1]), x);
         auto * dt = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, rest, hidden, down->nb[1], ggml_row_size(down->type, m)), ggml_swiglu_split(ctx, gt, ut));
-        ane = ane ? ggml_concat(ctx, ane, dt, 1) : dt;
+        parts.push_back(dt);
     }
-    return ggml_add(ctx, ggml_add(ctx, gpu, residual), ane);
+    // join neighbours pairwise so each row is copied about log2(parts) times instead of once per later part
+    while (parts.size() > 1) {
+        size_t joined = 0;
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            parts[joined++] = i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i];
+        }
+        parts.resize(joined);
+    }
+    return ggml_add(ctx, ggml_add(ctx, gpu, residual), parts[0]);
 }

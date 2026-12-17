@@ -96,6 +96,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    common_set_coreml_ffn(params, model, ctx);
+
     const int n_ctx = llama_n_ctx(ctx);
 
     LOG_INF("\n%s: n_predict = %d, n_ctx = %d, n_batch = %u, n_parallel = %d, n_kv_req = %d\n", __func__, n_predict, n_ctx, ctx_params.n_batch, n_parallel, n_kv_req);

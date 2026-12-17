@@ -71,17 +71,19 @@ jobs:
           cmake -S . -B build-coreml
           -DLLAMA_COREML=ON
           -DLLAMA_FATAL_WARNINGS=ON
-          -DLLAMA_BUILD_TESTS=OFF
+          -DLLAMA_BUILD_TESTS=ON
           -DLLAMA_BUILD_TOOLS=OFF
           -DLLAMA_BUILD_MTMD=ON
           -DLLAMA_BUILD_APP=OFF
           -DLLAMA_OPENSSL=OFF
           -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
       # mtmd compiles the vision Core ML FFN sidecar and its generated template header
-      - name: Compile Core ML runtime and tools
-        run: cmake --build build-coreml --target llama mtmd llama-embedding llama-coreml-embedding-bench llama-coreml-embedding-plan -j 3
+      - name: Compile Core ML runtime, tools and tests
+        run: >-
+          cmake --build build-coreml -j 3 --target llama mtmd llama-embedding llama-coreml-embedding-bench llama-coreml-embedding-plan
+          test-coreml-ffn-export test-coreml-ffn-functions
       - name: Core ML contract tests without model assets
-        run: ctest --test-dir build-coreml -R '^coreml-contract$' --output-on-failure
+        run: ctest --test-dir build-coreml -R '^(coreml-contract|test-coreml-ffn-export|test-coreml-ffn-functions)$' --output-on-failure
 
   macos-speech-coreml-configure:
     runs-on: macos-latest

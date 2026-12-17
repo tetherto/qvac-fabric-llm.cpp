@@ -1500,6 +1500,46 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx) {
+    if (!params.coreml_ffn) {
+        return;
+    }
+    if (!llama_supports_coreml_ffn()) {
+        COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
+        return;
+    }
+    auto ffn_params = llama_coreml_ffn_default_params();
+    const std::string cache = common_coreml_ffn_cache(params);
+    ffn_params.cache_dir = cache.c_str();
+    char architecture[32] = {};
+    const int32_t hidden = llama_model_n_embd(model);
+    const int32_t n_layer = llama_model_n_layer(model);
+    // Qwen3.5-0.8B, 2B, 4B and 9B, whose programs also take 64-row chunks
+    const bool qwen35 = ((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
+        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+        std::strcmp(architecture, "qwen35") == 0;
+    if (params.coreml_ffn_packages > 0) {
+        ffn_params.metal_channels = params.coreml_ffn_metal;
+        ffn_params.n_packages     = params.coreml_ffn_packages;
+    } else if (qwen35) {
+        ffn_params.metal_channels = hidden;
+        ffn_params.n_packages     = 1;
+    }
+    if (params.coreml_ffn_min_tokens > 0) {
+        ffn_params.min_tokens = params.coreml_ffn_min_tokens;
+    } else if (qwen35) {
+        // measured on an M4, decode batches included: the sidecar beats Metal from 32 rows on 2B, 4B and 9B, and
+        // from 64 rows on 0.8B, which loses at 32
+        ffn_params.min_tokens = hidden == 1024 ? 64 : 32;
+    }
+    COM_INF("Core ML FFN: trying split %dx%d from %d tokens with cache %s (the first run exports and compiles the programs)\n",
+        ffn_params.metal_channels, ffn_params.n_packages, ffn_params.min_tokens, cache.c_str());
+    char error[512];
+    if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
+        COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
+    }
+}
+
 common_init_result_ptr common_init_from_model_and_params(llama_model* model, common_init_result_ptr res, common_params & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1522,35 +1562,7 @@ common_init_result_ptr common_init_from_model_and_params(llama_model* model, com
         }
     }
 
-    if (params.coreml_ffn) {
-        if (!llama_supports_coreml_ffn()) {
-            COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
-        } else {
-            auto ffn_params = llama_coreml_ffn_default_params();
-            const std::string cache = common_coreml_ffn_cache(params);
-            ffn_params.cache_dir = cache.c_str();
-            if (params.coreml_ffn_packages > 0) {
-                ffn_params.metal_channels = params.coreml_ffn_metal;
-                ffn_params.n_packages     = params.coreml_ffn_packages;
-            } else {
-                char architecture[32] = {};
-                const int32_t hidden = llama_model_n_embd(model);
-                const int32_t n_layer = llama_model_n_layer(model);
-                if (((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
-                        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-                        std::strcmp(architecture, "qwen35") == 0) {
-                    ffn_params.metal_channels = hidden;
-                    ffn_params.n_packages     = 1;
-                }
-            }
-            COM_INF("Core ML FFN: trying split %dx%d with cache %s (the first run exports and compiles the programs)\n",
-                ffn_params.metal_channels, ffn_params.n_packages, cache.c_str());
-            char error[512];
-            if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
-                COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
-            }
-        }
-    }
+    common_set_coreml_ffn(params, model, lctx);
 
     if (!params.control_vectors.empty()) {
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
