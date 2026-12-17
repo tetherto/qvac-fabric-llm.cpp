@@ -245,7 +245,10 @@ refused (the slot is `failed`) and every window runs on ggml. If a prediction
 fails, the engine retires the sidecar, encodes that window and the rest of the
 run on ggml, and reports the run as `mixed`; later runs stay on ggml.
 `TranscribeEngine::encoder_on_coreml()` says whether the sidecar is loaded and
-ready now, and `TranscribeResult::encoder_backend` says where this run's
+ready now, `encoder_coreml_pending()` whether a sidecar with a route (beside
+the GGUF or generated from it) is still on its way, so the `moss-transcribe`
+CLI prints `ggml (until a Core ML sidecar is ready)` only then and plain
+`ggml` otherwise, and `TranscribeResult::encoder_backend` says where this run's
 windows went: `ggml`, the Core ML placement label (`coreml-all`,
 `coreml-cpu-gpu`, `coreml-ane`, `coreml-cpu`), or `mixed`.
 

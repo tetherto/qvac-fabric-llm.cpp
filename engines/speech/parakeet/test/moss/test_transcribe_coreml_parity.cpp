@@ -465,6 +465,8 @@ void test_waits_after_cancel() {
         LaneHold hold(model_path.parent_path());
         check(hold.loading(), "the held slot occupies the load lane");
         parakeet::moss::TranscribeEngine engine(options);
+        check(engine.encoder_coreml_pending() && !engine.encoder_on_coreml(),
+              "an encoder whose load is queued is pending");
         engine.cancel();
         const auto start = std::chrono::steady_clock::now();
         const bool ready = engine.coreml_wait(HELD_WAIT_MS);
@@ -481,6 +483,7 @@ void test_waits_after_cancel() {
         release.join();
         check(contains(group, "\"state\":\"failed") && contains(group, "\"success\":false"),
               "coreml_prewarm(wait) after cancel() returns once the encoder's load finished: " + group);
+        check(!engine.encoder_coreml_pending(), "an encoder whose load failed is no longer pending");
     }
     std::filesystem::remove_all(sidecar);
     std::filesystem::remove(model_path);

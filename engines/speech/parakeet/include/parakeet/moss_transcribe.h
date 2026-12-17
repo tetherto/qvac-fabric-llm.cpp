@@ -88,6 +88,12 @@ public:
     // True when the Core ML encoder sidecar is loaded and ready now. It loads
     // in the background, so this is false while it is generated or loaded.
     bool encoder_on_coreml() const noexcept;
+    // True while the Core ML encoder sidecar has a route (an adjacent bundle,
+    // or one generated from the GGUF) and is not ready yet: windows run on
+    // ggml until it is. False once it is ready, after it failed, and when
+    // there is none (Core ML off, no bundle and no generation, or a build
+    // without PARAKEET_COREML).
+    bool encoder_coreml_pending() const noexcept;
     // Core ML sidecar status as JSON (state, route, compute units, label,
     // timings); "{}" on builds without PARAKEET_COREML.
     std::string coreml_status_json() const;

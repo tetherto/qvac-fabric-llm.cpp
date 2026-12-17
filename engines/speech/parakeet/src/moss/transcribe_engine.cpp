@@ -261,6 +261,10 @@ bool TranscribeEngine::encoder_on_coreml() const noexcept {
     return impl_->coreml->ready();
 }
 
+bool TranscribeEngine::encoder_coreml_pending() const noexcept {
+    return impl_->coreml->pending();
+}
+
 std::string TranscribeEngine::coreml_status_json() const {
     return impl_->coreml->status_json();
 }

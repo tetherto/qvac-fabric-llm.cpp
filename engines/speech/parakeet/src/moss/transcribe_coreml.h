@@ -52,6 +52,9 @@ public:
     EncoderRoute acquire();
     // The sidecar is loaded and ready now (never requests, waits or throws).
     bool ready() const;
+    // The sidecar has a route and has not reached ready or a terminal state
+    // yet (never requests, waits or throws).
+    bool pending() const;
 
     std::string status_json() const;
     std::string construction_json() const;

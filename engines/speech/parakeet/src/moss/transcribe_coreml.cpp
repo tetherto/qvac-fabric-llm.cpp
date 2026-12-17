@@ -145,6 +145,12 @@ struct TranscribeCoremlEncoder::Impl {
     bool ready() const {
         return slot && static_cast<bool>(acquire_if_ready(*slot).model);
     }
+
+    bool pending() const {
+        if (!slot || slot->spec().route == pcm::Route::none) return false;
+        const pcm::SlotState state = slot->state();
+        return state != pcm::SlotState::ready && !pcm::is_terminal(state);
+    }
 };
 
 TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string & model_path, const CoremlOptions & options,
@@ -158,6 +164,8 @@ void TranscribeCoremlEncoder::attach(const TranscribeConfig & config, const std:
 EncoderRoute TranscribeCoremlEncoder::acquire() { return impl_->acquire(); }
 
 bool TranscribeCoremlEncoder::ready() const { return impl_->ready(); }
+
+bool TranscribeCoremlEncoder::pending() const { return impl_->pending(); }
 
 std::string TranscribeCoremlEncoder::status_json() const { return impl_->sidecars.status_json(); }
 
@@ -211,6 +219,8 @@ EncoderRoute TranscribeCoremlEncoder::acquire() {
 }
 
 bool TranscribeCoremlEncoder::ready() const { return false; }
+
+bool TranscribeCoremlEncoder::pending() const { return false; }
 
 std::string TranscribeCoremlEncoder::status_json() const { return "{}"; }
 
