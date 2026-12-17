@@ -985,7 +985,7 @@ static void test_server_queue_yield(testing & t) {
 }
 
 static server_slot_stats run_copy_request(server_context & ctx, const llama_tokens & prompt, const llama_tokens & expected,
-        const common_params_sampling & sampling, int slot, bool truncated) {
+        const common_params_sampling & sampling, int slot, bool truncated, bool shifted = false) {
     auto reader = ctx.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id = reader.get_new_id();
@@ -1000,7 +1000,7 @@ static server_slot_stats run_copy_request(server_context & ctx, const llama_toke
     const auto res = reader.next([&] { return std::chrono::steady_clock::now() > deadline; });
     const auto * result = dynamic_cast<const server_task_result_cmpl_final *>(res.get());
     GGML_ASSERT(result && result->id_slot == slot && result->tokens == expected);
-    GGML_ASSERT(result->stop == STOP_TYPE_LIMIT && result->truncated == truncated);
+    GGML_ASSERT(result->stop == STOP_TYPE_LIMIT && result->truncated == (truncated || shifted));
     return result->stats;
 }
 
@@ -1058,7 +1058,7 @@ static void test_prompt_copy_server(const std::string & which, const char * mode
     params.n_batch = params.n_ubatch = 128;
     params.n_gpu_layers = 0;
     params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
-    params.ctx_shift = false;
+    params.ctx_shift = which == "context-shift";
     if (which == "auto-miss") {
         params.speculative.draft.n_auto = true;
         params.speculative.ngram_simple.size_n = 1;
@@ -1090,7 +1090,7 @@ static void test_prompt_copy_server(const std::string & which, const char * mode
         // No EAGLE3 model: a copy would be the only producer if the server ignored the conflict.
         params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3);
     }
-    if (which == "context-limit") {
+    if (which == "context-limit" || which == "context-shift") {
         params.kv_unified = true;
         params.kv_unified_per_slot = prompt_length + context_generated;
     }
@@ -1119,14 +1119,18 @@ static void test_prompt_copy_server(const std::string & which, const char * mode
     common_params_sampling sampling;
     sampling.temp = 0.0f;
     sampling.seed = 42;
-    const auto check = [&](const llama_tokens & expected, int drafted, int accepted, int slot = 0, bool truncated = false) {
+    const auto run = [&](const llama_tokens & expected, int slot = 0, bool truncated = false, bool shifted = false) {
         std::string grammar = "root ::=";
         for (auto id : expected) {
             grammar += " <[" + std::to_string(id) + "]>";
         }
         grammar += " <[120]>"; // the request or context limit must stop before this token
         sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, std::move(grammar)};
-        check_copy_request(ctx, prompt, expected, sampling, drafted, accepted, slot, truncated);
+        return run_copy_request(ctx, prompt, expected, sampling, slot, truncated, shifted);
+    };
+    const auto check = [&](const llama_tokens & expected, int drafted, int accepted, int slot = 0, bool truncated = false) {
+        const auto stats = run(expected, slot, truncated);
+        GGML_ASSERT(stats.n_draft_tokens == (size_t) drafted && stats.n_draft_accepted == (size_t) accepted);
     };
 
     if (which == "replay") {
@@ -1144,6 +1148,10 @@ static void test_prompt_copy_server(const std::string & which, const char * mode
         check(prefix(match + draft + 1), draft, draft);
     } else if (which == "context-limit") {
         check(prefix(context_generated), 4, 4, 0, true);
+    } else if (which == "context-shift") {
+        // The generation crosses the context end, so the slot shifts while it copies; the batch must still fit.
+        const auto stats = run(prefix(match + draft + 1), 0, false, true);
+        GGML_ASSERT(stats.n_draft_tokens > 0 && stats.n_draft_tokens == stats.n_draft_accepted);
     } else if (which == "slots" || which == "stateful" || which == "default") {
         for (int slot = 0; slot < params.n_parallel; ++slot) {
             check(prefix(match + draft + 1), 0, 0, slot);

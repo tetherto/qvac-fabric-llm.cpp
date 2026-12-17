@@ -49,6 +49,9 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// rows a prompt copy leaves free: the anchor row, the final single-token row and the correction row
+constexpr int PROMPT_COPY_RESERVED_ROWS = 3;
+
 static bool server_configure_prompt_copy(common_params & params, const llama_model * draft = nullptr) {
     auto & types = params.speculative.types;
     const auto copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
@@ -4169,7 +4172,7 @@ private:
                     n_copy_max = std::min(slot.n_max_prompt_copy, slot.get_n_draft_max());
                     if (!params_base.ctx_shift) {
                         // Leave the last context row to a single-token step: process_token sees the whole verified prefix.
-                        n_copy_max = std::min(n_copy_max, slot.n_ctx - slot.prompt.n_tokens() - 3);
+                        n_copy_max = std::min(n_copy_max, slot.n_ctx - slot.prompt.n_tokens() - PROMPT_COPY_RESERVED_ROWS);
                     }
                 }
                 if (!model_only && n_draft_cap >= 0) {
@@ -5389,6 +5392,7 @@ private:
             {
                 std::string err;
 
+                // A copy batch always fits: get_n_draft_max() keeps two rows free, with or without ctx_shift.
                 // Splitting a copy verification would invalidate its rollback and output rows.
                 if (ret == 1 && (n_batch == 1 || (batch.slot_batched && batch.slot_batched->has_prompt_copy()))) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
