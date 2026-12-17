@@ -510,7 +510,8 @@ jobs:
             --require test-fit-coreml-generated-eou-encoder \
             --require test-parakeet-coreml-refused-generated-eou \
             --require test-transcribe-coreml-parity-generated-tdt \
-            --require test-parakeet-coreml-long-form-gate-generated-tdt
+            --require test-parakeet-coreml-long-form-gate-generated-tdt \
+            --require test-fit-coreml-generated-tdt-encoder
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
