@@ -205,7 +205,7 @@ void check_lookup() {
 void check_lookup() {}
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 std::string read_first_line(const std::string & path) {
     std::ifstream f(path);
     std::string line;
@@ -314,7 +314,7 @@ void check_keeper_thread() {
 }
 #else
 void check_keeper_thread() {
-    std::puts("not Linux; helper tests only");
+    std::puts("not desktop Linux; helper tests only");
 }
 #endif
 
