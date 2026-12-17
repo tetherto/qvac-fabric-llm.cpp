@@ -1056,6 +1056,10 @@ struct llama_moe_cache::impl {
                 for (int32_t e = 0; e < 256; ++e) {
                     identity.push_back(e);
                 }
+                const char * dir = getenv("LLAMA_COREML_LIN_DIR");
+                if (dir && *dir) {
+                    shared_expert = llama_coreml_lin_load(dir);
+                }
                 prefetch_group = dispatch_group_create();
                 LLAMA_LOG_INFO("%s: streaming %zu MoE layers directly from GGUF into shared Metal buffers\n", __func__, size_t(count));
             }

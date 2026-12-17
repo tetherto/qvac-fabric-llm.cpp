@@ -44,6 +44,20 @@ This path requires a single Metal device, memory-mapped Qwen4 expert tensors wit
 
 Omit `QWEN_LAYER_STREAM=1` to return to the standard MoE cache with the same settings. Set `--moe-cache-mib 0` to disable the cache entirely.
 
+### Optional Core ML shared expert on macOS
+
+By default, layer streaming uses Metal for the shared expert. To run that expert through Core ML during single-token decode, export its weights once from the same GGUF you serve. The routed experts stay on Metal. The 8-bit shared weights can change generated tokens.
+
+With NumPy, `gguf` and `coremltools` installed, run the following before the server command above. Choose a new output directory. The exporter reads only the specified file, so for a split model use a shard containing all shared expert tensors.
+
+```bash
+python3 scripts/qwen4-export-shared-w8.py "$MODEL" "$PWD/ane-w8"
+export LLAMA_COREML_LIN_DIR="$PWD/ane-w8"
+export QWEN_ANE_W8=1
+```
+
+`LLAMA_COREML_LIN_DIR` selects the compiled models. `QWEN_ANE_W8=1` enables overlap with Metal work. Keep `QWEN_LAYER_STREAM=1` and leave `QWEN_PACK_PATH` unset. Check the startup log for `Core ML shared experts:` and the number of projections loaded. To return to Metal, run `unset LLAMA_COREML_LIN_DIR QWEN_ANE_W8` and restart the server.
+
 ## Picking the arguments
 
 Put the script in front of your server command:
