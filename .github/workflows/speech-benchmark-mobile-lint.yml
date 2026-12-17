@@ -1,0 +1,42 @@
+# Lints the phone benchmark workflow. That workflow runs on dispatch only, so without this check
+# a mistake in it shows up the first time someone starts a benchmark.
+
+name: speech-benchmark-mobile-lint
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/speech-benchmark-mobile.yml
+      - .github/workflows/speech-benchmark-mobile-lint.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: speech-benchmark-mobile-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+      - name: Fetch actionlint
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$archive"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+      - name: Lint the phone benchmark workflows
+        run: |
+          "$RUNNER_TEMP/actionlint" .github/workflows/speech-benchmark-mobile.yml .github/workflows/speech-benchmark-mobile-lint.yml
