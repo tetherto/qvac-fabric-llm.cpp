@@ -9,6 +9,7 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-cohere.h"
 #include "models/models.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -145,6 +146,22 @@ MAKE_TEST(test_cohere_file_api_errors) {
     t.assert_equal("a CPU run does not resolve the device", std::string::npos,
                    std::string(output ? output : "").find("unknown device"));
     mtmd_cohere_free_string(output);
+}
+
+MAKE_TEST(test_cohere_named_device_is_kept) {
+    const auto loaded = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const ggml_backend_dev_t elsewhere = nullptr;
+    const mtmd_cohere_file_params named{"d", "e", "t", "a", "en", nullptr, false, true, "GPUOpenCL"};
+    const mtmd_cohere_file_params unnamed{"d", "e", "t", "a", "en", nullptr, false, true, nullptr};
+    const mtmd_cohere_file_params cpu{"d", "e", "t", "a", "en", nullptr, false, false, "GPUOpenCL"};
+    t.assert_equal("an encoder moved off the named device is reported", true,
+                   mtmd_cohere_left_named_device(named, elsewhere, loaded));
+    t.assert_equal("an encoder on the named device is accepted", false,
+                   mtmd_cohere_left_named_device(named, loaded, loaded));
+    t.assert_equal("the default device keeps the CPU retry", false,
+                   mtmd_cohere_left_named_device(unnamed, elsewhere, loaded));
+    t.assert_equal("a CPU run ignores the device name", false,
+                   mtmd_cohere_left_named_device(cpu, elsewhere, loaded));
 }
 
 MAKE_TEST(test_cohere_direct_subsampling_backends) {

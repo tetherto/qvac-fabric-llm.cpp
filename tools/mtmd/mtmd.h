@@ -587,6 +587,8 @@ enum mtmd_audio_code_predictor_coreml_status {
 
 MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
 
+MTMD_API ggml_backend_dev_t mtmd_get_backend_device(const mtmd_context * ctx);
+
 // read a named tensor of the gen audio model as F32, returns the element count (0 if not found), out may be null to query the size
 MTMD_API size_t mtmd_gen_audio_read_tensor(mtmd_context * ctx, const char * name, float * out, size_t n_max);
 // name of the idx-th predefined voice, nullptr when idx is out of range; idx 0 is the default voice

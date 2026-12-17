@@ -3244,6 +3244,10 @@ static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audi
     return 0;
 }
 
+ggml_backend_dev_t mtmd_get_backend_device(const mtmd_context * ctx) {
+    return ctx && ctx->backends ? ggml_backend_get_device(ctx->backends->backend) : nullptr;
+}
+
 enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx) {
     return ctx && ctx->ctx_gen_a ? ctx->ctx_gen_a->qwen3tts_coreml_status.load() : MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF;
 }

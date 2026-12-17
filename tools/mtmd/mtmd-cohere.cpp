@@ -426,7 +426,7 @@ ggml_backend_dev_t select_shared_device(const mtmd_cohere_file_params & request)
     if (!request.use_gpu) {
         return nullptr;
     }
-    if (!request.device || !*request.device) {
+    if (!mtmd_cohere_names_device(request)) {
         return mtmd_select_device(true, nullptr);
     }
     const auto device = ggml_backend_dev_by_name(request.device);
@@ -434,6 +434,13 @@ ggml_backend_dev_t select_shared_device(const mtmd_cohere_file_params & request)
         throw std::invalid_argument(std::string("unknown device ") + request.device + ", available: " + available_devices());
     }
     return device;
+}
+
+void require_encoder_on_named_device(const mtmd_cohere_file_params & request, ggml_backend_dev_t device,
+                                     const mtmd_context * encoder) {
+    if (mtmd_cohere_left_named_device(request, device, mtmd_get_backend_device(encoder))) {
+        throw std::runtime_error(std::string("the Cohere encoder does not fit on ") + request.device);
+    }
 }
 
 json run_file(const mtmd_cohere_file_params & request) {
@@ -473,6 +480,7 @@ json run_file(const mtmd_cohere_file_params & request) {
     if (!audio) {
         throw std::runtime_error("cannot load the Cohere encoder");
     }
+    require_encoder_on_named_device(request, device, audio.get());
     const auto media = mtmd_helper_bitmap_init_from_file(audio.get(), request.audio, false, mtmd_helper_init_opt_default());
     const mtmd::bitmap_ptr bitmap(media.bitmap);
     const mtmd_helper::video_ptr video(media.video_ctx);

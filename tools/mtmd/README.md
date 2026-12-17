@@ -56,8 +56,10 @@ pass. The second aligns a supplied transcript and loads only the text vocabulary
 from the decoder GGUF. Use `ja` or `zh` for piece-level timestamps, or `auto`
 to infer segmentation from the transcript. Prefix the arguments with `--cpu` to
 run on CPU, or with `--device NAME` to run the encoder and the decoder on one
-ggml device. An unknown name fails and lists the available devices. Without
-either flag the default GPU device runs both.
+ggml device. An unknown name fails and lists the available devices, and so
+does a named device that cannot hold the encoder. Without either flag the
+default GPU device runs both, and the encoder moves to the CPU when it does not
+fit there.
 
 The terminal output lists each word with its time in seconds. With `--json`,
 each entry includes both the CTC span and the final span. The `refined` flag

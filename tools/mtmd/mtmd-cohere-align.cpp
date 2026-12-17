@@ -27,6 +27,15 @@ struct cli_options {
     int first = 1;
 };
 
+constexpr std::string_view option_prefix = "-";
+
+const char * option_value(int argc, char ** argv, int index) {
+    if (index >= argc || !*argv[index] || std::string_view(argv[index]).rfind(option_prefix, 0) == 0) {
+        return nullptr;
+    }
+    return argv[index];
+}
+
 cli_options parse_flags(int argc, char ** argv) {
     cli_options options;
     for (; options.first < argc; ++options.first) {
@@ -34,11 +43,12 @@ cli_options parse_flags(int argc, char ** argv) {
         if (flag == "--cpu") {
             options.gpu = false;
         } else if (flag == "--device") {
-            options.missing_device = options.first + 1 >= argc || !*argv[options.first + 1];
+            options.device = option_value(argc, argv, options.first + 1);
+            options.missing_device = !options.device;
             if (options.missing_device) {
                 break;
             }
-            options.device = argv[++options.first];
+            ++options.first;
         } else if (flag == "--json") {
             options.json = true;
         } else if (flag == "--help" || flag == "-h") {

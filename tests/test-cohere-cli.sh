@@ -27,6 +27,13 @@ if [[ $status != 2 ]] || ! grep -q -- '--device requires a name' "$log"; then
 fi
 
 status=0
+"$bin/cohere-cli" --cpu --device --json "$decoder" "$encoder" "$tokenizer" "$audio" en verbatim >"$log" 2>&1 || status=$?
+if [[ $status != 2 ]] || ! grep -q -- '--device requires a name' "$log"; then
+    cat "$log" >&2
+    exit 1
+fi
+
+status=0
 "$bin/cohere-cli" --device NoSuchDevice "$decoder" "$encoder" "$tokenizer" "$audio" en verbatim >"$log" 2>&1 || status=$?
 if [[ $status != 1 ]] || ! grep -q 'unknown device NoSuchDevice, available: ' "$log"; then
     cat "$log" >&2
