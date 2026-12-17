@@ -41,6 +41,9 @@ QVAC_SERVER_API qvac_fabric_server * qvac_fabric_server_create_cooperative_ex(
 QVAC_SERVER_API int qvac_fabric_server_submit_cooperative(
     qvac_fabric_server * server, uint64_t job, const char * payload, size_t size, char * error, size_t error_size);
 enum { QVAC_FABRIC_SERVER_GENERATION_PARAMS_INVALID = -4 };
+// A prompt that leaves no room in its slot's context. The error is the engine's
+// "context overflow: ..." detail; each addon formats its own message from it.
+enum { QVAC_FABRIC_SERVER_CONTEXT_OVERFLOW = -5 };
 // The host stages binary parts separately from the JSON envelopes. Buffers are
 // borrowed during submission and follow the order of media markers in history.
 QVAC_SERVER_API int qvac_fabric_server_submit_cooperative_media(

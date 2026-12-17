@@ -159,6 +159,10 @@ struct generation_parameter_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+struct context_overflow_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 constexpr int max_top_logprobs = 50;
 
 std::string expected_property_type(const std::string & key, const char * type) {
@@ -176,6 +180,9 @@ template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     } catch (const generation_parameter_error & e) {
         set_error(error, size, e.what());
         return QVAC_FABRIC_SERVER_GENERATION_PARAMS_INVALID;
+    } catch (const context_overflow_error & e) {
+        set_error(error, size, e.what());
+        return QVAC_FABRIC_SERVER_CONTEXT_OVERFLOW;
     } catch (const std::invalid_argument & e) {
         diagnostic("invalid_argument", {
                                            { "message", e.what() }
@@ -711,7 +718,25 @@ server_http_req request(const json & body, const std::function<bool()> & stop) {
     return req;
 }
 
+// A context overflow keeps only the engine's detail; the binding names it.
+void throw_if_context_overflow(const json & error) {
+    if (error.is_object() && json_value(error, "type", std::string()) == "exceed_context_size_error") {
+        throw context_overflow_error(json_value(error, "message", std::string("context overflow")));
+    }
+}
+
 void check_response(const server_http_res & response) {
+    if (response.status == 400) {
+        json body;
+        try {
+            body = json::parse(response.data);
+        } catch (const std::exception &) {
+            // Not a llama-server error body; reported as is below.
+        }
+        if (body.is_object() && body.contains("error")) {
+            throw_if_context_overflow(body.at("error"));
+        }
+    }
     if (response.status == 400 || response.status == 422) {
         throw std::invalid_argument(response.data);
     }
@@ -1076,6 +1101,9 @@ void run_group(qvac_fabric_server &                       server,
                 }
                 if (status == -2) {
                     throw std::invalid_argument(error);
+                }
+                if (status == QVAC_FABRIC_SERVER_CONTEXT_OVERFLOW) {
+                    throw context_overflow_error(error);
                 }
                 if (status != 0) {
                     throw std::runtime_error(error);
@@ -2330,6 +2358,7 @@ int qvac_fabric_server_run_ex(qvac_fabric_server *             server,
                 }
                 const json event = json::parse(line.substr(6));
                 if (event.contains("error")) {
+                    throw_if_context_overflow(event.at("error"));
                     throw std::runtime_error(event.at("error").dump());
                 }
                 if (event.contains("tokens_predicted")) {
