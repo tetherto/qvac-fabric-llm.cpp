@@ -1743,6 +1743,36 @@ static void test_shared_buffers_tensor_extras(size_t max_buffer_size) {
     GGML_ASSERT(backend.context->tensor_extras.empty());
 }
 
+// Two buffer ids of one buffer type share a buffer. The size measured without allocating must count
+// it once, at its first id, as ggml_gallocr_get_buffer_size does after a real reservation.
+static void test_reserve_size_shared_buffer_type() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[] = { &backend.buffer_type, &backend.buffer_type };
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x = make_input_with_size(ctx, 32);
+    ggml_tensor * y = ggml_scale(ctx, x, 2.0f);
+    ggml_tensor * z = ggml_scale(ctx, y, 2.0f);
+    ggml_set_output(z);
+    ggml_build_forward_expand(graph, z);
+    GGML_ASSERT(ggml_graph_n_nodes(graph) == 2);
+    const int node_buffer_ids[] = { 0, 1 };
+    const int leaf_buffer_ids[] = { 0 };
+
+    size_t sizes[2] = { SIZE_MAX, SIZE_MAX };
+    ggml_gallocr_ptr measured = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_reserve_n_size(measured.get(), graph, node_buffer_ids, leaf_buffer_ids, sizes);
+    GGML_ASSERT(backend.context->allocated_total() == 0);
+
+    ggml_gallocr_ptr reserved = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    GGML_ASSERT(ggml_gallocr_reserve_n(reserved.get(), graph, node_buffer_ids, leaf_buffer_ids));
+    GGML_ASSERT(sizes[0] > 0);
+    GGML_ASSERT(sizes[0] == ggml_gallocr_get_buffer_size(reserved.get(), 0));
+    GGML_ASSERT(sizes[1] == 0);
+    GGML_ASSERT(sizes[1] == ggml_gallocr_get_buffer_size(reserved.get(), 1));
+    GGML_ASSERT(sizes[0] + sizes[1] == backend.context->allocated_total());
+}
+
 static void test_farthest_point_sample_meta_fallback() {
     ggml_backend_load_all();
     auto cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -1825,6 +1855,7 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_shared_buffers", test_shared_buffers);
+    run("test_reserve_size_shared_buffer_type", test_reserve_size_shared_buffer_type);
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
     run("test_device_alloc_deps_fusion_layout", test_device_alloc_deps_fusion_layout);

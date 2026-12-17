@@ -6,6 +6,8 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-hexagon.h"
+#include "../ggml/src/ggml-impl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -323,6 +325,10 @@ struct llama_moe_cache::impl {
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
+        bool is_hexagon = false;
+        ggml_backend_hexagon_upload_experts_v1_t upload_experts = nullptr;
+        ggml_backend_hexagon_upload_experts_v1_t pack_experts = nullptr;
+        void (*submit)(ggml_backend_t) = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -340,6 +346,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        bool tiled_experts = false;
         moe_cache_lru lru;
     };
 
@@ -364,6 +371,10 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t parallel_uploads = 0;
+        size_t overlapped_uploads = 0;
+        int64_t route_us = 0;
+        int64_t upload_us = 0;
     };
 
     static constexpr int64_t max_batch = 32;
@@ -383,6 +394,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    std::vector<ggml_backend_hexagon_expert_upload_v1> pending_uploads;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -390,6 +402,7 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+    bool timing = std::getenv("LLAMA_MOE_CACHE_TIMING") != nullptr;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -402,11 +415,23 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool automatic) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
-            const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                auto & d = devices.emplace_back();
-                d.backend = backends[i];
-                d.buft    = bufts[i];
+            ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
+            const auto dev_type = ggml_backend_dev_type(dev);
+            if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto & d = devices.emplace_back();
+            d.backend = backends[i];
+            d.buft    = bufts[i];
+            d.is_hexagon = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "HTP") == 0;
+            if (d.is_hexagon) {
+                d.upload_experts = reinterpret_cast<ggml_backend_hexagon_upload_experts_v1_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_upload_experts_v1"));
+                d.pack_experts = reinterpret_cast<ggml_backend_hexagon_upload_experts_v1_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_pack_experts_v1"));
+                d.submit = reinterpret_cast<decltype(d.submit)>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_submit_v1"));
             }
         }
         if (devices.empty()) {
@@ -436,6 +461,10 @@ struct llama_moe_cache::impl {
                 it = groups.end() - 1;
                 it->id  = id;
                 it->ref = experts;
+                it->tiled_experts = it_dev->is_hexagon && std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * w) {
+                    return (w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_IQ2_XXS) &&
+                           ggml_is_contiguous(w) && w->ne[1] % 32 == 0 && w->ne[3] == 1;
+                });
             }
             it->layers.push_back(il);
             for (const ggml_tensor * t : experts) {
@@ -515,7 +544,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+            n_tensors[g.id] += g.ref.size() * (g.tiled_experts ? 1 : 1 + g.layers.size());
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
@@ -569,8 +598,11 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
-                    ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    ggml_tensor * cached = bank;
+                    if (!g.tiled_experts) {
+                        cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                        ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
@@ -745,6 +777,10 @@ struct llama_moe_cache::impl {
         if (backend != devices[g.id].backend) {
             return 0;
         }
+        // Canonical slice offsets do not address the tiles in a Hexagon bank.
+        if (g.tiled_experts) {
+            return 0;
+        }
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
@@ -779,16 +815,19 @@ struct llama_moe_cache::impl {
         const bool    has_cpu = it->second.second;
         layer & l = layers[il];
         group & g = groups[l.ig];
+        const device & d = devices[g.id];
 
-        GGML_ASSERT(backend == devices[g.id].backend);
+        GGML_ASSERT(backend == d.backend);
 
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
+        int lookup_index = -1;
         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
                 lookup = node;
+                lookup_index = i;
             }
         }
         GGML_ASSERT(lookup != nullptr);
@@ -808,8 +847,10 @@ struct llama_moe_cache::impl {
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
         ids.resize(ggml_nelements(sel));
+        const int64_t route_start = timing ? ggml_time_us() : 0;
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const int64_t route_us = timing ? ggml_time_us() - route_start : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -839,6 +880,9 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        const int64_t upload_start = timing ? ggml_time_us() : 0;
+        const auto upload_experts = g.tiled_experts ? d.upload_experts : nullptr;
+        pending_uploads.clear();
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -849,9 +893,41 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
+                const ggml_backend_hexagon_expert_upload_v1 upload = {
+                    bank, (const uint8_t *) w->data + fills[i].expert * expert_size, fills[i].slot * expert_size, n * expert_size,
+                };
+                if (upload_experts) {
+                    pending_uploads.push_back(upload);
+                } else {
+                    ggml_backend_tensor_set_async(backend, upload.tensor, upload.data, upload.offset, upload.size);
+                }
+                bytes += upload.size;
                 i += n;
+            }
+        }
+        bool overlap = lookup_index > 0 && pending_uploads.size() > 1 && d.pack_experts && d.submit &&
+            (lookup->flags & GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY) &&
+            (ggml_graph_node(graph, 0)->flags & GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX);
+        for (int i = 0; overlap && i < lookup_index; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            overlap = node->buffer != d.buf.get() && std::none_of(node->src, node->src + GGML_MAX_SRC, [&](const ggml_tensor * input) {
+                return input && input->buffer == d.buf.get();
+            });
+        }
+        if (overlap) {
+            ggml_cgraph prefix = ggml_graph_view(graph, 0, lookup_index);
+            overlap = ggml_backend_graph_compute_async(backend, &prefix) == GGML_STATUS_SUCCESS;
+            if (overlap) {
+                d.submit(backend);
+                *graph = ggml_graph_view(graph, lookup_index, n_nodes);
+            }
+        }
+        const auto upload = overlap ? d.pack_experts : upload_experts;
+        const bool uploaded_in_parallel = !pending_uploads.empty() &&
+            upload(backend, pending_uploads.data(), pending_uploads.size());
+        if (!pending_uploads.empty() && !uploaded_in_parallel) {
+            for (const auto & upload : pending_uploads) {
+                ggml_backend_tensor_set_async(backend, upload.tensor, upload.data, upload.offset, upload.size);
             }
         }
 
@@ -860,6 +936,12 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        st.parallel_uploads += uploaded_in_parallel;
+        st.overlapped_uploads += overlap && uploaded_in_parallel;
+        if (timing) {
+            st.route_us  += route_us;
+            st.upload_us += ggml_time_us() - upload_start;
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -875,6 +957,10 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            if (st.route_us > 0 || st.upload_us > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: %s: route wait and read %.3f ms, expert upload %.3f ms, %zu parallel uploads, %zu overlapped\n",
+                    name, st.route_us/1000.0, st.upload_us/1000.0, st.parallel_uploads, st.overlapped_uploads);
+            }
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -894,7 +980,18 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
-llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+bool llama_moe_cache::can_overlap(int32_t il) const {
+    const int32_t ig = pimpl->layers[il].ig;
+    if (ig < 0 || pimpl->cpu_share > 0.0f) {
+        return false;
+    }
+    const auto & g = pimpl->groups[ig];
+    const auto & d = pimpl->devices[g.id];
+    return g.tiled_experts && d.upload_experts && d.pack_experts && d.submit;
+}
+
+llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer,
+        ggml_tensor * selected_experts, ggml_tensor * independent) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
@@ -938,6 +1035,20 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
+
+    if (independent && selected_experts->ne[1] == 1 && cpu_map == nullptr && can_overlap(il)) {
+        ggml_build_forward_expand(g.gf, ids);
+        const int start = ggml_graph_n_nodes(g.gf);
+        ggml_build_forward_expand(g.gf, independent);
+        for (int i = start; i < ggml_graph_n_nodes(g.gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(g.gf, i);
+            if (node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+                node->flags |= GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX;
+                slots->flags |= GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY;
+                break;
+            }
+        }
+    }
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);

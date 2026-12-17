@@ -393,34 +393,58 @@ struct mtmd_graph_qwen3tts_spkenc : mtmd_graph {
 };
 
 struct mtmd_graph_qwen3tts_gen : mtmd_graph {
-    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, int top_k, float top_p)
-        : mtmd_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p) {}
+    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
+                          int top_k, float top_p, float temp, int64_t wav_frames, bool split_dac,
+                          std::vector<uint8_t> * compute_meta)
+        : mtmd_graph(ctx, img, compute_meta), gen_process(gen_process), top_k(top_k), top_p(top_p), temp(temp),
+          wav_frames(wav_frames), split_dac(split_dac), backend(ctx->backends.backend) {}
     ggml_cgraph * build() override;
 
     // which sub-graph build() constructs, fixed at graph-build time
     mtmd_subctx_gen_process gen_process;
+    ggml_cgraph * build_codes();
+    ggml_cgraph * build_wav();
+    // MTMD_SUBCTX_GEN_PROCESS_TOKENIZE: reference clip -> codes and their talker input rows
+    ggml_cgraph * build_ref_encoder();
+    ggml_tensor * nearest_code(ggml_tensor * x, ggml_tensor * codebook) const;
+
+    // reference encoder transformer, see encoder_config in speech_tokenizer/config.json
+    static constexpr int   ref_enc_n_head     = 8;
+    static constexpr float ref_enc_eps        = 1e-5f;
+    static constexpr float ref_enc_rope_theta = 10000.0f;
+    // power of two, so the rescale is exact
+    static constexpr float htp_ffn_down_in_scale = 1.0f / 32.0f;
 
     // sampling params, fixed at graph-build time (GEN_CODE only)
     int   top_k;
     float top_p;
+    float temp;
+    int64_t wav_frames;
+    bool split_dac;
+    ggml_backend_t backend;
 
     //
     // code_gen: backbone hidden state + sampled code0 -> 16 RVQ codes
     // MTP-style code predictor, one token per codebook
     //
     struct code_gen : mtmd_graph {
-        code_gen(const mtmd_graph & parent, int top_k, float top_p)
-            : mtmd_graph(parent), top_k(top_k), top_p(top_p) {}
+        code_gen(const mtmd_graph & parent, int top_k, float top_p, float temp = 1.0f)
+            : mtmd_graph(parent), top_k(top_k), top_p(top_p), temp(temp) {}
         ggml_cgraph * build() override { GGML_ABORT("call prefill()/step() instead"); }
 
         int   top_k;
         float top_p;
+        float temp;
+        // scale for the FFN down-projection input, so the intermediate fits in F16 on backends that convert it
+        float ffn_down_in_scale = 1.0f;
+        ggml_tensor * positions = nullptr;
+        ggml_tensor * attention_mask = nullptr;
 
         ggml_tensor * cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const;
         ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;
 
-        ggml_tensor * const_i32(ggml_tensor * anchor, float value) const;
-        ggml_tensor * causal_mask_row(int64_t n_kv_pad, int pos) const;
+        ggml_tensor * position(int pos, int count = 1) const;
+        ggml_tensor * causal_mask_rows(int pos, int count = 1) const;
         ggml_tensor * project_in(ggml_tensor * cur) const;
 
         ggml_tensor * layer_forward(
@@ -431,7 +455,6 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
                 ggml_tensor *& k_cache_layer,
                 ggml_tensor *& v_cache_layer,
                 int64_t n_kv_pad,
-                int pos,
                 int il) const;
 
         void prefill(
@@ -457,6 +480,10 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         code2wav(const mtmd_graph & parent) : mtmd_graph(parent) {}
         ggml_cgraph * build() override { GGML_ABORT("call decode() instead"); }
 
+        using enable_conv_1d_mm_fn = bool (*)(ggml_backend_t, ggml_tensor *);
+        enable_conv_1d_mm_fn enable_conv_1d_mm = nullptr;
+        ggml_backend_t conv_backend = nullptr;
+
         // state_in: previous call's persisted state, by slot name (see list_c2w_state_slots())
         std::map<std::string, ggml_tensor *> state_in;
         // state_out: this call's state to persist, added to the graph outputs by build()
@@ -464,6 +491,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
 
         // stateful conv ops: read/update their state via state_in/state_out[state_name]
         ggml_tensor * causal_conv1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int dilation, const std::string & state_name) const;
+        ggml_tensor * conv1d(ggml_tensor * x, ggml_tensor * w, int dilation) const;
         ggml_tensor * causal_conv1d_dw(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, const std::string & state_name) const;
         ggml_tensor * causal_conv_transpose1d(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, int stride, const std::string & state_name) const;
         ggml_tensor * snake(ggml_tensor * x, ggml_tensor * alpha, ggml_tensor * beta) const;
@@ -477,7 +505,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
         bool gelu_erf = false;
 
         // inp_codes [1, n_codes] I32 -> this frame's audio samples [n_samples] F32, clamped to [-1, 1]
-        ggml_tensor * decode(ggml_tensor * inp_codes) const;
+        ggml_tensor * decode(ggml_tensor * inp_codes, bool split_dac = false) const;
     };
 };
 
@@ -488,6 +516,10 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
 struct mtmd_graph_pockettts_seanet : mtmd_graph {
     mtmd_graph_pockettts_seanet(const mtmd_graph & parent) : mtmd_graph(parent) {}
     ggml_cgraph * build() override { GGML_ABORT("call encode()/decode() instead"); }
+    // qwen3tts reference codes: the output is quantized, so the im2col is F32 (the kernels must be F32 too)
+    bool f32_im2col = false;
+    // qwen3tts reference codes: pad_replicate also repeats the last frame on the right, like MimiConv1d
+    bool pad_replicate_end = false;
 
     // per-call streaming state, keyed by slot name (see list_pockettts_state_slots)
     std::map<std::string, ggml_tensor *> state_in;
@@ -507,11 +539,22 @@ struct mtmd_graph_pockettts_seanet : mtmd_graph {
 };
 
 // mimi encoder + speaker_proj: reference waveform -> voice conditioning rows
+// the qwen3tts reference encoder reuses encode() with its own transformer options
 struct mtmd_graph_pockettts_spkenc : mtmd_graph {
     mtmd_graph_pockettts_spkenc(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    mtmd_graph_pockettts_spkenc(const mtmd_graph & parent) : mtmd_graph(parent) {}
     ggml_cgraph * build() override;
 
+    int         tfm_n_head     = n_head;
+    float       tfm_eps        = eps;
+    float       tfm_rope_theta = hparams.rope_theta;
+    int         tfm_rope_type  = GGML_ROPE_TYPE_NORMAL;
+    ffn_op_type tfm_ffn_type   = FFN_GELU;
+
     ggml_tensor * tfm_layer_forward(ggml_tensor * cur, const mtmd_layer & layer, ggml_tensor * inp_pos, ggml_tensor * kq_mask, int il) const;
+
+    // waveform [n_samples, 1] -> [n_frames, C], at the frame rate after model.downsample_w
+    ggml_tensor * encode(const mtmd_graph_pockettts_seanet & seanet, ggml_tensor * x, const std::vector<mtmd_layer> & layers);
 };
 
 //
@@ -541,7 +584,7 @@ struct c2w_state_slot {
     int64_t     ne1;
     bool        in_place = false; // graph writes the slot directly, no state_in/state_out copy
 };
-std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model, bool split_dac = false);
 
 // drama3: tower KV slots, then list_c2w_state_slots()
 std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);

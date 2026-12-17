@@ -21,3 +21,21 @@ def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     assert [t.name for t in tensors] == ["first", "last"]
     np.testing.assert_array_equal(tensors[0].data, data)
     np.testing.assert_array_equal(tensors[1].data, data + 200)
+
+
+def test_qwen3tts_voice_metadata(tmp_path):
+    path = tmp_path / "voice.gguf"
+    writer = GGUFWriter(path, "clip")
+    writer.add_gen_audio_qwen3tts_supports_instructions(True)
+    writer.add_gen_audio_qwen3tts_voice_language("dylan", "sichuan")
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.close()
+
+    reader = GGUFReader(path)
+    supports_instructions = reader.get_field("clip.gen.audio.qwen3tts.supports_instructions")
+    voice_language = reader.get_field("clip.gen.audio.qwen3tts.voice_language.dylan")
+    assert supports_instructions is not None
+    assert voice_language is not None
+    assert supports_instructions.contents() is True
+    assert voice_language.contents() == "sichuan"

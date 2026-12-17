@@ -5,7 +5,7 @@ Part of the [speech-stack documentation](../README.md).
 ## Shared runtime
 
 The umbrella resolves one installed fabric ggml (the `ggml/` tree of
-[qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp), the
+[qvac-fabric](https://github.com/tetherto/qvac-fabric), the
 same ggml the LLM stack ships) before adding the engines. Every enabled engine
 consumes that dependency; the ggml tree inside the Whisper subtree is not
 compiled by the umbrella. Direct engine builds may instead stage their own
@@ -16,7 +16,7 @@ Whisper          Parakeet          TTS          AudioGen
    |                 |             |              |
    +-----------------+-------------+--------------+
                      |
-       qvac-fabric ggml (qvac-fabric-llm.cpp/ggml)
+       Shared ggml (qvac-fabric/ggml)
                      |
        CPU / Metal / Vulkan / OpenCL / CUDA / Hexagon
 
