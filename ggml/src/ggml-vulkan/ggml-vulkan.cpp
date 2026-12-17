@@ -413,9 +413,13 @@ static void ggml_vk_irq_keeper_pin(pthread_t thread, int cpu) {
     pthread_setname_np(thread, "vk-irq-keeper");
 }
 
+static bool ggml_vk_irq_keeper_default_on(const vk_device & device) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && strstr(device->properties.deviceName.data(), "GFX1151") != nullptr;
+}
+
 static void ggml_vk_start_irq_keeper(vk_device & device) {
     const char * env = getenv("GGML_VK_IRQ_KEEPER");
-    if (!ggml_vk_irq_keeper_wanted(env, device->vendor_id == VK_VENDOR_ID_AMD && device->uma)) {
+    if (!ggml_vk_irq_keeper_wanted(env, ggml_vk_irq_keeper_default_on(device))) {
         return;
     }
     const int cpu = ggml_vk_irq_cpu("/sys", "/proc", ggml_backend_vk_get_device_pci_id((int) device->idx));
@@ -27676,7 +27680,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_get_rows_bcast = nullptr;
         const char *fusion_string {};
         // These private-input GEMMs were selected at the producer, before its F32 write was elided.
-        // These private-input GEMMs were selected at the producer, before its F32 write was elided.
         const bool reserved_hc = (ctx->hc_norm.up &&
                 (cgraph->nodes[i] == ctx->hc_producer_consumer || cgraph->nodes[i] == ctx->hc_norm.up)) ||
                 cgraph->nodes[i] == ctx->gdn_f16b_consumer;
@@ -31021,7 +31024,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const ggml_tensor * k_rows = op->src[4];
                 if (k_rows != nullptr &&
                     (k_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(k_rows) ||
-                     (vk_tensor_offset(k_rows) + k_rows->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0)) {
+                     k_rows->view_offs % device->properties.limits.minStorageBufferOffsetAlignment != 0)) {
                     return false;
                 }
                 const ggml_tensor * q = op->src[0];

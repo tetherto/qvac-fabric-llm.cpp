@@ -15,10 +15,10 @@
 #include <fstream>
 #endif
 
-// GGML_VK_IRQ_KEEPER: "0" off, other values on; unset: on for AMD integrated GPUs, where every host wait on the GPU
+// GGML_VK_IRQ_KEEPER: "0" off, other values on; unset: on for gfx1151, where every host wait on the GPU
 // paid the deep idle exit of the CPU that takes its interrupts
-static inline bool ggml_vk_irq_keeper_wanted(const char * env, bool amd_integrated) {
-    return env ? atoi(env) != 0 : amd_integrated;
+static inline bool ggml_vk_irq_keeper_wanted(const char * env, bool default_on) {
+    return env ? atoi(env) != 0 : default_on;
 }
 
 // the first CPU of a kernel CPU list such as "12", "12-13" or "0-3,8"; -1 when the list names none
