@@ -69,9 +69,11 @@ jobs:
       - name: Install GoogleTest on macOS
         if: runner.os == 'macOS'
         run: brew install googletest
-      - name: Configure vision against Fabric ggml
+      - name: Configure vision with WorldGround3D
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF \
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=ON \
+            -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DVISION_WORLDGROUND3D=ON \
             -DFABRIC_BUILD_VISION=ON -DVISION_BUILD_TESTS=ON ${{ matrix.options }}
       - run: cmake --build build --config Release --target test-vision --parallel 3
       - uses: actions/setup-node@v6

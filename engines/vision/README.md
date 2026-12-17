@@ -3,6 +3,8 @@
 `fabric-vision` is a C++20 static library built against Fabric's ggml target.
 It contains the native inference code from
 [`@qvac/classification-ggml`](https://github.com/tetherto/qvac/tree/407dfdf5b2b589b1259fcfc527d4f368b14d1abb/packages/classification-ggml).
+The [WorldGround3D implementation](https://github.com/tetherto/qvac/pull/6347) also uses
+Fabric's llama, llama-common and mtmd libraries.
 The SDK owns the JavaScript bindings, job scheduling and model converters.
 The engine has no Bare or inference-addon dependency.
 
@@ -14,7 +16,17 @@ SDK's pinned stb revision if needed. For offline builds, pass
 `-DVISION_STB_INCLUDE_DIR=/path/to/stb`.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF -DFABRIC_BUILD_VISION=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF -DFABRIC_BUILD_VISION=ON -DVISION_WORLDGROUND3D=OFF
+cmake --build build --config Release --target fabric-vision -j
+```
+
+For all six models, enable WorldGround3D and the llama runtime in the same build.
+The ggml-only configuration above keeps the original five models.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_VISION=ON \
+    -DBUILD_LLAMA=ON -DVISION_WORLDGROUND3D=ON -DLLAMA_BUILD_TOOLS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF
 cmake --build build --config Release --target fabric-vision -j
 ```
 
@@ -51,6 +63,13 @@ Reuse a loaded model for subsequent calls. The table uses names relative to
 | [bridgedepth::BridgeDepthModel](model-interface/bridgedepth/BridgeDepthModel.hpp) | `bridgedepth::StereoInput` | `bridgedepth::DisparityOutput` at the original resolution |
 | [cleanpose::CleanPoseModel](model-interface/cleanpose/CleanPoseModel.hpp) | `cleanpose::PoseInput` | `cleanpose::PoseOutput` with rotation, translation, size and keypoints |
 | [rtmdet::RtmDetModel](model-interface/rtmdet/RtmDetModel.hpp) | `rtmdet::SegmentationInput` | `rtmdet::SegmentationOutput` with boxes, scores and packed masks |
+| [worldground3d::WorldGround3DModel](model-interface/worldground3d/WorldGround3DModel.hpp) | `worldground3d::DetectInput` | `worldground3d::DetectOutput` with 2D and 3D boxes for category, referring and visual queries |
+
+For WorldGround3D, pass the head, text and projector GGUFs from the same
+[bundle](https://github.com/tetherto/qvac/blob/222173aaefe749a9e519c0b84e89bf3a3ec171c9/packages/classification-ggml/docs/worldground3d-conversion.md)
+to `worldground3d::Config`. For a fit check, use the head as the model path,
+supply the source image dimensions, and pass the text and projector paths
+after `maxInstances`.
 
 MobileNet runs on CPU. The other models accept a ggml device name or an empty
 string for automatic selection. Use [`fit::assessModelFit`](model-interface/ModelFit.hpp)
@@ -96,6 +115,14 @@ RTMDet, or `1` to require all six external checkpoints. Missing required paths
 fail the affected tests. The Linux dynamic backend job downloads the public
 models and checks their SHA-256 digests. Pushes to `temp-12429` and manual runs
 also test the full set from the SDK bucket, including BridgeDepth and CleanPose.
+
+With `VISION_WORLDGROUND3D=ON`, the suite uses a converted tiny head and
+synthetic bundles to test loading, queries, cancellation, decoding and fit.
+For full model tests, set `QVAC_WORLDGROUND3D_HEAD`, `QVAC_WORLDGROUND3D_TEXT`
+and `QVAC_WORLDGROUND3D_MMPROJ` to the three GGUF paths. Set
+`QVAC_WORLDGROUND3D_PACK` to the [reference pack](test/unit/worldground3d_reference.hpp)
+directory for comparisons and `QVAC_WORLDGROUND3D_BACKEND` to select a device.
+These optional files are separate from the six checkpoints above.
 
 With Clang and libFuzzer, configure with `-DVISION_BUILD_FUZZING=ON` and build
 `vision-preprocess-fuzz`. It accepts a corpus of JPEG and PNG files or RGB
