@@ -1168,7 +1168,8 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const int64_t n_codes = ctx->model.gen_code_head_w->ne[2] + 1;
                 const int64_t wav_frames = gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV
                     ? params->codes->size() / n_codes : 1;
-                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames, compute_meta);
+                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames,
+                                                                  params && params->split_dac, compute_meta);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {
@@ -1186,6 +1187,11 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_PARAKEET:
             {
                 builder = std::make_unique<mtmd_graph_parakeet>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                builder = std::make_unique<mtmd_graph_cohere_asr_v2>(
+                    ctx, img, params && params->alignment, !params || params->out_embd);
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {

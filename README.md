@@ -17,7 +17,7 @@
 
 </div>
 
-`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and server hardware. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
+`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and any edge device. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion, vision and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
 
 ---
 
@@ -28,6 +28,7 @@
 | [LLM](#llm-engine) | repository root (`src/`, `tools/`, `common/`) | Text and multimodal chat, an OpenAI-compatible server, embeddings, LoRA fine-tuning, inference spread across machines | on by default (`BUILD_LLAMA=ON`) |
 | [Speech and audio](#speech-and-audio-engines) | [`engines/speech/`](engines/speech/README.md) | Speech-to-text, speaker diarization, end-of-turn detection, text-to-speech, voice cloning, sound effects, speech-to-speech, speech enhancement, music generation, and a voice conversation pipeline | `-DFABRIC_BUILD_SPEECH=ON` |
 | [Diffusion](#diffusion-engine) | [`engines/diffusion/`](engines/diffusion/README.md) | Text-to-image, image editing, text- and image-to-video, upscaling | `-DFABRIC_BUILD_DIFFUSION=ON` |
+| [Vision](#vision-engine) | [`engines/vision/`](engines/vision/README.md) | Image classification, place recognition, stereo depth, object pose estimation and instance segmentation | `-DFABRIC_BUILD_VISION=ON` |
 | [Translation](#translation-engine) | [`engines/translation/`](engines/translation/) | Neural machine translation libraries (Bergamot and IndicTrans) | `-DFABRIC_BUILD_TRANSLATION=ON` |
 
 The flags combine: one configure can build any set of engines. Add `-DBUILD_LLAMA=OFF` to build only `ggml` and the engines you selected.
@@ -277,6 +278,17 @@ curl -L -o models/flux2-vae.safetensors \
 Add `--offload-to-cpu` when GPU memory is short. The [FLUX.2 guide](engines/diffusion/docs/flux2.md) covers the larger klein 9B and FLUX.2-dev models and image editing with `-r`. `sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
 
 Diffusion requires at least 160 bytes for GGML tensor names, so enabling it sets `GGML_MAX_NAME=160` for the whole build. Build GGML and all of its consumers together with the same `GGML_MAX_NAME` setting. To build the engine on its own against an installed compatible GGML, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`. Add `-DSD_BUILD_TESTS=ON` and run `ctest --test-dir build/engines/diffusion -C Release` for the model-free tests.
+
+---
+
+## Vision Engine
+
+[`fabric-vision`](engines/vision/README.md) runs MobileNetV3-Small, MegaLoc, BridgeDepth, CleanPose and RTMDet-Ins-m from GGUF files. It can also estimate the memory needed for a model and input size before loading the weights.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_VISION=ON -DBUILD_LLAMA=OFF
+cmake --build build --config Release --target fabric-vision -j
+```
 
 ---
 

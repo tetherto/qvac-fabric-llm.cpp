@@ -30,7 +30,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
-        case GGML_OP_SUM_ROWS:        return HTP_OP_SUM_ROWS;
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:            return HTP_OP_SUM_ROWS;
         case GGML_OP_POOL_2D:         return HTP_OP_POOL_2D;
         case GGML_OP_POOL_1D:         return HTP_OP_POOL_1D;
         case GGML_OP_ARGSORT:         return HTP_OP_ARGSORT;
@@ -60,7 +61,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
         case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
         case GGML_OP_TRI:             return HTP_OP_TRI;
-        case GGML_OP_PAD:             return HTP_OP_PAD;
+        case GGML_OP_PAD:
+        case GGML_OP_PAD_REFLECT_1D:  return HTP_OP_PAD;
         case GGML_OP_IM2COL:          return HTP_OP_IM2COL;
         case GGML_OP_IM2COL_3D:       return HTP_OP_IM2COL_3D;
         case GGML_OP_CONV_2D:         return HTP_OP_CONV_2D;
@@ -2127,6 +2129,20 @@ static bool htp_kparams_solve_rope(
     return true;
 }
 
+static void htp_kparams_solve_sum_rows_dma(
+    const struct ggml_hexagon_session * sess,
+    uint32_t ne00,
+    struct htp_sum_rows_kernel_params * kparams
+) {
+    const uint32_t row_size_aligned = (uint32_t) hex_round_up(ne00 * sizeof(float), 128);
+    const uint32_t rows_per_block   = (std::max)(1u, (uint32_t) (HTP_SUM_ROWS_DMA_BLOCK_BYTES / row_size_aligned));
+    const size_t   vtcm_bytes       = kparams->n_hvx * htp_sum_rows_vtcm_bytes_per_hvx(row_size_aligned, rows_per_block);
+
+    kparams->use_dma          = vtcm_bytes <= htp_session_vtcm_size(sess) ? 1 : 0;
+    kparams->rows_per_block   = rows_per_block;
+    kparams->row_size_aligned = row_size_aligned;
+}
+
 static bool htp_kparams_solve_sum_rows(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -2155,6 +2171,8 @@ static bool htp_kparams_solve_sum_rows(
     const uint32_t src0_nrows       = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t max_hvx_sess     = htp_session_n_hvx(sess);
 
+    kparams->row_scale = op->op == GGML_OP_MEAN ? 1.0f / (float) ne00 : 1.0f;
+
     if (op->op == GGML_OP_SUM) {
         const uint32_t total_elems = (uint32_t) ggml_nelements(src0);
         const uint32_t n_hvx       = (total_elems >= 1024) ? max_hvx_sess : 1;
@@ -2173,6 +2191,10 @@ static bool htp_kparams_solve_sum_rows(
         const uint32_t max_hvx     = (std::max)(1u, src0_nrows / min_rpt);
 
         kparams->n_hvx = (std::min)(max_hvx_sess, max_hvx);
+
+        if (op->op != GGML_OP_ARGMAX) {
+            htp_kparams_solve_sum_rows_dma(sess, ne00, kparams);
+        }
     }
 
     return true;
@@ -3646,12 +3668,50 @@ static bool htp_kparams_solve_im2col_3d(
     return false;
 }
 
+static bool htp_kparams_solve_pad_reflect_1d(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_pad_kernel_params * kparams
+) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * dst  = op;
+
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+
+    const uint32_t type_size      = (uint32_t) ggml_type_size(src0->type);
+    const uint32_t total_dst_rows = (uint32_t) (dst->ne[1] * dst->ne[2] * dst->ne[3]);
+    const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, total_dst_rows));
+
+    struct htp_pad_vtcm_layout layout;
+    htp_pad_vtcm_layout_build(&layout, (uint32_t) src0->ne[0] * type_size, (uint32_t) dst->ne[0] * type_size, n_hvx);
+    if (htp_session_vtcm_size(sess) < layout.total_bytes) {
+        return false;
+    }
+
+    kparams->n_hvx       = n_hvx;
+    kparams->total_rows  = total_dst_rows;
+    kparams->use_dma     = 1;
+    kparams->elem_size   = type_size;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    kparams->kernel_type = HTP_PAD_KERNEL_REFLECT_1D_DMA;
+    kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
+    kparams->div_ne1_ne2 = init_fastdiv_values((uint32_t) (dst->ne[1] * dst->ne[2]));
+
+    return true;
+}
+
 static bool htp_kparams_solve_pad(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
     struct htp_pad_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (op->op == GGML_OP_PAD_REFLECT_1D) {
+        return htp_kparams_solve_pad_reflect_1d(sess, op, kparams);
+    }
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * dst  = op;

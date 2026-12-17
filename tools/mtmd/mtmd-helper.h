@@ -13,6 +13,25 @@
 extern "C" {
 #endif
 
+#define MTMD_COHERE_FILE_API 2
+
+struct mtmd_cohere_file_params {
+    const char * decoder;
+    const char * encoder;
+    const char * tokenizer;
+    const char * audio;
+    const char * language;
+    const char * reference_text;
+    bool clean;
+    bool use_gpu;
+    const char * device;
+};
+
+MTMD_API int32_t mtmd_cohere_run_file(const struct mtmd_cohere_file_params * request, char ** output);
+MTMD_API int32_t mtmd_cohere_run_file_with_coreml(const struct mtmd_cohere_file_params * request,
+                                                const char * coreml_ffn_cache, char ** output);
+MTMD_API void mtmd_cohere_free_string(char * output);
+
 //
 // libmtmd helper functions
 //

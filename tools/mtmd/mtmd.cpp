@@ -5,6 +5,7 @@
 #include "mtmd-helper-impl.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
+#include "mtmd-cohere.h"
 #include "mtmd-image.h"
 #include "debug/mtmd-debug.h"
 
@@ -649,6 +650,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* coreml_ffn_cache  */ nullptr,
         /* audio_code_predictor_coreml_model */ nullptr,
         /* audio_code_predictor_coreml_required */ false,
+        /* audio_speaker_coreml_model */ nullptr,
+        /* audio_decoder_coreml_model */ nullptr,
     };
     return params;
 }
@@ -830,6 +833,20 @@ struct mtmd_context {
             sctx_params.warmup          = ctx_params.warmup;
             if (!no_alloc) {
                 sctx_params.mmproj_path = mmproj_fname;
+                const char * decoder = ctx_params.audio_decoder_coreml_model;
+                if (!decoder) {
+                    decoder = std::getenv("MTMD_QWEN3TTS_COREML_DECODER");
+                }
+                if (decoder) {
+                    sctx_params.audio_decoder_coreml_model = decoder;
+                }
+                const char * speaker = ctx_params.audio_speaker_coreml_model;
+                if (!speaker) {
+                    speaker = std::getenv("MTMD_QWEN3TTS_COREML_SPEAKER");
+                }
+                if (speaker) {
+                    sctx_params.audio_speaker_coreml_model = speaker;
+                }
                 const char * coreml_path = ctx_params.audio_code_predictor_coreml_model;
                 if (!coreml_path) {
                     coreml_path = std::getenv("MTMD_QWEN3TTS_COREML_MODEL");
@@ -1434,6 +1451,10 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_cohere_asr_v2>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_GEMMA4UA:
                 {
                     aud_beg = "<|audio>";
@@ -1772,21 +1793,33 @@ struct mtmd_tokenizer {
         }
 
         if (vocab != nullptr) {
-            if (add_special && llama_vocab_get_add_bos(vocab)) {
+            const llama_model * tmodel = ctx->text_model;
+            const bool is_enc_dec = mtmd_is_cohere_transcribe(tmodel);
+            llama_token tok_first = LLAMA_TOKEN_NULL;
+            if (is_enc_dec) {
+                tok_first = llama_model_decoder_start_token(tmodel);
+            } else if (llama_vocab_get_add_bos(vocab)) {
+                tok_first = llama_vocab_bos(vocab);
+            }
+            if (add_special && tok_first != LLAMA_TOKEN_NULL) {
+                size_t i_first = 0;
+                while (is_enc_dec && i_first < cur.entries.size() && cur.entries[i_first].type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                    i_first++;
+                }
                 // if first chunk is text, we add BOS token to first text chunk
                 // otherwise, create a new text chunk with BOS token
-                if (!cur.entries.empty() && cur.entries[0].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                if (i_first < cur.entries.size() && cur.entries[i_first].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
                     // add BOS token to the beginning of first text chunk
-                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), llama_vocab_bos(vocab));
+                    cur.entries[i_first].tokens_text.insert(cur.entries[i_first].tokens_text.begin(), tok_first);
                 } else {
                     // create a new text chunk with BOS token at the beginning
                     mtmd_input_chunk bos_chunk{
                         MTMD_INPUT_CHUNK_TYPE_TEXT,
-                        {llama_vocab_bos(vocab)},
+                        {tok_first},
                         nullptr, // image tokens
                         nullptr, // audio tokens
                     };
-                    cur.entries.insert(cur.entries.begin(), std::move(bos_chunk));
+                    cur.entries.insert(cur.entries.begin() + i_first, std::move(bos_chunk));
                 }
             }
 
@@ -2568,8 +2601,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
 static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd);
 
-static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd) {
-    mtmd_image_f32_batch batch = batch_f32.clone();
+static bool mtmd_audio_prepare_batch(mtmd_context * ctx, mtmd_image_f32_batch & batch, mtmd_audio_preproc_out * source, uint32_t idx) {
     if (source) {
         if (!ctx->audio_preproc->compute(*source)) {
             LOG_ERR("%s: unable to compute the mel\n", __func__);
@@ -2578,7 +2610,64 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
         GGML_ASSERT(idx < source->entries.size());
         batch.entries[0] = source->entries[idx];
     }
-    return ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
+    return true;
+}
+
+static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd) {
+    auto batch = batch_f32.clone();
+    return mtmd_audio_prepare_batch(ctx, batch, source, idx) &&
+           ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
+}
+
+mtmd_audio_alignment * mtmd_audio_alignment_encode(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                                   bool output_embeddings) {
+    if (!ctx || !ctx->ctx_a || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_AUDIO ||
+            !chunk->tokens_audio || chunk->tokens_audio->is_placeholder() ||
+            ctx->ctx_a->model.proj_type != PROJECTOR_TYPE_COHERE_ASR_V2 ||
+            !ctx->ctx_a->model.cohere_alignment.ctc.w) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        const auto & tokens = *chunk->tokens_audio;
+        auto batch = tokens.batch_f32.clone();
+        if (batch.entries.size() != 1 ||
+                !mtmd_audio_prepare_batch(ctx, batch, tokens.source.get(), tokens.source_idx)) {
+            return nullptr;
+        }
+        auto alignment = std::make_unique<mtmd_audio_alignment>();
+        mtmd_subctx_encode_params params;
+        params.n_threads = ctx->n_threads;
+        params.imgs = &batch;
+        params.alignment = alignment.get();
+        std::vector<float> embeddings;
+        if (output_embeddings) {
+            embeddings.resize(static_cast<size_t>(tokens.n_tokens) * ctx->n_embd_out());
+            params.out_embd = &embeddings;
+        }
+        if (!ctx->ctx_a->encode(&params)) {
+            return nullptr;
+        }
+        if (output_embeddings) {
+            ctx->out_embd = std::move(embeddings);
+        }
+        return alignment.release();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+mtmd_audio_alignment_view mtmd_audio_alignment_get_view(const mtmd_audio_alignment * alignment) {
+    if (!alignment) {
+        return {};
+    }
+    return {alignment->ctc.data(), alignment->boundaries.data(),
+            alignment->ctc_frames, alignment->ctc_classes, alignment->mel_frames};
+}
+
+void mtmd_audio_alignment_free(mtmd_audio_alignment * alignment) {
+    delete alignment;
 }
 
 static bool mtmd_qwen3tts_encode_speaker(mtmd_context * ctx, const mtmd_audio_tokens & audio_tokens,
@@ -3171,6 +3260,40 @@ static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audi
     return 0;
 }
 
+bool mtmd_audio_decoder_wait_for_coreml(mtmd_context * ctx) {
+    return ctx && ctx->ctx_gen_a && ctx->ctx_gen_a->get_decoder(true);
+}
+
+bool mtmd_audio_decoder_used_coreml(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_gen_a && ctx->ctx_gen_a->decoder_used_coreml.load();
+}
+
+void mtmd_qwen3tts_set_decoder_used(mtmd_context * ctx, bool active) {
+    ctx->ctx_gen_a->decoder_used_coreml.store(active);
+}
+
+mtmd_qwen3tts_dac_fn mtmd_qwen3tts_get_decoder(mtmd_context * ctx) {
+#ifdef MTMD_USE_QWEN3TTS_COREML
+    if (auto decoder = ctx->ctx_gen_a->get_decoder(false)) {
+        return [decoder](const std::vector<float> & features,
+                std::vector<float> & history, std::vector<float> & pcm, std::string & error) {
+            return mtmd_qwen3tts_decoder_predict(*decoder, features, history, pcm, error);
+        };
+    }
+#else
+    (void) ctx;
+#endif
+    return {};
+}
+
+bool mtmd_audio_speaker_used_coreml(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_a && ctx->ctx_a->speaker_used_coreml.load();
+}
+
+ggml_backend_dev_t mtmd_get_backend_device(const mtmd_context * ctx) {
+    return ctx && ctx->backends ? ggml_backend_get_device(ctx->backends->backend) : nullptr;
+}
+
 enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx) {
     return ctx && ctx->ctx_gen_a ? ctx->ctx_gen_a->qwen3tts_coreml_status.load() : MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF;
 }
@@ -3486,7 +3609,8 @@ static bool mtmd_qwen3tts_prime_decoder(mtmd_gen_state * state, mtmd_subctx_enco
     return true;
 }
 
-static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp,
+                                          mtmd_gen_out * out, bool split_dac = false) {
     mtmd_subcontext * sctx = ctx->ctx_gen_a.get();
     if (!sctx) {
         LOG_ERR("%s: model does not support audio generation\n", __func__);
@@ -3645,6 +3769,7 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
         return 1;
     }
 
+    params.split_dac = split_dac;
     params.codes = has_codes ? &in_codes : nullptr;
     params.feats = has_feats ? &in_feats : nullptr;
     if (!sctx->encode(&params)) {
@@ -3656,6 +3781,24 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     out->n_samples  = state->out_audio.size();
 
     return 0;
+}
+
+bool mtmd_qwen3tts_decode_features(mtmd_context * ctx, mtmd_gen_state * state,
+                                    std::vector<int32_t> & codes, std::vector<float> & features) {
+    if (!state || state->sctx->model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN || !state->ref.tokens.empty()) {
+        return false;
+    }
+    auto inp = mtmd_gen_inp_default(ctx);
+    inp.type = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+    inp.codes = codes.data();
+    inp.n_codes = codes.size();
+    mtmd_gen_out out{};
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    if (mtmd_gen_audio_process_impl(ctx, state, &inp, &out, true) != 0) {
+        return false;
+    }
+    features = std::move(state->out_audio);
+    return true;
 }
 
 int32_t mtmd_gen_audio_process(mtmd_context * ctx, mtmd_gen_state * state, const struct mtmd_gen_inp * inp, struct mtmd_gen_out * out) {
@@ -4563,11 +4706,13 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                 }
             }
         }
-        // this probe skips the vision Core ML FFN sidecar, whose loaded programs keep their weights in memory
+        // this probe skips the Core ML FFN sidecar, whose loaded programs keep their weights in memory
         ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backends->backend);
-        if (ctx_params.coreml_ffn_cache && ctx_params.coreml_ffn_cache[0] && ctx->models.v && dev &&
+        if (ctx_params.coreml_ffn_cache && ctx_params.coreml_ffn_cache[0] && dev &&
                 std::string(ggml_backend_dev_name(dev)) == "MTL0") {
-            total_mem[dev] += mtmd_coreml_ffn_resident_bytes(*ctx->models.v);
+            for (const auto * model : { ctx->models.v.get(), ctx->models.a.get() }) {
+                if (model) { total_mem[dev] += mtmd_coreml_ffn_resident_bytes(*model); }
+            }
         }
         mtmd_memory_usage res;
         res.backend_mem_usage = std::move(total_mem);

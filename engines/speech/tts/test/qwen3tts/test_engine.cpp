@@ -197,6 +197,35 @@ int test_backend_directory(const char * directory) {
     return 0;
 }
 
+void exercise_decoder(Engine & engine, SynthesisOptions options) {
+    options.max_frames = 21; // 2, 2, 4, 8 and a final partial packet
+    std::vector<float> first;
+    const auto cancelled = engine.synthesize_stream(text, [&](const float * samples, size_t size, int rate) {
+        require(engine.decoder_used_coreml(), "Core ML decoder did not run");
+        require(rate == sample_rate && size == 2 * samples_per_frame, "Unexpected first Core ML packet");
+        first.assign(samples, samples + size);
+        return false;
+    }, options);
+    require(cancelled.cancelled && cancelled.generated_frames == 2, "Core ML stream failed to cancel");
+
+    std::vector<float> pcm;
+    const auto stream = engine.synthesize_stream(text, [&](const float * samples, size_t size, int rate) {
+        require(rate == sample_rate && size > 0 && size % samples_per_frame == 0, "Invalid Core ML PCM");
+        require(engine.decoder_used_coreml(), "Unexpected fallback during Core ML stream");
+        if (pcm.empty()) {
+            const std::vector<float> replay(samples, samples + size);
+            require(relative_rmse(replay, first) < replay_rmse_limit, "Stale decoder history after cancellation");
+        }
+        pcm.insert(pcm.end(), samples, samples + size);
+        return true;
+    }, options);
+    require(!stream.cancelled && stream.generated_frames == options.max_frames &&
+            pcm.size() == samples_per_frame * options.max_frames, "Core ML stream lost or duplicated samples");
+    const auto batch = engine.synthesize(text, options);
+    require(!engine.decoder_used_coreml(), "Batch synthesis must use GGML");
+    require(relative_rmse(pcm, batch.pcm) < gpu_chunk_rmse_limit, "Core ML stream differs from batch audio");
+}
+
 void exercise_request_lifecycle(Engine & engine, const SynthesisOptions & options, bool use_gpu) {
     std::vector<float> first_pcm;
     const auto stopped = engine.synthesize_stream(text, [&](const float * samples, size_t size, int rate) {
@@ -282,6 +311,17 @@ int main(int argc, char ** argv) {
         test_cancel_during_prompt(engine, options);
         engine.cancel();
         exercise_request_lifecycle(engine, options, engine_options.use_gpu);
+        if (const char * decoder = std::getenv("QWEN3_TTS_TEST_COREML_DECODER")) {
+            engine_options.decoder_coreml_model_path = decoder;
+            Engine accelerated(engine_options);
+            require(accelerated.wait_for_coreml_decoder(), "Could not load the Core ML waveform decoder");
+            if (options.reference_transcript.empty()) {
+                exercise_decoder(accelerated, options);
+            } else {
+                exercise_request_lifecycle(accelerated, options, engine_options.use_gpu);
+                require(!accelerated.decoder_used_coreml(), "Reference-primed stream used the Core ML decoder");
+            }
+        }
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

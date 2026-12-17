@@ -166,7 +166,7 @@ The same option builds the Qwen Core ML FFN sidecar, which runs part of each pre
 
 ## Qwen3-TTS
 
-For the [Qwen3-TTS engine](../engines/speech/tts/docs/qwen3-tts.md), configure with `-DFABRIC_BUILD_SPEECH=ON -DTTS_CPP_QWEN3_TTS=ON`. The optional [Qwen3-TTS Core ML code predictor](coreml-qwen3-tts.md) is controlled by `MTMD_QWEN3TTS_COREML`. Its empty default follows `LLAMA_COREML`, and `ON` or `OFF` overrides it.
+For the [Qwen3-TTS engine](../engines/speech/tts/docs/qwen3-tts.md), configure with `-DFABRIC_BUILD_SPEECH=ON -DTTS_CPP_QWEN3_TTS=ON`. The optional [Qwen3-TTS Core ML support](coreml-qwen3-tts.md) is controlled by `MTMD_QWEN3TTS_COREML`. Its empty default follows `LLAMA_COREML`, and `ON` or `OFF` overrides it.
 
 ## SYCL
 

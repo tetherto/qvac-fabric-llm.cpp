@@ -547,7 +547,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::dac_res_unit(ggml_tensor * x, c
 }
 
 // RVQ codes -> raw PCM for a batch of N frames
-ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::decode(ggml_tensor * inp_codes) const {
+ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::decode(ggml_tensor * inp_codes, bool split_dac) const {
     const auto & c2w = model.c2w;
 
     // 1. quantizer decode: N frames of 16 codes -> [512, N] (C-first)
@@ -583,6 +583,11 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::decode(ggml_tensor * inp_codes)
         cb(x, "wav_upsample_out", (int) il);
     }
 
+    if (split_dac) {
+        // [4 * frames, 1024] in GGML order. The streaming decoder owns the DAC history.
+        return ggml_cont(ctx0, x);
+    }
+
     // 5. DAC decoder: conv_pre -> n blocks (SnakeBeta -> ConvTranspose1d -> 3 res units) -> conv_post
     static constexpr int DAC_DILATIONS[3] = { 1, 3, 9 };
 
@@ -612,7 +617,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::decode(ggml_tensor * inp_codes)
 
 // code2wav's persisted state buffers: RoPE position counter, K/V per pre_transformer layer,
 // left-context/tail per stateful conv. shape lookup only, no graph needed
-std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
+std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model, bool split_dac) {
     const auto & c2w = model.c2w;
     std::vector<c2w_state_slot> slots;
 
@@ -638,6 +643,10 @@ std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, c
     for (size_t il = 0; il < c2w.upsample.size(); il++) {
         const auto & up = c2w.upsample[il];
         slots.push_back({"up" + std::to_string(il) + "_dwconv", up.dwconv_w->ne[0] - 1, up.dwconv_w->ne[2]});
+    }
+
+    if (split_dac) {
+        return slots;
     }
 
     slots.push_back({"dac_entry", c2w.dac_entry_w->ne[0] - 1, c2w.dac_entry_w->ne[1]});
@@ -828,14 +837,14 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build_wav() {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_enable_conv_1d_mm"));
         c2w.conv_backend = backend;
     }
-    for (const auto & slot : list_c2w_state_slots(hparams, model)) {
+    for (const auto & slot : list_c2w_state_slots(hparams, model, split_dac)) {
         ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
         ggml_set_name(t, ("state_in_" + slot.name).c_str());
         ggml_set_input(t);
         c2w.state_in[slot.name] = t;
     }
 
-    ggml_tensor * out_audio = c2w.decode(inp_codes);
+    ggml_tensor * out_audio = c2w.decode(inp_codes, split_dac);
     ggml_set_name(out_audio, "out_audio");
     ggml_set_output(out_audio);
     ggml_build_forward_expand(gf, out_audio);

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <future>
 #include <map>
 #include <memory>
 #include <random>
@@ -47,6 +48,8 @@ struct mtmd_subctx_params {
     std::string coreml_ffn_cache;
     std::string mmproj_path;
     std::string audio_code_predictor_coreml_model;
+    std::string audio_speaker_coreml_model;
+    std::string audio_decoder_coreml_model;
     bool audio_code_predictor_coreml_required = false;
 };
 
@@ -136,10 +139,19 @@ struct mtmd_subctx_gen_state {
     }
 };
 
+struct mtmd_audio_alignment {
+    std::vector<float> ctc;
+    std::vector<float> boundaries;
+    size_t ctc_frames = 0;
+    size_t ctc_classes = 0;
+    size_t mel_frames = 0;
+};
+
 struct mtmd_subctx_encode_params {
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
+    mtmd_audio_alignment * alignment = nullptr;
 
     // for audio gen, imgs has exactly one entry: hidden state from backbone (GEN_CODE) or unused (GEN_WAV)
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
@@ -159,7 +171,8 @@ struct mtmd_subctx_encode_params {
     // GEN_WAV
     const std::vector<int32_t> * codes = nullptr;     // this frame's 16 RVQ codes
     const std::vector<float> *   feats = nullptr;     // continuous counterpart of codes
-    std::vector<float> * out_audio = nullptr;         // decoded PCM samples, F32
+    std::vector<float> * out_audio = nullptr;         // PCM samples, or pre-DAC features if split_dac
+    bool split_dac = false;
     const mtmd_gen_ref * ref = nullptr; // TTS reference conditioning of the voice
     // TTS_VOCODE internal stage inputs
     const std::vector<float> * mel_in   = nullptr;
@@ -211,6 +224,14 @@ struct mtmd_subcontext {
     std::unique_ptr<mtmd_qwen3tts_coreml, void (*)(mtmd_qwen3tts_coreml *)> qwen3tts_coreml{nullptr, nullptr};
     std::atomic<mtmd_audio_code_predictor_coreml_status> qwen3tts_coreml_status{MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF};
     bool audio_code_predictor_coreml_required = false;
+
+    std::unique_ptr<mtmd_qwen3tts_speaker, void (*)(mtmd_qwen3tts_speaker *)> speaker_coreml{nullptr, nullptr};
+    std::atomic<bool> speaker_used_coreml{false};
+    // Destruction joins any outstanding device compilation. The task owns both paths.
+    std::shared_future<std::shared_ptr<mtmd_qwen3tts_decoder>> decoder_coreml;
+    std::atomic<bool> decoder_error_reported{false};
+    std::shared_ptr<mtmd_qwen3tts_decoder> get_decoder(bool wait);
+    std::atomic<bool> decoder_used_coreml{false};
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
