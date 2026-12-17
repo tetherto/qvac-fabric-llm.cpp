@@ -1,4 +1,5 @@
 #include "../src/llama-coreml-ffn-export.h"
+#include "../src/llama-coreml-ffn-plan.h"
 #include "llama-coreml-ffn-templates.inc"
 
 #include <cstdio>
@@ -7,8 +8,49 @@ static void check(bool ok, const char * message) {
     if (!ok) { throw std::runtime_error(message); }
 }
 
+// chunk plan of an n-row batch as "first+count/size ..."; "" when the batch keeps the normal FFN
+static std::string plan(int64_t n, int64_t min_tokens, bool large, bool small) {
+    std::string out;
+    for (const auto & c : llama_coreml_ffn_plan(n, min_tokens, large, small, 512, 64)) {
+        out += (out.empty() ? "" : " ") + std::to_string(c.first) + "+" + std::to_string(c.count) + "/" + std::to_string(c.size);
+    }
+    return out;
+}
+
+static std::string repeat(int64_t first, int64_t count, int64_t size, int times) {
+    std::string out;
+    for (int i = 0; i < times; ++i, first += count) {
+        out += (out.empty() ? "" : " ") + std::to_string(first) + "+" + std::to_string(count) + "/" + std::to_string(size);
+    }
+    return out;
+}
+
 int main() {
     try {
+        // 0.8B and 2B: both programs; 4B and 9B: the 64-row program only; Qwen3.8-27B: the 512-row program only
+        check(plan(2, 32, true, true).empty() && plan(31, 32, true, true).empty(), "below min_tokens stays on Metal");
+        check(plan(32, 32, true, true) == "0+32/64" && plan(64, 32, true, true) == "0+64/64", "one padded or full 64-row chunk");
+        check(plan(65, 32, true, true) == "0+64/64 64+1/64", "the last 64-row chunk is padded");
+        check(plan(128, 32, true, true) == repeat(0, 64, 64, 2) && plan(129, 32, true, true) == "0+129/512",
+            "a rest over 128 rows is one padded 512-row chunk");
+        check(plan(640, 32, true, true) == "0+512/512 512+64/64 576+64/64" && plan(641, 32, true, true) == "0+512/512 512+129/512",
+            "the same after 512 rows");
+        check(plan(511, 32, true, true) == "0+511/512" && plan(512, 32, true, true) == "0+512/512", "one 512-row chunk");
+        check(plan(513, 32, true, true) == "0+512/512 512+1/64" && plan(600, 32, true, true) == "0+512/512 512+64/64 576+24/64",
+            "a short rest after 512 rows in 64-row chunks");
+        check(plan(1000, 32, true, true) == "0+512/512 512+488/512", "a long rest after 512 rows");
+        check(plan(4096, 32, true, true) == repeat(0, 512, 512, 8) && plan(4097, 32, true, true) == repeat(0, 512, 512, 8) + " 4096+1/64",
+            "4096 and 4097 rows");
+        check(plan(100, 64, true, true) == "0+64/64 64+36/64" && plan(300, 64, true, true) == "0+300/512", "0.8B");
+        check(plan(65, 32, false, true) == "0+64/64 64+1/64" && plan(513, 32, false, true) == repeat(0, 64, 64, 8) + " 512+1/64" &&
+            plan(1000, 32, false, true) == repeat(0, 64, 64, 15) + " 960+40/64", "64-row chunks only");
+        check(plan(4096, 32, false, true) == repeat(0, 64, 64, 64) && plan(4097, 32, false, true).empty(), "64-chunk cap");
+        check(plan(255, 256, true, false).empty() && plan(256, 256, true, false) == "0+256/512", "padded 512-row chunk");
+        check(plan(513, 256, true, false) == "0+512/512" && plan(767, 256, true, false) == "0+512/512", "a short rest stays on Metal");
+        check(plan(768, 256, true, false) == "0+512/512 512+256/512", "a rest of min_tokens is padded");
+        check(plan(32768, 256, true, false) == repeat(0, 512, 512, 64) && plan(32768 + 256, 256, true, false).empty(),
+            "64-chunk cap on 512-row chunks");
+
         const _Float16 weights[] = {-2, 0, 2, 1, 0, 0, 0, 0};
         int8_t q[8], scaled[8];
         _Float16 scale[2], half_scale[2];
@@ -21,6 +63,29 @@ int main() {
         bool rejected = false;
         try { otf_quantize(bad, 1, 1, 1, 1, q, scale); } catch (const std::runtime_error &) { rejected = true; }
         check(rejected, "non-finite weights must be rejected");
+        // the sidecar loads the "small" function of every one-package (Qwen3.5) template and none of the Qwen3.8-27B ones
+        const auto has_function = [](const unsigned char * program, size_t size, const std::string & name) {
+            const std::string bytes(reinterpret_cast<const char *>(program), size);
+            return bytes.find(char(name.size()) + name) != std::string::npos;
+        };
+        const struct { const unsigned char * program; size_t program_size; const unsigned char * layout; size_t layout_size; int hidden, channels; } text[] = {
+#define FFN_TEXT_TEMPLATE(C, H, N) {ffn_##C##_model_mlmodel, sizeof(ffn_##C##_model_mlmodel), ffn_##C##_layout_txt, sizeof(ffn_##C##_layout_txt), H, N}
+            FFN_TEXT_TEMPLATE(h1024_c2560, 1024, 2560), FFN_TEXT_TEMPLATE(h2048_c2048, 2048, 2048),
+            FFN_TEXT_TEMPLATE(h2048_c3072, 2048, 3072), FFN_TEXT_TEMPLATE(h2048_c4096, 2048, 4096),
+            FFN_TEXT_TEMPLATE(h2560_c6144, 2560, 6144), FFN_TEXT_TEMPLATE(h2560_c6656, 2560, 6656),
+            FFN_TEXT_TEMPLATE(h4096_c8192, 4096, 8192),
+#undef FFN_TEXT_TEMPLATE
+        };
+        for (const auto & e : text) {
+            std::istringstream layout(std::string(reinterpret_cast<const char *>(e.layout), e.layout_size));
+            otf_template t;
+            t.parse(layout);
+            check(t.hidden == e.hidden && t.channels == e.channels, "embedded Qwen3.5 template dimensions");
+            check(has_function(e.program, e.program_size, "main") && has_function(e.program, e.program_size, "small"),
+                "Qwen3.5 templates must have the main and small functions");
+        }
+        check(!has_function(ffn_4608_model_mlmodel, sizeof(ffn_4608_model_mlmodel), "small") &&
+            !has_function(ffn_6144_model_mlmodel, sizeof(ffn_6144_model_mlmodel), "small"), "Qwen3.8-27B templates have no small function");
         for (auto entry : {std::make_pair(ffn_4608_layout_txt, sizeof(ffn_4608_layout_txt)),
                            std::make_pair(ffn_6144_layout_txt, sizeof(ffn_6144_layout_txt))}) {
             std::istringstream layout(std::string(reinterpret_cast<const char *>(entry.first), entry.second));

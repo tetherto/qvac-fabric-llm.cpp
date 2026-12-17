@@ -1,5 +1,6 @@
 #include "llama-coreml-ffn-impl.h"
 #include "llama-coreml-ffn-export.h"
+#include "llama-coreml-ffn-plan.h"
 #include "llama-model.h"
 #include "llama-impl.h"
 #include "ggml-metal.h"
@@ -86,6 +87,7 @@ struct llama_coreml_ffn {
     int min_tokens;
     bool small = false; // every layer has a small_rows program
     bool large = true;  // every layer has rows programs
+    bool warned_chunks = false;
     std::vector<std::unique_ptr<ffn_layer>> layers;
     id<MTLSharedEvent> ready = nil;
     id<MTLSharedEvent> done = nil;
@@ -378,21 +380,16 @@ ggml_tensor * llama_coreml_ffn_build(llama_coreml_ffn * runtime, ggml_context * 
     const int64_t channels = runtime->channels;
     const int64_t m = runtime->metal_channels;
     const int64_t n = input->ne[1];
-    // full chunks of rows (if loaded), then small_rows chunks for the rest; without the small program, a rest of
-    // min_tokens or more is padded to rows and a shorter one stays on Metal
-    struct chunk { int64_t first, count, size; };
-    std::vector<chunk> chunks;
-    int64_t covered = 0;
-    for (; runtime->large && n - covered >= rows; covered += rows) { chunks.push_back({covered, rows, rows}); }
-    if (runtime->small) {
-        for (; covered < n; covered += small_rows) { chunks.push_back({covered, std::min<int64_t>(small_rows, n - covered), small_rows}); }
-    } else if (n - covered >= runtime->min_tokens) {
-        chunks.push_back({covered, n - covered, rows});
-        covered = n;
+    const auto chunks = llama_coreml_ffn_plan(n, runtime->min_tokens, runtime->large, runtime->small, rows, small_rows);
+    if (chunks.empty()) {
+        if (!runtime->warned_chunks) {
+            runtime->warned_chunks = true;
+            LLAMA_LOG_WARN("Core ML FFN: a %lld-token batch needs more than %zu chunks per layer; such batches use Metal\n",
+                (long long) n, llama_coreml_ffn_max_chunks);
+        }
+        return nullptr;
     }
-    // each chunk adds about 5 graph nodes per layer; 64 chunks (a 4096-token ubatch on 4B and 9B) fit within max_nodes
-    constexpr size_t max_chunks = 64;
-    if (chunks.size() > max_chunks) { return nullptr; }
+    const int64_t covered = chunks.back().first + chunks.back().count;
     auto & layer = *runtime->layers[il];
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> started;
     for (const auto & c : chunks) {

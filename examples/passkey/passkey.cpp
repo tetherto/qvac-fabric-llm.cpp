@@ -90,6 +90,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    common_set_coreml_ffn(params, model, ctx);
+
     auto sparams = llama_sampler_chain_default_params();
 
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
