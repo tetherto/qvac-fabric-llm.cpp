@@ -1,87 +1,78 @@
-# DFlow 2B v0.7 development component
+# DFlow 2B v0.7
 
-The native denoiser and text-refiner graph are in `src/model/diffusion/dflow.hpp`.
-This component targets data-archetype/dflow_2b v0.7, model revision `df87cbeabc1a1e16980614ab74746e4ab1b0e024`. It is not yet a registered model in the public image-generation pipeline.
+DFlow text-to-image runs through the normal C++ engine API and `sd-cli`. A DFlow GGUF selects the native pipeline automatically; there is no DFlow enable flag or Python runtime dependency. The implementation includes prompt tokenization, the 12-layer T5Gemma2 text encoder, adapter, two-layer text refiner, denoiser, path-drop guidance, Euler/Euler ancestral sampling, and tiled dinac3 decoding.
 
-## Graph contract
+This targets data-archetype/dflow_2b v0.7, model revision `df87cbeabc1a1e16980614ab74746e4ab1b0e024`. Development is consolidated in [Fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762), under `engines/diffusion` on `temp-12429`, superseding [standalone PR #94](https://github.com/tetherto/qvac-ext-stable-diffusion.cpp/pull/94). The older Python CUDA example is replaced by the native path; its source and measurements remain in Git history.
 
-The component uses the original `denoiser.*` GGUF tensor names and preserves stored parameter types, including compressed Q4_K projection weights. Arithmetic and accumulation use F32 with explicit rounding at the model's BF16 storage boundaries. Q4_K describes quantized weights, not entirely 4-bit arithmetic or an all-Q4 tensor inventory. Do not select the experimental BF16 cuBLAS computation override for the validated Q4_K configuration.
+## Build and run
 
-`prepare_text` evaluates two text-refiner blocks. `forward` evaluates six prefix, eighteen middle and six suffix blocks, with either full or path-drop routing. The caller supplies adapter output, timestep features, centered adjacent-pair rotary matrices and attention masks. The component supports batch one; prompt emphasis, stochastic three-quarter routing and LoRA integration are not exposed.
+Build Fabric with its integrated diffusion engine and a GPU backend. For CUDA:
 
-GGML dimensions list the contiguous axis first:
+```sh
+cmake -S . -B build-dflow -DBUILD_LLAMA=OFF \
+  -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON \
+  -DSD_CUDA=ON -DGGML_CUDA=ON
+cmake --build build-dflow --target sd-cli -j
+```
+
+Use the v0.7 assets already prepared locally; inference does not download assets:
+
+```sh
+build-dflow/bin/sd-cli \
+  --diffusion-model dflow-2b-v0.7-Q4_K.gguf \
+  --llm text_encoder/model.safetensors \
+  --tokenizer text_encoder/tokenizer.json \
+  --vae dinac3_96/model.safetensors \
+  --backend cuda --rng cpu \
+  --prompt-file prompt.txt --width 1120 --height 1664 \
+  --steps 50 --sampling-method euler_a --cfg-scale 2.5 \
+  --seed 7002 --output image.png
+```
+
+The GGUF must contain the original `denoiser.*` tensors and seven `text_adapter.*` tensors. The encoder and VAE use the original safetensors names. The C API uses the same paths in `sd_ctx_params_t.diffusion_model_path`, `llm_path`, `tokenizer`, and `vae_path`, then `generate_image_with_result`. An explicit `model_path` can also supply the GGUF. `txt_cfg` controls positive-text path-drop guidance here, rather than negative-prompt CFG. Supply 2.5 for the release setting; the shared API/CLI guidance default remains unchanged for other models.
+
+## Execution and memory
+
+Text encoding, denoising and decoding load sequentially on their assigned compute backends. Weights and graph buffers from each stage are released before the next stage loads. The encoder reads only the needed embedding rows from disk instead of keeping the full vocabulary embedding table in host or GPU memory. Parameters stream one tensor at a time; a second complete CPU copy is not retained. Each denoiser call has one graph allocation, and the convolutional VAE head uses 8x8 latent tiles with a nine-token halo. The VAE transformer still attends over the entire latent grid.
+
+Matrix, attention and convolution graphs execute on the selected backend. Unsupported operators fail explicitly; there is no automatic CPU fallback. Tokenization, embedding row reads, noise, guidance and solver state updates use C++. Noise follows the engine RNG selection (use `--rng cpu` for the release MT19937 seed convention). Noise and scalar/vector sampling run on CPU, and stage inputs/outputs pass through host memory. Backend workspaces and driver allocations can remain resident after graph buffers are freed.
+
+The native path supports one text-to-image result, dimensions divisible by 16, up to 8192 latent tokens and 6144 prompt tokens. ASCII/curly quoted text and compiled JSON layout string spans receive character tokenization. Euler and Euler ancestral use the resolution-dependent shifted linear schedule; the default reference gain follows the release size rule, and register bias is -3 on the PDG branch for the inclusive first 30% step window. Explicit sampler settings outside this subset, negative prompts, LoRAs, image inputs, hires, circular axes and caching are rejected. Prompt emphasis, layout compilation from another format, other guidance policies, model hot-swapping, parameter offload and VRAM budgets are not implemented. An external compiled JSON prompt can be supplied as literal text.
+
+## Numerical contract
+
+The model preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
+
+The denoiser/refiner graph is in `src/model/diffusion/dflow.hpp`; native orchestration is in `src/runtime/dflow_pipeline.cpp`. GGML dimensions list the contiguous axis first:
 
 | Value | Shape and type |
 | --- | --- |
-| Latents | F32 `[96, image_tokens]` |
-| Prepared text | F32 `[2304, text_tokens]`, including suffix tokens |
+| Latents / velocity | F32 `[96, image_tokens]` |
+| Prepared text | F32 `[2304, text_tokens]`, including three suffix tokens |
 | Timestep features | F32 `[256, 1]`, sine before cosine |
-| Rotary matrices | F32 `[2, 2, 64, image_tokens + text_tokens]` |
-| Base/register attention mask | Optional F16 `[total_tokens, padded_queries]` |
-| Suffix attention mask | Same shape; includes base/register and caption bias |
-| Velocity | F32 `[96, image_tokens]`, rounded at the head's storage boundary |
+| Joint rotary matrices | F32 `[2, 2, 64, image_tokens + text_tokens]` |
+| Register attention mask | Optional F16 `[total_tokens, padded_queries]` |
 
-Masks are contiguous additive biases: columns address keys and rows address queries; the query dimension may be padded. A per-key bias must be expanded across queries. Prefix and middle blocks use the base mask. Suffix blocks use the suffix override when present, otherwise the base mask. Restore graph inputs before every evaluation because their buffers can be reused after the last read.
+The model uses six prefix, eighteen middle and six suffix blocks. Masks are contiguous additive key biases expanded across queries, with queries padded to a multiple of 32. The optional model backend pointer permits a supported Q4_K/BF16 activation-storage path; the native CUDA runner keeps the validated F32 activation interface.
 
-## Fabric backend
+## Validation and measurements
 
-Build the Fabric root with `FABRIC_BUILD_DIFFUSION=ON`; the diffusion engine consumes the existing in-tree `ggml` target. Fused RoPE is selected by the normal `SD_GGML_HAS_ROPE_FLUX` feature check. The graph uses strided Q/K/V views and existing GGML operations; no separate ext-GGML dependency is added.
+Native CUDA validation on 17 December 2026: all eight prompt-tokenization cases matched the reference IDs exactly, including quoted text, Unicode and compiled JSON. Text encoder plus adapter relative RMSE was 0.00894756 for the 46-token perfume prompt and 0.01145567 for a 422-token prompt exercising sliding attention. VAE RGB relative RMSE was 0.01443242 for 8x8 latents and 0.01134811 for 20x24 latents, below the 0.02 component gate. A 32x32 latent test spanning tile boundaries differed from the untiled reference decoder by 0.01121345 relative RMSE. A native public-API 256x256 two-step smoke test and 1120x1664 50-step seed-7002 render completed; the full image was visually inspected. These are component comparisons and one full prompt, not byte-identical end-to-end output or broad image-quality parity.
 
-The opt-in [CUDA low-memory example](../examples/dflow-cuda-lowmem/README.md) includes the one-graph bridge cache, sequential CUDA residency and tiled VAE head used in the memory experiment. It builds against this integrated engine and requires local reference Python companions. It is not enabled by normal builds or exposed through the public diffusion API. Its GPU allocation figure excludes host-side RAM.
+The retained denoiser tests passed eight strict Q4_K fixtures on CUDA, Metal and Vulkan, with maximum relative RMSE 0.01778305, 0.01699691 and 0.01750033. Repeated component outputs were identical. Metal and Vulkan exact BF16 cast-fusion tests passed eleven regression cases and 91 CPU-reference CPY cases per backend, with byte-identical full-render PNGs for fused versus unfused execution. Native Vulkan compilation, a 128x128 two-step smoke test and a 1120x1664 50-step render passed with every compute stage on Vulkan; the full image was visually inspected. Eight API cases covered invalid requests, cancellation, unconditional generation and context reuse. The normal CUDA CLI builds and saves PNG output with generation metadata. New native Metal execution remains unverified because the test machine has insufficient disk space.
 
-The optional backend pointer enables a supported Q4_K/BF16 activation-storage projection path. Leaving it null retains the original F32 activation interface used for CUDA validation. Explicit FP32 accumulation remains required. K/V use F16 storage for the existing flash-attention implementation.
+All rows below use v0.7 Q4_K, the perfume prompt, 1120x1664, 50 denoiser steps, seed 7002. These long runtimes include 50 full and 50 path-drop denoiser passes plus text refinement and decoding. The CUDA and Vulkan rows measure the new native pipeline, including stage weight reads and text encoding, without warmup. The Metal row retains the earlier experimental Python-assisted measurement after warmup and is not a native pipeline result.
 
-## Integration still required
+| System | Execution | Runtime | Sampled peak GPU allocation | Host peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| CUDA / RTX 5090 | Native C++ | 65.816 s | 2.859 GiB | 0.786 GiB |
+| Vulkan / Radeon 8060S | Native C++ | 331.514 s | 2.308 GiB | 0.483 GiB |
+| Metal / M3 Ultra | Earlier Python-assisted experiment | 227.215 s | 2.185 GiB | 2.612 GiB parent; 1.757 GiB largest worker |
 
-The text encoder/tokenizer/adapter, dinac3 VAE, resolution-dependent scheduling, guidance and public model/runner registration remain outside this component. Existing development image generation uses reference Python companions around the native graph. Successful component or hybrid image tests do not establish complete native public API support or quantization quality parity.
+The CUDA validation build used FP32 accumulation with `GGML_CUDA_FORCE_CUBLAS=ON`, CUDA graphs disabled, and the BF16 computation override unset. Its GPU counter samples per-process NVML allocations at a target 0.1-second interval; actual intervals include query time and can miss brief peaks. RSS is the process OS high-water mark, separate from VRAM and excluding nonresident file cache. The GPU peak spans the full native process, including context creation and generation. Runtime excludes output-file writing.
 
+Native Vulkan uses strict rounding and samples process DRM VRAM+GTT allocation at a target 0.1-second interval, deduplicating device/client counters; brief peaks can be missed. Its host RSS is the process OS high-water mark. The older Metal row uses relaxed rounding, slightly exceeding the strict 2% fixture gate (0.02018934), and sequential MPS worker processes. Its counter is Metal currentAllocatedSize. Parent and worker RSS values are separate high-water marks, not simultaneous totals. Unified-memory GPU allocations overlap host RSS, so do not add them. These measurements do not establish total physical RAM use or fit on a 3–4 GB phone.
 
-## Initial Fabric validation
+## Backend work retained
 
-On 15 December 2026 the component was built against Fabric's integrated diffusion target and in-tree CUDA GGML on an RTX 5090. Eight graph-contract combinations passed for mask/routing behavior, output shape/type and F32 accumulation. Eight same-Q4_K component fixtures passed the 2% relative-RMSE gate, with a maximum of 0.01778305 and identical repeated native outputs.
-
-A hybrid 1120x1664, 50-step, seed-7002 image completed in 48.4659 seconds after warmup. Sampled device peak was 10,366 MiB, including GGML/PyTorch allocations and caches; one-second sampling can miss brief peaks. The BF16 cuBLAS computation override was unset. Generation still used reference Python text/adapter, sampling/guidance and VAE companions.
-
-Compared with the preceding ext-GGML hybrid run using the same inputs, final latent relative L2 difference was 0.024171 and the PNG was not byte-identical. These are single-run execution results, not a broad quality assessment or a controlled speed comparison. The quantized artifact SHA256 was `4eb8749c2e434cb8a4d067a34241509107bf732ab4cba6b7eb173d38a0befb6b`.
-
-## Consolidated engine and standalone validation
-
-DFlow development is consolidated in Fabric's `engines/diffusion` on `temp-12429`, tracked by [Fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762). This supersedes [standalone diffusion PR #94](https://github.com/tetherto/qvac-ext-stable-diffusion.cpp/pull/94), which targeted `2026-11-01`. The DFlow model headers in the two PRs are byte-identical; the model implementation is not duplicated as a second engine or backend in Fabric.
-
-The standalone engine at `7698d9346b5f44e7eefc9f0a5992fe54c109a7d7`, with that same v0.7 header, was validated with Fabric GGML at `cf0742e76835824ea3fadf4f6705eb35b43918ef`, without a dependency repin. All eight strict Q4_K fixtures passed on CUDA, Metal and Vulkan with identical repeated outputs. Maximum relative RMSE was 0.01778305, 0.01699691 and 0.01750033 respectively. These standalone measurements remain valid evidence for the shared component; they do not imply that every integrated public pipeline was tested.
-
-On 16 December 2026, an external low-memory CUDA harness using that standalone consumer completed the same 1120x1664, 50-step, seed-7002 case in 52.354 seconds on an RTX 5090. All eight Q4_K fixtures passed again, and the saved image and latents were byte-identical to the previous low-memory run. Sampled whole-process GPU memory peaked at 3.014 GiB; brief peaks may be missed. The BF16 cuBLAS computation override remained unset.
-
-The memory reduction comes from an external one-graph bridge cache, sequential model residency and tiled VAE head. Those policies are now included in the opt-in CUDA example; they are not public engine options. Reference PyTorch CUDA text/adapter, sampling/guidance and VAE components remain in the harness. These measurements do not establish the peak memory of Fabric's public pipeline or broad image-quality parity.
-
-## Runtime and sampled GPU memory (16 December 2026)
-
-All rows use the same DFlow v0.7 Q4_K artifact (120 compressed projection tensors), perfume prompt, 1120x1664 output, 50 steps and seed 7002. Times are synchronized generation after warmup, including sampling, transfers, denoising and VAE output conversion; initial loading, fixture validation, warmup and PNG saving are excluded. These are individual runs, not repeated benchmark averages.
-
-| Backend / system | Runtime mode | Generation (s) | Sampled peak GPU allocation (GiB) | Text / VAE companions |
-| --- | --- | ---: | ---: | --- |
-| CUDA / RTX 5090 | Strict rounding, per-route graph cache | 48.414 | 10.1133 | CUDA |
-| CUDA / RTX 5090 | Strict rounding, one graph, sequential residency, tiled VAE head | 52.335 | 3.0137 | CUDA |
-| Vulkan / Radeon 8060S | Exact BF16 cast fusion, per-route graph cache | 295.717 | 2.9801 | CPU |
-| Vulkan / Radeon 8060S | Relaxed rounding, one-graph cache | 256.964 | 2.4003 | CPU |
-| Metal / M3 Ultra | Exact BF16 cast fusion, per-route graph cache | 272.539 | 8.8921 | MPS |
-| Metal / M3 Ultra | Relaxed rounding, one graph, isolated GPU stages, tiled VAE head | 227.215 | 2.1854 | MPS workers |
-
-The native denoiser and text refiner execute on the named GPU backend. Python reference components still provide text encoding/adapter, sampling/guidance and VAE. CUDA sampling remains on CUDA; Metal/Vulkan experimental sampling runs on CPU. The CUDA low-memory policies are included in the opt-in example. The Metal/Vulkan low-memory policies and relaxed-rounding overlay remain external development runners; none are public engine options in this PR. No full BF16 denoiser or BF16 cuBLAS computation override is substituted.
-
-The strict component fixtures pass the original 0.02 relative-RMSE gate on all three backends. Relaxed Metal and Vulkan modes reach 0.02018934 and 0.02041361 respectively, slightly above that gate; these modes require explicit acceptance of numerical drift. The CUDA low-memory mode preserves baseline denoising latents byte for byte; its tiled VAE changes RGB values slightly (mean absolute pixel error 0.09534 on the 0-255 scale, maximum 3). The Metal tiled VAE comparison reproduced identical float RGB for one retained latent, but the isolated mode changes the sampling device and does not promise identical noise across devices. These checks cover one prompt, not broad quality parity.
-
-GPU peaks span loading, validation, warmup, generation and saving, with a target 0.2-second sample interval (observed CUDA median 0.291 seconds); brief peaks can be missed. CUDA uses per-process NVML accounting, including GGML, CUDA workspaces and PyTorch caches. Vulkan uses process DRM fdinfo VRAM + GTT allocation; its CPU companions are excluded from GPU usage. Metal uses process MTLDevice.currentAllocatedSize, including caches; the isolated mode also accounts for sequential worker allocations. These counters and companion placements differ, so compare modes within each system rather than treating absolute totals as equivalent. GPU allocations overlap host RSS on unified-memory systems and must not be added to RSS.
-
-## Exact Metal and Vulkan kernel fusion
-
-The Fabric backend update fuses eligible contiguous F32 -> BF16 -> F32 casts into a single pass, preserving the original BF16 conversion. It rejects retained intermediate outputs, additional readers, unsupported layouts and unsafe source/output overlap. It does not enable relaxed rounding or change quantized weights.
-
-| Backend / system | Before fusion (s) | After fusion (s) | Time reduction | Image comparison |
-| --- | ---: | ---: | ---: | --- |
-| Metal / M3 Ultra | 412.594 | 271.980 | 34.1% | Byte-identical PNG |
-| Vulkan / Radeon 8060S | 320.060 | 306.324 | 4.3% | Byte-identical PNG |
-
-These earlier timing pairs are separate runs from the memory-instrumented table. Eleven regression cases per backend compare fused and unfused results bit for bit, covering rounding ties, random bit patterns, signed zero, subnormals, infinities, NaNs, tail lengths and non-fusion cases. Existing CPU-reference CPY coverage passed 91/91 cases on each backend; all eight strict Q4_K fixtures and both full renders passed. Fabric includes the regression test for static Metal/Vulkan builds. Broader hardware validation and full CI remain separate checks.
-
-CUDA uses the existing fused RoPE operator selected by the graph feature check; this update adds no CUDA kernel. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate and is not included in this update.
+Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.

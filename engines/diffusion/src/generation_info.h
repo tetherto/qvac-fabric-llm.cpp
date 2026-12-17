@@ -11,6 +11,7 @@ namespace sd::pipeline {
 }
 
 namespace sd {
+    nlohmann::json generation_info(const sd_img_gen_params_t& params);
     nlohmann::json generation_info(const pipeline::GenerationRequest& request, const sd_img_gen_params_t& params);
     nlohmann::json generation_info(const pipeline::GenerationRequest& request, const sd_vid_gen_params_t& params);
     nlohmann::json adetailer_generation_info(const sd_adetailer_params_t& params, const sd_img_gen_params_t& inpaint_params);

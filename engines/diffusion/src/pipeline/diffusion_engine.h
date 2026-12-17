@@ -29,6 +29,9 @@ struct Denoiser;
 struct LoraModel;
 struct ConditionerParams;
 class ConditioningCache;
+namespace DFlowNative {
+    class Pipeline;
+}
 struct SDCondition;
 struct RefImageParams;
 namespace Wav2Vec2 {
@@ -58,6 +61,7 @@ public:
     std::unordered_map<ggml_backend_t, bool> conv3d_direct_by_backend;
 
     SDVersion version;
+    std::shared_ptr<DFlowNative::Pipeline> dflow;
     bool external_vae_is_invalid = false;
 
     bool circular_x = false;

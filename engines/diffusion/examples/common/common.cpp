@@ -429,7 +429,7 @@ ArgOptions SDContextParams::get_options() {
          &llm_path},
         {"",
          "--tokenizer",
-         "tokenizer.json path, or comma-separated main=FILE,clip-l=FILE,clip-g=FILE assignments; required for PiD and Lens",
+         "tokenizer.json path, or comma-separated main=FILE,clip-l=FILE,clip-g=FILE assignments; required for PiD, Lens and DFlow",
          (int)',',
          &tokenizer},
         {"",
