@@ -2436,6 +2436,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             deferred_drop();
         }
 
+        int32_t packed_chunks = 0; // decode calls of this draft that priced a packed batch on their own
+
         // decodes the blocks in the batch and reads back their drafts
         auto decode_blocks = [&]() -> bool {
             if (batch.size() == 0) {
@@ -2508,6 +2510,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 proposals.front()->resize(k);
                 policies.front()->probs.resize(k);
             } else if (!policies.empty()) {
+                ++packed_chunks;
                 const auto widths = common_spec_draft_rate::choose_packed(policies);
                 for (size_t i = 0; i < widths.size(); ++i) {
                     proposals[i]->resize(widths[i]);
@@ -2545,6 +2548,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         decode_blocks();
+        if (packed_chunks > 1) {
+            LOG_WRN("%s: the drafter batch was split into %d decode calls; each call priced its own packed widths\n", __func__, packed_chunks);
+        }
     }
 };
 

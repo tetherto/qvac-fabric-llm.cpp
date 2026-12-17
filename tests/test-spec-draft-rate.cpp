@@ -9,6 +9,7 @@
 
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
 
 static void test_stream(bool flat, const std::vector<int32_t> & widths, const std::array<std::size_t, 8> & expected) {
     common_spec_draft_rate policy(flat);
@@ -111,8 +112,21 @@ static void test_packed() {
     assert(c.probs.size() == 7);
 }
 
+static void test_packed_step_cost() {
+    using rate = common_spec_draft_rate;
+    const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    // fixed + per-sequence + per-row, then the knee above 6 rows and the matrix saving above 32
+    assert(near(rate::packed_step_ms(1, 0.0), rate::packed_fixed_ms + rate::packed_per_seq_ms));
+    assert(near(rate::packed_step_ms(2, 6.0), rate::packed_fixed_ms + 2 * rate::packed_per_seq_ms + 6.0 * rate::packed_per_row_ms));
+    assert(near(rate::packed_step_ms(2, 8.0) - rate::packed_step_ms(2, 6.0),
+                2.0 * rate::packed_per_row_ms + 2.0 * rate::packed_knee_ms));
+    const double marginal_above = rate::packed_step_ms(2, 40.0) - rate::packed_step_ms(2, 32.0);
+    assert(near(marginal_above, 8.0 * (rate::packed_per_row_ms + rate::packed_knee_ms - rate::packed_matrix_save_ms)));
+}
+
 int main() {
     test_packed();
+    test_packed_step_cost();
     test_stream(false, {2, 4, 7}, {4, 4, 7, 7, 4, 7, 7, 7});
     test_stream(true,  {2, 4, 7}, {2, 2, 2, 2, 4, 4, 4, 4});
     test_stream(false, {},        {4, 5, 6, 6, 5, 6, 7, 7});

@@ -86,11 +86,7 @@ struct common_spec_draft_rate {
             return a.probability > b.probability;
         });
 
-        // Approximate DFlash2 step time (ms) on Strix Halo. Marginal
-        // cost drops as the verifier switches to matrix kernels above 32.
-        const auto step = [n](double rows) {
-            return 17.7 + 1.6*n + 2.0*rows + 0.5*std::max(0.0, rows - 6.0) - 1.6*std::max(0.0, rows - 32.0);
-        };
+        const auto step = [n](double rows) { return packed_step_ms(n, rows); };
         double best_rate = mass / step(base);
         std::size_t best = 0;
         for (std::size_t k = 1; k <= candidates.size(); ++k) {
@@ -140,6 +136,24 @@ private:
         return std::upper_bound(edges.begin(), edges.end(), p) - edges.begin();
     }
 
+public:
+    // Approximate DFlash2 step time (ms) of a packed verification on Strix Halo, fitted by hand: not measured on
+    // other devices. The marginal cost per row drops once the verifier switches to matrix kernels above 32 rows.
+    static constexpr double packed_fixed_ms      = 17.7;
+    static constexpr double packed_per_seq_ms    = 1.6;
+    static constexpr double packed_per_row_ms    = 2.0;
+    static constexpr double packed_knee_rows     = 6.0;
+    static constexpr double packed_knee_ms       = 0.5;
+    static constexpr double packed_matrix_rows   = 32.0;
+    static constexpr double packed_matrix_save_ms = 1.6;
+
+    static double packed_step_ms(std::size_t n_seqs, double rows) {
+        return packed_fixed_ms + packed_per_seq_ms * double(n_seqs) + packed_per_row_ms * rows +
+               packed_knee_ms * std::max(0.0, rows - packed_knee_rows) -
+               packed_matrix_save_ms * std::max(0.0, rows - packed_matrix_rows);
+    }
+
+private:
     // Linear between the measured (rows, ms) points (3, 21.5), (5, 25.6), (7, 29.4); extrapolate at the ends.
     static double verify_ms(double rows) {
         return rows <= 5 ? 21.5 + (rows - 3) * ((25.6 - 21.5) / 2) : 25.6 + (rows - 5) * ((29.4 - 25.6) / 2);
