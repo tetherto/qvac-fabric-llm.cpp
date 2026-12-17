@@ -684,13 +684,12 @@ endif()
 add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
-llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
-if (GGML_VULKAN AND GGML_BACKEND_DL)
-    add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
-endif()
-
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
+    llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
+    if (GGML_BACKEND_DL)
+        add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
+    endif()
     llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL vulkan-strix
         ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
     set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
