@@ -60,7 +60,7 @@ On a MacBook Air M4 (16 GB) with Q4_K_M models, `llama-batched-bench` (16-token 
 | 48 | 694.4 (Metal) | 377.8 → 470.6 (+25%) | 176.6 → 231.9 (+31%) | 106.2 → 152.8 (+44%) |
 | 64 | 766.1 → 820.6 (+7%) | 423.2 → 561.7 (+33%) | 191.7 → 265.6 (+39%) | 114.4 → 169.9 (+49%) |
 | 128 | 843.2 → 890.0 (+6%) | 465.9 → 600.5 (+29%) | 204.7 → 280.4 (+37%) | does not fit |
-| 256 | 824.5 → 917.7 (+11%) | 468.2 → 606.1 (+29%) | not measured | not measured |
+| 256 | 843.9 → 926.0 (+10%) | 467.8 → 603.9 (+29%) | not measured | not measured |
 
 With 32 sequences the sidecar measured 670.5 tok/s on 0.8B, 8% below Metal, which is why its threshold is 64. In `llama-perplexity` with 32- to 1024-token ubatches, the mean KL divergence from Metal's logits was 2.4e-4 on 0.8B, 2.8e-4 on 2B, 1.7e-4 on 4B and 2.2e-4 on 9B, and 2048-token ubatches (32 chunks per layer on 4B and 9B) ran within 0.1% of Metal's perplexity. Batches below the threshold ran at Metal's rate. On 4B with 128 sequences free memory fell to 4% (15% on Metal); on 9B, 128 sequences do not fit in GPU memory on Metal either.
 
