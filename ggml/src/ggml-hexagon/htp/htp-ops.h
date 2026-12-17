@@ -188,7 +188,8 @@ struct htp_buf_desc {
 };
 
 enum htp_op_flags {
-    HTP_OPFLAGS_STUB  = (1U << 0),
+    HTP_OPFLAGS_STUB      = (1U << 0),
+    HTP_OPFLAGS_POLL_NEXT = (1U << 1), // expect a short host round trip after this batch
 };
 
 // Op descriptor

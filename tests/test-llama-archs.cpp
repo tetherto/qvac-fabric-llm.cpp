@@ -209,6 +209,7 @@ static void usage(char ** argv) {
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
+    LOG("  --qwen4-recurrent-decode Check Qwen4 recurrent state reuse during single-token decode\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
@@ -1619,6 +1620,66 @@ static int test_qsa_one_seq_rows(size_t seed, float stdev) {
     GGML_ASSERT(obs_dense.fattn && !obs_dense.rows);
 
     printf("QSA one-sequence row-list test passed\n");
+    return 0;
+}
+
+static int test_qwen4_recurrent_decode() {
+    // A zero-row gather is a no-op when all recurrent states are already in their slots.
+    auto observe = [](ggml_tensor * tensor, bool ask, void * data) {
+        if (ask && tensor->op == GGML_OP_GET_ROWS && !ggml_is_empty(tensor)) {
+            const ggml_tensor * cache = tensor->src[0]->view_src;
+            if (cache && strncmp(cache->name, "cache_s_l", 9) == 0) {
+                *static_cast<bool *>(data) = true;
+            }
+        }
+        return false;
+    };
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    const size_t seed = 1;
+    init_normal_pool(seed, 0.1f);
+    bool gathered = false;
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    auto [model, ctx] = get_model_and_ctx(gguf.get(), nullptr, seed, 0.1f, { cpu }, LLAMA_SPLIT_MODE_LAYER,
+            false, nullptr, 0, 2, true, observe, &gathered);
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_prompt = 8;
+    const auto tokens = get_tokens(n_prompt + 4, n_vocab, seed);
+
+    // The batched reference gathers the state. Replay its suffix one token at a time
+    // to check successive updates of the same cache row, including graph reuse.
+    const auto reference = get_logits(model.get(), ctx.get(), tokens);
+    GGML_ASSERT(gathered);
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    get_logits(model.get(), ctx.get(), { tokens.begin(), tokens.begin() + n_prompt });
+    auto check_step = [&](uint32_t i, llama_seq_id seq) {
+        gathered = false;
+        common_batch batch(ctx.get());
+        batch.add(tokens[i], i, seq, true);
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * actual = llama_get_logits_ith(ctx.get(), 0);
+        const float * expected = reference.data() + i*n_vocab;
+        GGML_ASSERT(actual != nullptr);
+        GGML_ASSERT(nmse({ expected, expected + n_vocab }, { actual, actual + n_vocab }) < 1e-6);
+    };
+    for (uint32_t i = n_prompt; i < tokens.size(); ++i) {
+        check_step(i, 0);
+        GGML_ASSERT(!gathered);
+    }
+
+    // A copied sequence initially shares its source row. Moving it must preserve
+    // both the original state and the first update on the new sequence.
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    get_logits(model.get(), ctx.get(), { tokens.begin(), tokens.begin() + n_prompt });
+    llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, 0, -1);
+    check_step(n_prompt, 1);
+    GGML_ASSERT(gathered);
+    check_step(n_prompt + 1, 1);
+    GGML_ASSERT(!gathered);
+    check_step(n_prompt, 0);
+
+    printf("Qwen4 recurrent decode test passed\n");
     return 0;
 }
 
@@ -3752,6 +3813,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
+    }
+    if (argc == 2 && strcmp(argv[1], "--qwen4-recurrent-decode") == 0) {
+        return test_qwen4_recurrent_decode();
     }
     if (argc == 4 && strcmp(argv[1], "--hexagon-moe-overlap") == 0) {
         return test_hexagon_moe_overlap(argv[2], argv[3]);
