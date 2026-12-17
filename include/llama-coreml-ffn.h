@@ -14,8 +14,8 @@ struct llama_coreml_ffn_params {
     int32_t metal_channels;
     int32_t n_packages;
     // Smallest batch, 2 to 512 tokens, that uses the sidecar. The Qwen3.5 programs also take 64-row chunks, so batched
-    // decode can use them: 32 suits 2B, 4B and 9B, and 64 suits 0.8B. The default, 256, suits Qwen3.8-27B, whose
-    // 512-row programs pad the rows after the last full chunk.
+    // decode can use them: 32 suits 2B, 4B and 9B, and 64 suits 0.8B. 0.8B and 2B load the 64-row programs only at 128 or
+    // less. The default, 256, suits Qwen3.8-27B, whose 512-row programs pad the rows after the last full chunk.
     int32_t min_tokens;
 };
 
