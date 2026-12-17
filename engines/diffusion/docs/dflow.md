@@ -21,7 +21,7 @@ GGML dimensions list the contiguous axis first:
 | Suffix attention mask | Same shape; includes base/register and caption bias |
 | Velocity | F32 `[96, image_tokens]`, rounded at the head's storage boundary |
 
-Mask columns address keys and rows address queries; the query dimension may be padded. Prefix and middle blocks use the base mask. Suffix blocks use the suffix override when present, otherwise the base mask. Restore graph inputs before every evaluation because their buffers can be reused after the last read.
+Masks are contiguous additive biases: columns address keys and rows address queries; the query dimension may be padded. A per-key bias must be expanded across queries. Prefix and middle blocks use the base mask. Suffix blocks use the suffix override when present, otherwise the base mask. Restore graph inputs before every evaluation because their buffers can be reused after the last read.
 
 ## Fabric backend
 
@@ -42,9 +42,11 @@ A hybrid 1120x1664, 50-step, seed-7002 image completed in 48.4659 seconds after 
 
 Compared with the preceding ext-GGML hybrid run using the same inputs, final latent relative L2 difference was 0.024171 and the PNG was not byte-identical. These are single-run execution results, not a broad quality assessment or a controlled speed comparison. The quantized artifact SHA256 was `4eb8749c2e434cb8a4d067a34241509107bf732ab4cba6b7eb173d38a0befb6b`.
 
-## Standalone consumer and CUDA memory follow-up
+## Consolidated engine and standalone validation
 
-The same graph is maintained in [qvac-ext-stable-diffusion.cpp PR #94](https://github.com/tetherto/qvac-ext-stable-diffusion.cpp/pull/94), targeting `2026-11-01`. The standalone consumer was validated with this branch's GGML target, without a second backend or a dependency repin.
+DFlow development is consolidated in Fabric's `engines/diffusion` on `temp-12429`, tracked by [Fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762). This supersedes [standalone diffusion PR #94](https://github.com/tetherto/qvac-ext-stable-diffusion.cpp/pull/94), which targeted `2026-11-01`. The DFlow model headers in the two PRs are byte-identical; the model implementation is not duplicated as a second engine or backend in Fabric.
+
+The standalone engine at `7698d9346b5f44e7eefc9f0a5992fe54c109a7d7`, with that same v0.7 header, was validated with Fabric GGML at `cf0742e76835824ea3fadf4f6705eb35b43918ef`, without a dependency repin. All eight strict Q4_K fixtures passed on CUDA, Metal and Vulkan with identical repeated outputs. Maximum relative RMSE was 0.01778305, 0.01699691 and 0.01750033 respectively. These standalone measurements remain valid evidence for the shared component; they do not imply that every integrated public pipeline was tested.
 
 On 16 December 2026, an external low-memory CUDA harness using that standalone consumer completed the same 1120x1664, 50-step, seed-7002 case in 52.354 seconds on an RTX 5090. All eight Q4_K fixtures passed again, and the saved image and latents were byte-identical to the previous low-memory run. Sampled whole-process GPU memory peaked at 3.014 GiB; brief peaks may be missed. The BF16 cuBLAS computation override remained unset.
 
