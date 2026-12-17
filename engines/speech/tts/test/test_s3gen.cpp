@@ -568,12 +568,12 @@ static ggml_tensor * conformer_block(ggml_context * ctx,
     // attn @ V: Python (B, h, T, T) @ (B, h, T, HD) -> (B, h, T, HD)
     // In ggml: attn ne=[T_key, T_query, H], v_perm ne=[HD, T_key, H].
     // We need mul_mat where reduction is over T_key. Set up so reduction is ne[0]:
-    //   For A (weight in mul_mat), ne[0] = T_key, so reshape/permute... 
+    //   For A (weight in mul_mat), ne[0] = T_key, so reshape/permute...
     // Actually ggml_mul_mat semantics: mul_mat(A, B) = A.T @ B.
     // Want result[h, t, hd] = sum_{tk} attn[h, t, tk] * v[h, tk, hd]
     // A = v_perm reshaped so ne[0]=T_key. v_perm is ne=[HD, T_key, H]. We can permute to ne=[T_key, HD, H].
     // B = attn with ne[0]=T_key. attn is ne=[T_key, T_query, H]. Already ne[0]=T_key. Good.
-    // mul_mat: A.T @ B -> ne[0] = A->ne[1] = HD, ne[1] = B->ne[1] = T_query -> result ne=[HD, T_query, H]. 
+    // mul_mat: A.T @ B -> ne[0] = A->ne[1] = HD, ne[1] = B->ne[1] = T_query -> result ne=[HD, T_query, H].
     ggml_tensor * v_for_mm = ggml_cont(ctx, ggml_permute(ctx, v_perm, 1, 0, 2, 3));  // ne=[T_key, HD, H]
     ggml_tensor * attn_v = ggml_mul_mat(ctx, v_for_mm, attn);  // ne=[HD, T_query, H]
 

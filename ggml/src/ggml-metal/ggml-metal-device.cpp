@@ -2820,7 +2820,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
     assert(target >= 0 && target < 3);
     assert((d_max >= 64 && d_max <= 256) && ((d_max % 64) == 0));
     assert(op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16);
-    
+
     const char * const kv_typename = ggml_type_name(op->src[1]->type);
 
     snprintf(base, 256, "kernel_flash_attn_ext_back_%s_%s_d%d", target_names[target], kv_typename, d_max);
