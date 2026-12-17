@@ -2688,13 +2688,13 @@ static void ggml_vk_select_small_k_matvec(const vk_device & device, ggml_type ty
     }
 }
 
-// RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
 static bool ggml_vk_submit_ramp_device(const vk_device & device) {
     return ggml_vk_is_radv_rdna3(device);
 }
 
+// RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
 static bool ggml_vk_is_radv_gfx11(const vk_device & device) {
-    return ggml_vk_is_radv_rdna3(device) && strstr(device->properties.deviceName.data(), "GFX11") != nullptr;
+    return device->radv_gfx11;
 }
 
 // GGML_VK_MMVQ_WIDE=0 keeps 9-16 column dense mat-muls off the mat-vec.
@@ -7184,6 +7184,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
+        device->radv_gfx11 = ggml_vk_is_radv_rdna3(device) && strstr(device->properties.deviceName.data(), "GFX11") != nullptr;
         device->shared_avail_to_barriers = ggml_vk_shared_avail_rewrite_enabled(driver_props, device->properties.driverVersion);
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);

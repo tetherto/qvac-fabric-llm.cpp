@@ -929,6 +929,7 @@ struct vk_device_struct {
     uint32_t subgroup_size_log2;
     uint32_t shader_core_count;
     bool uma;
+    bool radv_gfx11 = false;
     bool rebar;
     bool prefer_host_memory;
     bool float_controls_rte_fp16;

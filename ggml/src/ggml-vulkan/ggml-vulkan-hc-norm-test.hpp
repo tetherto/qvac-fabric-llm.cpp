@@ -32,6 +32,7 @@ static void ggml_vk_configure_hc_layout_device(vk_device_struct & dev) {
     const auto pipe = dev.pipeline_q8_0_wmma_hc_pre; // capability marker from the cover device
     dev.driver_id = vk::DriverId::eMesaRadv;
     memcpy(dev.properties.deviceName.data(), "GFX1151", sizeof("GFX1151"));
+    dev.radv_gfx11 = true;
     dev.properties.limits.minStorageBufferOffsetAlignment = 4; // modeled RADV, not the generic cover fixture's 16
     dev.suballocation_block_size = size_t(1) << 30; // Vulkan's default gallocr chunk limit
     dev.float_controls_rte_fp16 = dev.float_controls_denorm_preserve_fp16 = true;
