@@ -1102,6 +1102,10 @@ common_init_result_ptr common_init_from_model_and_params(llama_model * model, co
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
+// free memory --fit keeps on each device: --fit-target, plus the Core ML FFN sidecar's expected memory when --coreml-ffn
+// is on; pass these as common_fit_params' margins to fit as the load does
+std::vector<size_t> common_fit_targets(const common_params & params);
+
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
 

@@ -1,13 +1,61 @@
 #include "llama-coreml-ffn-impl.h"
+#include "llama-coreml-ffn-plan.h"
 #include "llama-context.h"
+
+#include "gguf.h"
 
 #ifdef LLAMA_USE_COREML_FFN
 #include "ggml-metal.h"
 #endif
 
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
+
+namespace {
+// with the int8 weights once per loaded program, an upper estimate of every measurement on an M4: 0.8B and 2B keep
+// about their int8 weights resident per program, 4B and 9B less
+constexpr size_t coreml_ffn_overhead = size_t(192) << 20;
+
+// a u32 key, or a u32 array with one value for every layer; 0 if missing or not uniform
+uint32_t gguf_uniform_u32(const gguf_context * ctx, const std::string & key) {
+    const int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0) { return 0; }
+    if (gguf_get_kv_type(ctx, id) == GGUF_TYPE_UINT32) { return gguf_get_val_u32(ctx, id); }
+    if (gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, id) != GGUF_TYPE_UINT32 ||
+            gguf_get_arr_n(ctx, id) == 0) { return 0; }
+    const auto * values = static_cast<const uint32_t *>(gguf_get_arr_data(ctx, id));
+    for (size_t i = 1; i < gguf_get_arr_n(ctx, id); ++i) {
+        if (values[i] != values[0]) { return 0; }
+    }
+    return values[0];
+}
+} // namespace
+
+size_t llama_coreml_ffn_memory_estimate(const char * path, const llama_coreml_ffn_params * params) {
+    if (!llama_supports_coreml_ffn() || !path || !params) { return 0; }
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> ctx(gguf_init_from_file(path, {true, nullptr}), gguf_free);
+    if (!ctx) { return 0; }
+    const int64_t arch = gguf_find_key(ctx.get(), "general.architecture");
+    if (arch < 0 || gguf_get_kv_type(ctx.get(), arch) != GGUF_TYPE_STRING ||
+            std::string(gguf_get_val_str(ctx.get(), arch)) != "qwen35") { return 0; }
+    const int64_t hidden = gguf_uniform_u32(ctx.get(), "qwen35.embedding_length");
+    const int64_t channels = gguf_uniform_u32(ctx.get(), "qwen35.feed_forward_length");
+    const int64_t n_layer = gguf_uniform_u32(ctx.get(), "qwen35.block_count");
+    // the shapes llama_coreml_ffn_load accepts
+    const bool supported = (hidden == 1024 && channels == 3584 && n_layer == 24) || (hidden == 2048 && channels == 6144 && n_layer == 24) ||
+        (hidden == 2560 && channels == 9216 && n_layer == 32) || (hidden == 4096 && channels == 12288 && n_layer == 32) ||
+        (hidden == 5120 && channels == 17408 && n_layer == 64);
+    const int64_t metal = params->metal_channels;
+    if (!supported || params->n_packages < 1 || params->n_packages > 2 || metal <= 0 || metal >= channels ||
+            (channels - metal) % params->n_packages != 0) { return 0; }
+    bool large, small;
+    llama_coreml_ffn_programs(hidden, params->n_packages, params->min_tokens, large, small);
+    // int8 gate, up and down weights of the Core ML channels, once per loaded program
+    const size_t weights = size_t(n_layer) * size_t(channels - metal) * size_t(hidden) * 3;
+    return weights * (size_t(large) + size_t(small)) + coreml_ffn_overhead;
+}
 
 llama_coreml_ffn_params llama_coreml_ffn_default_params() {
     // Ultra chips have two 16-core Neural Engines and run two programs at once

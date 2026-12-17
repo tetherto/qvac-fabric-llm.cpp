@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -107,8 +109,47 @@ static void check_context_lifecycle() {
     llama_model_free(model);
 }
 
+// sidecar memory estimate from a metadata-only GGUF of the given shape
+static size_t estimate(const char * arch, uint32_t hidden, uint32_t channels, uint32_t n_layer, int32_t metal, int32_t packages,
+        int32_t min_tokens) {
+    auto * meta = gguf_init_empty();
+    gguf_set_val_str(meta, "general.architecture", arch);
+    gguf_set_val_u32(meta, (std::string(arch) + ".embedding_length").c_str(), hidden);
+    gguf_set_val_u32(meta, (std::string(arch) + ".feed_forward_length").c_str(), channels);
+    gguf_set_val_u32(meta, (std::string(arch) + ".block_count").c_str(), n_layer);
+    // the shared- and private-buffer runs of this test can run at once
+    const std::string path = (std::filesystem::temp_directory_path() /
+        ("coreml-ffn-estimate-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    const bool written = gguf_write_to_file(meta, path.c_str(), true);
+    gguf_free(meta);
+    check(written, "write the estimate GGUF");
+    const llama_coreml_ffn_params params = {nullptr, metal, packages, min_tokens};
+    const size_t bytes = llama_coreml_ffn_memory_estimate(path.c_str(), &params);
+    std::remove(path.c_str());
+    return bytes;
+}
+
+static void check_memory_estimate() {
+    const size_t overhead = size_t(192) << 20;
+    const bool on = llama_supports_coreml_ffn();
+    // int8 gate, up and down weights of the Core ML channels, once per loaded program
+    const size_t q2b = size_t(24) * 4096 * 2048 * 3;
+    check(estimate("qwen35", 2048, 6144, 24, 2048, 1, 32) == (on ? 2 * q2b + overhead : 0), "2B with both programs");
+    check(estimate("qwen35", 2048, 6144, 24, 2048, 1, 256) == (on ? q2b + overhead : 0), "2B with the 512-row program only");
+    check(estimate("qwen35", 2560, 9216, 32, 2560, 1, 256) == (on ? size_t(32) * 6656 * 2560 * 3 + overhead : 0),
+        "4B with the 64-row program only");
+    check(estimate("qwen35", 5120, 17408, 64, 8192, 2, 256) == (on ? size_t(64) * 9216 * 5120 * 3 + overhead : 0),
+        "Qwen3.8-27B with two packages");
+    check(estimate("llama", 2048, 6144, 24, 2048, 1, 32) == 0 && estimate("qwen35", 2048, 8192, 24, 2048, 1, 32) == 0 &&
+        estimate("qwen35", 2048, 6144, 24, 6144, 1, 32) == 0, "unsupported models and splits reserve nothing");
+    const llama_coreml_ffn_params params = {nullptr, 2048, 1, 32};
+    check(llama_coreml_ffn_memory_estimate("missing.gguf", &params) == 0 && llama_coreml_ffn_memory_estimate(nullptr, &params) == 0,
+        "missing files reserve nothing");
+}
+
 int main() {
     try {
+        check_memory_estimate();
         const auto params = llama_coreml_ffn_default_params();
         check(!params.cache_dir && params.min_tokens == 256 && ((params.metal_channels == 8192 && params.n_packages == 2) ||
             (params.metal_channels == 11264 && params.n_packages == 1)), "default parameters");

@@ -1274,11 +1274,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
+    std::vector<size_t> targets = common_fit_targets(params);
+
     const int64_t fit_start_us = llama_time_us();
     const auto fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
-        params.fit_params_target.data(),
+        targets.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.prefetch_weights_auto,
@@ -1500,24 +1502,13 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx) {
-    if (!params.coreml_ffn) {
-        return;
-    }
-    if (!llama_supports_coreml_ffn()) {
-        COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
-        return;
-    }
+// sidecar settings for a model of this shape: the split and token threshold the options give, else the defaults
+static llama_coreml_ffn_params common_coreml_ffn_params(const common_params & params, int32_t hidden, int32_t n_layer,
+        const std::string & architecture) {
     auto ffn_params = llama_coreml_ffn_default_params();
-    const std::string cache = common_coreml_ffn_cache(params);
-    ffn_params.cache_dir = cache.c_str();
-    char architecture[32] = {};
-    const int32_t hidden = llama_model_n_embd(model);
-    const int32_t n_layer = llama_model_n_layer(model);
     // Qwen3.5-0.8B, 2B, 4B and 9B, whose programs also take 64-row chunks
     const bool qwen35 = ((n_layer == 24 && (hidden == 1024 || hidden == 2048)) || (n_layer == 32 && (hidden == 2560 || hidden == 4096))) &&
-        llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-        std::strcmp(architecture, "qwen35") == 0;
+        architecture == "qwen35";
     if (params.coreml_ffn_packages > 0) {
         ffn_params.metal_channels = params.coreml_ffn_metal;
         ffn_params.n_packages     = params.coreml_ffn_packages;
@@ -1532,12 +1523,73 @@ void common_set_coreml_ffn(const common_params & params, const llama_model * mod
         // from 64 rows on 0.8B, which loses at 32
         ffn_params.min_tokens = hidden == 1024 ? 64 : 32;
     }
+    return ffn_params;
+}
+
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx) {
+    if (!params.coreml_ffn) {
+        return;
+    }
+    if (!llama_supports_coreml_ffn()) {
+        COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
+        return;
+    }
+    char architecture[32] = {};
+    llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
+    auto ffn_params = common_coreml_ffn_params(params, llama_model_n_embd(model), llama_model_n_layer(model), architecture);
+    const std::string cache = common_coreml_ffn_cache(params);
+    ffn_params.cache_dir = cache.c_str();
     COM_INF("Core ML FFN: trying split %dx%d from %d tokens with cache %s (the first run exports and compiles the programs)\n",
         ffn_params.metal_channels, ffn_params.n_packages, ffn_params.min_tokens, cache.c_str());
     char error[512];
     if (!llama_set_coreml_ffn(lctx, &ffn_params, error, sizeof(error))) {
         COM_WRN("Core ML FFN could not be enabled: %s; using Metal\n", error);
     }
+}
+
+std::vector<size_t> common_fit_targets(const common_params & params) {
+    std::vector<size_t> targets = params.fit_params_target;
+    const auto paths = params.model.get_paths();
+    if (!params.coreml_ffn || !llama_supports_coreml_ffn() || paths.size() != 1 || targets.empty()) {
+        return targets;
+    }
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(paths[0].c_str(), {true, nullptr}));
+    if (!gguf_ctx) {
+        return targets;
+    }
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return targets;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    const auto get_u32 = [&](const std::string & key) -> int32_t {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + key).c_str());
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32 ? (int32_t) gguf_get_val_u32(gguf_ctx.get(), id) : 0;
+    };
+    const auto ffn_params = common_coreml_ffn_params(params, get_u32(".embedding_length"), get_u32(".block_count"), arch);
+    const size_t reserve = llama_coreml_ffn_memory_estimate(paths[0].c_str(), &ffn_params);
+    if (reserve == 0) {
+        return targets;
+    }
+    // the sidecar uses the system memory the Metal device shares; its target is that device's, in the fit's GPU order
+    size_t index = 0;
+    for (size_t i = 0, gpu = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (std::string(ggml_backend_dev_name(dev)) == "MTL0") {
+            index = gpu;
+            break;
+        }
+        ++gpu;
+    }
+    if (index < targets.size()) {
+        targets[index] += reserve;
+        COM_INF("Core ML FFN: the fit keeps %zu MiB free for the sidecar\n", reserve / (1024 * 1024));
+    }
+    return targets;
 }
 
 common_init_result_ptr common_init_from_model_and_params(llama_model* model, common_init_result_ptr res, common_params & params) {
