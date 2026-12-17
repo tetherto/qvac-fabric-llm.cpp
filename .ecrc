@@ -1,5 +1,5 @@
 {
-  "Exclude": ["^\\.gitmodules$", "stb_image\\.h", "examples/test-cmake/build/", "examples/test-cmake/build-subdir/", "\\.mlmodel$", "\\.npy$", "^engines/speech/third_party/", "^engines/diffusion/thirdparty/", "^engines/speech/.*/(dr_wav|miniaudio)\\.h$"],
+  "Exclude": ["^\\.gitmodules$", "stb_image\\.h", "examples/test-cmake/build/", "examples/test-cmake/build-subdir/", "\\.mlmodel$", "\\.npy$", "\\.gguf$", "^engines/speech/third_party/", "^engines/diffusion/thirdparty/", "^engines/speech/.*/(dr_wav|miniaudio)\\.h$"],
   "Disable": {
     "IndentSize": true
   }
