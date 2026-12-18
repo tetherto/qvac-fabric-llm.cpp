@@ -2,6 +2,7 @@
 // reports for the parameters the fit leaves in place, on every outcome, and a
 // no-alloc context must report the memory an allocated one holds once it decodes.
 
+#include "../common/common.h"
 #include "../common/fit.h"
 #include "llama-cpp.h"
 
@@ -99,7 +100,8 @@ static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char *
         for (size_t i = 0; i < tokens.size(); i++) {
             tokens[i] = (llama_token) (i % n_vocab);
         }
-        if (llama_decode(ctx.get(), llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) != 0) {
+        common_batch batch = common_batch_get_one(ctx.get(), tokens.data(), (int32_t) tokens.size());
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             return {};
         }
     }
