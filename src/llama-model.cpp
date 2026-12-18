@@ -1535,6 +1535,9 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    for (const ggml_tensor * t : can_prefetch) {
+        llama_prefetch_rows_release(t);
+    }
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {

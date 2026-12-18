@@ -1643,11 +1643,14 @@ kernel void kernel_shexp_gate_f32(
 static inline int32_t spec_accept_walk(
         device const int32_t * am,
         device const int32_t * tr,
+        int32_t n_tree,
         int32_t root,
         int32_t n_rows,
         int32_t k1,
         thread int32_t * path,
         thread int32_t & next) {
+    root   = clamp(root, 0, n_tree - 1);
+    n_rows = clamp(n_rows, 1, n_tree - root);
     int32_t len = 1;
     int32_t cur = root;
     path[0] = root;
@@ -1687,7 +1690,7 @@ kernel void kernel_spec_accept(
 
     int32_t path[GGML_METAL_SPEC_ACCEPT_K1_MAX];
     int32_t next = 0;
-    const int32_t len = spec_accept_walk(am, tr, sq[2*s + 0], sq[2*s + 1], args.k1, path, next);
+    const int32_t len = spec_accept_walk(am, tr, args.n_tree, sq[2*s + 0], sq[2*s + 1], args.k1, path, next);
 
     const int32_t k1 = args.k1;
     const int32_t nb = args.nb;

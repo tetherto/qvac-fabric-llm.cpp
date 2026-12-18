@@ -10064,9 +10064,11 @@ void ggml_compute_forward_tdt_step(
 
 // the accepted path of one sequence: its root row, then the child of the last path row whose token is that row's arg-max
 // (the first such child in row order, as the host's walk), at most k1 rows. returns the path length, *next the arg-max of
-// the last path row
-static int32_t ggml_spec_accept_walk(const int32_t * argmax, const int32_t * tree, int32_t root, int32_t n_rows, int32_t k1,
-        int32_t * path, int32_t * next) {
+// the last path row. root and n_rows are clamped to the n_tree rows of the tree, so that bad inputs read no other memory
+static int32_t ggml_spec_accept_walk(const int32_t * argmax, const int32_t * tree, int32_t n_tree, int32_t root, int32_t n_rows,
+        int32_t k1, int32_t * path, int32_t * next) {
+    root   = std::min(std::max(root, 0), n_tree - 1);
+    n_rows = std::min(std::max(n_rows, 1), n_tree - root);
     int32_t len = 1;
     int32_t cur = root;
     path[0] = root;
@@ -10126,7 +10128,7 @@ void ggml_compute_forward_spec_accept(
 
     for (int64_t s = 0; s < n_seq; ++s) {
         int32_t next = 0;
-        const int32_t len = ggml_spec_accept_walk(am, tr, sq[2*s + 0], sq[2*s + 1], k1, path.data(), &next);
+        const int32_t len = ggml_spec_accept_walk(am, tr, (int32_t) tree->ne[1], sq[2*s + 0], sq[2*s + 1], k1, path.data(), &next);
 
         switch (mode) {
             case GGML_SPEC_ACCEPT_PATH:

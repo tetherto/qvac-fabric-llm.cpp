@@ -1003,6 +1003,10 @@ if (GGML_METAL)
     set_tests_properties(test-metal-glu-alias PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-metal-conv-1d.cpp LABEL "main behavior backend" LINK ggml)
     set_tests_properties(test-metal-conv-1d PROPERTIES SKIP_RETURN_CODE 77)
+    # the deferred gated delta net cases with the opt-in tree verify from carried queries, which the device reads once a
+    # process. No -b, as test-vk-bf16-copy-fail: without a Metal device only the CPU is listed, and it is skipped
+    llama_test(test-backend-ops NAME test-metal-gdn-tree-q ARGS -o "GATED_DELTA_NET_DEFERRED.*")
+    set_tests_properties(test-metal-gdn-tree-q PROPERTIES ENVIRONMENT "GGML_METAL_GDN_TREE_Q=1")
 endif()
 
 find_package(Threads REQUIRED)

@@ -149,6 +149,9 @@ public:
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override { return true; }
 
+    // the V cache is transposed (no flash attention): a row a value element, not a row a cell
+    bool get_v_trans() const { return v_trans; }
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     uint32_t  seq_token_count(llama_seq_id seq_id) const override;

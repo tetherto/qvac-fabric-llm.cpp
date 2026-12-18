@@ -201,6 +201,11 @@ LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, i
 // with rollback slots, n_rs_seq > 0, on the deferred gated delta net commit only where llama_memory_gdn_tree())
 LLAMA_API bool llama_tree_verify_supported(const struct llama_context * ctx);
 
+// Whether one verify batch can hold the trees of several sequences: the memory keeps the cells of a tree ubatch for
+// llama_memory_tree_accept() and the trees of a step must share one ubatch, which only the ragged split of a unified cache
+// does (each tree whole). The batch must also fit n_ubatch. Otherwise verify one sequence's tree at a time
+LLAMA_API bool llama_tree_verify_multi_seq(const struct llama_context * ctx);
+
 // After a tree verify of seq_id: keep[i] (n_tokens entries, in batch order) tells whether entry i is on the accepted
 // path, pos_last is the position of the last accepted entry. Call before llama_memory_seq_rm(mem, seq_id, pos_last + 1, -1).
 // Returns false, with the memory unchanged, if a part of the memory cannot keep the path (no rollback slot for it, or the

@@ -6251,7 +6251,7 @@ struct ggml_tensor * ggml_spec_accept(
     GGML_ASSERT(argmax->type == GGML_TYPE_I32 && ggml_is_contiguous(argmax));
     GGML_ASSERT(tree->type   == GGML_TYPE_I32 && ggml_is_contiguous(tree) && tree->ne[0] == 2);
     GGML_ASSERT(seqs->type   == GGML_TYPE_I32 && ggml_is_contiguous(seqs) && seqs->ne[0] == 2);
-    GGML_ASSERT(ggml_nelements(argmax) >= tree->ne[1]);
+    GGML_ASSERT(tree->ne[1] >= 1 && tree->ne[1] <= INT32_MAX && ggml_nelements(argmax) >= tree->ne[1]);
     GGML_ASSERT(k1 >= 1 && nb >= 1);
 
     const int64_t n_seq = seqs->ne[1];

@@ -2206,6 +2206,7 @@ typedef struct {
     int32_t  n_seq;
     int32_t  n_sec;   // POS: position sections
     int32_t  has_d;   // MASK: over cell lists
+    int32_t  n_tree;  // rows of the tree (the walk stays within them)
     int64_t  n_kv;    // MASK: mask columns
     int64_t  n_rows_a; // MASK: mask rows (ne[1])
     uint64_t nba0;    // MASK: mask strides

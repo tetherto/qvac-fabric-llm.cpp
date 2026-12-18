@@ -630,8 +630,29 @@ private:
     // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
     // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
     // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
+    struct graph_cache_key {
+        uint32_t n_tokens   = 0;
+        uint32_t n_outputs  = 0;
+        uint32_t n_seqs_unq = 0;
+        bool     ragged     = false;
+        bool     token      = false;
+        bool     embd       = false;
+
+        bool operator==(const graph_cache_key & o) const {
+            return n_tokens == o.n_tokens && n_outputs == o.n_outputs && n_seqs_unq == o.n_seqs_unq &&
+                   ragged == o.ragged && token == o.token && embd == o.embd;
+        }
+    };
+
+    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
+    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
+    // a round's end)
+    static constexpr uint32_t graph_cache_tokens_metal = 64;
+    static constexpr uint32_t graph_cache_n_default    = 16;
+
     struct graph_cache_entry {
-        uint64_t               key = 0;
+        graph_cache_key        key;
         ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   res;
         bool                   active   = false; // res holds the graph allocated in sched
@@ -641,8 +662,14 @@ private:
     std::vector<graph_cache_entry> graph_cache;
 
     uint32_t graph_cache_tokens = 0;
-    uint32_t graph_cache_n      = 16; // decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near a round's end
+    uint32_t graph_cache_n      = graph_cache_n_default;
     uint64_t graph_cache_tick   = 0;
+
+    // LLAMA_LOG_DEBUG counts of graph_cache_get: a shape found, a new entry, an entry replaced, a ubatch too large
+    uint64_t graph_cache_n_hit   = 0;
+    uint64_t graph_cache_n_miss  = 0;
+    uint64_t graph_cache_n_evict = 0;
+    uint64_t graph_cache_n_large = 0;
 
     // the scheduler of the cache entry that computed the last ubatch, nullptr for the main scheduler or the embd stream
     ggml_backend_sched_t sched_cache_ub = nullptr;

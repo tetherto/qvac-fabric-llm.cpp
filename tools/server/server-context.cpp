@@ -1157,8 +1157,10 @@ private:
 
     common_speculative_ptr spec;
 
-    // the target verifies trees (llama_tree_verify_supported), set in init()
-    bool spec_tree_tgt = false;
+    // the target verifies trees (llama_tree_verify_supported), and those of several slots in one batch
+    // (llama_tree_verify_multi_seq), set in init()
+    bool spec_tree_tgt       = false;
+    bool spec_tree_multi_tgt = false;
 
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
@@ -1673,7 +1675,8 @@ private:
         }
 
         // tree drafts need a target that verifies them
-        spec_tree_tgt = spec && llama_tree_verify_supported(ctx_tgt);
+        spec_tree_tgt       = spec && llama_tree_verify_supported(ctx_tgt);
+        spec_tree_multi_tgt = spec_tree_tgt && llama_tree_verify_multi_seq(ctx_tgt);
         if (spec && !spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
             SRV_WRN("%s", "LLAMA_SPEC_TREE is ignored: the target model or its memory does not verify trees\n");
         }
@@ -3985,7 +3988,9 @@ private:
         // token there would read as the root of a tree). Only where the target verifies trees (spec_tree_tgt):
         // LLAMA_SPEC_TREE=1 always, 0 never; unset, when the drafter grows trees (DFlash2) and the deferred gdn commit
         // verifies them (qwen4exp on Metal: on an M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto, 162 -> 170 t/s at one request)
-        // LLAMA_SPEC_TREE_MULTI=0: a lone slot only
+        // Several slots' trees only where they verify in one ubatch (spec_tree_multi_tgt: the ragged split of a unified
+        // cache), and a node each at least within n_ubatch (the step's sizes are capped below). LLAMA_SPEC_TREE_MULTI=0: a
+        // lone slot only
         static const bool spec_tree_multi = !getenv("LLAMA_SPEC_TREE_MULTI") || atoi(getenv("LLAMA_SPEC_TREE_MULTI")) != 0;
         const int  spec_tree_env = common_spec_tree_env_get().mode;
         const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
@@ -4004,7 +4009,8 @@ private:
                     all_trees = false;
                 }
             }
-            if (!all_trees || (tree_slots.size() > 1 && !spec_tree_multi)) {
+            const bool multi_ok = spec_tree_multi && spec_tree_multi_tgt && 2*tree_slots.size() <= (size_t) llama_n_ubatch(ctx_tgt);
+            if (!all_trees || (tree_slots.size() > 1 && !multi_ok)) {
                 tree_slots.clear();
             }
         }
@@ -4343,6 +4349,9 @@ private:
                     }
                 }
             }
+
+            // the trees of the step verify in one ubatch: (k_best + 1)*n_gen rows at most
+            k_best = std::min(k_best, (int32_t) llama_n_ubatch(ctx_tgt)/n_gen - 1);
 
             // the nodes each tree keeps: k_best each, or best first over the trees, k_best*n_gen in all
             std::vector<int32_t> n_keep(n_gen, 0);
@@ -5153,10 +5162,10 @@ private:
         static int64_t n_steps[8] = {};
         const auto count = [&](int why) {
             n_steps[why]++;
-            if (mode == 2 && (n_steps[0] + n_steps[1] + n_steps[2] + n_steps[3] + n_steps[4] + n_steps[5]) % 256 == 0) {
-                fprintf(stderr, "spec_draft_deferred: deferred %lld, not: sub-batch %lld, argmax %lld, rows %lld, seqs %lld, drafter %lld\n",
+            if (mode == 2 && (n_steps[0] + n_steps[1] + n_steps[2] + n_steps[3] + n_steps[4] + n_steps[5] + n_steps[6]) % 256 == 0) {
+                fprintf(stderr, "spec_draft_deferred: deferred %lld, not: sub-batch %lld, argmax %lld, rows %lld, seqs %lld, drafter %lld, sampler %lld\n",
                         (long long) n_steps[0], (long long) n_steps[1], (long long) n_steps[2], (long long) n_steps[3],
-                        (long long) n_steps[4], (long long) n_steps[5]);
+                        (long long) n_steps[4], (long long) n_steps[5], (long long) n_steps[6]);
             }
             return why == 0;
         };
@@ -5188,6 +5197,12 @@ private:
             const int32_t root = slot.spec_i_batch[0];
             if (root < 0 || root >= n || tree[2*root + 1] != -1) {
                 return count(4);
+            }
+            // the device walks the raw arg-max, the host accept samples with the slot's chain: only a chain that returns
+            // the arg-max (no grammar, logit bias, penalties, DRY, ...) takes the same path, or the drafter would keep a
+            // path the target did not accept
+            if (!common_sampler_is_argmax(slot.smpl.get(), llama_model_get_vocab(model_tgt))) {
+                return count(6);
             }
             seqs.push_back({ slot.id, root, (int32_t) slot.spec_i_batch.size(), batch.view.tokens[root].pos[0] });
             n_rows += (int32_t) slot.spec_i_batch.size();
@@ -5292,8 +5307,26 @@ private:
                 }
             }
 
-            // retry with half the batch size to try to find a free slot in the KV cache
+            // retry with half the batch size to try to find a free slot in the KV cache. A tree verify cannot be split
+            // (its entries read their ancestors in the same ubatch, and the memory keeps one ubatch's tree cells): when no
+            // idle slot frees cells, it ends the processing slots as a full context does at n_batch == 1
+            bool view_tree = false;
+            for (int32_t i = 0; i < batch.view.size() && !view_tree; ++i) {
+                view_tree = batch.view.tokens[i].tree_parent != -2;
+            }
             if (!try_clear_idle_slots()) {
+                if (view_tree) {
+                    const std::string err = "Context size has been exceeded.";
+                    SRV_ERR("%s off = %d, n_batch = %d, ret = %d (tree verify)\n", err.c_str(), off, n_batch, ret);
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            send_error(slot, err);
+                            slot.release();
+                            slot.prompt_clear();
+                        }
+                    }
+                    throw std::runtime_error(err);
+                }
                 n_batch /= 2;
             }
 

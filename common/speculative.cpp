@@ -2144,8 +2144,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
         }
 
+        // the inject and the draft are one ubatch each (llama_context::spec_accept_capture, build_spec_accept_draft)
         const int32_t nb = std::max(1, std::min(params.n_max, n_draft)) + 1;
-        if ((int64_t) nb*(int64_t) seqs.size() > n_decode_max) {
+        const int64_t n_rows_max = std::min<int64_t>(n_decode_max, llama_n_ubatch(ctx_dft));
+        if ((int64_t) std::max(k1, nb)*(int64_t) seqs.size() > n_rows_max) {
             return false;
         }
 
@@ -2169,11 +2171,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 batch_inject.add_embd_row(0, pos_arr, sq.seq_id, false);
             }
         }
+        // the draft memory is a KV cache (llama_spec_accept_capture aborts otherwise), whose seq_rm of a tail never
+        // fails: the host path then processes the accepted rows from sq.pos as for any step
+        const auto rollback = [&]() {
+            for (const auto & sq : seqs) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft), sq.seq_id, sq.pos, -1));
+            }
+        };
         if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get()) != 0) {
             llama_spec_accept_clear(ctx_dft);
-            for (const auto & sq : seqs) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), sq.seq_id, sq.pos, -1);
-            }
+            rollback();
             return false;
         }
 
@@ -2189,9 +2196,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             LOG_ERR("%s: the deferred draft failed\n", __func__);
             llama_spec_accept_clear(ctx_dft);
             deferred_drop();
-            for (const auto & sq : seqs) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), sq.seq_id, sq.pos, -1);
-            }
+            rollback();
             return false;
         }
         batch.clear();
@@ -4134,7 +4139,10 @@ common_speculative_output_limits common_speculative_get_output_limits(
 
 // --spec-draft-vocab restricts a DFlash2 drafter only; it is applied before any speculative state changes, so a rejected value leaves the contexts as they were
 static void common_speculative_apply_draft_vocab(const common_params_speculative & params) {
-    const bool has_dflash = std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.types.end();
+    // draft-dflash runs DFlash2 drafts too (the head of the draft picks the driver)
+    const bool has_dflash = std::any_of(params.types.begin(), params.types.end(), [](common_speculative_type t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    });
 
     // the default for the 248320-token vocabulary of Qwen3.5 and later: tokens [0, 148288) and the special tokens from
     // 248000, Splash's draft vocabulary (kQwenDraftVocabulary). The head then scores ~60% of the vocabulary: Qwen4-35B-A3B
@@ -4143,9 +4151,22 @@ static void common_speculative_apply_draft_vocab(const common_params_speculative
         if (params.draft.vocab_full || !has_dflash || params.draft.ctx_dft == nullptr) {
             return;
         }
+        // the Qwen tokenizer only (its pre-tokenizer, as the GGUF names it), not just any vocabulary of that size, and the
+        // end-of-generation tokens kept, or the draft could never propose the end of a reply
         const llama_model * model = llama_get_model(params.draft.ctx_dft);
-        if (llama_vocab_n_tokens(llama_model_get_vocab(model)) != 248320) {
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        if (llama_vocab_n_tokens(vocab) != 248320) {
             return;
+        }
+        char pre[32] = {};
+        if (llama_model_meta_val_str(model, "tokenizer.ggml.pre", pre, sizeof(pre)) < 0 ||
+                (strcmp(pre, "qwen35") != 0 && strcmp(pre, "qwen4") != 0)) {
+            return;
+        }
+        for (const llama_token t : { llama_vocab_eos(vocab), llama_vocab_eot(vocab) }) {
+            if (t != LLAMA_TOKEN_NULL && t >= 148288 && t < 248000) {
+                return;
+            }
         }
         const int32_t def[4] = { 0, 148288, 248000, 248320 };
         if (llama_set_draft_vocab(params.draft.ctx_dft, def, 2)) {
@@ -4157,7 +4178,7 @@ static void common_speculative_apply_draft_vocab(const common_params_speculative
     const auto & ranges = params.draft.vocab_ranges;
 
     if (!has_dflash || params.draft.ctx_dft == nullptr) {
-        throw std::runtime_error("--spec-draft-vocab needs --spec-type draft-dflash and a draft model");
+        throw std::runtime_error("--spec-draft-vocab needs --spec-type draft-dflash or draft-dflash2 and a draft model");
     }
 
     if (ranges.size() % 2 != 0 || !llama_set_draft_vocab(params.draft.ctx_dft, ranges.data(), (int32_t) ranges.size()/2)) {

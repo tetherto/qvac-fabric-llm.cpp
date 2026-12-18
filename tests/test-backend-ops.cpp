@@ -9090,7 +9090,8 @@ struct test_ssm_conv_tree : public test_case {
     const int64_t dil;
     const std::vector<int32_t> parents;
     const bool silu;
-    const int64_t n_s; // sequences, a tree (the same parents) each
+    const int64_t n_s; // sequences, a tree each: parents for the first, the others rotated (parents_of), so that a kernel
+                       // that reads another sequence's windows fails
 
     std::string vars() override {
         return VARS_TO_STR6(d_inner, d_conv, dil, parents, silu, n_s);
@@ -9119,15 +9120,25 @@ struct test_ssm_conv_tree : public test_case {
         return out;
     }
 
+    // the tree of sequence is: parent (p + is) mod i of token i > 0, still a tree (a parent before its child)
+    std::vector<int32_t> parents_of(int64_t is) const {
+        std::vector<int32_t> par(parents);
+        for (int64_t i = 1; i < (int64_t) par.size(); ++i) {
+            par[i] = (int32_t) ((par[i] + is) % i);
+        }
+        return par;
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         const int64_t n_hist = dil*(d_conv - 1);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "win") == 0) {
                 std::vector<int32_t> data;
                 for (int64_t is = 0; is < n_s; ++is) {
-                    for (int64_t i = 0; i < (int64_t) parents.size(); ++i) {
+                    const std::vector<int32_t> par = parents_of(is);
+                    for (int64_t i = 0; i < (int64_t) par.size(); ++i) {
                         for (int64_t l = 0; l < d_conv - 1; ++l) {
-                            data.push_back(tree_col_back(parents, n_hist, i, (int32_t) (dil*(d_conv - 1 - l))));
+                            data.push_back(tree_col_back(par, n_hist, i, (int32_t) (dil*(d_conv - 1 - l))));
                         }
                     }
                 }

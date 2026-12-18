@@ -472,7 +472,7 @@ llama_context::llama_context(
                 ggml_backend_dev_t dev = model.dev_layer(il);
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-                    graph_cache_tokens = 64;
+                    graph_cache_tokens = graph_cache_tokens_metal;
                     break;
                 }
             }
@@ -2031,6 +2031,33 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         return false;
     }
 
+    // the anchors are rows of ctx_other's token embeddings (llama_model_dflash::get_tok_rows reads tok_embd_src): a draft
+    // with a table of its own accepts on the host
+    if (model.tok_embd != nullptr) {
+        return false;
+    }
+
+    // the device cell lists move whole K and V rows (build_spec_accept_draft): a transposed V cache (no flash attention)
+    // has a row a value element, so it accepts on the host
+    {
+        llama_memory_t mem = memory.get();
+        const llama_kv_cache * kv[2] = {};
+        if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+            kv[0] = iswa->get_base();
+            kv[1] = iswa->get_swa();
+        } else {
+            kv[0] = dynamic_cast<const llama_kv_cache *>(mem);
+            if (kv[0] == nullptr) {
+                return false; // spec_accept_capture() takes the cells of a KV cache only
+            }
+        }
+        for (const auto * c : kv) {
+            if (c != nullptr && c->get_v_trans()) {
+                return false;
+            }
+        }
+    }
+
     auto & st = spec_accept;
 
     st.seq_ids.resize(n_seq);
@@ -2039,6 +2066,15 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         if (seqs[s].root < 0 || seqs[s].n_rows < 1 || seqs[s].root + seqs[s].n_rows > n_rows) {
             st = {};
             return false;
+        }
+        // a tree in the sequence's rows: the root first, every other row's parent a row before it in the same tree
+        const int32_t r0 = seqs[s].root;
+        for (int32_t r = r0; r < r0 + seqs[s].n_rows; ++r) {
+            const int32_t p = tree[2*r + 1];
+            if (r == r0 ? p != -1 : (p < r0 || p >= r)) {
+                st = {};
+                return false;
+            }
         }
         st.seq_ids[s]    = seqs[s].seq_id;
         st.seqs[2*s + 0] = seqs[s].root;
@@ -3977,19 +4013,28 @@ void llama_context::graph_res_prev_reset() {
 }
 
 llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ubatch & ubatch) {
-    if (graph_cache_tokens == 0 || ubatch.n_tokens > graph_cache_tokens || !sched || cparams.pipeline_parallel ||
-        cparams.training || graph_reuse_disable) {
+    if (graph_cache_tokens == 0 || !sched || cparams.pipeline_parallel || cparams.training || graph_reuse_disable) {
         return nullptr;
     }
 
-    // the shape that selects the entry, the graph of the entry is reused only if res->can_reuse() agrees
-    const uint64_t key =
-        (uint64_t) ubatch.n_tokens                            |
-        (uint64_t) std::min<uint32_t>(n_outputs, 0xffff) << 16 |
-        (uint64_t) std::min<uint32_t>(ubatch.n_seqs_unq, 0xff) << 32 |
-        (uint64_t) ubatch.is_ragged()                    << 40 |
-        (uint64_t) (ubatch.token != nullptr)             << 41 |
-        (uint64_t) (ubatch.embd != nullptr || ubatch.embd_row != nullptr) << 42;
+    const auto log_counts = [&](const char * what) {
+        LLAMA_LOG_DEBUG("%s: %s (%u tokens, %u outputs); hits %" PRIu64 ", new %" PRIu64 ", replaced %" PRIu64 ", over %u tokens %" PRIu64 "\n",
+                __func__, what, ubatch.n_tokens, (uint32_t) n_outputs, graph_cache_n_hit, graph_cache_n_miss, graph_cache_n_evict,
+                graph_cache_tokens, graph_cache_n_large);
+    };
+
+    if (ubatch.n_tokens > graph_cache_tokens) {
+        ++graph_cache_n_large;
+        return nullptr;
+    }
+
+    graph_cache_key key;
+    key.n_tokens   = ubatch.n_tokens;
+    key.n_outputs  = (uint32_t) n_outputs;
+    key.n_seqs_unq = ubatch.n_seqs_unq;
+    key.ragged     = ubatch.is_ragged();
+    key.token      = ubatch.token != nullptr;
+    key.embd       = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
 
     ++graph_cache_tick;
 
@@ -3997,6 +4042,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     for (auto & e : graph_cache) {
         if (e.key == key) {
             e.last_use = graph_cache_tick;
+            ++graph_cache_n_hit;
             return &e;
         }
         if (lru == nullptr || e.last_use < lru->last_use) {
@@ -4007,6 +4053,8 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     if (graph_cache.size() >= graph_cache_n) {
         // replace the least recently used entry: its scheduler and graph result are built anew
         GGML_ASSERT(lru != nullptr);
+        ++graph_cache_n_evict;
+        log_counts("replaced an entry");
         lru->key      = key;
         lru->last_use = graph_cache_tick;
         lru->active   = false;
@@ -4014,6 +4062,9 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
         ggml_backend_sched_reset(lru->sched.get());
         return lru;
     }
+
+    ++graph_cache_n_miss;
+    log_counts("new entry");
 
     graph_cache_entry e;
     e.key      = key;
@@ -6412,6 +6463,11 @@ bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const boo
 bool llama_tree_verify_supported(const llama_context * ctx) {
     const llama_memory_t mem = ctx->get_memory();
     return llm_arch_supports_tree(ctx->get_model().arch) && mem && mem->can_tree_accept();
+}
+
+bool llama_tree_verify_multi_seq(const llama_context * ctx) {
+    const llama_memory_t mem = ctx->get_memory();
+    return llama_tree_verify_supported(ctx) && mem->get_ragged();
 }
 
 bool llama_memory_seq_rm(

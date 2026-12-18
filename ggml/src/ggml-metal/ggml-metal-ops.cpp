@@ -10412,6 +10412,7 @@ int ggml_metal_op_spec_accept(ggml_metal_op_t ctx, int idx) {
         /*.n_seq      =*/ n_seq,
         /*.n_sec      =*/ mode == GGML_SPEC_ACCEPT_POS ? (int32_t) (ggml_nelements(a)/((int64_t) nb*n_seq)) : 0,
         /*.has_d      =*/ d != nullptr,
+        /*.n_tree     =*/ (int32_t) op->src[1]->ne[1],
         /*.n_kv       =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[0] : 0,
         /*.n_rows_a   =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[1] : 0,
         /*.nba0       =*/ a ? a->nb[0] : 0,

@@ -425,7 +425,9 @@ kernel void kernel_gated_delta_net_deferred_impl(
                     z = exp(((device const T *) g_ptr)[tx]) * (z - c * kt);
                 }
             }
-            for (int u = par; u >= 0; u = u < (int) K ? idx[3 + K + u] : u - 1) {
+            // as many ancestors as the scan replays at most (bad parents stop there instead of looping)
+            int n_up = 0;
+            for (int u = par; u >= 0 && n_up < GDN_DEFERRED_K_MAX; u = ntok <= (int) K ? idx[3 + K + u] : u - 1, ++n_up) {
                 const T ku = *((device const T *) (k0 + (uint64_t) u*args.nb12) + tx);
                 device const float * vu = (device const float *) (v0 + (uint64_t) u*args.nb22);
                 device const float * gu = (device const float *) (g0 + (uint64_t) u*args.nb32);
