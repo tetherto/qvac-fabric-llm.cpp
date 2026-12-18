@@ -57,7 +57,7 @@ sd-cli --diffusion-model dflow-2b-v0.7-BF16.gguf \
   --seed 17001 --output portrait.png
 ```
 
-For Q4_K, substitute the Q4_K base GGUF. The adapter is applied separately without modifying or requantizing the base weights. Q4_K images can differ visibly from the BF16 reference.
+For compressed four-step inference, use the mixed Q4_K/Q8_0 base described below. The adapter remains separate and unmerged. The original all-Q4_K projection file can introduce anatomy regressions with this distilled adapter.
 
 The C API uses one `sd_lora_t` in `sd_img_gen_params_t.loras`, `lora_count = 1`, multiplier 1.0, `ER_SDE_SAMPLE_METHOD`, `BETA_SCHEDULER`, four steps, `eta = 1`, and `guidance.txt_cfg = 1`. Set the context RNG to `CPU_RNG`; the sampler RNG inherits it unless explicitly overridden. `LORA_APPLY_AUTO` and `LORA_APPLY_AT_RUNTIME` both use unmerged projections. Immediate merging, multiple adapters, and high-noise adapters are rejected.
 
@@ -71,17 +71,45 @@ For DFlow, `beta` means Beta(1.25, 1.25) quantiles with the existing resolution 
 
 PNG/API metadata records the adapter path and multiplier, matched projection count, unmerged operation, sampler, resolved schedule and timesteps, resolution shift, attention gain, and guidance.
 
+## Quantized four-step base
+
+The fixed-seed train portrait exposed an extra-hand artifact with the original Q4_K file and the 38k adapter. The artifact also appears in the independent v0.7 Python implementation when its linear layers use the same decoded Q4_K values, including an F32 matrix-multiplication control. The unquantized tensors match the original v0.7 checkpoint exactly. Native Q4_K projections with and without the adapter agree with independent calculations, so this reproduction points to sensitivity to quantized weights rather than an adapter-loading error.
+
+Retaining higher precision for attention Q/K/V corrects this reproduction. The supplied preparation script regenerates those 30 matrices as Q8_0 from the original BF16 weights, preserves the other 90 projections as Q4_K byte for byte, and preserves every other tensor. It does not merge or alter the LoRA. This is a mixed-precision model, not recovery of the missing precision from the original Q4_K file.
+
+From the repository root, with the `gguf-py` Python dependencies installed:
+
+```sh
+python3 engines/diffusion/scripts/prepare_dflow_v07_lora_gguf.py \
+  --base model.safetensors \
+  --q4-model dflow-2b-v0.7-Q4_K.gguf \
+  --output dflow-v07-Q4_K-Q8_0-QKV.gguf
+```
+
+Then use `--diffusion-model dflow-v07-Q4_K-Q8_0-QKV.gguf` with the same adapter and four-step options above. The converter accepts the pinned v0.7 safetensors or the byte-verified lossless BF16 GGUF export. It checks input SHA-256 hashes, verifies every output tensor, publishes the completed file atomically, and refuses to overwrite an existing destination. Other releases or quantizations require separate validation. The output is 1,760,621,280 bytes (about 228 MiB larger than the original Q4_K file), with SHA-256 `96067e336ac43ecae1e959c7b2439760684f6ca5e0f9757f5b09a6a0bd9078ac`.
+
+On 18 December, the same prompt, seed 17001, adapter, strength, guidance and sampler reproduced the corrected bent-arm pose on CUDA, Metal and Vulkan. Three repeats per backend were pixel-identical within that backend. All 18 original prompts were also rendered with the mixed base on CUDA and visually reviewed; the six broad layouts, separate props and readable title were retained. This verifies the reported reproduction and the retained comparison set, not universal anatomical correctness or equality to BF16.
+
+| System | Peak graphics GiB | Peak process RSS GiB | Median image seconds | Median denoising seconds |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 5090 / CUDA | 3.16 | 0.80 | 6.39 | 2.10 |
+| M3 Ultra / Metal | 2.39 | 2.41 | 21.66 | 8.83 |
+| Strix Halo / Vulkan | 2.62 | 0.39 | 18.34 | 11.24 |
+
+These are three 1024 x 1024 requests in one context. Image time includes stage weight loading, text encoding, four denoising steps and decoding; it excludes context initialization and output writing. Metal's first request took 45.03 seconds; its next two took about 21.65 seconds. Graphics peaks were sampled at a 10 ms target using NVML process allocation, Metal `currentAllocatedSize`, or AMD DRM VRAM plus GTT. RSS is the process high-water mark. Graphics and RSS overlap on unified-memory machines and must not be added. Spark remained unavailable in the cross-system survey.
+
 ## Native validation
 
 CUDA validation uses an RTX 5090, the pinned 38k adapter, a byte-verified lossless BF16 export, and the existing Q4_K base. The DFlow translation unit was rebuilt and the CLI and local probes relinked against the CUDA build from #762. The focused checks passed:
 
 - 28 sampler cases against the pinned v0.7 Python reference: linear/beta schedules, 1/2/3/4/7/8/50 steps, and zero/unit noise.
-- 18 projection cases: all four target types, zero/positive/negative strength, base biases, and F16/BF16 adapter storage.
+- 18 BF16-base projection cases: all four target types, zero/positive/negative strength, base biases, and F16/BF16 adapter storage.
+- 16 additional Q4_K/Q8_0 projection cases against independent F32 decoded-weight calculations, using real model and adapter matrices, with and without the adapter. Maximum relative RMSE on CUDA was 0.00087648.
 - 13 malformed-adapter checks covering tensor names, shapes, pairing, types, non-finite values and strength.
 - 15 public API checks covering invalid requests, zero-strength equivalence, seeded repeatability, strength changes, cancellation, and adapter removal on the next request.
 - The saved 1120 x 1664, 50-step no-LoRA CUDA baseline remains pixel-identical.
 
-All 18 selected prompts were rendered at 1024 x 1024 with each native base precision: 36 images with valid dimensions and recorded adapter/sampling metadata. Visual inspection found that BF16 closely follows the Python reference. Both native precisions followed the six layouts' broad placements, including the side swaps, separate blue cup/red book, and readable `NIGHTFALL` title. Q4_K changes some pose and facial details. Image identity, exact box overlap and a numerical quality score are not established by these checks.
+All 18 selected prompts were initially rendered at 1024 x 1024 with each native base precision: 36 images with valid dimensions and recorded adapter/sampling metadata. BF16 closely follows the Python reference. Both native precisions followed the six layouts' broad placements, including side swaps, separate blue cup/red book, and readable `NIGHTFALL` title. The original Q4_K set also contains the extra-hand regression addressed by the mixed base above. Image identity, exact box overlap and a numerical quality score are not established by these checks.
 
 | Native base, 18 images each | Mean seconds | Minimum | Maximum |
 | --- | ---: | ---: | ---: |
@@ -90,4 +118,4 @@ All 18 selected prompts were rendered at 1024 x 1024 with each native base preci
 
 These are cold-process wall times including model loading, encoding, denoising, decoding and PNG writing. They are not comparable to the 0.72-second Python pipeline-call measurement above. No rerolls replaced failures.
 
-Metal and Vulkan LoRA execution, memory peaks, warm inference timings, other resolutions, and full CI remain unverified. The draft stays open for review and those follow-up checks. No model weights, upstream Python loader, generated images, or local test programs are included in the change.
+The mixed-precision loader and public API probe were rebuilt and exercised on CUDA, Metal and Vulkan. After the loader change, three repeats of the original BF16 and Q4_K CUDA benchmark remain pixel-identical to their saved results. The converter produced the same verified file from safetensors on Linux and from the lossless BF16 GGUF on macOS. Other resolutions, resident-denoiser timing and full CI remain unverified. The draft stays open for review. No model weights, upstream Python loader, generated images, or local test programs are included in the change.

@@ -69,9 +69,10 @@ namespace DFlowNative {
                     item.name = files[i].prefix + item.name;
                     require(item.n_dims > 0 && item.n_dims <= 4 && !item.is_f64 && !item.is_i64,
                             "unsupported parameter rank or dtype: " + item.name);
-                    require(item.type == GGML_TYPE_F32 || item.type == GGML_TYPE_F16 || item.type == GGML_TYPE_BF16 || item.type == GGML_TYPE_Q4_K,
+                    require(item.type == GGML_TYPE_F32 || item.type == GGML_TYPE_F16 || item.type == GGML_TYPE_BF16 ||
+                                item.type == GGML_TYPE_Q4_K || item.type == GGML_TYPE_Q8_0,
                             "unsupported parameter type: " + item.name);
-                    require(item.type != GGML_TYPE_Q4_K || item.ne[0] % 256 == 0, "unaligned quantized parameter");
+                    require(item.ne[0] % ggml_blck_size(item.type) == 0, "unaligned quantized parameter");
                     uint64_t elements = 1;
                     for (int j = 0; j < item.n_dims; ++j) {
                         require(item.ne[j] > 0 && uint64_t(item.ne[j]) <= (uint64_t(1) << 30) / elements,

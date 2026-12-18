@@ -43,6 +43,8 @@ The native path supports one text-to-image result, dimensions divisible by 16, u
 
 The model preserves stored parameter types, including 120 compressed Q4_K projection tensors. Arithmetic and accumulation use F32 with explicit rounding at BF16 storage boundaries. Q4_K describes the compressed weights, not entirely 4-bit arithmetic. K/V use the existing F16 flash-attention interface. This does not substitute a full BF16 denoiser or enable the experimental BF16 cuBLAS computation override.
 
+For the four-step 38k LoRA, the [mixed Q4_K/Q8_0 preparation](dflow-lora.md#quantized-four-step-base) keeps attention Q/K/V at Q8_0 to address the observed extra-hand regression. It requires a newly prepared GGUF; selecting a LoRA does not silently replace weights from an existing Q4_K file.
+
 The denoiser/refiner graph is in `src/model/diffusion/dflow.hpp`; native orchestration is in `src/runtime/dflow_pipeline.cpp`. GGML dimensions list the contiguous axis first:
 
 | Value | Shape and type |

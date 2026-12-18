@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "status": "native_implementation_cuda_validated_draft",
+  "status": "native_implementation_cuda_metal_vulkan_validated_draft",
   "name": "DFlow v0.7 38k four-step guidance-off reference",
   "selected_on": "2026-12-17",
   "base": {
@@ -119,7 +119,7 @@
     "malformed_adapter_checks_passed": 13,
     "public_api_checks_passed": 15,
     "no_lora_50_step_baseline_pixel_identical": true,
-    "visual_observation": "Both precisions follow six broad JSON layouts. BF16 closely follows the Python reference; Q4_K changes some pose and facial details. No identity or exact box score was established.",
+    "visual_observation": "Both precisions follow six broad JSON layouts. BF16 closely follows the Python reference. Original Q4_K also produces an extra-hand regression in the fixed-seed train portrait; see mixed_precision_validation.",
     "cold_process_seconds": {
       "scope": "cold process including model loading and PNG writing",
       "BF16": {
@@ -140,6 +140,63 @@
       "warm inference timing",
       "other resolutions",
       "full CI"
+    ],
+    "scope": "Historical 17 December CUDA validation; see mixed_precision_validation for the 18 December correction."
+  },
+  "mixed_precision_base": {
+    "recipe": "q4_k_q8_0_qkv_v1",
+    "filename": "dflow-v07-Q4_K-Q8_0-QKV.gguf",
+    "sha256": "96067e336ac43ecae1e959c7b2439760684f6ca5e0f9757f5b09a6a0bd9078ac",
+    "bytes": 1760621280,
+    "q4_k_projections": 90,
+    "q8_0_qkv_projections": 30,
+    "adapter_merged": false,
+    "original_q4_k_sha256": "4eb8749c2e434cb8a4d067a34241509107bf732ab4cba6b7eb173d38a0befb6b",
+    "lossless_bf16_gguf_sha256": "c04bd7114201b1e69aa49f95146d63af2b3e4f6049c552cd6fecf101cb94ab69",
+    "converter": "../scripts/prepare_dflow_v07_lora_gguf.py"
+  },
+  "mixed_precision_validation": {
+    "date": "2026-12-18",
+    "cuda_prompts": 18,
+    "cross_backend_example_seed": 17001,
+    "repeats_per_backend": 3,
+    "backends": [
+      "CUDA",
+      "Metal",
+      "Vulkan"
+    ],
+    "repeats_pixel_identical_within_backend": true,
+    "quantized_projection_cases": 16,
+    "cuda_projection_max_relative_rmse": 0.00087648,
+    "original_bf16_and_q4_cuda_outputs_pixel_identical": true,
+    "visual_observation": "The reported extra-hand artifact is absent with the same prompt and seed on all three backends. The CUDA 18-prompt comparison retains broad layout placement, props and title. General anatomical accuracy and exact BF16 image identity are not established.",
+    "timing_scope": "Median of three API requests including stage weight loading, text encoding, denoising and decoding; excluding context initialization and image writing.",
+    "memory_scope": "Sampled graphics allocation and OS process RSS high-water mark; overlapping unified-memory measurements must not be summed.",
+    "measurements": [
+      {
+        "peak_graphics_GiB": 3.158203125,
+        "peak_process_RSS_GiB": 0.7996063232421875,
+        "median_image_seconds": 6.390833,
+        "median_denoising_seconds": 2.1019429564476013,
+        "first_image_seconds": 6.536651342,
+        "system": "RTX 5090 / CUDA"
+      },
+      {
+        "peak_graphics_GiB": 2.39447021484375,
+        "peak_process_RSS_GiB": 2.407196044921875,
+        "median_image_seconds": 21.659394958,
+        "median_denoising_seconds": 8.82866096496582,
+        "first_image_seconds": 45.029132125,
+        "system": "M3 Ultra / Metal"
+      },
+      {
+        "peak_graphics_GiB": 2.621917724609375,
+        "peak_process_RSS_GiB": 0.387237548828125,
+        "median_image_seconds": 18.336004493,
+        "median_denoising_seconds": 11.236471891403198,
+        "first_image_seconds": 19.209525408,
+        "system": "Strix Halo / Vulkan"
+      }
     ]
   }
 }
