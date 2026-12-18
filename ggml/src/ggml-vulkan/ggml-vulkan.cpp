@@ -2672,16 +2672,18 @@ static bool ggml_vk_small_k_id_selected(ggml_type type, uint64_t tokens, uint64_
     return type == GGML_TYPE_Q6_K && experts != 0 && tokens * used * small_k_max_reuse_den <= experts * small_k_max_reuse_num;
 }
 
-static void ggml_vk_select_small_k_matvec(const vk_device & device, ggml_type type, uint64_t k, uint64_t tokens, uint64_t used, uint64_t experts, vk_pipeline & pipe) {
+static bool ggml_vk_select_small_k_matvec(const vk_device & device, ggml_type type, uint64_t k, uint64_t tokens, uint64_t used, uint64_t experts, vk_pipeline & pipe) {
     const uint64_t blocks = k / kquant_block_elements;
     if (!ggml_vk_small_k_id_selected(type, tokens, used, experts) || blocks == 0 || blocks > device->small_k_matvec.size()) {
-        return;
+        return false;
     }
     const auto & variants = device->small_k_matvec[blocks - 1];
     const auto it = variants.find(pipe.get());
-    if (it != variants.end()) {
-        pipe = it->second;
+    if (it == variants.end()) {
+        return false;
     }
+    pipe = it->second;
+    return true;
 }
 
 static bool ggml_vk_submit_ramp_device(const vk_device & device) {
@@ -13861,7 +13863,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool qx_needs_dequant = x_non_contig;
     const bool qy_needs_dequant = !quantize_y && ((src1->type != GGML_TYPE_F16 && !f16_f32_kernel) || y_non_contig);
 
-    ggml_vk_select_small_k_matvec(ctx->device, src0->type, ne00, nei1, nei0, src0->ne[2], dmmv);
+    if (ggml_vk_select_small_k_matvec(ctx->device, src0->type, ne00, nei1, nei0, src0->ne[2], dmmv)) {
+        ctx->small_k_matvec_count.fetch_add(1, std::memory_order_relaxed);
+    }
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }
@@ -32067,6 +32071,11 @@ static uint64_t ggml_backend_vk_mmid_routed_pair_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *)backend->context)->mmid_routed_pair_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_small_k_matvec_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->small_k_matvec_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_mmid_routed_pair_a_select_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *)backend->context)->mmid_routed_pair_a_select_count.load(std::memory_order_relaxed);
@@ -32650,6 +32659,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_pair_count") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_pair_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_small_k_matvec_count") == 0) {
+        return (void *) ggml_backend_vk_small_k_matvec_count;
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_pair_a_select_count") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_pair_a_select_count;

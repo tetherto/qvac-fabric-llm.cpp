@@ -2158,6 +2158,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_routed_pair_f16_count {};
     std::atomic<uint64_t> mmid_routed_pair_a_select_count {};
     std::atomic<uint64_t> mmid_routed_pair_k256_count {};
+    std::atomic<uint64_t> small_k_matvec_count {};  // Q6_K expert mat-vecs on a small-K pipeline
     std::atomic<uint64_t> mmid_prefetch_q4_k_wide_count {};  // Q4_K expert GEMMs on the 128x32 register-prefetch tile
     std::atomic<uint64_t> mmid_prefetch_k_gate_up_count {};
     std::atomic<uint64_t> mmid_prefetch_k_high_rows_count {};
