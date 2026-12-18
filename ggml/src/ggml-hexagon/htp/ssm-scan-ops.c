@@ -831,6 +831,14 @@ static __attribute__((noinline)) void ssm_scan_hmx_prep_decay(
     hvx_vmem(p_vtcm + 224U) = hvx_vec_mul_f32_f32(hvx_vmem(p_vtcm + 224U), hvx_vmem(p_vtcm + 32U));
 }
 
+// Keep the low part of each FP32 operand for the two C products. The
+// second set of tiles follows the high part in the same packing order.
+static inline HVX_Vector ssm_scan_residual(HVX_Vector x, HVX_Vector y, HVX_Vector hi) {
+    const HVX_VectorPair rounded = hvx_vec_f16_to_f32_shuff(hi);
+    return ssm_scan_f32_to_f16_shuff(hvx_vec_sub_f32_f32(x, Q6_V_lo_W(rounded)),
+                                     hvx_vec_sub_f32_f32(y, Q6_V_hi_W(rounded)));
+}
+
 static __attribute__((noinline)) void ssm_scan_hmx_pack_c_and_b(
     __fp16 * restrict c_row_tiles,
     __fp16 * restrict b_col_tiles,
@@ -855,6 +863,7 @@ static __attribute__((noinline)) void ssm_scan_hmx_pack_c_and_b(
                 const HVX_Vector vc0 = hvx_vmem(pc + (size_t) (2U * k + 0U) * state_stride_elems);
                 const HVX_Vector vc1 = hvx_vmem(pc + (size_t) (2U * k + 1U) * state_stride_elems);
                 tc[k]                = ssm_scan_f32_to_f16_shuff(vc0, vc1);
+                tc[k + 2U * n_ds_tiles * 16U] = ssm_scan_residual(vc0, vc1, tc[k]);
 
                 const HVX_Vector vb0 = hvx_vmem(pb + (size_t) (2U * k + 0U) * state_stride_elems);
                 const HVX_Vector vb1 = hvx_vmem(pb + (size_t) (2U * k + 1U) * state_stride_elems);
@@ -878,19 +887,21 @@ static __attribute__((noinline)) void ssm_scan_hmx_pack_state_t(
         for (uint32_t c0 = 0; c0 < n_ds_tiles; ++c0) {
             HVX_Vector * restrict ts = (HVX_Vector *) (s_t_col_tiles + (size_t) (r0 * n_ds_tiles + c0) * HMX_FP16_TILE_N_ELMS);
             const float * ps         = state_work + (size_t) r0 * 32U * state_stride_elems + (size_t) c0 * 32U;
-            HVX_Vector    ys[16];
+            for (uint32_t part = 0; part < 2; ++part) {
+                HVX_Vector ys[16];
+                #pragma unroll
+                for (uint32_t k = 0; k < 16U; ++k) {
+                    const HVX_Vector vs0 = hvx_vmem(ps + (size_t) (2U * k + 0U) * state_stride_elems);
+                    const HVX_Vector vs1 = hvx_vmem(ps + (size_t) (2U * k + 1U) * state_stride_elems);
+                    const HVX_Vector hi = ssm_scan_f32_to_f16_shuff(vs0, vs1);
+                    ys[k] = Q6_Vh_vdeal_Vh(part ? ssm_scan_residual(vs0, vs1, hi) : hi);
+                }
 
-            #pragma unroll
-            for (uint32_t k = 0; k < 16U; ++k) {
-                const HVX_Vector vs0 = hvx_vmem(ps + (size_t) (2U * k + 0U) * state_stride_elems);
-                const HVX_Vector vs1 = hvx_vmem(ps + (size_t) (2U * k + 1U) * state_stride_elems);
-                ys[k]                = ssm_scan_f32_to_f16(vs0, vs1);
-            }
-
-            ssm_scan_xpose_w16(ys);
-            #pragma unroll
-            for (uint32_t v = 0; v < 16U; ++v) {
-                ts[v] = ys[ssm_scan_xpose_slot(v)];
+                ssm_scan_xpose_w16(ys);
+                #pragma unroll
+                for (uint32_t v = 0; v < 16U; ++v) {
+                    ts[part * n_d_tiles * n_ds_tiles * 16U + v] = ys[ssm_scan_xpose_slot(v)];
+                }
             }
         }
     }
@@ -1107,13 +1118,23 @@ static inline void ssm_scan_hmx_gemm(
     __fp16 * out_tiles,
     uint32_t n_row_tiles,
     uint32_t n_col_tiles,
-    uint32_t n_dot_tiles
+    uint32_t n_dot_tiles,
+    bool compensate
 ) {
     for (uint32_t r = 0; r < n_row_tiles; ++r) {
         for (uint32_t c = 0; c < n_col_tiles; ++c) {
             const __fp16 * r_ptr = row_tiles + (size_t) r * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
             const __fp16 * c_ptr = col_tiles + (size_t) c * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
             __fp16 *       o_ptr = out_tiles + (size_t) (r * n_col_tiles + c) * HMX_FP16_TILE_N_ELMS;
+            if (compensate) {
+                // Add lo*hi and hi*lo to the same accumulator before hi*hi
+                // and round only once when the tile is stored.
+                const uint32_t range = n_dot_tiles * HMX_FP16_TILE_SIZE - 1;
+                const __fp16 * r_lo = r_ptr + n_row_tiles * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
+                const __fp16 * c_lo = c_ptr + n_col_tiles * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(range), "r"(r_lo), "r"(c_ptr));
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(range), "r"(r_ptr), "r"(c_lo));
+            }
             hmx_fa_qk_dot_tile(r_ptr, c_ptr, o_ptr, n_dot_tiles);
         }
     }
@@ -1143,8 +1164,8 @@ static void ssm_scan_hmx_burst1_worker(const htp_thread_t * th, void * data) {
         __fp16 *       y_inter   = (__fp16 *)       (base + layout->off_hmx_y_tiles);
 
         asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
-        ssm_scan_hmx_gemm(c_row, b_t_col, q_tiles, 2U, 2U,        n_ds_tiles);
-        ssm_scan_hmx_gemm(c_row, s_t_col, y_inter, 2U, n_d_tiles, n_ds_tiles);
+        ssm_scan_hmx_gemm(c_row, b_t_col, q_tiles, 2U, 2U,        n_ds_tiles, true);
+        ssm_scan_hmx_gemm(c_row, s_t_col, y_inter, 2U, n_d_tiles, n_ds_tiles, true);
     }
 }
 
@@ -1170,7 +1191,7 @@ static void ssm_scan_hmx_gemm4_worker(const htp_thread_t * th, void * data) {
         __fp16 *       ds_out  = (__fp16 *)       (base + layout->off_hmx_s_t_col);
 
         asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
-        ssm_scan_hmx_gemm(x_hat_t, b_col, ds_out, n_d_tiles, n_ds_tiles, 2U);
+        ssm_scan_hmx_gemm(x_hat_t, b_col, ds_out, n_d_tiles, n_ds_tiles, 2U, false);
     }
 }
 
@@ -1195,7 +1216,7 @@ static void ssm_scan_hmx_gemm3_worker(const htp_thread_t * th, void * data) {
         __fp16 *       y_intra = (__fp16 *)       (base + layout->off_hmx_y_tiles);
 
         asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
-        ssm_scan_hmx_gemm(m_row, x_tilde, y_intra, 2U, n_d_tiles, 2U);
+        ssm_scan_hmx_gemm(m_row, x_tilde, y_intra, 2U, n_d_tiles, 2U, false);
     }
 }
 
@@ -1224,7 +1245,7 @@ static void ssm_scan_hmx_prologue_worker(const htp_thread_t * th, unsigned int n
     dma_queue * dma_q = th->dma_q;
     uint8_t *   base  = octx->ctx->vtcm_base + (size_t) kparams->vtcm_per_hvx * ith;
 
-    hmx_init_column_scales(base + layout->off_hmx_scales, Q6_V_vsplat_R(0x3c00));
+    hmx_init_identity_scales(base + layout->off_hmx_scales);
 
     for (uint32_t s_idx = 0; s_idx < 2U && s_idx < st->total_steps; ++s_idx) {
         dma_queue_push(dma_q, dma_make_data(dst->data, base + layout->off_y[s_idx]), 0, 0, 0, 0);

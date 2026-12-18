@@ -1478,7 +1478,11 @@ static inline void gdn_pack_s_col_tiles(
     hmx_interleave_rows_to_tiles(vtcm_s_col_tiles, vtcm_s_f16, S_v, S_v, S_v, 0, S_v);
 }
 
+enum { GDN_FP32_TAIL = 4 };
+
 struct htp_gdn_head_ptrs {
+    float tail_g[GDN_FP32_TAIL];
+    uint32_t tail_start;
     float *  s_state;
     __fp16 * s_f16;
     __fp16 * s_col_tiles;
@@ -1519,7 +1523,6 @@ struct htp_gdn_head_ptrs {
     __fp16 * o_intra_tiles;
     __fp16 * d_row_tiles;
 
-    __fp16 * gamma;
     float *  lambda_init;
     __fp16 * lambda_init_f16;
     __fp16 * decay_m;
@@ -1612,7 +1615,6 @@ static inline void gdn_init_head_ptrs(
     head->o_intra_tiles      = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_o_intra_tiles + h * L->tile_64xSv_bytes);
     head->d_row_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_d_row_tiles + h * L->tile_64xSv_bytes);
 
-    head->gamma           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz);
     head->lambda_init_f16 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz + 128);
     head->lambda_init     = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init + h * dma_scalar_sz);
     head->decay_m     = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_m + h * decay_sz);
@@ -1737,6 +1739,14 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
         }
     }
 
+    // Reserve the last updates for the FP32 recurrent step. Neutralize
+    // their gates here so that the HMX state ends just before the tail.
+    head->tail_start = valid_tokens - hex_smin(GDN_FP32_TAIL, valid_tokens);
+    for (uint32_t t = head->tail_start; t < valid_tokens; ++t) {
+        head->tail_g[t - head->tail_start] = head->g_f32[curr_buf][t];
+        head->g_f32[curr_buf][t] = 0.0f;
+    }
+
     const HVX_Vector v_g0 = hvx_vmem(head->g_f32[curr_buf] + 0);
     const HVX_Vector v_g1 = hvx_vmem(head->g_f32[curr_buf] + 32);
 
@@ -1747,7 +1757,10 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
     const HVX_Vector v_zero  = Q6_V_vzero();
     const HVX_Vector v_neg20 = hvx_vec_splat_f32(-20.0f);
 
-    hvx_vmem(head->gamma) = hvx_vec_f32_to_f16(v_gamma0, v_gamma1);
+    // Keep cumulative gates in FP32 until after subtraction. Nearby
+    // prefixes can round to the same half even when their decay differs.
+    hvx_vmem(head->g_f32[curr_buf] + 0)  = v_gamma0;
+    hvx_vmem(head->g_f32[curr_buf] + 32) = v_gamma1;
 
     HVX_Vector v_l0 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma0, v_zero, v_neg20));
     HVX_Vector v_l1 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma1, v_zero, v_neg20));
@@ -1779,82 +1792,22 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
 
     hmx_interleave_cols_to_tiles(head->k_col_tiles_64x128, head->k_f16, 64, S_v, S_v, 2, 0, 64);
 
-    const uint16_t * gamma_u16 = (const uint16_t *) head->gamma;
-    const HVX_Vector v_gamma   = hvx_vmem(head->gamma);
-
-    const HVX_Vector v_zero_f16  = Q6_V_vzero();
-    const HVX_Vector v_neg20_f16 = hvx_vec_splat_f16(-20.0f);
-    const HVX_Vector v_log2e_f16 = hvx_vec_splat_f16(1.4426950408889634f);
-    const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
-
-    hvx_vmem(head->decay_m + 0) = Q6_V_vzero();
-    hvx_vmem(head->decay_a + 0) = Q6_V_vand_QV(Q6_Q_vsetq2_R(2), v_one_f16);
-
-    for (uint32_t t = 1; t < 63; t += 2) {
-        uint32_t t0 = t;
-        uint32_t t1 = t + 1;
-
-        HVX_Vector v_gamma_t0  = Q6_Vh_vsplat_R(gamma_u16[t0]);
-        HVX_Vector v_gamma_t1  = Q6_Vh_vsplat_R(gamma_u16[t1]);
-
-        HVX_Vector diff0       = hvx_vec_sub_f16_f16(v_gamma_t0, v_gamma);
-        HVX_Vector diff1       = hvx_vec_sub_f16_f16(v_gamma_t1, v_gamma);
-
-        HVX_VectorPred p_gt0   = Q6_Q_vcmp_gt_VhfVhf(diff0, v_zero_f16);
-        HVX_VectorPred p_gt1   = Q6_Q_vcmp_gt_VhfVhf(diff1, v_zero_f16);
-
-        diff0                  = Q6_V_vmux_QVV(p_gt0, v_zero_f16, diff0);
-        diff1                  = Q6_V_vmux_QVV(p_gt1, v_zero_f16, diff1);
-
-        diff0                  = Q6_Vhf_vmax_VhfVhf(v_neg20_f16, diff0);
-        diff1                  = Q6_Vhf_vmax_VhfVhf(v_neg20_f16, diff1);
-
-        HVX_Vector diff_log2e0 = hvx_vec_mul_f16_f16(diff0, v_log2e_f16);
-        HVX_Vector diff_log2e1 = hvx_vec_mul_f16_f16(diff1, v_log2e_f16);
-
-        HVX_Vector v_exp0      = hvx_vec_exp2_f16(diff_log2e0);
-        HVX_Vector v_exp1      = hvx_vec_exp2_f16(diff_log2e1);
-
-        HVX_VectorPred mask_lt0 = Q6_Q_vsetq2_R(2 * t0);
-        HVX_VectorPred mask_lt1 = Q6_Q_vsetq2_R(2 * t1);
-
-        HVX_Vector v_m0         = Q6_V_vand_QV(mask_lt0, v_exp0);
-        HVX_Vector v_m1         = Q6_V_vand_QV(mask_lt1, v_exp1);
-
-        HVX_VectorPred mask_le0 = Q6_Q_vsetq2_R(2 * (t0 + 1));
-        HVX_VectorPred mask_le1 = Q6_Q_vsetq2_R(2 * (t1 + 1));
-
-        HVX_VectorPred mask_diag0 = Q6_Q_and_QQn(mask_le0, mask_lt0);
-        HVX_VectorPred mask_diag1 = Q6_Q_and_QQn(mask_le1, mask_lt1);
-
-        HVX_Vector v_a0         = Q6_V_vmux_QVV(mask_diag0, v_one_f16, v_m0);
-        HVX_Vector v_a1         = Q6_V_vmux_QVV(mask_diag1, v_one_f16, v_m1);
-
-        hvx_vmem(head->decay_m + t0 * 64) = v_m0;
-        hvx_vmem(head->decay_a + t0 * 64) = v_a0;
-        hvx_vmem(head->decay_m + t1 * 64) = v_m1;
-        hvx_vmem(head->decay_a + t1 * 64) = v_a1;
-    }
-
-    {
-        HVX_Vector v_gamma_t     = Q6_Vh_vsplat_R(gamma_u16[63]);
-        HVX_Vector diff          = hvx_vec_sub_f16_f16(v_gamma_t, v_gamma);
-        HVX_VectorPred p_gt      = Q6_Q_vcmp_gt_VhfVhf(diff, v_zero_f16);
-        diff                     = Q6_V_vmux_QVV(p_gt, v_zero_f16, diff);
-        diff                     = Q6_Vhf_vmax_VhfVhf(v_neg20_f16, diff);
-
-        HVX_Vector diff_log2e    = hvx_vec_mul_f16_f16(diff, v_log2e_f16);
-        HVX_Vector v_exp         = hvx_vec_exp2_f16(diff_log2e);
-
-        HVX_VectorPred mask_lt_t = Q6_Q_vsetq2_R(2 * 63);
-        HVX_Vector v_m           = Q6_V_vand_QV(mask_lt_t, v_exp);
-
-        HVX_VectorPred mask_le_t = Q6_Q_vcmp_eq_VhVh(v_zero_f16, v_zero_f16);
-        HVX_VectorPred mask_diag = Q6_Q_and_QQn(mask_le_t, mask_lt_t);
-        HVX_Vector v_a           = Q6_V_vmux_QVV(mask_diag, v_one_f16, v_m);
-
-        hvx_vmem(head->decay_m + 63 * 64) = v_m;
-        hvx_vmem(head->decay_a + 63 * 64) = v_a;
+    const float * gamma = head->g_f32[curr_buf];
+    const HVX_Vector g0 = hvx_vmem(gamma);
+    const HVX_Vector g1 = hvx_vmem(gamma + 32);
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector neg20 = hvx_vec_splat_f32(-20.0f);
+    const HVX_Vector one = hvx_vec_splat_f16(1.0f);
+    for (uint32_t t = 0; t < 64; ++t) {
+        const HVX_Vector gt = hvx_vec_splat_f32(gamma[t]);
+        const HVX_Vector d0 = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(gt, g0), zero, neg20);
+        const HVX_Vector d1 = hvx_clamp_neg20_0(hvx_vec_sub_f32_f32(gt, g1), zero, neg20);
+        const HVX_Vector decay = hvx_vec_f32_to_f16(hvx_vec_exp_f32(d0), hvx_vec_exp_f32(d1));
+        const HVX_VectorPred lt = Q6_Q_vsetq_R(2 * t);
+        const HVX_VectorPred le = Q6_Q_vsetq2_R(2 * (t + 1));
+        const HVX_Vector m = Q6_V_vand_QV(lt, decay);
+        hvx_vmem(head->decay_m + t * 64) = m;
+        hvx_vmem(head->decay_a + t * 64) = Q6_V_vmux_QVV(Q6_Q_and_QQn(le, lt), one, m);
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_PREP, info);
@@ -1945,7 +1898,7 @@ static void gdn_hvx_phase4_worker(const htp_thread_t * th, unsigned int n, unsig
     const HVX_Vector vzero      = Q6_V_vzero();
 
     for (uint32_t s = 0; s < 64; ++s) {
-        HVX_Vector vs         = Q6_Vh_vsplat_R(decay_last[s]);
+        HVX_Vector vs         = Q6_Vh_vsplat_R(s >= head->tail_start ? 0 : decay_last[s]);
         HVX_VectorPred p_zero = Q6_Q_vcmp_eq_VhVh(vs, vzero);
         for (uint32_t j = 0; j < S_v; j += 64) {
             HVX_Vector vd   = hvx_vmem(head->delta_f16 + s * S_v + j);
@@ -2008,6 +1961,17 @@ static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsig
         hvx_vmem(head->s_state + j * 32) = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(vs_old, v_l_final), vsu);
     }
 
+    // Strong decay can leave the persistent state dominated by the last
+    // few rank-one updates. Compute those outputs and the state in FP32.
+    const uint32_t valid = hex_smin(64, bctx->kparams->n_tokens - c * 64);
+    const uint32_t buf = bctx->curr_buf;
+    for (uint32_t t = head->tail_start; t < valid; ++t) {
+        const uint32_t offset = t * S_v;
+        gdn_step_scalar_f32(head->s_state, head->o_f32[buf] + offset,
+                            head->q_f32[buf] + offset, head->k_f32[buf] + offset, head->v_f32[buf] + offset,
+                            &head->tail_g[t - head->tail_start], head->b_f32[buf][t], bctx->scale, S_v);
+    }
+
     if (c + 1 < n_chunks) {
         gdn_pack_s_col_tiles(head->s_col_tiles, head->s_f16, head->s_state, S_v);
     }
@@ -2058,7 +2022,7 @@ static int gated_delta_net_f32_hmx_chunked(
     };
 
     uint8_t * vtcm_scales_1 = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, L.off_scales_1);
-    hmx_init_column_scales(vtcm_scales_1, Q6_V_vsplat_R(0x3c00));
+    hmx_init_identity_scales(vtcm_scales_1);
 
     hmx_queue_t  hmx_q = octx->ctx->hmx_queue;
     dma_queue *  dma_q = octx->ctx->dma[0];
@@ -2233,6 +2197,12 @@ static int gated_delta_net_f32_hmx_chunked(
 
             work_queue_run(wp, gdn_hvx_phase5_worker, &bctx, n_batch);
 
+            for (uint32_t h = 0; h < n_batch; ++h) {
+                hmx_queue_pop(hmx_q);
+            }
+
+            work_queue_run(wp, gdn_hvx_phase6_worker, &bctx, n_batch);
+
             const uint32_t valid_tokens = hex_smin(chunk_size, n_tokens - t_chunk);
             for (uint32_t h = 0; h < n_batch; ++h) {
                 const dma_addr_t attn_chunk_dma = dst->data +
@@ -2240,12 +2210,6 @@ static int gated_delta_net_f32_hmx_chunked(
                 dma_queue_push(dma_q, dma_make_data(attn_chunk_dma, heads[h].o_f32[curr_buf]),
                                dst->nb[1], S_v * sizeof(float), S_v * sizeof(float), valid_tokens);
             }
-
-            for (uint32_t h = 0; h < n_batch; ++h) {
-                hmx_queue_pop(hmx_q);
-            }
-
-            work_queue_run(wp, gdn_hvx_phase6_worker, &bctx, n_batch);
         }
 
         if (n_chunks > 0) {
