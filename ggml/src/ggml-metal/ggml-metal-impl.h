@@ -891,6 +891,7 @@ typedef struct {
 
 // the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
 typedef struct {
+    int32_t  ne02; // n_expert: ids outside [0, ne02) are not entries
     int32_t  ne20; // n_expert_used
     int32_t  ne21; // n_tokens
     uint64_t nb21;

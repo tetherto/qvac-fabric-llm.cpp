@@ -118,8 +118,39 @@ bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op) {
         ggml_is_contiguous(op->src[5]);
 }
 
-size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op) {
-    if (!ggml_metal_gdn_c8_ok(op)) {
+int ggml_metal_gdn_scan_nt(void) {
+    // GGML_METAL_GDN_SCAN=0 keeps the chunked kernel; GGML_METAL_GDN_SCAN_NT: threads of a threadgroup (128, 256, 512),
+    // NT/8 state rows that share its staged keys
+    static const bool use_scan = getenv("GGML_METAL_GDN_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_SCAN")) != 0;
+    static const int  scan_nt  = getenv("GGML_METAL_GDN_SCAN_NT") ? atoi(getenv("GGML_METAL_GDN_SCAN_NT")) : 128;
+
+    return use_scan && (scan_nt == 128 || scan_nt == 256 || scan_nt == 512) ? scan_nt : 0;
+}
+
+// the base of a tensor's buffer is aligned to 32 bytes (the Metal buffer types' alignment), so a view's offset decides
+// whether its first element is 16-byte aligned. unlike the data pointer, view_offs is set when the buffer sizes are
+// planned, so get_alloc_size and the encoder take the same decision
+static bool ggml_metal_view_offs_aligned16(const struct ggml_tensor * t) {
+    return t->view_offs % 16 == 0;
+}
+
+bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor) {
+    // devices with the tensor API (M5): on an M3 Ultra the chunked kernel is faster (Qwen4-35B-A3B Q8_0, llama-bench
+    // pp2048: 2240 with the scan, 2285 without at ub 2048; 1835 and 1868 at ub 512); the M5 numbers are in
+    // kernel_gated_delta_net_scan_impl's commit. The scan reads q, k and v as float4: the c8 conditions plus 16-byte
+    // aligned starts and token/seq strides
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+
+    return has_tensor && ggml_metal_gdn_scan_nt() > 0 && op->src[6] == nullptr && ggml_metal_gdn_c8_ok(op) &&
+        ggml_metal_view_offs_aligned16(q) && ggml_metal_view_offs_aligned16(k) && ggml_metal_view_offs_aligned16(v) &&
+        v->nb[2] % 16 == 0 && v->nb[3] % 16 == 0;
+}
+
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor) {
+    // only the chunked kernel reads the prepass scratch: none when the scan takes the op
+    if (op->src[6] != nullptr || !ggml_metal_gdn_c8_ok(op) || ggml_metal_gdn_scan_ok(op, has_tensor)) {
         return 0;
     }
 
@@ -315,7 +346,8 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
     // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
     // 8 tokens it loses 4.6% at 8 and 1.5% at 10
-    // GGML_METAL_MMID_SRT_MAX: the most tokens of the sorted path (1024)
+    // GGML_METAL_MMID_SRT_MAX: the most tokens of the sorted path (8192; with 1024, an M3 Ultra's llama-bench pp2048 at ub 2048
+    // drops from 2240 to 2217 t/s on Qwen4-35B-A3B Q8_0)
     static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
 
     const int64_t min_tokens =

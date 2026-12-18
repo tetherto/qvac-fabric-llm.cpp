@@ -11839,6 +11839,41 @@ struct test_mul_mat_convrot_view_offset : public test_case {
     }
 };
 
+// MUL_MAT of prompt size whose f32 activations are a view at a byte offset (Metal: the half copy of src1 reads float4
+// rows, so a start that is not 16-byte aligned keeps the f32 kernels)
+struct test_mul_mat_src1_view_offset : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const size_t  offset_bytes;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, offset_bytes);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_src1_view_offset(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 256, int64_t n = 256, int64_t k = 256, size_t offset_bytes = 4)
+        : type_a(type_a), m(m), n(n), k(k), offset_bytes(offset_bytes) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n + (int64_t) (offset_bytes/sizeof(float)));
+        ggml_set_name(storage, "b_storage");
+        ggml_tensor * b = ggml_view_2d(ctx, storage, k, n, k*sizeof(float), offset_bytes);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_CONVROT
 struct test_convrot : public test_case {
     const int32_t group_size;
@@ -24405,6 +24440,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 64, 4, 2, 3000, 768,  nb, n_slices, GGML_TYPE_Q8_0));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 8, 4096, 1024, nb, n_slices));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 4096, 1280, nb, n_slices));
+        }
+    }
+    // prompt-size mat-muls whose activations start 4 or 16 bytes into their buffer (Metal: the half copy of src1 only
+    // from a 16-byte aligned start)
+    for (size_t offs : {4, 16}) {
+        for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_mul_mat_src1_view_offset(type_a, 256, 256, 256, offs));
         }
     }
     // the GQA tiles of 1-2 query rows over row lists (Metal: kernel_flash_attn_ext_rows_tensor), and a QSA-shaped

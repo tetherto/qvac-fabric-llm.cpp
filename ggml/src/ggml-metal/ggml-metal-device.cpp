@@ -1068,16 +1068,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     // The chunked solve requires L2-normalized keys for stable results.
     const bool tree = op->src[6] != nullptr;
 
-    const bool use_mlx_c8 = !raw_gates && !tree &&
-        ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_simdgroup_mm &&
-        ggml_metal_gdn_c8_ok(op);
-    // the same prompt batches as a sequential scan with the state in registers (kernel_gated_delta_net_scan), unless
-    // GGML_METAL_GDN_SCAN=0
-    static const bool use_scan = getenv("GGML_METAL_GDN_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_SCAN")) != 0;
-    // GGML_METAL_GDN_SCAN_NT: threads of a threadgroup (128, 256, 512), NT/8 state rows that share its staged keys
-    static const int scan_nt = getenv("GGML_METAL_GDN_SCAN_NT") ? atoi(getenv("GGML_METAL_GDN_SCAN_NT")) : 128;
-    if (use_mlx_c8 && use_scan && (scan_nt == 128 || scan_nt == 256 || scan_nt == 512) &&
-        ggml_get_op_params_i32(op, 0) == 1 && op->src[3]->ne[0] == 1) {
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+
+    const bool use_mlx_c8 = !raw_gates && !tree && props->has_simdgroup_mm && ggml_metal_gdn_c8_ok(op);
+    // the same prompt batches as a sequential scan with the state in registers (kernel_gated_delta_net_scan) on devices
+    // with the tensor API, unless GGML_METAL_GDN_SCAN=0. With the scan on, get_alloc_size reserves no c8 scratch (ggml_metal_gdn_c8_prep_size), so a
+    // scan pipeline that does not fit the device falls back to the sequential kernel below, not to c8
+    const bool use_scan = use_mlx_c8 && ggml_metal_gdn_scan_ok(op, props->has_tensor);
+    if (use_scan) {
+        const int scan_nt = ggml_metal_gdn_scan_nt();
+
         char name[64];
         snprintf(name, sizeof(name), "kernel_gated_delta_net_scan_%d", scan_nt);
 
@@ -1085,17 +1085,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         if (!res.pipeline) {
             res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
         }
-        if (res.pipeline) {
-            const int rows = scan_nt/8;
 
+        // threadgroup memory (floats), as kernel_gated_delta_net_scan_impl lays it out: the keys and the queries of a
+        // block of 16 tokens (2 x [16, 128]), the values of the threadgroup's rows ([16, NT/8]), exp(g) and beta ([16] each)
+        const int blk  = 16;
+        const int d    = 128;
+        const int rows = scan_nt/8;
+        const size_t smem = (size_t) (2*blk*d + blk*rows + 2*blk)*sizeof(float);
+
+        if (res.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(res) >= scan_nt && smem <= props->max_theadgroup_memory_size) {
             res.nsg      = scan_nt/32;
             res.nr0      = rows;
             res.gdn_scan = true;
-            res.smem     = (2*16*128 + 16*rows + 2*16)*sizeof(float);
+            res.smem     = smem;
             return res;
         }
     }
-    if (use_mlx_c8) {
+    if (use_mlx_c8 && !use_scan) {
         ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_mlx_c8p");
         if (!res.pipeline) {
             res = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_mlx_c8p", "kernel_gated_delta_net_mlx_c8p", nullptr);

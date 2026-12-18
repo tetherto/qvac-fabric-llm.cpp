@@ -5568,6 +5568,12 @@ size_t ggml_metal_op_mul_mat_extra(const ggml_tensor * op, const ggml_metal_devi
 // the tensor-path mat-muls of 256 tokens or more take their f32 activations as a half copy: on an M5 Ultra's matrix
 // units q8_0 x f16 runs [2048 -> 12288] at 2048 tokens at 71.6 TFLOPS against 60.4 with f32 activations, [4096 -> 2048]
 // at 63.9 against 56.4. f32 and bf16 weights keep f32 activations (no half kernel for bf16; a router stays exact).
+// - weights only: src0 is not a view, so the KV products of attention without flash attention (the K or V cache view
+//   times q or the scores) keep f32 activations and reserve no half copy of the scores
+// - the copy is made per mat-mul, and |x| > 65504 becomes inf as in any half staging (kernel_mul_mm stages src1 as half
+//   in threadgroup memory too). A src1 precision request (ggml_prec_set_src) that F16 does not meet keeps f32
+// - kernel_mul_mm_cvt_f16 reads float4: 16-byte aligned rows and start (view_offs; the buffer bases are 32-byte aligned,
+//   and view_offs is known when get_alloc_size plans the scratch, unlike the data pointer)
 // GGML_METAL_MM_F16_MIN: from this many src1 rows (256), 0 = never
 static bool ggml_metal_op_mul_mat_use_f16(const ggml_tensor * op, bool has_tensor) {
     static const int64_t nmin = getenv("GGML_METAL_MM_F16_MIN") ? atoi(getenv("GGML_METAL_MM_F16_MIN")) : 256;
@@ -5581,8 +5587,8 @@ static bool ggml_metal_op_mul_mat_use_f16(const ggml_tensor * op, bool has_tenso
     const ggml_tensor * src1 = op->src[1];
 
     return nmin > 0 && has_tensor && op->op == GGML_OP_MUL_MAT &&
-        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
-        src1->ne[1] >= nmin && src1->nb[0] == sizeof(float) && src1->ne[0] % 4 == 0 &&
+        src1->type == GGML_TYPE_F32 && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 && src0->view_src == nullptr &&
+        src1->ne[1] >= nmin && src1->nb[0] == sizeof(float) && src1->ne[0] % 4 == 0 && src1->view_offs % 16 == 0 &&
         src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0 &&
         ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_metal_op_mul_mat_use_mm(op, true);
@@ -6267,7 +6273,8 @@ static bool ggml_metal_op_mmid_indirect() {
 // the expert-sorted entry list of a MUL_MAT_ID and its (expert, first entry, rows) tiles of ntile entries, with the
 // indirect grids of the sorted passes when ig_x0 > 0: one threadgroup scans all the ids (kernel_mul_mm_id_map0) below
 // GGML_METAL_MMID_MAP_GPU_MIN tokens (256), the whole GPU in four passes from there (at 2048 tokens of 8 experts the
-// single threadgroup took ~0.5 ms a call)
+// single threadgroup took ~0.5 ms a call; an M3 Ultra's llama-bench pp2048 of Qwen4-35B-A3B Q8_0 goes from 2136 to 2240 t/s
+// at ub 2048, 1787 to 1835 at ub 512)
 static void ggml_metal_op_mul_mat_id_map(ggml_metal_op_t ctx, const ggml_tensor * op, ggml_metal_buffer_id bid_src2,
         ggml_metal_buffer_id bid_tpe, ggml_metal_buffer_id bid_ids, int ntile, int32_t ig_off, int32_t ig_x0, int32_t ig_x1) {
     ggml_metal_library_t lib = ctx->lib;
@@ -6288,6 +6295,7 @@ static void ggml_metal_op_mul_mat_id_map(ggml_metal_op_t ctx, const ggml_tensor 
 
     if (ne21 >= map_gpu_min) {
         ggml_metal_kargs_mul_mm_id_map args = {
+            /*.ne02   =*/ ne02,
             /*.ne20   =*/ ne20,
             /*.ne21   =*/ ne21,
             /*.nb21   =*/ nb21,
@@ -7259,7 +7267,23 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
     return res;
 }
 
-size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+// the workgroups of kernel_flash_attn_ext_rows_tensor: about GGML_METAL_FA_ROWS_TENSOR_TG threadgroups (256), at most 32
+// and one step of the list each
+static int32_t ggml_metal_op_flash_attn_ext_rows_tensor_nwg(const ggml_tensor * op) {
+    static const int64_t tg_target = getenv("GGML_METAL_FA_ROWS_TENSOR_TG") ? atoi(getenv("GGML_METAL_FA_ROWS_TENSOR_TG")) : 256;
+
+    const int64_t ne01 = op->src[0]->ne[1];
+    const int64_t ne03 = op->src[0]->ne[3];
+    const int64_t ne12 = op->src[1]->ne[2];
+    const int64_t nrt  = ne01 % 2 == 0 ? 2 : 1; // query rows of a threadgroup
+
+    const int64_t n_steps = op->src[5]->ne[0]/OP_FLASH_ATTN_EXT_ROWS_TENSOR_C;
+    const int64_t n_base  = ne12*(ne01/nrt)*ne03;
+
+    return (int32_t) std::max<int64_t>(1, std::min<int64_t>({32, n_steps, (std::max<int64_t>(1, tg_target) + n_base - 1)/n_base}));
+}
+
+size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op, bool has_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
@@ -7270,6 +7294,15 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
   //GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
   //GGML_TENSOR_LOCALS(uint64_t, nb3, op->src[3], nb);
+
+    // kv_rows lists on the matrix units: the workgroups that kernel_flash_attn_ext_rows_tensor runs, for all the query
+    // rows. prompt steps on lists of 2 tokens put the tokens in ne03, where the 32 workgroups of the vec kernel below
+    // would reserve 32x what the one workgroup of a prompt-size grid writes (Qwen4-35B-A3B at -ub 2048: 32 MiB, not 1.0 GiB)
+    if (op->src[5] != nullptr && ggml_metal_op_flash_attn_ext_use_rows_tensor(op, has_tensor)) {
+        const int64_t nwg = ggml_metal_op_flash_attn_ext_rows_tensor_nwg(op);
+
+        return ggml_type_size(GGML_TYPE_F32)*((int64_t) ne01*ne02*ne03*nwg*(ne20 + 2));
+    }
 
     size_t res = 0;
 
@@ -7365,7 +7398,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 // kv_rows lists of the few query rows that take the vec kernel, on the matrix units (kernel_flash_attn_ext_rows_tensor):
 // a threadgroup takes the GQA query heads of one KV head for 1-2 query rows of a list, so that they share each K/V row
 // it gathers. F16 K/V, heads of 256, a GQA of 8 and no sinks, ALiBi, softcap or indexed bias (Qwen4-35B-A3B's QSA:
-// 82.5 -> 45.7 us a call at 8 sequences x 4 verify rows on an M5 Ultra). GGML_METAL_FA_ROWS_TENSOR=0 keeps the vec kernel
+// 82.5 -> 45.7 us a call at 8 sequences x 4 verify rows on an M5 Ultra). GGML_METAL_FA_ROWS_TENSOR=0 keeps the vec kernel.
+// The kernel reads q as float4 and the K/V rows as uint4: 16-byte strides and view offsets (the Metal buffer bases are
+// 32-byte aligned). The rows of the list index K and V as in ggml_flash_attn_ext_rows (ggml.h): negative is padding,
+// the others must be rows of the views, as on the other backends
 bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool has_tensor) {
     static const bool enabled = getenv("GGML_METAL_FA_ROWS_TENSOR") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_TENSOR")) != 0;
 
@@ -7391,6 +7427,7 @@ bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool h
         k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
         k->nb[1] % 16 == 0 && v->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && v->nb[2] % 16 == 0 &&
         q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
+        q->view_offs % 16 == 0 && k->view_offs % 16 == 0 && v->view_offs % 16 == 0 &&
         k->ne[3] == 1 && v->ne[3] == 1 &&
         q->ne[2] % k->ne[2] == 0 && q->ne[2]/k->ne[2] == 8 &&
         (q->ne[1] == 1 || q->ne[1] % 2 == 0) &&
@@ -7475,7 +7512,7 @@ static int ggml_metal_op_flash_attn_ext_gate(ggml_metal_op_t ctx, int idx, const
     const char * d0 = (const char *) op->data;
     const char * t0 = d0 + ggml_nbytes(op); // the pad and block areas, then the temp buffer
     const char * t1 = t0 + ggml_metal_op_flash_attn_ext_extra_pad(op) + ggml_metal_op_flash_attn_ext_extra_blk(op) +
-        ggml_metal_op_flash_attn_ext_extra_tmp(op);
+        ggml_metal_op_flash_attn_ext_extra_tmp(op, ggml_metal_device_get_props(ctx->dev)->has_tensor);
     const bool same_as_dst = m0 == d0;
     if (ggml_metal_op_tensors_overlap(mul, gate) || (m0 < t1 && t0 < m1) || (!same_as_dst && ggml_metal_op_tensors_overlap(mul, op))) {
         return 0;
@@ -7495,7 +7532,7 @@ static void ggml_metal_op_flash_attn_ext_reduce(ggml_metal_op_t ctx, const ggml_
     GGML_TENSOR_LOCALS(int32_t, ne,  op,         ne);
 
     // sanity checks
-    assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
+    assert(ggml_metal_op_flash_attn_ext_extra_tmp(op, ggml_metal_device_get_props(ctx->dev)->has_tensor) != 0);
 
     GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
     GGML_ASSERT((uint64_t)ne1*ne2*ne3 <= (1u << 31));
@@ -7633,7 +7670,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     bid_tmp.offs += ggml_metal_op_flash_attn_ext_extra_blk(op);
 
     ggml_metal_buffer_id bid_kv_f16 = bid_tmp;
-    bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
+    bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->has_tensor);
 
     // sparse path: gather the finite mask entries into index lists and run the vec kernels over them
     const int n_kv_max_sparse = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
@@ -8189,12 +8226,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const int32_t c   = OP_FLASH_ATTN_EXT_ROWS_TENSOR_C;
         const int32_t nsg = OP_FLASH_ATTN_EXT_ROWS_TENSOR_NSG;
 
-        // workgroups: about GGML_METAL_FA_ROWS_TENSOR_TG threadgroups (256), at most 32 and one step each
-        static const int64_t tg_target = getenv("GGML_METAL_FA_ROWS_TENSOR_TG") ? atoi(getenv("GGML_METAL_FA_ROWS_TENSOR_TG")) : 256;
-
-        const int64_t n_steps = ne11_attn/c;
-        const int64_t n_base  = (int64_t) ne12*nrb*ne03;
-        const int32_t nwg     = (int32_t) std::max<int64_t>(1, std::min<int64_t>({32, n_steps, (tg_target + n_base - 1)/n_base}));
+        const int32_t nwg = ggml_metal_op_flash_attn_ext_rows_tensor_nwg(op);
 
         GGML_ASSERT(nb10_attn == sizeof(ggml_fp16_t) && nb20_attn == sizeof(ggml_fp16_t));
 
@@ -8245,7 +8277,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 (size_t) c*sizeof(int32_t) + (size_t) m*sizeof(float) + 16, 16);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
-        GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_tmp(op) >= (size_t) ne01*ne02*ne03*nwg*(ne20 + 2)*sizeof(float));
+        GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->has_tensor) >= (size_t) ne01*ne02*ne03*nwg*(ne20 + 2)*sizeof(float));
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

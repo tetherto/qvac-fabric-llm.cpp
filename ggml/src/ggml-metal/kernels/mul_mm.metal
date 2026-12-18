@@ -587,10 +587,11 @@ kernel void kernel_mul_mm_id_map_count(
     const uint i21 = tpig / args.ne20;
     const uint i20 = tpig - i21*args.ne20;
 
-    // -1 marks a skipped slot: it is not an entry
+    // -1 marks a skipped slot: it is not an entry, and neither is an id past the experts (kernel_mul_mm_id_map0 matches
+    // none of them)
     const int32_t id = ((device const int32_t *) (src2 + (uint64_t) i21*args.nb21))[i20];
 
-    rank[tpig] = id < 0 ? 0xFFFFFFFFu : atomic_fetch_add_explicit(&cnt[id], 1u, memory_order_relaxed);
+    rank[tpig] = id < 0 || id >= args.ne02 ? 0xFFFFFFFFu : atomic_fetch_add_explicit(&cnt[id], 1u, memory_order_relaxed);
 }
 
 // one threadgroup, one thread per expert: the counts become the slice offsets, each slice padded by one
@@ -669,7 +670,7 @@ kernel void kernel_mul_mm_id_map_scatter(
     const uint i20 = tpig - i21*args.ne20;
 
     const int32_t id = ((device const int32_t *) (src2 + (uint64_t) i21*args.nb21))[i20];
-    if (id < 0) {
+    if (id < 0 || id >= args.ne02) {
         return;
     }
 

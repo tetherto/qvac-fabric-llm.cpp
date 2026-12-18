@@ -336,14 +336,15 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_blk(tensor);
-                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor);
+                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor, ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context)->has_tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_kv_f16(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_idx(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_rows(tensor);
             } break;
         case GGML_OP_GATED_DELTA_NET:
             {
-                const size_t extra = ggml_metal_gdn_c8_prep_size(tensor);
+                ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+                const size_t extra = ggml_metal_gdn_c8_prep_size(tensor, ggml_metal_device_get_props(ctx_dev)->has_tensor);
                 if (extra > 0) {
                     res = GGML_PAD(res, 256) + extra;
                 }

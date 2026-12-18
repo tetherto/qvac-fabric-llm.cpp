@@ -323,8 +323,10 @@ static bool ggml_metal_fusion_ssm_conv_state_ok(
         if (ggml_metal_fusion_partial_overlap(st, dst) || (x->ne[0] != 1 && ggml_metal_fusion_overlap(st, dst))) {
             return false;
         }
+        // the silu output is written while other threadgroups still read the inputs: the weights too (only a computed
+        // w can alias it: the allocator may reuse w's memory for un once the conv has read it)
         if (ggml_metal_fusion_overlap(un, st) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, dst) ||
-            ggml_metal_fusion_overlap(dst, x) || ggml_metal_fusion_overlap(dst, w)) {
+            ggml_metal_fusion_overlap(un, w) || ggml_metal_fusion_overlap(dst, x) || ggml_metal_fusion_overlap(dst, w)) {
             return false;
         }
     }

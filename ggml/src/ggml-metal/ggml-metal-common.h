@@ -66,8 +66,16 @@ bool ggml_metal_mmid_map0_ok(int64_t ne20);
 // one final-state snapshot and at least 16 tokens
 bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op);
 
-// scratch of the c8 prepass: the state-independent part of every (seq, v head, 8-token chunk)
-size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op);
+// the threads of a threadgroup of the sequential GDN prompt scan (kernel_gated_delta_net_scan), 0 when it is off
+int ggml_metal_gdn_scan_nt(void);
+
+// the c8 conditions, plus the scan's float4 loads, on devices with the tensor API: whether the scan takes the op instead
+// of the chunked kernel
+bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor);
+
+// scratch of the c8 prepass: the state-independent part of every (seq, v head, 8-token chunk); 0 when the scan
+// takes the op
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor);
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);

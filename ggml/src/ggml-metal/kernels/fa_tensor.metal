@@ -365,7 +365,9 @@ kernel void kernel_flash_attn_ext_rows_tensor(
     threadgroup half  * sm = sp + M*C;                           // [NRT, C] masks of the step
     threadgroup int   * si = (threadgroup int   *) (sm + NRT*C); // [C]     cells of the step
     threadgroup float * sr = (threadgroup float *) (si + C);     // [M]     per-row scale of O
-    threadgroup int   * sf = (threadgroup int   *) (sr + M);     // [1]     last step (ic0 + 1) that rescaled O
+    threadgroup int   * sf = (threadgroup int   *) (sr + M);     // [NSG]   last step (ic0 + 1) a simdgroup rescaled O
+
+    static_assert(NSG*sizeof(int) <= 16, "the rescale flags fit the 16 bytes the host reserves");
 
     // the queries with the scale folded in
     for (int i = tiitg; i < M*DK/4; i += NT) {
@@ -377,8 +379,8 @@ kernel void kernel_flash_attn_ext_rows_tensor(
         ((threadgroup half4 *) sq)[i] = (half4) (q4*args.scale);
     }
 
-    if (tiitg == 0) {
-        sf[0] = 0;
+    if (tiitg < NSG) {
+        sf[tiitg] = 0;
     }
 
     device const int  * list = (device const int *) rows + (int64_t)(iq3%args.ne33)*args.ne11;
@@ -513,8 +515,9 @@ kernel void kernel_flash_attn_ext_rows_tensor(
                 ms     = exp(Mr[jj] - m);
                 Mr[jj] = m;
 
+                // a flag per simdgroup, read by all of them after the barrier below
                 if (tiisg == 0) {
-                    sf[0] = ic0 + 1;
+                    sf[sgitg] = ic0 + 1;
                 }
             }
 
@@ -543,7 +546,12 @@ kernel void kernel_flash_attn_ext_rows_tensor(
         // the probabilities, the scales and the V rows are written
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sf[0] == ic0 + 1) {
+        bool rescale = false;
+        FOR_UNROLL (short i = 0; i < NSG; ++i) {
+            rescale = rescale || sf[i] == ic0 + 1;
+        }
+
+        if (rescale) {
             FOR_UNROLL (short i = 0; i < co.get_capacity(); ++i) {
                 if (co.is_valid_element(i)) {
                     co[i] *= sr[co.get_multidimensional_index(i)[1]];
