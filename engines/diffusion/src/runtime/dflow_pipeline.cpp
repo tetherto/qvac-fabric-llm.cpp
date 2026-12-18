@@ -129,11 +129,8 @@ namespace DFlowNative {
             conditioning         = denoiser.prepare(conditioning);
             const int length     = conditioning.size() / 2304;
             const auto rotations = position_matrices(width, height, length);
-            const size_t total = tokens + length, padded = (total + 31) / 32 * 32;
-            std::vector<float> register_mask(total * padded, 0.f), empty_mask;
-            for (size_t q = 0; q < padded; ++q)
-                for (size_t k = total - 3; k < total; ++k)
-                    register_mask[q * total + k] = -3.f;
+            std::vector<ggml_fp16_t> register_bias(tokens + length, ggml_fp32_to_fp16(0.f)), empty_bias;
+            std::fill(register_bias.end() - 3, register_bias.end(), ggml_fp32_to_fp16(-3.f));
             const int register_stop      = int(std::floor(.3 * double(s.sample_steps - 1) + .5));
             const float main_query_scale = query_scale(p.width, p.height);
             pretty_progress(0, s.sample_steps, 0.f);
@@ -141,9 +138,9 @@ namespace DFlowNative {
                 if (cancelled())
                     return false;
                 const auto start = ggml_time_us();
-                auto velocity    = denoiser.forward(latent, conditioning, rotations, empty_mask, times[step], false, main_query_scale);
+                auto velocity    = denoiser.forward(latent, conditioning, rotations, empty_bias, times[step], false, main_query_scale);
                 if (std::abs(scale - 1.f) > 1e-6f) {
-                    const auto reference = denoiser.forward(latent, conditioning, rotations, step <= register_stop ? register_mask : empty_mask,
+                    const auto reference = denoiser.forward(latent, conditioning, rotations, step <= register_stop ? register_bias : empty_bias,
                                                             times[step], true, 1.f);
                     for (size_t i = 0; i < velocity.size(); ++i)
                         velocity[i] = reference[i] + scale * (velocity[i] - reference[i]);

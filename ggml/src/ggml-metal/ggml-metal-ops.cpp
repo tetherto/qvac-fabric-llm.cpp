@@ -3441,18 +3441,26 @@ static int ggml_metal_op_cont_fwht(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    if (op->op == GGML_OP_CPY && ctx->use_fusion()) {
+    if (op->op == GGML_OP_CPY) {
         int n = 1;
-        const auto * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ROUND_BF16) {
-            ggml_tensor * out = ctx->node(idx + 1);
+        const auto * fusion = ctx->use_fusion() ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n) : nullptr;
+        const auto id = fusion ? ggml_metal_fusion_get_id(fusion) : GGML_METAL_FUSION_NONE;
+        const ggml_tensor * src = op->src[0];
+        const bool gelu_erf = id == GGML_METAL_FUSION_ROUND_GELU_ERF;
+        const bool cast = (src->type == GGML_TYPE_F32  && op->type == GGML_TYPE_BF16) ||
+                          (src->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_F32);
+        if (gelu_erf || id == GGML_METAL_FUSION_ROUND_BF16 ||
+                (!fusion && cast && ggml_is_contiguous(src) && ggml_is_contiguous(op))) {
+            ggml_tensor * out = ctx->node(idx + n - 1);
             int64_t ne = ggml_nelements(out);
-            ggml_metal_encoder_set_pipeline(ctx->enc, ggml_metal_library_get_pipeline_round_bf16(ctx->lib));
+            ggml_metal_encoder_set_pipeline(ctx->enc, ggml_metal_library_get_pipeline_round_bf16(ctx->lib, src->type, out->type, gelu_erf));
             ggml_metal_encoder_set_bytes   (ctx->enc, &ne, sizeof(ne), 0);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(out), 2);
             ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (ne + 1023)/1024, 1, 1, 256, 1, 1);
-            ctx->count_fusions(fusion);
+            if (fusion) {
+                ctx->count_fusions(fusion);
+            }
             return n;
         }
     }
@@ -7737,7 +7745,14 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
+        // Pack adjacent channels into one threadgroup for small single-image convolutions.
+        const int nc = 16;
+        if (is_2D && N == 1 && IC % nc == 0 && (KW == 2 || KW == 3) && KH == KW &&
+                nc*KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+            ggml_metal_encoder_dispatch_threadgroups(enc, IC/nc, OH, OW, KW, KH, nc);
+        } else {
+            ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
+        }
     } else {
         const uint64_t n_threads = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), N);
         const int64_t  quotient  = N / n_threads + (N % n_threads > 0 ? 1 : 0);

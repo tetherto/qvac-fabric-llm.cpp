@@ -15,26 +15,43 @@ struct fusion_api {
     void * info;
     void (*set)(void *, bool);
     int (*stats)(void *, const char **, uint64_t *, int);
-    uint64_t count() {
+    uint64_t count(bool gelu = false) {
         int n = stats(info, nullptr, nullptr, 0);
         std::vector<const char *> labels(n);
         std::vector<uint64_t> counts(n);
         stats(info, labels.data(), counts.data(), n);
         uint64_t sum = 0;
-        for (auto v : counts) sum += v;
+        for (int i = 0; i < n; ++i) {
+            if (!gelu || std::strcmp(labels[i], "CPY+UNARY+CPY+CPY") == 0) sum += counts[i];
+        }
         return sum;
     }
 };
 
-static void run(ggml_backend_t backend, fusion_api & api, int n, int mode) {
+enum test_mode {
+    ROUND, KEEP_DOWN, SHARE_DOWN, TRANSPOSE,
+    GELU, KEEP_UP, KEEP_ACT, SILU, SHARE_UP, SHARE_ACT, TRANSPOSE_BF16,
+};
+
+static void run(ggml_backend_t backend, fusion_api & api, int n, test_mode mode) {
     ggml_context * ctx = ggml_init({16*1024*1024, nullptr, true});
-    ggml_tensor * input = mode == 3 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 17, 19) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    const bool activation = mode >= GELU;
+    const bool matrix = mode == TRANSPOSE || mode == TRANSPOSE_BF16;
+    ggml_tensor * input = matrix ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 17, 19) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
     ggml_set_input(input);
-    auto * src = mode == 3 ? ggml_transpose(ctx, input) : input;
+    auto * src = mode == TRANSPOSE ? ggml_transpose(ctx, input) : input;
     auto * down = ggml_cast(ctx, src, GGML_TYPE_BF16);
-    auto * up = ggml_cast(ctx, down, GGML_TYPE_F32);
-    if (mode == 1) ggml_set_output(down);
-    auto * out = mode == 2 ? ggml_add(ctx, up, ggml_cast(ctx, down, GGML_TYPE_F32)) : up;
+    auto * up = ggml_cast(ctx, mode == TRANSPOSE_BF16 ? ggml_transpose(ctx, down) : down, GGML_TYPE_F32);
+    if (mode == KEEP_DOWN || activation) ggml_set_output(down);
+    auto * out = mode == SHARE_DOWN ? ggml_add(ctx, up, ggml_cast(ctx, down, GGML_TYPE_F32)) : up;
+    if (activation) {
+        auto * act = mode == SILU ? ggml_silu(ctx, up) : ggml_gelu_erf(ctx, up);
+        if (mode == KEEP_UP) ggml_set_output(up);
+        if (mode == KEEP_ACT) ggml_set_output(act);
+        out = ggml_cast(ctx, ggml_cast(ctx, act, GGML_TYPE_BF16), GGML_TYPE_F32);
+        if (mode == SHARE_UP) out = ggml_add(ctx, out, up);
+        if (mode == SHARE_ACT) out = ggml_add(ctx, out, act);
+    }
     ggml_set_output(out);
     auto * graph = ggml_new_graph_custom(ctx, 32, false);
     ggml_build_forward_expand(graph, out);
@@ -47,6 +64,7 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, int mode) {
         0x7f800001u, 0x7fffffffu, 0xffc00001u};
     for (size_t i = 0; i < count; ++i) {
         uint32_t bits = i < sizeof(edges)/sizeof(edges[0]) ? edges[i] : uint32_t(i*2654435761u);
+        if (activation && i < 65536) bits = uint32_t(i) << 16;
         std::memcpy(&values[i], &bits, sizeof(bits));
     }
     ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
@@ -58,7 +76,7 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, int mode) {
     ggml_backend_tensor_get(down, saved_down.data(), 0, saved_down.size());
     std::vector<uint8_t> zero(saved_down.size(), 0);
     ggml_backend_tensor_set(down, zero.data(), 0, zero.size());
-    auto before = api.count();
+    auto before = api.count(activation);
     api.set(api.info, true);
     ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
     GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
@@ -73,9 +91,13 @@ static void run(ggml_backend_t backend, fusion_api & api, int n, int mode) {
             GGML_ASSERT(false);
         }
     }
-    auto fused = api.count() - before;
-    GGML_ASSERT((mode == 0 && fused > 0) || (mode != 0 && fused == 0));
-    if (mode == 1) {
+    auto fused = api.count(activation) - before;
+    if (activation) {
+        GGML_ASSERT(fused == (mode == GELU ? 1 : 0));
+    } else {
+        GGML_ASSERT((mode == ROUND && fused > 0) || (mode != ROUND && fused == 0));
+    }
+    if (mode == KEEP_DOWN || activation) {
         std::vector<uint8_t> actual_down(saved_down.size());
         ggml_backend_tensor_get(down, actual_down.data(), 0, actual_down.size());
         GGML_ASSERT(saved_down == actual_down);
@@ -103,7 +125,10 @@ int main() {
     GGML_ASSERT(get && set && init && stats);
     fusion_api api{get(dev), set, stats};
     init(api.info);
-    for (int n : {1, 3, 7, 31, 255, 257, 1025, 65539}) run(backend, api, n, 0);
-    for (int mode : {1, 2, 3}) run(backend, api, 1025, mode);
+    for (int n : {1, 3, 7, 31, 255, 257, 1025, 65539}) run(backend, api, n, ROUND);
+    for (auto mode : {KEEP_DOWN, SHARE_DOWN, TRANSPOSE}) run(backend, api, 1025, mode);
+#ifdef DFLOW_METAL
+    for (auto mode : {GELU, KEEP_UP, KEEP_ACT, SILU, SHARE_UP, SHARE_ACT, TRANSPOSE_BF16}) run(backend, api, 65539, mode);
+#endif
     ggml_backend_free(backend);
 }

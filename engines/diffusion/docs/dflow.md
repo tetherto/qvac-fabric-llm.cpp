@@ -15,7 +15,19 @@ cmake -S . -B build-dflow -DBUILD_LLAMA=OFF \
 cmake --build build-dflow --target sd-cli -j
 ```
 
-Use the v0.7 assets already prepared locally; inference does not download assets:
+For Metal, replace the CUDA build options with `-DSD_METAL=ON -DGGML_METAL=ON` and use `--backend metal` when generating images.
+
+Use [dinac3_96 v1.51](https://huggingface.co/data-archetype/dinac3_96/tree/8f80cbfff730a12f3ad6d7fb47db565225aabe43) for the VAE. The retrained v2.0 decoder lacks the expected `decoder.conv_up_head.handoff_upsample.conv.weight` tensor.
+
+To prepare a Q4_K GGUF from the v0.7 `model.safetensors`, quantize the four projections in each of the 30 denoiser blocks and keep the other tensors in their original types.
+
+```sh
+build-dflow/bin/sd-cli -M convert -m model.safetensors \
+  --tensor-type-rules '^denoiser[.](prefix|middle|suffix)_layers[.][0-9]+[.](attn[.](qkv|proj_out)|mlp[.](up|down))[.]weight$=q4_K' \
+  -o dflow-2b-v0.7-Q4_K.gguf
+```
+
+Run with the local v0.7 assets. Inference does not download assets.
 
 ```sh
 build-dflow/bin/sd-cli \
@@ -78,5 +90,9 @@ The CUDA validation build used FP32 accumulation with `GGML_CUDA_FORCE_CUBLAS=ON
 Native Vulkan uses strict rounding and samples process DRM VRAM+GTT allocation at a target 0.1-second interval, deduplicating device/client counters; brief peaks can be missed. Its host RSS is the process OS high-water mark. Native Metal uses strict rounding and samples `MTLDevice.currentAllocatedSize` in the same process at a target 0.1-second interval. Its process RSS is the macOS high-water mark (`ru_maxrss`, in bytes). Brief allocation peaks can be missed. Unified-memory GPU allocations overlap host RSS, so do not add them. These measurements do not establish total physical RAM use or fit on a 3–4 GB phone.
 
 ## Backend work retained
+
+Metal converts contiguous F32 and BF16 tensors with a flat dispatch. Strided tensors use the general copy kernel. For the denoiser MLP, Metal can read BF16 inputs, evaluate GELU_ERF in F32, round to BF16 and write F32 in one dispatch. The fusion requires contiguous casts, single-use intermediates that are not graph outputs, and disjoint input and output memory ranges. The preceding F32 to BF16 cast runs separately because the graph allocator can reuse part of its input for the final output.
+
+On an M3 Ultra, the 1120x1664 Q4_K perfume prompt above (50 Euler ancestral steps, guidance 2.5, seed 7002) took 289.24 s before the Metal changes, 280.42 s with the im2col and mask changes, and 231.78 s with the additional cast and GELU_ERF changes. These are single runs of the release CLI timed with `/usr/bin/time -l`, including startup and PNG writing. Peak RSS was 2.21, 1.81 and 1.81 GiB respectively. All three PNGs were byte-identical.
 
 Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.
