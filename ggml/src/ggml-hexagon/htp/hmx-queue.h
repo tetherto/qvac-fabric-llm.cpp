@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#if __HVX_ARCH__ > 79
+#if HTP_HMX_LONG_POLL
 #define HMX_QUEUE_POLL_COUNT 2000
 #else
 #define HMX_QUEUE_POLL_COUNT 1

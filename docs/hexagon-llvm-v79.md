@@ -1,4 +1,4 @@
-# Building the Android Hexagon v69 and v79 backends with LLVM
+# Building Android Hexagon backends with LLVM
 
 Set `GGML_HEXAGON_LLVM` to an LLVM 24 installation with the Hexagon target,
 Clang and LLD. The Android host still requires the NDK. Leave the option
@@ -14,30 +14,58 @@ cmake -S . -B build-android -G Ninja \
 cmake --build build-android --target ggml-hexagon
 ```
 
+## Release targets
+
+The Android LLVM build ships **v69 and v79 only**. The `device_archs` list
+in `ggml/src/ggml-hexagon/llvm/dsp.cmake` controls the dependencies of
+`ggml-hexagon`, the install rules and the revisions accepted by the host.
+A compiler upgrade cannot add a device to this list.
+
 Deploy the Android libraries with `libggml-htp-v69.so` and
-`libggml-htp-v79.so`. The host queries the cDSP and selects the matching
-companion. For a single target, only its companion is required.
-The LLVM host and DSP use a paired control protocol. Mixing them with the
-SDK-generated interface is unsupported. The device must provide compatible
-FastRPC, DSP queue and firmware services, and allow the companion to load.
-The LLVM build rejects other revisions. Leave `GGML_HEXAGON_ARCH` unset for
-automatic detection.
+`libggml-htp-v79.so`. For one known device, only its matching companion is
+needed. Leave `GGML_HEXAGON_ARCH` unset for cDSP detection. The backend
+declines registration for revisions outside the release list.
 
-## What changes on v69
+Use the LLVM host and companion together. They use a paired control
+protocol incompatible with the SDK-generated interface. The device must
+provide compatible FastRPC, DSP queue and firmware services and permit
+loading the companion.
 
-- `llvm/dsp.cmake` compiles the shared kernels separately for each ISA.
-  `llvm/dsp/hvx-v69.h` implements signed integer conversions to and from
-  FP16 and FP32 using HVX shifts, masks and rounding.
-- `llvm/dsp/platform.h` supplies the older memory mapping and HMX power
-  interfaces. ETM tracing and post-acquisition priority adjustment are
-  unavailable on this path.
-- `htp/dma-queue.h` disables DMA cache bypass to avoid faults on VTCM
-  transfers. `htp/main.c` waits up to 5 ms for the next request between
-  batches to avoid stalls with the OnePlus queue firmware.
-- `htp/hmx-utils.h` encodes a signed six-bit exponent in the v69 column
-  control word. Zero gives identity scaling. The v79 FP16 encoding of
-  1.0 clipped v69 results near ±2. Q4_0 and Q8_0 are weight formats.
-  The HMX path dequantizes these weights for FP16 matrix multiplication.
+## Check another revision without shipping it
+
+CMake queries Clang for numeric Hexagon targets and checks for 128-byte
+HVX, IEEE floating-point and HMX compiler support. FastRPC reports a
+numeric revision, so variants such as v71t cannot be selected separately.
+The following optional targets compile and link the kernels and apply
+the same SWIV processing used for release binaries.
+
+```sh
+cmake --build build-android --target htp-llvm-check-v73
+cmake --build build-android --target htp-llvm-check-all
+```
+
+These checks write `llvm-v<revision>/companion.elf` under the backend build
+directory. They do not add a library to the Android output directory,
+install it or enable runtime selection. A passing check establishes
+compiler compatibility only.
+
+When bringing up a device, review `htp/htp-arch.h` for instruction support,
+HMX column scale encoding, DMA and firmware requirements. Use a local
+test build with the candidate in `device_archs`. Before adding it to the
+release list, verify loading, hardware resources, queue handling and
+numerical accuracy on that device. Record the results below.
+
+## Hardware and firmware behavior
+
+- v69 uses software HVX integer conversions and exponent-based HMX scales.
+  v79 uses FP16 HMX scales and LLVM's legacy qfloat mode. The DSP checks
+  for HMX resource services before reporting matrix support.
+- LLVM uses regular mappings. The firmware ABI for extended mappings is
+  absent from the LLVM headers. SDK builds retain their existing mapping
+  support.
+- Packet callbacks always use nonblocking reads. The dedicated thread on
+  v69 uses a 5 ms timed read to avoid stalls between batches. The v79
+  thread uses bounded polling.
 
 ## Reproduce the device checks
 
@@ -65,10 +93,10 @@ for h in 0 1; do
 done
 ```
 
-The verbose pass should show `hvx-tiled` with HMX disabled and `hmx-tiled`
-with it enabled for all six benchmark cases. Enabling HMX still allows HVX
-on shapes outside the benchmark. The test runs directly on HTP0, with
-no graph scheduler or CPU fallback. Exit code 77 means no device was found.
+On the two release devices, check the verbose output for `hvx-tiled` with
+HMX disabled and `hmx-tiled` with HMX enabled for all six benchmark cases.
+Other shapes may use HVX in either mode. The test runs directly on HTP0
+without CPU fallback. Exit code 77 means no device was found.
 
 ## Matrix benchmark at `56bb66d8d`
 
@@ -179,6 +207,48 @@ Speedups use unrounded timings.
 | Conv2D, stride 1 | 3443 | 531 | 1638 | 201 | 6.49× | 8.14× |
 | Conv2D, stride 2 | 1335 | 588 | 555 | 201 | 2.27× | 2.77× |
 | Lightning Indexer | 2035 | 679 | 1111 | 220 | 3.00× | 5.05× |
+
+## Architecture and queue regression results
+
+On 18 December 2026, the refactor and baseline `7156e2e9c` passed the
+runtime checks and the same **617 supported backend cases per phone**.
+The selection above covers 166 copies, 299 softmax cases, 45 matrix
+multiplications in each mode and 29 HVX plus 33 HMX cases for the five
+additional operators. Counts include shapes repeated across modes.
+
+The six matrix and seven other benchmark cases ran in both modes on both
+phones. All 52 combinations matched the baseline's kernel selection,
+reported normalized squared error and maximum absolute error where
+reported. Both builds passed the reference checks before and after timing.
+
+### Latency compared with the baseline
+
+Both arm64 release builds used LLVM 24 `add215850556`, NDK r29 and Android
+API 34. The same test executables ran against both builds, alternating
+which build ran first in each pair. Both phones stayed awake and reported
+thermal status 0 at every sample.
+
+For each case, divide the refactor's median run time by the baseline's
+median run time. The table shows the geometric mean of those 13 ratios
+as a percentage change. Positive values mean higher latency.
+
+| Phone | Mode | Pairs per case | Mean change | Largest case increase | Pairs slower in that case |
+|---|---|---:|---:|---|---:|
+| OnePlus 10T (v69) | HVX | 8 | +0.44% | Q4_0 matmul, M = K = 512 (+3.94%) | 5/8 |
+| OnePlus 10T (v69) | HMX | 12 | -0.20% | Conv2D, stride 1 (+2.40%) | 7/12 |
+| Galaxy S25 (v79) | HVX | 8 | -2.86% | Q8_0 matmul, M = K = 512 (+0.48%) | 5/8 |
+| Galaxy S25 (v79) | HMX | 12 | -0.22% | Flash Attention, width 128 (+3.38%) | 8/12 |
+
+OnePlus HMX convolution showed substantial variation. A separate check
+kept the refactored Android host fixed and alternated only the DSP library.
+Across 24 pairs, the ratio of median latencies increased by 4.71% for
+stride 1 and 6.73% for stride 2. The refactor was slower in 14 and 13
+pairs, respectively. Calculating the change within each pair first gave
+median increases of 2.06% and 0.82%. A small slowdown remains possible.
+
+These measurements cover synchronous HTP0 operator calls with resident
+tensors. They exclude end-to-end inference. The device runs used the
+firmware's normal queue path and did not force the packet callback fallback.
 
 ## Header provenance
 

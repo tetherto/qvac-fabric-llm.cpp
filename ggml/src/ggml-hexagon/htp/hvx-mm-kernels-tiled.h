@@ -32,7 +32,7 @@ static inline void quantize_block_f32_q8_1_tiled_impl(float * restrict x, uint8_
     HVX_Vector vmax0_qf = Q6_Vqf32_vsub_VsfVsf(vmax0_sf, zero);
     HVX_Vector vmax1_qf = Q6_Vqf32_vsub_VsfVsf(vmax1_sf, zero);
 
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
     // Q2_K uses a shared maximum for the full 256-element super-block.
     HVX_Vector vmax01_hf = sums16 ? hvx_dup_qf32_to_f16_v79(vmax0_qf)
                                   : Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vmax1_qf, vmax0_qf)));
@@ -50,7 +50,7 @@ static inline void quantize_block_f32_q8_1_tiled_impl(float * restrict x, uint8_
     HVX_Vector vmax2_qf = Q6_Vqf32_vsub_VsfVsf(vmax2_sf, zero);
     HVX_Vector vmax3_qf = Q6_Vqf32_vsub_VsfVsf(vmax3_sf, zero);
 
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
     HVX_Vector vmax23_hf = sums16 ? vmax01_hf
                                   : Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vmax3_qf, vmax2_qf)));
 #else
@@ -344,7 +344,7 @@ static void quantize_row_f16_f16_tiled(const __fp16 * restrict x, uint8_t * rest
 // Dot kernels & helpers that consume tiled activations
 
 static inline HVX_Vector hvx_vec_mul_f16_f16_to_f32_lower32(HVX_Vector v1, HVX_Vector v2) {
-#if __HVX_ARCH__ >= 79
+#if HTP_HVX_NATIVE_FP_ARITH
     HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(v1, v2);
     return Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_lo_W(p), -4));
 #else
@@ -357,7 +357,7 @@ static inline HVX_Vector hvx_vec_mul_f16_f16_to_f32_lower32(HVX_Vector v1, HVX_V
 
 // both halves of hvx_vec_mul_f16_f16_to_f32_lower32: lo = products of lanes 0..31, hi = lanes 32..63
 static inline HVX_VectorPair hvx_vec_mul_f16_f16_to_f32_pair(HVX_Vector v1, HVX_Vector v2) {
-#if __HVX_ARCH__ >= 79
+#if HTP_HVX_NATIVE_FP_ARITH
     HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(v1, v2);
     return Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_lo_W(p), -4);
 #else

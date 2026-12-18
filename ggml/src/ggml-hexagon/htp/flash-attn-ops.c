@@ -127,7 +127,7 @@ struct hmx_fa_context {
 
     // Op parameters
     __fp16       scale;
-#if __HVX_ARCH__ == 69
+#if HTP_HMX_EXPONENT_SCALE(__HVX_ARCH__)
     uint16_t     q_multiplier;
 #endif
     float        max_bias;
@@ -266,7 +266,7 @@ static uint32_t fa_scan_active_blocks(
 // LLVM 24 on v79 gives incorrect softmax weights when this qfloat
 // polynomial is inlined into the HVX attention loop. Keep the FP16
 // argument and result at a function boundary on that target.
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
 static __attribute__((noinline)) HVX_Vector hvx_fa_exp2_f16(HVX_Vector x) {
     return hvx_vec_exp2_f16(x);
 }
@@ -995,7 +995,7 @@ static void fa_q_load_thread(const htp_thread_t * th, unsigned int n, unsigned i
         }
     }
 
-#if __HVX_ARCH__ == 69
+#if HTP_HMX_EXPONENT_SCALE(__HVX_ARCH__)
     // All Q tiles have been packed at the barrier above. Scale them once
     // per query block, independently of the number of KV blocks.
     if (factx->q_multiplier != 0x3c00) {
@@ -1239,7 +1239,7 @@ typedef struct {
     struct fastdiv_values     thread_div;
 } fa_softmax_args_t;
 
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
 // Keep the HMX softmax accumulator in qfloat through the five reduction
 // stages. Only the rotated operand passes through IEEE single precision.
 // Rounding the running sum at each step can change the stored half.
@@ -1569,7 +1569,7 @@ static inline void fa_softmax_impl(
             }
 
             {
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
                 HVX_Vector rv0_v = fa_rowsum_v79(v_p_rowsum0);
                 HVX_Vector rv1_v = fa_rowsum_v79(v_p_rowsum1);
 #else
@@ -2248,7 +2248,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     hmx_init_identity_scales(factx.vtcm_hmx_scales_id);
     {
         union { __fp16 f; uint16_t u; } sc = { .f = factx.scale };
-#if __HVX_ARCH__ == 69
+#if HTP_HMX_EXPONENT_SCALE(__HVX_ARCH__)
         // Factor the attention scale into an HMX exponent and a signed
         // multiplier for Q. Exact powers of two need no extra vector pass.
         const int exp = (sc.u >> 10) & 31;

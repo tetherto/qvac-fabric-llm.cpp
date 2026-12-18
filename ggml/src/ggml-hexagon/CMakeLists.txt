@@ -1,4 +1,4 @@
-set(GGML_HEXAGON_LLVM "" CACHE PATH "LLVM 24 prefix for SDK-independent Android Hexagon v69 and v79")
+set(GGML_HEXAGON_LLVM "" CACHE PATH "LLVM 24 prefix for SDK-independent Android Hexagon")
 if (GGML_HEXAGON_LLVM)
     if (NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
         message(FATAL_ERROR "Upstream LLVM Hexagon support currently targets arm64 Android")

@@ -15,9 +15,6 @@
 extern "C" {
 #endif
 
-// On v69, bypassing the cache for VTCM transfers causes a DMA fault.
-#define DMA_CACHE_BYPASS (__HVX_ARCH__ > 69)
-
 // Define the HW descriptor structs here since the ones in HexSDK are a bit out of date
 typedef struct dma_descriptor_1d_s {
     void *   next;
@@ -33,7 +30,7 @@ typedef struct dma_descriptor_1d_s {
     uint32_t dst;
 } dma_descriptor_1d;
 
-#if __HVX_ARCH__ < 75
+#if !HTP_DMA_WIDE_STRIDE
 
 typedef struct dma_descriptor_2d_s {
     void *   next;
@@ -72,7 +69,7 @@ typedef struct dma_descriptor_2d_s {
     uint32_t src;
     uint32_t dst;
     uint32_t desc_type:8;
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_DMA64(__HVX_ARCH__)
     uint32_t src_upper:8;
     uint32_t dst_upper:8;
     uint32_t allocation:2;
@@ -91,7 +88,7 @@ typedef struct dma_descriptor_2d_s {
 
 #endif
 
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_DMA64(__HVX_ARCH__)
 typedef uint64_t dma_addr_t;
 #else
 typedef uint32_t dma_addr_t;
@@ -110,7 +107,7 @@ typedef struct {
 #define DMA_MAX_STRIDE_24B     0x00FFFFFFu    // 24-bit HW descriptor limit for strides (16MB - 1)
 #define DMA_SAFE_CHUNK_SIZE    0x00F00000u    // ~15MB safe contiguous chunk size
 
-#if __HVX_ARCH__ < 75
+#if !HTP_DMA_WIDE_STRIDE
 #define DMA_MAX_2D_ROW_SIZE    DMA_MAX_SIZE_16B
 #define DMA_MAX_2D_STRIDE      DMA_MAX_STRIDE_16B
 #else
@@ -186,7 +183,7 @@ static inline dma_data dma_make_data_impl(dma_addr_t dst, dma_addr_t src)
 #define dma_make_data(dst, src) dma_make_data_impl((dma_addr_t) (dst), (dma_addr_t) (src))
 
 static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t size) {
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_DMA64(__HVX_ARCH__)
     assert(!((ddata.src | ddata.dst) >> 32) || size == 0);
 #endif
 
@@ -206,8 +203,8 @@ static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t 
     if (size) {
         desc->next       = NULL;
         desc->desc_size  = 0; // 1D mode
-        desc->src_bypass = DMA_CACHE_BYPASS;
-        desc->dst_bypass = DMA_CACHE_BYPASS;
+        desc->src_bypass = HTP_DMA_CACHE_BYPASS;
+        desc->dst_bypass = HTP_DMA_CACHE_BYPASS;
         desc->order      = 0;
         desc->done       = 0;
 
@@ -223,7 +220,7 @@ static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t 
 }
 
 static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_DMA64(__HVX_ARCH__)
     assert(!((ddata.src | ddata.dst) >> 40) || nrows == 0);
     const uint32_t src_hi = (uint32_t) (ddata.src >> 32);
     const uint32_t dst_hi = (uint32_t) (ddata.dst >> 32);
@@ -239,8 +236,8 @@ static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t 
     desc->next           = NULL;
     desc->reserved1      = 0;
     desc->desc_size      = 1; // 2d mode
-    desc->src_bypass     = DMA_CACHE_BYPASS;
-    desc->dst_bypass     = DMA_CACHE_BYPASS;
+    desc->src_bypass     = HTP_DMA_CACHE_BYPASS;
+    desc->dst_bypass     = HTP_DMA_CACHE_BYPASS;
     desc->src_comp       = 0;
     desc->dst_comp       = 0;
     desc->order          = 0;
@@ -251,14 +248,14 @@ static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t 
     desc->dst            = (uint32_t) ddata.dst;
     desc->row_size       = row_size;
 
-#if __HVX_ARCH__ < 75
+#if !HTP_DMA_WIDE_STRIDE
     desc->reserved0      = 0;
     desc->desc_type      = 0; // 2d (16-bit) mode
     desc->nrows          = nrows;
     desc->src_offset     = 0;
     desc->dst_offset     = 0;
 #else
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_DMA64(__HVX_ARCH__)
     desc->src_upper      = src_hi;
     desc->dst_upper      = dst_hi;
     desc->allocation     = 0;
@@ -289,7 +286,7 @@ static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t 
     return true;
 }
 
-#if __HVX_ARCH__ < 75
+#if !HTP_DMA_WIDE_STRIDE
 static inline bool dma_ring_push_single_contig(dma_ring * r, dma_data ddata, size_t size) {
     return dma_ring_push_single_1d(r, ddata, size);
 }

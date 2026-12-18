@@ -16,6 +16,17 @@ static int check_arch_capabilities() {
     for (int arch = 0; arch <= 99; ++arch) {
         CHECK(htp_queue_mode_for(arch, true) == HTP_QUEUE_CALLBACK);
     }
+    CHECK(!HTP_HAS_HMX_KERNELS(68) && !HTP_HAS_HMX_KERNELS(71));
+    CHECK(HTP_HMX_EXPONENT_SCALE(69) && !HTP_HMX_FP16_SCALE(69));
+    CHECK(HTP_HMX_FP16_SCALE(73) && HTP_HMX_FP16_SCALE(85));
+    CHECK(!HTP_HAS_MMAP2(73) && HTP_HAS_MMAP2(75));
+    CHECK(!HTP_HAS_DMA64(79) && HTP_HAS_DMA64(81));
+    CHECK(!HTP_HAS_EXTENDED_MAP(79));
+#ifdef GGML_HTP_LLVM
+    CHECK(!HTP_HAS_EXTENDED_MAP(81));
+#else
+    CHECK(HTP_HAS_EXTENDED_MAP(81));
+#endif
     return 0;
 }
 

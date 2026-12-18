@@ -44,7 +44,7 @@ static inline HVX_Vector hvx_vec_reduce_sum_qf32(HVX_Vector in) {
     return hvx_vec_reduce_sum_n_qf32(in, 32);
 }
 
-#if __HVX_ARCH__ > 75
+#if HTP_HVX_NATIVE_FP_ARITH
 
 static inline HVX_Vector hvx_vec_reduce_sum_f32x4(HVX_Vector_x4 in) {
     HVX_VectorPair sum_p01 = Q6_W_vshuff_VVR(in.v[1], in.v[0], 4);

@@ -52,7 +52,7 @@ struct htp_handle {
 };
 
 static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_EXTENDED_MAP(__HVX_ARCH__)
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
@@ -83,7 +83,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 
     void * va = (void *)-1;
     for (int retry = 0; retry < 2; retry++) {
-#if __HVX_ARCH__ > 73
+#if HTP_HAS_MMAP2(__HVX_ARCH__)
         va = HAP_mmap2(NULL, (size_t) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
@@ -103,7 +103,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 }
 
 static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
-#if __HVX_ARCH__ > 79
+#if HTP_HAS_EXTENDED_MAP(__HVX_ARCH__)
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
@@ -115,7 +115,7 @@ static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
     }
 #endif
 
-#if __HVX_ARCH__ > 73
+#if HTP_HAS_MMAP2(__HVX_ARCH__)
     HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
     HAP_munmap((void *) (uintptr_t) va, (int) size);
@@ -339,7 +339,9 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     HAP_compute_res_attr_set_cache_mode(&attr, 1);
     HAP_compute_res_attr_set_vtcm_param_v2(&attr, vtcm_size, vtcm_size, vtcm_size); // single page
     HAP_compute_res_attr_set_release_callback(&attr, vtcm_release_callback, (void *) ctx);
-    HAP_compute_res_attr_set_hmx_param(&attr, 1);
+    if (ctx->hmx_enabled) {
+        HAP_compute_res_attr_set_hmx_param(&attr, 1);
+    }
 
     // Allocate VTCM for scratch pads
     uint32_t rctx = HAP_compute_res_acquire(&attr, 1000000 /* timeout */);
@@ -388,7 +390,7 @@ struct htp_power_profile {
     uint32_t core_max_corner;
     uint32_t core_target_corner;
     boolean  sleep_disable;
-    uint32_t hmx_min_corner;    // only used when __HVX_ARCH__ >= 75
+    uint32_t hmx_min_corner;    // only used when HTP_POWER_HMX_V2
     uint32_t hmx_max_corner;
     uint32_t hmx_target_corner;
     uint32_t hmx_perf_mode;
@@ -443,6 +445,16 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
 #undef HTP_POWER_PROFILE_ENTRY
 
+static bool htp_hmx_available(void) {
+#ifdef GGML_HTP_LLVM
+    // A vector-only firmware image can omit the matrix resource services.
+    if (!HAP_compute_res_attr_set_hmx_param || !HAP_compute_res_hmx_lock || !HAP_compute_res_hmx_unlock) {
+        return false;
+    }
+#endif
+    return HTP_HAS_HMX_KERNELS(__HVX_ARCH__);
+}
+
 AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h) {
@@ -460,6 +472,10 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
          (unsigned) pwr->core_min_corner, (unsigned) pwr->core_max_corner, (unsigned) pwr->core_target_corner,
          (int) pwr->sleep_disable,
          (unsigned) pwr->hmx_min_corner, (unsigned) pwr->hmx_max_corner, (unsigned) pwr->hmx_target_corner);
+
+    if (n_hmx && !htp_hmx_available()) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
 
     if (h->ctx) {
         FARF(ERROR, "Queue already open");
@@ -567,6 +583,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     ctx->thread_prio = main_prio;
     ctx->max_vmem    = max_vmem;
     ctx->dsp_queue   = dsp_queue;
+    ctx->hmx_enabled = n_hmx != 0;
 
     err = vtcm_alloc(ctx, vtcm_size);
     if (err != AEE_SUCCESS) {
@@ -609,7 +626,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.dcvs_v3.set_sleep_disable         = TRUE;
         request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
 
-#if (__HEXAGON_ARCH__ >= 79)
+#if HTP_PROTECTED_BUS_CORNERS
         HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
 #endif
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
@@ -626,8 +643,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 
-#if __HVX_ARCH__ >= 75
-    {
+#if HTP_POWER_HMX_V2
+    if (n_hmx) {
         // Power on HMX and set HMX clock
         HAP_power_request_t request;
         memset(&request, 0, sizeof(HAP_power_request_t));
@@ -648,7 +665,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 #else
-    {
+    if (n_hmx) {
         // Power on HMX
         HAP_power_request_t request;
         memset(&request, 0, sizeof(HAP_power_request_t));
@@ -686,7 +703,6 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     void * wq_ptr = (void *) ((uintptr_t) block + offset_wq);
     ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_CAPACITY, WORK_QUEUE_STACK_SIZE, ctx->dma, ctx->trace);
 
-    ctx->hmx_enabled = n_hmx;
     ctx->hmx_queue   = NULL;
     if (n_hmx) {
         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
@@ -794,7 +810,7 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
 
     *n_threads = n_threads_val;
     *n_hvx     = n_hvx_val;
-    *n_hmx     = 1;
+    *n_hmx     = htp_hmx_available() ? 1 : 0;
 
     *vtcm_size = vtcm_query_size();
 

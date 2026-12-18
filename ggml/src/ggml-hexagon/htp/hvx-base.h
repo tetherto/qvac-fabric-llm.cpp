@@ -9,8 +9,8 @@
 #include "hex-utils.h"
 #include "hvx-types.h"
 
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 69
-#include "hvx-v69.h"
+#if defined(GGML_HTP_LLVM) && !HTP_HVX_NATIVE_CONVERSIONS
+#include "hvx-conversions.h"
 #endif
 
 #define hvx_vmem(A)   *((HVX_Vector *)(A))
@@ -106,13 +106,13 @@ static inline HVX_Vector hvx_vec_abs_f32(HVX_Vector v) {
 }
 
 static inline HVX_Vector hvx_vec_neg_f32(HVX_Vector v) {
-#if __HVX_ARCH__ > 75
+#if HTP_HVX_NATIVE_FP_ARITH
     return Q6_Vsf_vfneg_Vsf(v);
 #else
     // neg by setting the fp32 sign bit
     HVX_Vector mask = Q6_V_vsplat_R(0x80000000);
     return Q6_V_vxor_VV(v, mask);
-#endif  // __HVX_ARCH__ > 75
+#endif  // HTP_HVX_NATIVE_FP_ARITH
 }
 
 static inline HVX_Vector hvx_vec_step_f32(HVX_Vector v) {
@@ -150,7 +150,7 @@ static inline HVX_VectorPred hvx_vec_is_nan_f16(HVX_Vector v) {
     return Q6_Q_and_QQ(p_exp, p_frac);
 }
 
-#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+#if HTP_LLVM_LEGACY_QFLOAT
 // Match the v79 register-pair conversion for a duplicated qfloat value.
 // A vector move copies the register bits into the low half. Recomputing
 // both halves or inserting an IEEE round trip changes FP16 rounding near
@@ -163,7 +163,7 @@ static inline HVX_Vector hvx_dup_qf32_to_f16_v79(HVX_Vector hi) {
 #endif
 
 static inline HVX_Vector hvx_vec_f32_to_f16_shuff(HVX_Vector v0, HVX_Vector v1) {
-#if __HVX_ARCH__ >= 81
+#if HTP_HVX_DIRECT_QFLOAT
     HVX_Vector q0 = Q6_Vqf32_equals_Vsf(v0);
     HVX_Vector q1 = Q6_Vqf32_equals_Vsf(v1);
 #else
@@ -178,7 +178,7 @@ static inline HVX_Vector hvx_vec_f32_to_f16(HVX_Vector v0, HVX_Vector v1) {
     return Q6_Vh_vdeal_Vh(hvx_vec_f32_to_f16_shuff(v0, v1));
 }
 
-#if __HVX_ARCH__ >= 79
+#if HTP_HVX_NATIVE_FP_ARITH
 static inline HVX_VectorPair hvx_vec_f16_to_f32_shuff(HVX_Vector v) {
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
     HVX_VectorPair p = Q6_Wsf_vmpy_VhfVhf(v, one);
@@ -226,7 +226,7 @@ static inline HVX_Vector hvx_vec_i16_from_hf_rnd_sat(HVX_Vector vin) {
     return Q6_Vh_vround_VwVw_sat(vsf_1, vsf_0);
 }
 
-#if __HVX_ARCH__ < 79
+#if !HTP_HVX_NATIVE_FP_ARITH
 
 static inline HVX_VectorPair hvx_vec_mpyacc_f32_f16(HVX_VectorPair acc, HVX_Vector x, HVX_Vector y)
 {
@@ -245,7 +245,7 @@ static inline HVX_VectorPair hvx_vec_mpyacc_f32_f16(HVX_VectorPair acc, HVX_Vect
 
 #endif
 
-#if __HVX_ARCH__ < 79
+#if !HTP_HVX_NATIVE_FP_ARITH
 
 static inline HVX_Vector hvx_vec_add_f16_f16(HVX_Vector a, HVX_Vector b)
 {
@@ -315,7 +315,7 @@ static inline HVX_Vector hvx_vec_mul_f32_f32(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_vmpy_VsfVsf(a, b);
 }
 
-#endif // __HVX_ARCH__ < 79
+#endif // !HTP_HVX_NATIVE_FP_ARITH
 
 static inline HVX_Vector hvx_vec_load_act_tile(const uint8_t * y_q, uint32_t kt, HVX_Vector * v_act_all) {
     if (kt % 4 == 0) {

@@ -203,16 +203,7 @@ struct htp_op_desc {
 };
 
 #ifdef __HVX_ARCH__
-#if __HVX_ARCH__ <= 73
-#define HTP_MAX_NTHREADS 6
-#define HTP_MAX_NHVX     4
-#elif __HVX_ARCH__ <= 75
-#define HTP_MAX_NTHREADS 8
-#define HTP_MAX_NHVX     6
-#else
-#define HTP_MAX_NTHREADS 10
-#define HTP_MAX_NHVX     8
-#endif
+#include "htp-arch.h"
 
 _Static_assert(HTP_MAX_NTHREADS <= HTP_OP_MAX_NTHREADS, "HTP_MAX_NTHREADS exceeds HTP_OP_MAX_NTHREADS");
 _Static_assert(HTP_MAX_NHVX     <= HTP_OP_MAX_NHVX,     "HTP_MAX_NHVX exceeds HTP_OP_MAX_NHVX");

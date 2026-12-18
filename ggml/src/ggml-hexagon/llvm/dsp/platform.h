@@ -1,5 +1,5 @@
 #pragma once
-// Freestanding cDSP interface for v69 and v79. Only firmware symbols are
+// Freestanding cDSP interface. Only firmware symbols are
 // imported. No compiler sysroot, startup objects, QAIC or static archives.
 #include <stddef.h>
 #include <stdint.h>
@@ -85,26 +85,21 @@ static inline int HAP_compute_res_attr_init(compute_res_attr_t *a){
 RES_FN(int,attr_set_serialize,void*,int);
 RES_FN(int,attr_set_cache_mode,void*,int);
 RES_FN(int,attr_set_vtcm_param_v2,void*,unsigned,unsigned,unsigned);
-RES_FN(int,attr_set_hmx_param,void*,int);
+RES_FN(int,attr_set_hmx_param,void*,int) __attribute__((weak));
 RES_FN(int,attr_set_release_callback,void*,int (*)(unsigned,void*),void*);
 RES_FN(int,attr_get_vtcm_ptr_v2,void*,void**,unsigned*);
 RES_FN(unsigned,acquire,void*,unsigned);
 RES_FN(int,release,unsigned);
 RES_FN(int,acquire_cached,unsigned,unsigned);
 RES_FN(int,release_cached,unsigned);
-#if __HEXAGON_ARCH__ == 69
-// Older firmware lacks the optional post-acquisition priority adjustment.
+// These optional services depend on the firmware image, even for the same ISA.
+int compute_resource_update_priority(unsigned, int) __attribute__((weak));
 static inline int HAP_compute_res_update_priority(unsigned ctx, int priority) {
-    (void) ctx;
-    (void) priority;
-    return AEE_EUNSUPPORTEDAPI;
+    return compute_resource_update_priority ? compute_resource_update_priority(ctx, priority) : AEE_EUNSUPPORTEDAPI;
 }
-#else
-RES_FN(int,update_priority,unsigned,int);
-#endif
 RES_FN(int,query_VTCM,unsigned,unsigned*,void*,unsigned*,void*);
-RES_FN(void,hmx_lock,unsigned);
-RES_FN(void,hmx_unlock,unsigned);
+RES_FN(void,hmx_lock,unsigned) __attribute__((weak));
+RES_FN(void,hmx_unlock,unsigned) __attribute__((weak));
 #undef RES_FN
 // Power vote layout matches the 120-byte request passed to HAP_power_set.
 typedef struct {uint8_t min_corner,max_corner,target_corner,pad; uint32_t reserved[3];} corners;
@@ -137,13 +132,14 @@ enum {HAP_power_set_apptype=3,HAP_POWER_COMPUTE_CLIENT_CLASS=4,HAP_power_set_HVX
 int HAP_power_set(void *,void*);
 int HAP_set_dcvs_v3_protected_bus_corners(void*,int) __asm__("sysmon_set_dcvs_v3_protected_bus_corners");
 void HAP_setFARFRuntimeLoggingParams(unsigned,void*,unsigned);
-#if __HEXAGON_ARCH__ == 69
-static inline int HAP_user_etm_enable(void) { return AEE_EVERSIONNOTSUPPORT; }
-static inline int HAP_user_etm_disable(void) { return AEE_EVERSIONNOTSUPPORT; }
-#else
-int HAP_user_etm_enable(void) __asm__("__HAP_user_etm_enable");
-int HAP_user_etm_disable(void) __asm__("__HAP_user_etm_disable");
-#endif
+int __HAP_user_etm_enable(void) __attribute__((weak));
+int __HAP_user_etm_disable(void) __attribute__((weak));
+static inline int HAP_user_etm_enable(void) {
+    return __HAP_user_etm_enable ? __HAP_user_etm_enable() : AEE_EVERSIONNOTSUPPORT;
+}
+static inline int HAP_user_etm_disable(void) {
+    return __HAP_user_etm_disable ? __HAP_user_etm_disable() : AEE_EVERSIONNOTSUPPORT;
+}
 int qurt_pmu_enable(int);
 int qurt_pmu_set(unsigned,unsigned);
 enum {QURT_PMUCFG=4,QURT_PMUEVTCFG=5,QURT_PMUEVTCFG1=10};

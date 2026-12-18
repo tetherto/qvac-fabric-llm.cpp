@@ -1019,6 +1019,7 @@ llama_test(test-hexagon-runtime-info)
 set_tests_properties(test-hexagon-runtime-info PROPERTIES TIMEOUT 30)
 
 if (GGML_HEXAGON AND GGML_HEXAGON_LLVM)
+    target_compile_definitions(test-hexagon-runtime-info PRIVATE GGML_HTP_LLVM=1)
     foreach(device_test test-hexagon-matmul-device test-hexagon-hmx-device)
         add_executable(${device_test} ${device_test}.cpp)
         target_link_libraries(${device_test} PRIVATE ggml)

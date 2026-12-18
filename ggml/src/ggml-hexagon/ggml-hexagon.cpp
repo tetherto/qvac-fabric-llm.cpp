@@ -25,6 +25,7 @@
 #include <deque>
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <initializer_list>
 
 #ifdef _WIN32
@@ -62,6 +63,7 @@
 #include "htp-runtime-info.h"
 #include "htp/conv-taps-ops.h"
 #include "htp/htp-ops.h"
+#include "htp/htp-arch.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
 #include "htp-repack.h"
@@ -2569,7 +2571,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             this->n_threads          = (std::min)(8u, (uint32_t) HTP_OP_MAX_NTHREADS);
             const uint32_t max_n_hvx = (std::min)(this->n_threads - 1, (uint32_t) HTP_OP_MAX_NHVX);
             this->n_hvx              = opt_nhvx > 0 ? (uint32_t) (std::min)(opt_nhvx, (size_t) max_n_hvx) : (std::min)(4u, max_n_hvx);
-            this->n_hmx              = (opt_nhmx != 0) ? 1 : 0;
+            this->n_hmx              = opt_nhmx && HTP_HAS_HMX_KERNELS(opt_arch) ? 1 : 0;
             this->vtcm_size          = opt_vtcm_size > 0 ? opt_vtcm_size : 8 * 1024 * 1024;
         }
     }
@@ -2647,7 +2649,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
 
     // Start dspqueue/opbatch processing
-    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
+    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, this->n_hmx, opt_vtcm_size, this->max_vmem,
                           (uint32_t) opt_power_mode);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
@@ -4199,11 +4201,18 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         if (str_arch[0] == 'v' || str_arch[0] == 'V') {
             str_arch++;
         }
-        opt_arch = strtoul(str_arch, NULL, 0);
+        char * end = nullptr;
+        const unsigned long arch = strtoul(str_arch, &end, 0);
+        if (end == str_arch || *end != '\0' || arch > INT_MAX) {
+            GGML_LOG_ERROR("ggml-hex: invalid GGML_HEXAGON_ARCH value '%s'\n", str_arch);
+            return;
+        }
+        opt_arch = (int) arch;
     }
 #ifdef GGML_HTP_LLVM
-    if (opt_arch != 69 && opt_arch != 79) {
-        GGML_LOG_ERROR("ggml-hex: LLVM companions support v69 and v79, requested v%d\n", opt_arch);
+    const std::initializer_list<int> built_archs = { GGML_HTP_LLVM_ARCHS };
+    if (std::find(built_archs.begin(), built_archs.end(), opt_arch) == built_archs.end()) {
+        GGML_LOG_ERROR("ggml-hex: no device-tested LLVM companion for v%d\n", opt_arch);
         return;
     }
 #endif
@@ -4211,8 +4220,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     size_t MiB = 1024 * 1024;
 
     // Update vmem default
-    opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    opt_vmem  = HTP_HAS_MMAP2(opt_arch) ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+    opt_dma64 = HTP_HAS_EXTENDED_MAP(opt_arch) && (!str_dma64 || atoi(str_dma64) != 0);
+    if (str_dma64 && atoi(str_dma64) && !HTP_HAS_EXTENDED_MAP(opt_arch)) {
+        GGML_LOG_WARN("ggml-hex: extended mapping unavailable for this v%d build, using regular mappings\n", opt_arch);
+    }
 
     auto RE_ICASE = std::regex_constants::icase;
 
@@ -4453,7 +4465,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
 
 #if defined(__ANDROID__)
-    if (opt_arch < 75) {
+    if (!HTP_HAS_MULTI_SESSION(opt_arch)) {
         opt_ndev = 1;
         GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
     }
