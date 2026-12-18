@@ -1589,7 +1589,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    // the kernel in f32: a bf16 or f16 one makes the CPU mat-mul round the im2col rows to its type as well (Qwen4-35B-A3B
+    // Q4_K_M, bf16 kernel: mean KLD 0.012 against the f32 taps of the graph before upstream #33380)
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    if (w->type != GGML_TYPE_F32) {
+        w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    }
 
     ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
     ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);

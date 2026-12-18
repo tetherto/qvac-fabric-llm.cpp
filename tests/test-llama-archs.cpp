@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <regex>
@@ -3184,6 +3185,82 @@ static int test_glm5_kpool_sequences() {
         for (llama_pos p = 248; p < 256; ++p) {
             const auto logits = run(ctx.get(), p, p + 1, all, 10);
             ok &= check(std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }), "padding: logits");
+        }
+    }
+
+    // Prefix reuse vs a full rebuild: a context that keeps its k-pool layout across an edit (kpool 4 here) must decode
+    // like a fresh context restored from its state, which groups every sequence again and re-pools every row. The
+    // recurrent state refuses suffix edits past its rollback depth: check_draft_rollback covers the suffix ones
+    {
+        struct edit_case {
+            const char * name;
+            std::function<void(llama_memory_t)> edit;
+            std::vector<test_token> next; // one token per sequence, decoded after the edit
+        };
+        const llama_pos n_prefix = 37;
+        const llama_pos n_shared = 16;
+        const std::vector<edit_case> cases = {
+            { "interior from a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 24, 26)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior across a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 15, 18)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior up to a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 26, 28)); },
+              { { 90, n_prefix, {0} } } },
+            { "shift up", [](llama_memory_t mem) { llama_memory_seq_add(mem, 0, 21, -1, 3); },
+              { { 90, n_prefix + 3, {0} } } },
+            { "shift down", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 0, 10, 14));
+                  llama_memory_seq_add(mem, 0, 14, -1, -4);
+              }, { { 90, n_prefix - 4, {0} } } },
+            { "three sequences", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 1, 22, 27));
+                  llama_memory_seq_add(mem, 1, 27, -1, -2);
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 2, 29, 31));
+              }, { { 90, n_prefix, {0} }, { 91, n_prefix - 2, {1} }, { 92, n_prefix, {2} } } },
+        };
+
+        // logits of every token of the batch
+        auto decode_all = [n_vocab](llama_context * ctx, const std::vector<test_token> & entries) {
+            common_batch batch(ctx);
+            for (const auto & e : entries) {
+                batch.add(e.token, e.pos, e.seq_ids, true);
+            }
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            std::vector<float> res;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const float * logits = llama_get_logits_ith(ctx, (int32_t) i);
+                res.insert(res.end(), logits, logits + n_vocab);
+            }
+            return res;
+        };
+
+        for (const auto & c : cases) {
+            auto ctx = new_ctx(3);
+            run(ctx.get(), 0, n_shared, {0, 1, 2}, 10);
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                run(ctx.get(), n_shared, n_prefix, {s}, 20 + 10*s);
+            }
+            c.edit(llama_get_memory(ctx.get()));
+
+            std::vector<uint8_t> state(llama_state_get_size(ctx.get()));
+            GGML_ASSERT(llama_state_get_data(ctx.get(), state.data(), state.size()) == state.size());
+            auto ref = new_ctx(3);
+            GGML_ASSERT(llama_state_set_data(ref.get(), state.data(), state.size()) == state.size());
+
+            std::string what = std::string("prefix reuse, ") + c.name;
+            const auto logits = decode_all(ctx.get(), c.next);
+            const auto scores = visible_scores();
+            ok &= check_close(decode_all(ref.get(), c.next), logits, (what + ": logits").c_str());
+            ok &= check(visible_scores().size() == scores.size() && nmse(visible_scores(), scores) < 1e-6, (what + ": scores").c_str());
+
+            // and the append after it
+            std::vector<test_token> next2 = c.next;
+            for (auto & e : next2) {
+                e.token += 5;
+                e.pos   += 1;
+            }
+            const auto logits2 = decode_all(ctx.get(), next2);
+            ok &= check_close(decode_all(ref.get(), next2), logits2, (what + ": next logits").c_str());
         }
     }
 
