@@ -10108,7 +10108,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool batch_aligned = !f16_cm1 ||
         ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
          (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
-    const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
+    const bool can_align = !quantize_y && ((ne01 > 8 && ne11 > 8) || full_f32) && batch_aligned;
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
     const bool aligned = can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
