@@ -1896,15 +1896,17 @@ static void map_content_source(const common_peg_ast_arena & ast, const common_pe
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
                                   const common_chat_parser_params & params,
-                                  std::vector<common_chat_content_source> * content_source) {
-    return common_chat_peg_parse(params.parser, input, is_partial, params, content_source);
+                                  std::vector<common_chat_content_source> * content_source,
+                                  common_peg_scan_cache *           scan_cache) {
+    return common_chat_peg_parse(params.parser, input, is_partial, params, content_source, scan_cache);
 }
 
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
                                       const common_chat_parser_params & params,
-                                      std::vector<common_chat_content_source> * content_source) {
+                                      std::vector<common_chat_content_source> * content_source,
+                                      common_peg_scan_cache *           scan_cache) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -1928,6 +1930,13 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
+    if (scan_cache && is_partial && !params.strict && !params.debug) {
+        if (ctx.input.size() < scan_cache->input_size) {
+            scan_cache->clear();
+        }
+        scan_cache->input_size = ctx.input.size();
+        ctx.scan_cache = scan_cache;
+    }
     auto result = parser.parse(ctx);
     if (params.strict && (!result.success() || result.end != ctx.input.size())) {
         throw std::runtime_error("The model produced incomplete or invalid chat output");
@@ -1948,6 +1957,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             } else {
                 mapper = std::make_unique<common_chat_peg_mapper>(msg);
             }
+            mapper->cache = ctx.scan_cache;
             mapper->from_ast(ctx.ast, result);
             map_content_source(ctx.ast, result, params.generation_prompt.size(), content_source);
 
@@ -1973,6 +1983,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     } else {
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
+    mapper->cache = ctx.scan_cache;
     mapper->from_ast(ctx.ast, result);
     map_content_source(ctx.ast, result, params.generation_prompt.size(), content_source);
 
@@ -1996,6 +2007,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     templated    = true;
     require_complete_tool_calls = params.require_complete_tool_calls;
     track_content_source = params.track_content_source;
+    incremental = params.incremental;
     prompt_parts = std::move(applied.prompt);
     result.role  = "assistant";
 
@@ -2051,7 +2063,7 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
     std::vector<common_chat_content_source> offsets;
-    auto msg = common_chat_parse(input, true, parser_params, track_content_source ? &offsets : nullptr);
+    auto msg = common_chat_parse(input, true, parser_params, track_content_source ? &offsets : nullptr, incremental ? &scan_cache : nullptr);
     if (!msg.empty()) {
         result = std::move(msg);
         content_offsets = std::move(offsets);
@@ -2062,6 +2074,7 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
 const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
+    scan_cache.clear();
     input.append(chunk);
     std::vector<common_chat_content_source> offsets;
     auto * source = track_content_source ? &offsets : nullptr;

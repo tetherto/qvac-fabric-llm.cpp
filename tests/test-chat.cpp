@@ -1174,7 +1174,11 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
 
     common_chat_session_params session_params;
     session_params.debug = detailed_debug;
+    session_params.track_content_source = true;
     common_chat_session session(tmpls, nullptr, tc.params, session_params);
+    // reference: parse all input on every feed()
+    session_params.incremental = false;
+    common_chat_session full_session(tmpls, nullptr, tc.params, session_params);
     const auto & parser = session.parser();
     common_params_sampling sampling;
     session.apply_sampling(sampling);
@@ -1203,6 +1207,19 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         common_chat_input chunk(tc.input.substr(fed, safe_len - fed));
         fed = safe_len;
         const common_chat_msg & msg_current = is_partial ? session.feed(chunk) : session.finish(chunk);
+        const common_chat_msg & msg_full = is_partial ? full_session.feed(chunk) : full_session.finish(chunk);
+        if (msg_current != msg_full) {
+            throw std::runtime_error("incremental parse differs from full parse at input size " + std::to_string(fed));
+        }
+        const auto & src_current = session.content_source();
+        const auto & src_full = full_session.content_source();
+        bool same_source = src_current.size() == src_full.size();
+        for (size_t j = 0; same_source && j < src_current.size(); j++) {
+            same_source = src_current[j].first == src_full[j].first && src_current[j].last == src_full[j].last;
+        }
+        if (!same_source) {
+            throw std::runtime_error("incremental content source differs from full parse at input size " + std::to_string(fed));
+        }
 
         for (const auto & diff : common_chat_msg_diff::compute_diffs(msg_prev, msg_current)) {
             if (!diff.reasoning_content_delta.empty()) {

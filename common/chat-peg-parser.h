@@ -17,6 +17,8 @@ class common_chat_peg_mapper {
 
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
     virtual void map(const common_peg_ast_node & node);
+
+    common_peg_scan_cache * cache = nullptr;
   protected:
     virtual std::string normalize_container_value(const std::string & input);
   private:
