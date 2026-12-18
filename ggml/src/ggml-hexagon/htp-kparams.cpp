@@ -335,6 +335,12 @@ bool htp_kparams_solve_allreduce(
     }
 }
 
+// v69 only uses HMX for matmul. Other HMX kernels assume the newer
+// column scale encoding, so use their HVX implementations when available.
+static bool htp_has_scaled_hmx(const ggml_hexagon_session * sess) {
+    return opt_arch != 69 && htp_session_n_hmx(sess) > 0;
+}
+
 static bool htp_flash_attn_is_hmx_eligible(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * q,
@@ -342,7 +348,7 @@ static bool htp_flash_attn_is_hmx_eligible(
     const struct ggml_tensor * v,
     const struct ggml_tensor * sinks
 ) {
-    if (htp_session_n_hmx(sess) == 0 || opt_fa_select < 2) {
+    if (!htp_has_scaled_hmx(sess) || opt_fa_select < 2) {
         return false;
     }
 
@@ -614,7 +620,7 @@ static bool htp_kparams_solve_gated_delta_net(
     const size_t   vtcm_size  = htp_session_vtcm_size(sess);
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
-                             (htp_session_n_hmx(sess) > 0) &&
+                             htp_has_scaled_hmx(sess) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -2465,7 +2471,7 @@ static bool htp_kparams_solve_ssm_scan(
     }
 
     const bool can_use_hmx = (opt_ssm_select >= 2) &&
-                             (htp_session_n_hmx(sess) > 0) &&
+                             htp_has_scaled_hmx(sess) &&
                              (n_tokens >= HTP_SSM_SCAN_HMX_TOKEN_TILE) &&
                              (n_a == 1) &&
                              (K == 1) &&
@@ -4537,7 +4543,7 @@ static bool htp_kparams_conv2d_win(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!htp_has_scaled_hmx(sess)) {
         return false;
     }
 
@@ -4739,7 +4745,7 @@ static bool htp_kparams_conv2d_tiled(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!htp_has_scaled_hmx(sess)) {
         return false;
     }
 
@@ -5685,7 +5691,7 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     kparams->div_n_head = init_fastdiv_values(n_head);
     kparams->div_m_ne3  = init_fastdiv_values((uint32_t) m->ne[3]);
 
-    if (opt_li_select >= 2 && htp_session_n_hmx(sess) > 0 && D % HMX_FP16_TILE_N_COLS == 0) {
+    if (opt_li_select >= 2 && htp_has_scaled_hmx(sess) && D % HMX_FP16_TILE_N_COLS == 0) {
         const uint32_t n_hvx     = htp_session_n_hvx(sess);
         const uint32_t n_stream  = q->ne[3];
         const uint32_t n_dot     = D / HMX_FP16_TILE_N_COLS;

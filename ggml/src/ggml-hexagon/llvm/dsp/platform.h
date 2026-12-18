@@ -1,5 +1,5 @@
 #pragma once
-// Freestanding cDSP interface for SM8750/v79. Only firmware symbols are
+// Freestanding cDSP interface for v69 and v79. Only firmware symbols are
 // imported. No compiler sysroot, startup objects, QAIC or static archives.
 #include <stddef.h>
 #include <stdint.h>
@@ -62,6 +62,8 @@ void qurt_sleep(unsigned);
 typedef struct {uint32_t max_hthreads; uint32_t reserved[3];} qurt_sysenv_max_hthreads_t;
 int qurt_sysenv_get_max_hw_threads(qurt_sysenv_max_hthreads_t*);
 enum {QURT_LOWEST_PRIO=255,QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL=4,QURT_MEM_DCACHE=1};
+void *HAP_mmap(void*,int,unsigned,unsigned,int,int);
+int HAP_munmap(void*,int);
 void *HAP_mmap2(void*,size_t,unsigned,unsigned,int,int32_t);
 int HAP_munmap2(void*,size_t);
 enum { HAP_PROT_READ=1,HAP_PROT_WRITE=2 };
@@ -90,19 +92,28 @@ RES_FN(unsigned,acquire,void*,unsigned);
 RES_FN(int,release,unsigned);
 RES_FN(int,acquire_cached,unsigned,unsigned);
 RES_FN(int,release_cached,unsigned);
+#if __HEXAGON_ARCH__ == 69
+// Older firmware lacks the optional post-acquisition priority adjustment.
+static inline int HAP_compute_res_update_priority(unsigned ctx, int priority) {
+    (void) ctx;
+    (void) priority;
+    return AEE_EUNSUPPORTEDAPI;
+}
+#else
 RES_FN(int,update_priority,unsigned,int);
+#endif
 RES_FN(int,query_VTCM,unsigned,unsigned*,void*,unsigned*,void*);
 RES_FN(void,hmx_lock,unsigned);
 RES_FN(void,hmx_unlock,unsigned);
 #undef RES_FN
-// Power vote layout matches the 120-byte v79 request passed to HAP_power_set.
+// Power vote layout matches the 120-byte request passed to HAP_power_set.
 typedef struct {uint8_t min_corner,max_corner,target_corner,pad; uint32_t reserved[3];} corners;
 typedef struct {
     uint64_t type;
     union {
         uint64_t storage[14];
         uint32_t apptype;
-        struct {uint8_t power_up;} hvx;
+        struct {uint8_t power_up;} hvx, hmx;
         struct {uint8_t set_power,power_up,set_clock,pad; uint16_t target_corner,min_corner,max_corner,perf_mode;} hmx_v2;
         struct {
             uint8_t set_dcvs_enable,dcvs_enable,pad[6];
@@ -116,7 +127,7 @@ typedef struct {
 } HAP_power_request_t;
 _Static_assert(sizeof(HAP_power_request_t)==120 && offsetof(HAP_power_request_t,dcvs_v3.sleep_disable)==85,"power ABI");
 enum {HAP_power_set_apptype=3,HAP_POWER_COMPUTE_CLIENT_CLASS=4,HAP_power_set_HVX=2,HAP_power_set_DCVS_v3=12,
-    HAP_power_set_HMX_v2=14,HAP_CLK_PERF_HIGH=0,
+    HAP_power_set_HMX=13,HAP_power_set_HMX_v2=14,HAP_CLK_PERF_HIGH=0,
     HAP_DCVS_VCORNER_SVS2=1,HAP_DCVS_VCORNER_SVS=2,HAP_DCVS_VCORNER_SVS_PLUS=3,
     HAP_DCVS_VCORNER_NOM=4,HAP_DCVS_VCORNER_NOM_PLUS=5,HAP_DCVS_VCORNER_TURBO=6,
     HAP_DCVS_VCORNER_TURBO_PLUS=7,HAP_DCVS_VCORNER_MAX=255,
@@ -126,8 +137,13 @@ enum {HAP_power_set_apptype=3,HAP_POWER_COMPUTE_CLIENT_CLASS=4,HAP_power_set_HVX
 int HAP_power_set(void *,void*);
 int HAP_set_dcvs_v3_protected_bus_corners(void*,int) __asm__("sysmon_set_dcvs_v3_protected_bus_corners");
 void HAP_setFARFRuntimeLoggingParams(unsigned,void*,unsigned);
+#if __HEXAGON_ARCH__ == 69
+static inline int HAP_user_etm_enable(void) { return AEE_EVERSIONNOTSUPPORT; }
+static inline int HAP_user_etm_disable(void) { return AEE_EVERSIONNOTSUPPORT; }
+#else
 int HAP_user_etm_enable(void) __asm__("__HAP_user_etm_enable");
 int HAP_user_etm_disable(void) __asm__("__HAP_user_etm_disable");
+#endif
 int qurt_pmu_enable(int);
 int qurt_pmu_set(unsigned,unsigned);
 enum {QURT_PMUCFG=4,QURT_PMUEVTCFG=5,QURT_PMUEVTCFG1=10};

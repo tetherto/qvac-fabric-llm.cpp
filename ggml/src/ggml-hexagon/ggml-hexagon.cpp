@@ -4176,6 +4176,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     // Init Arch first since it affects other defaults
     if (!str_arch) {
         int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);
+#ifdef GGML_HTP_LLVM
+        if (err != 0) {
+            GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d)\n", err);
+            return;
+        }
+#else
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
             opt_arch = 73;
@@ -4188,12 +4194,19 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                 opt_arch = 85;
             }
         }
+#endif
     } else {
         if (str_arch[0] == 'v' || str_arch[0] == 'V') {
             str_arch++;
         }
         opt_arch = strtoul(str_arch, NULL, 0);
     }
+#ifdef GGML_HTP_LLVM
+    if (opt_arch != 69 && opt_arch != 79) {
+        GGML_LOG_ERROR("ggml-hex: LLVM companions support v69 and v79, requested v%d\n", opt_arch);
+        return;
+    }
+#endif
 
     size_t MiB = 1024 * 1024;
 
@@ -4489,6 +4502,9 @@ ggml_backend_reg_t ggml_backend_hexagon_reg(void) {
             }
 
             ggml_hexagon_init(&reg);
+            if (!reg.context) {
+                return NULL;
+            }
         }
 
         initialized = true;

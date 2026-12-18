@@ -9,6 +9,10 @@
 #include "hex-utils.h"
 #include "hvx-types.h"
 
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 69
+#include "hvx-v69.h"
+#endif
+
 #define hvx_vmem(A)   *((HVX_Vector *)(A))
 #define hvx_vmemu(A)  *((HVX_UVector *)(A))
 

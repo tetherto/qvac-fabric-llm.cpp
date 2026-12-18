@@ -15,7 +15,7 @@ _Static_assert(sizeof(request)==80 && sizeof(reply)==24, "FastRPC wire layout");
 #ifdef __hexagon__
 typedef union { struct {void *ptr; size_t len;}; uint64_t handle; } arg;
 unsigned htp_iface_skel_handle_invoke_qaic_version = 10051;
-char htp_iface_skel_handle_invoke_uri[]="file:///libggml-htp-v79.so?htp_iface_skel_handle_invoke&_modver=1.0";
+char htp_iface_skel_handle_invoke_uri[]="file:///" GGML_HTP_SONAME "?htp_iface_skel_handle_invoke&_modver=1.0";
 int htp_iface_skel_handle_invoke(uint64_t h,uint32_t sc,arg *a) {
     if (sc==OPEN && a) {
         uint64_t handle=0;

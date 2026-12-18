@@ -1018,6 +1018,16 @@ target_link_libraries(test-hexagon-runtime-info PRIVATE Threads::Threads)
 llama_test(test-hexagon-runtime-info)
 set_tests_properties(test-hexagon-runtime-info PROPERTIES TIMEOUT 30)
 
+if (GGML_HEXAGON AND GGML_HEXAGON_LLVM)
+    add_executable(test-hexagon-matmul-device test-hexagon-matmul-device.cpp)
+    target_link_libraries(test-hexagon-matmul-device PRIVATE ggml)
+    foreach(hmx 0 1)
+        add_test(NAME test-hexagon-matmul-device-${hmx} COMMAND test-hexagon-matmul-device)
+        set_tests_properties(test-hexagon-matmul-device-${hmx} PROPERTIES
+            ENVIRONMENT "GGML_HEXAGON_NHMX=${hmx}" SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endforeach()
+endif()
+
 foreach(hexagon_test test-hexagon-runtime-info-device test-hexagon-conv-taps)
     add_executable(${hexagon_test} ${hexagon_test}.cpp)
     target_link_libraries(${hexagon_test} PRIVATE ggml)
