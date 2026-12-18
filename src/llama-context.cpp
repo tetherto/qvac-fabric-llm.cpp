@@ -7,21 +7,22 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "llama-batch.h"
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
-#include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-#include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -875,6 +876,14 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 }
 
 void llama_context::sched_new(const sched_params & params) {
+    const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
+    if (diagnostics && std::strcmp(diagnostics, "1") == 0) {
+        LLAMA_LOG_WARN(
+            "QVAC_MEM_DIAG event=scheduler_request context=%p replace=%d old_nodes=%zu new_nodes=%zu parallel=%d "
+            "n_seq_max=%u n_ctx=%u n_ubatch=%u\n",
+            (void *) this, bool(sched), sched ? sched_params_cur.max_nodes : 0, params.max_nodes, params.parallel,
+            cparams.n_seq_max, cparams.n_ctx, cparams.n_ubatch);
+    }
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
@@ -4530,8 +4539,10 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+        if (nread > state_size ||
+            nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out != file.tell()) {
+            throw std::runtime_error("truncated or invalid sequence state file");
+        }
     }
 
     return file.tell();

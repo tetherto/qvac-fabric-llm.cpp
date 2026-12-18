@@ -9,9 +9,9 @@
 #include <windows.h>
 #endif
 
-#include "ggml-backend.h"
-#include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
+#include "ggml-backend.h"
 #include "ggml-impl.h"
 
 #include <assert.h>
@@ -20,13 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <unordered_map>
 #include <vector>
 
 #ifdef __APPLE__
-#include <sys/types.h>
-#include <sys/sysctl.h>
+#    include <mach/mach.h>
+#    include <sys/sysctl.h>
+#    include <sys/types.h>
 #endif
 
 
@@ -1340,6 +1343,8 @@ struct ggml_backend_sched {
     ggml_backend_event_t compute_events[GGML_SCHED_MAX_BACKENDS]; // compute -> copy sync
 
     int debug;
+    bool     diagnostics;
+    unsigned diagnostics_splits;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
     // graph reallocations [GGML_SCHED_DEBUG_REALLOC]
@@ -1357,6 +1362,28 @@ struct ggml_backend_sched {
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
 };
+
+static void ggml_sched_trace(ggml_backend_sched_t sched, const char * event, size_t graph_size, int alloc_errno = 0) {
+    if (!sched->diagnostics) {
+        return;
+    }
+    unsigned long long virtual_bytes = 0, resident_bytes = 0, footprint_bytes = 0;
+#ifdef __APPLE__
+    task_vm_info_data_t    vm    = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
+        virtual_bytes   = vm.virtual_size;
+        resident_bytes  = vm.resident_size;
+        footprint_bytes = vm.phys_footprint;
+    }
+#endif
+    GGML_LOG_WARN(
+        "QVAC_MEM_DIAG event=%s scheduler=%p graph_size=%zu context_bytes=%zu context_present=%d backends=%d copies=%d "
+        "tensor_bytes=%zu split_inputs=%d errno=%d virtual_bytes=%llu resident_bytes=%llu footprint_bytes=%llu\n",
+        event, (void *) sched, graph_size, sched->context_buffer_size, sched->context_buffer != nullptr,
+        sched->n_backends, sched->n_copies, sizeof(ggml_tensor), GGML_SCHED_MAX_SPLIT_INPUTS, alloc_errno,
+        virtual_bytes, resident_bytes, footprint_bytes);
+}
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
@@ -1590,6 +1617,14 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    if (sched->diagnostics && (sched->diagnostics_splits++ < 4 || sched->context_buffer == nullptr)) {
+        ggml_sched_trace(sched, "split_begin", graph->size);
+    }
+    if (sched->context_buffer == nullptr) {
+        GGML_LOG_ERROR("%s: could not allocate %zu bytes for scheduler metadata\n",
+                       __func__, sched->context_buffer_size);
+        return false;
+    }
     // Invariants the inlined hash-set bitset accesses below assume; observed NULL on iOS
     // (iPhone 17 Gemma 4 mtmd path) crashing at ggml_bitset_get's ldr [used + idx*4].
     GGML_ASSERT(sched->hash_set.used != NULL);
@@ -2584,6 +2619,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    const char *                diagnostics = getenv("QVAC_SERVER_DIAGNOSTICS");
+    sched->diagnostics                      = diagnostics && strcmp(diagnostics, "1") == 0;
 
 #ifndef FORCE_GGML_VK_PERF_LOGGER
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
@@ -2621,7 +2658,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->prev_graph_size = 0;
 
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*4*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    ggml_sched_trace(sched, "alloc_begin", graph_size);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    ggml_sched_trace(sched, "alloc_end", graph_size, sched->context_buffer ? 0 : errno);
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -2655,6 +2694,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_sched_trace(sched, "free_begin", sched->hash_set.size);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);

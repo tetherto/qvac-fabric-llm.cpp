@@ -104,3 +104,37 @@ install(
         ${LLAMA_INCLUDE_INSTALL_DIR}/mtmd)
 install(FILES ${_qvac_sc_headers}
     DESTINATION ${LLAMA_INCLUDE_INSTALL_DIR}/server-context)
+
+# A C facade embedded once in the shared Fabric carrier. Consumers do not link
+# server-context or compile against its C++ internals.
+if(NOT QVAC_FABRIC_SERVER_SERVICE)
+    return()
+endif()
+add_library(qvac-server-service STATIC tools/server/qvac-server.cpp
+    tools/server/qvac-compat/model-interface/LoadFitNormalization.cpp
+    tools/server/qvac-compat/model-interface/ModelMetadata.cpp
+    tools/server/qvac-compat/utils/BackendSelection.cpp
+    tools/server/qvac-compat/handlers/LoadConfigHandlers.cpp
+    tools/server/qvac-compat/handlers/LlmParsers.cpp
+    tools/server/qvac-compat/model-interface/SpeculativeConfig.cpp
+    tools/server/qvac-compat/model-interface/LlamaFinetuner.cpp
+    tools/server/qvac-compat/model-interface/LlamaFinetuningHelpers.cpp)
+target_compile_features(qvac-server-service PRIVATE cxx_std_20)
+set_target_properties(qvac-server-service PROPERTIES
+    POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_compile_definitions(qvac-server-service PRIVATE QVAC_SERVER_BUILD)
+target_include_directories(qvac-server-service PRIVATE
+    tools/server tools/server/qvac-compat common tools/mtmd ${PROJECT_SOURCE_DIR})
+target_link_libraries(qvac-server-service PRIVATE server-context)
+install(TARGETS qvac-server-service EXPORT llama-targets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    INCLUDES DESTINATION ${LLAMA_INCLUDE_INSTALL_DIR}/server-context)
+install(FILES tools/server/qvac-server.h DESTINATION ${LLAMA_INCLUDE_INSTALL_DIR}/server-context)
+
+option(QVAC_SERVER_SERVICE_TESTS "Build the model-backed server C ABI conformance test" OFF)
+if(QVAC_SERVER_SERVICE_TESTS)
+    add_executable(test-qvac-server-service tests/test-qvac-server-service.cpp)
+    target_compile_definitions(test-qvac-server-service PRIVATE QVAC_SERVER_STATIC)
+    target_include_directories(test-qvac-server-service PRIVATE tools/server common)
+    target_link_libraries(test-qvac-server-service PRIVATE qvac-server-service llama-common ggml)
+endif()

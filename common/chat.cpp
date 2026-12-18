@@ -1956,6 +1956,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     grammar_lazy           = applied.grammar_lazy;
     stops                  = std::move(applied.additional_stops);
     generation_prompt_text = applied.generation_prompt;
+    forced_open            = applied.thinking_forced_open;
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
 

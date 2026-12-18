@@ -16,6 +16,7 @@ struct server_queue {
 private:
     int id = 0;
     bool running  = false;
+    bool terminated = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
@@ -202,6 +203,18 @@ public:
     void terminate();
 };
 
+// Collect the first independent wave of an embedded batch before waking the
+// scheduler. Each response reader keeps its own task ids and result indices.
+struct server_task_admission {
+    explicit server_task_admission(size_t expected) : expected(expected) {}
+
+    void submit(server_queue & queue, std::vector<server_task> tasks);
+  private:
+    std::mutex               mutex;
+    size_t                   expected, received = 0;
+    std::vector<server_task> pending;
+};
+
 // RAII wrapper to make working with server_queue and server_response easier
 // it provides a generator-like API for server responses
 // support pooling connection state and aggregating multiple results
@@ -230,7 +243,10 @@ struct server_response_reader {
 
     // if front = true, the task will be posted to the front of the queue (high priority)
     void post_task(server_task && task, bool front = false);
-    void post_tasks(std::vector<server_task> && tasks, const common_chat_session & session = {}, bool front = false);
+    void post_tasks(std::vector<server_task> && tasks,
+                    const common_chat_session & session   = {},
+                    bool                        front     = false,
+                    server_task_admission *     admission = nullptr);
     bool has_next() const;
 
     // return nullptr if should_stop() is true before receiving a result

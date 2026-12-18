@@ -3,11 +3,40 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <filesystem>
 #include <list>
 #include <memory>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
+
+// Optional backing for the embedded API's checkpoint storage policy.
+// Live decoding and speculative rollback continue to use the server scheduler.
+struct server_checkpoint_directory {
+    std::filesystem::path path;
+    explicit server_checkpoint_directory(const std::string & base);
+    ~server_checkpoint_directory();
+};
+
+struct server_checkpoint_file {
+    std::shared_ptr<server_checkpoint_directory> directory;
+    std::filesystem::path                        path;
+    size_t                                       target_size = 0, draft_size = 0;
+    ~server_checkpoint_file();
+};
+
+struct server_prompt_checkpoint : common_prompt_checkpoint {
+    bool                                    qvac_user_turn = false;
+    std::shared_ptr<server_checkpoint_file> backing;
+    void                                    clear();
+    void                                    clear_dft();
+    size_t                                  size() const;
+    void                                    spill(const std::shared_ptr<server_checkpoint_directory> & directory);
+    common_state_data                       target_data() const;
+    common_state_data                       draft_data() const;
+    bool load_tgt(llama_context * ctx, llama_seq_id seq, llama_state_seq_flags flags) const;
+    bool load_dft(llama_context * ctx, llama_seq_id seq, llama_state_seq_flags flags) const;
+};
 
 // what a cached prompt can give to a new prompt
 struct server_prompt_reuse {
@@ -15,14 +44,14 @@ struct server_prompt_reuse {
     llama_pos pos_next = 0;
 
     // restore this checkpoint first, nullptr when the live state is used as it is
-    std::shared_ptr<const common_prompt_checkpoint> ckpt;
+    std::shared_ptr<const server_prompt_checkpoint> ckpt;
 };
 
 struct server_prompt {
     server_tokens tokens;
 
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+    std::list<std::shared_ptr<const server_prompt_checkpoint>> checkpoints;
 
     void clear() {
         tokens.clear();
@@ -52,13 +81,13 @@ struct server_prompt {
 struct server_checkpoint_pool {
     using checkpoint_list = decltype(server_prompt::checkpoints);
 
-    std::list<std::shared_ptr<common_prompt_checkpoint>> spare;
+    std::list<std::shared_ptr<server_prompt_checkpoint>> spare;
 
     // remove the checkpoint at `it` from `checkpoints` (into the pool if unshared), returns the iterator that follows it
     checkpoint_list::iterator discard(checkpoint_list & checkpoints, checkpoint_list::iterator it);
 
     // append an empty checkpoint to `checkpoints`; a reused one keeps the capacity of its buffers for update_tgt() and update_dft()
-    common_prompt_checkpoint & add(checkpoint_list & checkpoints);
+    server_prompt_checkpoint & add(checkpoint_list & checkpoints);
 
     void clear();
 };
@@ -72,12 +101,25 @@ struct server_prompt_data {
     }
 };
 
+struct server_state_files {
+    std::shared_ptr<server_checkpoint_directory> directory;
+    std::filesystem::path                        target, draft;
+    size_t                                       target_bytes = 0, draft_bytes = 0;
+    explicit server_state_files(std::shared_ptr<server_checkpoint_directory> directory);
+    ~server_state_files();
+    bool save(llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq);
+    bool load(llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq) const;
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    std::vector<uint8_t> qvac_spec;
+    std::shared_ptr<server_state_files> qvac_files;
 
     size_t size() const {
-        size_t res = data.size();
+        size_t res =
+            data.size() + qvac_spec.size() + (qvac_files ? qvac_files->target_bytes + qvac_files->draft_bytes : 0);
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();

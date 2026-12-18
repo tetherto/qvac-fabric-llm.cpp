@@ -136,6 +136,7 @@ void server_queue::release_inflight() {
 
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    terminated = true;
     running = false;
     condition_tasks.notify_all();
 }
@@ -281,8 +282,14 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::lock_guard<std::mutex> lock(mutex_tasks);
+        if (terminated) {
+            return;
+        }
+        running        = true;
+        time_last_task = ggml_time_ms();
+    }
 
     // spawn the worker thread used by yield_to_queue()
     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");
@@ -528,7 +535,10 @@ void server_response_reader::post_task(server_task && task, bool front) {
     queue_tasks.post(std::move(task), front);
 }
 
-void server_response_reader::post_tasks(std::vector<server_task> && tasks, const common_chat_session & session, bool front) {
+void server_response_reader::post_tasks(std::vector<server_task> && tasks,
+                                        const common_chat_session & session,
+                                        bool                        front,
+                                        server_task_admission *     admission) {
     GGML_ASSERT(id_tasks.empty() && "post_tasks() can only be called once per reader");
     id_tasks = server_task::get_list_id(tasks);
     states.reserve(tasks.size());
@@ -544,7 +554,11 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     }
     GGML_ASSERT(states.size() == id_tasks.size());
     queue_results.add_waiting_task_ids(id_tasks);
-    queue_tasks.post(std::move(tasks), front);
+    if (admission) {
+        admission->submit(queue_tasks, std::move(tasks));
+    } else {
+        queue_tasks.post(std::move(tasks), front);
+    }
 }
 
 bool server_response_reader::has_next() const {
@@ -623,5 +637,15 @@ void server_response_reader::stop() {
         queue_tasks.post(std::move(cancel_tasks), true);
     } else {
         SRV_DBG("%s", "all tasks already finished, no need to cancel\n");
+    }
+}
+
+void server_task_admission::submit(server_queue & queue, std::vector<server_task> tasks) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto & task : tasks) {
+        pending.push_back(std::move(task));
+    }
+    if (++received == expected) {
+        queue.post(std::move(pending));
     }
 }
