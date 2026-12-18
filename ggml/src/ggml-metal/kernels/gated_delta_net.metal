@@ -439,6 +439,11 @@ kernel void kernel_gated_delta_net_deferred_impl(
     const int  tok0 = args.ragged ? idx[args.n_idx - 2] : 0;
     const int  ntok = args.ragged ? idx[args.n_idx - 1] : args.ne22;
 
+    // the seqs kernel_gated_delta_net_verify takes in the same ragged batch
+    if (ntok <= args.skip_ntok) {
+        return;
+    }
+
     T ls[GDN_DEFERRED_RPS_MAX];
     for (short r = 0; r < RPS; ++r) {
         ls[r] = ((device const T *) (s_rows + r*args.nb51))[tx];
@@ -749,6 +754,281 @@ template [[host_name("kernel_gated_delta_net_deferred_f32_4")]] kernel kernel_ga
 // gated norm (FC_gdn_deferred_norm), which a library built below MSL 3.2 lacks (ggml_metal_op_gated_delta_net_deferred)
 kernel void kernel_gated_delta_net_deferred_fences() {}
 #endif
+
+// the gated RMS norm of the output heads in kernel_gated_delta_net_verify (its threadgroup holds a whole head)
+constant bool FC_gdn_verify_norm [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 5)]];
+
+#define GDN_VERIFY_S 128
+
+// a lane's partial dot product summed over the 8 lanes of its row
+static inline float gdn_verify_sum8(float x) {
+    x += simd_shuffle_xor(x, 1);
+    x += simd_shuffle_xor(x, 2);
+    x += simd_shuffle_xor(x, 4);
+    return x;
+}
+
+// gated delta net with a deferred state commit (ggml_gated_delta_net_deferred) for verify blocks: seqs of at most
+// args.nt_max <= K tokens, so each block starts at the base (t_base == 0); heads of 128 and scalar gates. A threadgroup is
+// one v head of one seq and holds all 128 of its state rows (as Splash's verify kernel does):
+// - prologue: the gates, the pending rows (up to args.kp_max staged, the rest read from the record), the head's v values
+//   of the block (vv[row][token]) and the block's record, once a threadgroup
+// - transform, one simdgroup a token: the token's query carried up its path to the base. A step S' = g S (I - beta k k^T) +
+//   beta v k^T gives S' z = S (g (z - c k)) + c v with c = beta (k . z), so S_t q_t = S_base z + sum_u c_u v_u over the
+//   tokens u of its path (the tree_q mode of kernel_gated_delta_net_deferred_impl). The state is never advanced through
+//   the block: a token's output is one reduction a state row whatever its depth, and a tree re-runs no ancestors
+// - scan: each simdgroup takes 4 state rows at a time, 8 lanes a row and 16 columns a lane (32i + 4j + e for lane j of
+//   the row), with the next 4 rows loaded ahead. It folds the pending rows into them as the deferred kernel's replay does,
+//   stores them as the new base (in place is fine: the simdgroup reads its rows before it writes them, and no other one
+//   touches them), then makes every token's output, the lanes adding the path terms before the reduction
+// - the gated RMS norm of the head's outputs (FC_gdn_verify_norm), read back from dst after a device barrier
+// Not bit-identical to the deferred kernel: the outputs take the path form, and the reductions run in another order.
+// grid: (seqs, v heads), 32*NSG threads; seqs of more than args.nt_max tokens are left to the deferred kernel
+template<short NSG>
+kernel void kernel_gated_delta_net_verify_impl(
+        constant ggml_metal_kargs_gated_delta_net_deferred & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * rec,
+        device const char * rec_idx,
+        device       char * dst,
+        device       char * dst_fuse,
+        device const char * dt,
+        device const char * a,
+        device const char * zg,
+        device const char * wn,
+        device       char * nout,
+        device atomic_uint * cnt,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+#define K FC_gdn_deferred_K
+    constexpr short S   = GDN_VERIFY_S;
+    constexpr short NTH = NSG*32;
+    constexpr short NB  = S/(NSG*4); // batches of 4 rows a simdgroup
+    constexpr short CS  = GGML_METAL_GDN_VERIFY_NT_MAX; // the path coefficients of a token: one a lane
+    static_assert(NB*NSG*4 == S, "");
+    static_assert(CS == N_SIMDWIDTH, "a token's path coefficients are one a lane of its simdgroup");
+
+    const uint i23 = tgpig.x; // seq
+    const uint i21 = tgpig.y; // v head
+
+    device const int * idx = (device const int *) rec_idx + args.n_idx*i23;
+
+    const uint i3   = args.ragged ? 0 : i23;
+    const int  tok0 = args.ragged ? idx[args.n_idx - 2] : 0;
+    const int  ntok = args.ragged ? idx[args.n_idx - 1] : args.ne22;
+
+    // no tokens: the deferred kernel writes nothing either; more than nt_max: the deferred kernel's
+    if (ntok <= 0 || ntok > args.nt_max) {
+        return;
+    }
+
+    const short gq = tiisg/8; // the row of the lane among the batch's 4
+    const short jl = tiisg%8; // its columns: 32i + 4jl + e
+
+    // the first rows of the state, before anything else
+    device const char * s_head = s + i23*args.nb53 + i21*args.nb52;
+
+    float4 ls[4];
+    for (short i = 0; i < 4; ++i) {
+        ls[i] = ((device const float4 *) (s_head + (sgitg*4 + gq)*args.nb51))[8*i + jl];
+    }
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+    const uint H   = args.ne21;
+
+    const bool tree    = args.n_idx - 2*args.ragged > 3;
+    const int  pending = clamp(idx[0], 0, (int) K);
+    const int  NT      = args.nt_max;
+    const int  KP      = args.kp_max;
+    const int  NV      = NT + KP;
+    const int  np_tg   = min(pending, KP); // the pending rows staged
+
+    // threadgroup memory (floats): zq [NT][128] the transformed queries, kp [KP][128] the pending keys, vv [128][NV] the v
+    // values of the head (the block's tokens, then the pending rows), cf [NT][CS] the path coefficients, ge [NV] exp(g),
+    // be [NV] beta
+    threadgroup float * zq = (threadgroup float *) shmem;
+    threadgroup float * kp = zq + NT*S;
+    threadgroup float * vv = kp + KP*S;
+    threadgroup float * cf = vv + S*NV;
+    threadgroup float * ge = cf + NT*CS;
+    threadgroup float * be = ge + NV;
+
+    device const float * rec_in  = (device const float *) (rec + (uint64_t) idx[1]*args.nb61);
+    device       float * rec_out = (device       float *) (rec + (uint64_t) idx[2]*args.nb61);
+
+    const float dt_h = args.gates ? ((device const float *) dt)[i21] : 0.0f;
+    const float a_h  = args.gates ? ((device const float *) a)[i21]  : 0.0f;
+
+    device const char * q0 = q + i3*args.nb03 + (uint64_t) tok0*args.nb02 + i01*args.nb01;
+    device const char * k0 = k + i3*args.nb13 + (uint64_t) tok0*args.nb12 + i11*args.nb11;
+    device const char * v0 = v + i3*args.nb23 + (uint64_t) tok0*args.nb22 + i21*args.nb21;
+    device const char * b0 = b + i3*args.nb43 + (uint64_t) tok0*args.nb42 + i21*args.nb41;
+    device const char * g0 = g + i3*args.nb33 + (uint64_t) tok0*args.nb32 + i21*args.nb31;
+
+    // prologue, with the record of the block: k once a k head (by v heads i21 < ne11, as the deferred kernel), v, g and b
+    for (int j = tiitg; j < ntok; j += NTH) {
+        float gv = *((device const float *) (g0 + (uint64_t) j*args.nb32));
+        float bv = *((device const float *) (b0 + (uint64_t) j*args.nb42));
+        if (args.gates) {
+            const float x = gv + dt_h;
+            gv = ((x > 20.0f) ? x : log(1.0f + exp(x))) * a_h;
+            bv = 1.0f/(1.0f + exp(-bv));
+        }
+        ge[j] = exp(gv);
+        be[j] = bv;
+        rec_out[args.rec_g + j*H + i21] = gv;
+        rec_out[args.rec_b + j*H + i21] = bv;
+    }
+    for (int j = tiitg; j < np_tg; j += NTH) {
+        const int p = tree ? idx[3 + j] : j;
+        ge[NT + j] = exp(rec_in[args.rec_g + p*H + i21]);
+        be[NT + j] = rec_in[args.rec_b + p*H + i21];
+    }
+    for (int e = tiitg; e < np_tg*(S/4); e += NTH) {
+        const int j = e/(S/4);
+        const int p = tree ? idx[3 + j] : j;
+        ((threadgroup float4 *) kp)[e] = ((device const float4 *) (rec_in + (p*args.ne11 + i11)*S))[e % (S/4)];
+    }
+    for (int e = tiitg; e < ntok*S; e += NTH) {
+        const int t = e/S;
+        const int r = e%S;
+        const float x = ((device const float *) (v0 + (uint64_t) t*args.nb22))[r];
+        vv[r*NV + t] = x;
+        rec_out[args.rec_v + (t*H + i21)*S + r] = x;
+    }
+    for (int e = tiitg; e < np_tg*S; e += NTH) {
+        const int j = e/S;
+        const int r = e%S;
+        const int p = tree ? idx[3 + j] : j;
+        vv[r*NV + NT + j] = rec_in[args.rec_v + (p*H + i21)*S + r];
+    }
+    if (i21 < (uint) args.ne11) {
+        for (int e = tiitg; e < ntok*(S/4); e += NTH) {
+            const int t = e/(S/4);
+            ((device float4 *) (rec_out + (t*args.ne11 + i21)*S))[e % (S/4)] =
+                ((device const float4 *) (k0 + (uint64_t) t*args.nb12))[e % (S/4)];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // transform: one simdgroup a token, its own step first, then its ancestors' up to the base
+    for (int t = sgitg; t < ntok; t += NSG) {
+        float  cl = 0.0f; // c of the token of this lane's index, if it is on the path
+        float4 z  = ((device const float4 *) (q0 + (uint64_t) t*args.nb02))[tiisg];
+        // (at most K + 1 steps, whatever the parents)
+        for (int u = t, n = 0; u >= 0 && n <= (int) K; u = tree && ntok <= (int) K ? idx[3 + K + u] : u - 1, ++n) {
+            const float4 ku = ((device const float4 *) (k0 + (uint64_t) u*args.nb12))[tiisg];
+            const float  cu = be[u]*simd_sum(dot(ku, z));
+            cl = tiisg == (ushort) u ? cu : cl;
+            z  = ge[u]*(z - cu*ku);
+        }
+        ((threadgroup float4 *) (zq + t*S))[tiisg] = z;
+        cf[t*CS + tiisg] = cl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float scale = 1.0f/sqrt((float) S);
+
+    const uint attn_size  = args.ne22*H*S*args.ne23;
+    const uint state_offs = (i23*H + i21)*S*S;
+
+    device float * base_out = (args.fused ? (device float *) dst_fuse : (device float *) dst + attn_size) + state_offs;
+    device float * dst_attn = (device float *) dst + ((i3*args.ne22 + tok0)*H + i21)*S;
+
+    float4 nx[4];
+    for (short bi = 0; bi < NB; ++bi) {
+        const short r = (bi*NSG + sgitg)*4 + gq; // the lane's state row
+        if (bi + 1 < NB) {
+            for (short i = 0; i < 4; ++i) {
+                nx[i] = ((device const float4 *) (s_head + (r + NSG*4)*args.nb51))[8*i + jl];
+            }
+        }
+
+        // the pending rows, the arithmetic of the deferred kernel's replay
+        for (int j = 0; j < pending; ++j) {
+            float4 kj[4];
+            float  gj;
+            float  bj;
+            float  vj;
+            if (j < KP) {
+                for (short i = 0; i < 4; ++i) {
+                    kj[i] = ((threadgroup const float4 *) (kp + j*S))[8*i + jl];
+                }
+                gj = ge[NT + j];
+                bj = be[NT + j];
+                vj = vv[r*NV + NT + j];
+            } else {
+                const int p = tree ? idx[3 + j] : j;
+                for (short i = 0; i < 4; ++i) {
+                    kj[i] = ((device const float4 *) (rec_in + (p*args.ne11 + i11)*S))[8*i + jl];
+                }
+                gj = exp(rec_in[args.rec_g + p*H + i21]);
+                bj = rec_in[args.rec_b + p*H + i21];
+                vj = rec_in[args.rec_v + (p*H + i21)*S + r];
+            }
+            const float s_k = gdn_verify_sum8(dot(ls[0], kj[0]) + dot(ls[1], kj[1]) + dot(ls[2], kj[2]) + dot(ls[3], kj[3]));
+            const float d   = (vj - gj*s_k)*bj;
+            for (short i = 0; i < 4; ++i) {
+                ls[i] = ls[i]*gj + kj[i]*d;
+            }
+        }
+
+        for (short i = 0; i < 4; ++i) {
+            ((device float4 *) (base_out + r*S))[8*i + jl] = ls[i];
+        }
+
+        for (int t = 0; t < ntok; ++t) {
+            float x = 0.0f;
+            for (short i = 0; i < 4; ++i) {
+                x += dot(ls[i], ((threadgroup const float4 *) (zq + t*S))[8*i + jl]);
+            }
+            for (int u = jl; u < ntok; u += 8) {
+                x += cf[t*CS + u]*vv[r*NV + u];
+            }
+            x = gdn_verify_sum8(x);
+            if (jl == 0) {
+                dst_attn[t*H*S + r] = x*scale;
+            }
+        }
+
+        if (bi + 1 < NB) {
+            for (short i = 0; i < 4; ++i) {
+                ls[i] = nx[i];
+            }
+        }
+    }
+
+    if (FC_gdn_verify_norm) {
+        // sigmoid(z)*((y*scale)*w) over the head's rows, as the deferred kernel's norm
+        threadgroup_barrier(mem_flags::mem_device);
+        const float4 wv = ((device const float4 *) wn)[tiisg];
+        for (int t = sgitg; t < ntok; t += NSG) {
+            const uint64_t gt = (uint64_t) i3*args.ne22 + tok0 + t; // the token in the batch
+            const float4 av = ((device const float4 *) (dst_attn + t*H*S))[tiisg];
+            const float  mean  = simd_sum(dot(av, av))/S;
+            const float  scale = 1.0f/sqrt(mean + args.norm_eps);
+            const float4 zv    = ((device const float4 *) (zg + gt*args.nbz2 + i21*args.nbz1))[tiisg];
+            ((device float4 *) (nout + gt*args.nbo2 + i21*args.nbo1))[tiisg] = (1/(1 + exp(-zv)))*((av*scale)*wv);
+        }
+    }
+
+    (void) cnt;
+#undef K
+}
+
+typedef decltype(kernel_gated_delta_net_verify_impl<8>) kernel_gated_delta_net_verify_t;
+
+template [[host_name("kernel_gated_delta_net_verify_8")]]  kernel kernel_gated_delta_net_verify_t kernel_gated_delta_net_verify_impl<8>;
+template [[host_name("kernel_gated_delta_net_verify_16")]] kernel kernel_gated_delta_net_verify_t kernel_gated_delta_net_verify_impl<16>;
 
 // Derived from MLX gated_delta_update.h (MIT License, Apple Inc.).
 /*
