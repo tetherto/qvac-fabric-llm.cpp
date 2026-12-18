@@ -91,4 +91,8 @@ Native Vulkan uses strict rounding and samples process DRM VRAM+GTT allocation a
 
 ## Backend work retained
 
+Metal converts contiguous F32 and BF16 tensors with a flat dispatch. Strided tensors use the general copy kernel. For the denoiser MLP, Metal can read BF16 inputs, evaluate GELU_ERF in F32, round to BF16 and write F32 in one dispatch. The fusion requires contiguous casts, single-use intermediates that are not graph outputs, and disjoint input and output memory ranges. The preceding F32 to BF16 cast runs separately because the graph allocator can reuse part of its input for the final output.
+
+On an M3 Ultra, the 1120x1664 Q4_K perfume prompt above (50 Euler ancestral steps, guidance 2.5, seed 7002) took 289.24 s before the Metal changes, 280.42 s with the im2col and mask changes, and 231.78 s with the additional cast and GELU_ERF changes. These are single runs of the release CLI timed with `/usr/bin/time -l`, including startup and PNG writing. Peak RSS was 2.21, 1.81 and 1.81 GiB respectively. All three PNGs were byte-identical.
+
 Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.
