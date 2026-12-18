@@ -630,6 +630,164 @@ cmake -B build -DGGML_VULKAN=1 -DGGML_METAL=OFF
 cmake --build build --config Release
 ```
 
+### Vulkan environment switches
+
+Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means any value, and `0` turns a default-on switch off.
+
+| Variable | Effect |
+| --- | --- |
+| `GGML_VK_ALLOW_CPU_DEVICES` | Any non-empty value other than 0 lets CPU Vulkan devices (lavapipe) be used; for tests |
+| `GGML_VK_ALLOW_GRAPHICS_QUEUE` | Set: also use a graphics-capable queue family for compute; off by default |
+| `GGML_VK_ALLREDUCE_SPIN_US` | Microseconds the multi-GPU all-reduce spins before sleeping; negative values count as 0 |
+| `GGML_VK_ASYNC_USE_TRANSFER_QUEUE` | Set: use the dedicated transfer queue for async copies on devices that do not prefer it |
+| `GGML_VK_BF16_B_F16` | 0: keep B as F32 for BF16 weights on the f16 coopmat route, so B values beyond the f16 range stay finite; default on |
+| `GGML_VK_BF16_MATVEC` | Read exactly-BF16 F32 weights as BF16 in mat-vecs; unset: RADV GFX11 only, 1: every device, 0: never |
+| `GGML_VK_BF16_WEIGHTS` | 0: read F32 weights as F32 even where a BF16 copy holds the same values; default on |
+| `GGML_VK_COUNT_EXPERTS_WG` | 0: disable the workgroup expert-count kernel; default on |
+| `GGML_VK_DEBUG_MARKERS` | Set: enable VK_EXT_debug_utils so captures show named regions |
+| `GGML_VK_DENSE_F16COOPMAT` | 0: keep dense GEMMs on int8 MMQ instead of the f16 cooperative-matrix route; default on |
+| `GGML_VK_DENSE_N_CHUNK` | 0: run wide dense Q8_0 GEMMs whole instead of in column chunks; default on |
+| `GGML_VK_DENSE_N_CHUNK_WIDE` | Chunk columns for the wide dense Q8_0 case; 0 off; unset: the RADV RDNA3 default |
+| `GGML_VK_DISABLE_ALLREDUCE` | Set: disable the multi-GPU all-reduce |
+| `GGML_VK_DISABLE_ASYNC` | Set: disable async execution |
+| `GGML_VK_DISABLE_BFLOAT16` | Set: do not use VK_KHR_shader_bfloat16 |
+| `GGML_VK_DISABLE_COOPMAT` | Set: do not use VK_KHR_cooperative_matrix |
+| `GGML_VK_DISABLE_COOPMAT2` | Set: do not use VK_NV_cooperative_matrix2 |
+| `GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR` | Set: do not use the cooperative-matrix decode-vector extension |
+| `GGML_VK_DISABLE_DESCRIPTOR_REUSE` | Set: build new descriptor sets instead of reusing them |
+| `GGML_VK_DISABLE_DOT2` | Set: do not use VK_VALVE_shader_mixed_float_dot_product |
+| `GGML_VK_DISABLE_F16` | Set: do not use f16 storage and compute |
+| `GGML_VK_DISABLE_FA_FLIP` | Set: never use the flipped-ownership flash-attention kernel |
+| `GGML_VK_DISABLE_FUSION` | Set: disable graph fusion on every device |
+| `GGML_VK_DISABLE_GRAPH_OPTIMIZE` | Set: skip the backend graph reordering |
+| `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` | Set: do not use VK_KHR_shader_integer_dot_product |
+| `GGML_VK_DISABLE_MMVQ` | Set: never use the quantized-B mat-vec (MMVQ) |
+| `GGML_VK_DISABLE_MULTI_ADD` | Set: do not fuse chains of ADDs into one multi-add pass |
+| `GGML_VK_DISABLE_NARROW_MUL_MAT` | Set: disable the narrow MUL_MAT path |
+| `GGML_VK_DISABLE_OCP_FP4` | Set: do not use the OCP FP4 shader path |
+| `GGML_VK_DISABLE_SMALL_K_MATVEC` | Set: disable the small-K mat-vec on RADV GFX11 |
+| `GGML_VK_DISABLE_STREAM_K` | Set: disable stream-K scheduling |
+| `GGML_VK_ENABLE_MEMORY_PRIORITY` | Set: use VK_EXT_memory_priority where the device has it |
+| `GGML_VK_FA_BACK_SCALAR` | Set: force the scalar flash-attention path on devices with cooperative-matrix 2 |
+| `GGML_VK_FA_BC` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_BIAS_COOP` | Cooperative bias staging in flash attention; unset: coopmat1 on RADV GFX11, 1: every coopmat1 device, 0: off |
+| `GGML_VK_FA_BIAS_COOP_LOG` | Non-zero: log each flash-attention dispatch that takes the cooperative bias staging |
+| `GGML_VK_FA_BIAS_FOLD` | 0: do not fold the bias into the staging; default on where the cooperative staging is on |
+| `GGML_VK_FA_BIAS_FOLD_LOG` | Non-zero: log each flash-attention dispatch that folds the bias |
+| `GGML_VK_FA_BIAS_SUB` | 0: keep the flash-attention bias subtraction as its own pass; default on |
+| `GGML_VK_FA_BR` | Flash-attention tile override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_DEBUG` | Set: print the flash-attention override and tuning state |
+| `GGML_VK_FA_DEQUANT` | 1: always dequantize quantized K and V once per layer for flash attention; 0: never; unset: by shape |
+| `GGML_VK_FA_DEQUANT_RESERVE_MB` | Memory in MiB kept free when deciding to dequantize K and V; default 1024 |
+| `GGML_VK_FA_DSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_F16ACC` | 1: force f16 accumulation in flash attention |
+| `GGML_VK_FA_F32_KV_FP16` | Set: allow f16 staging for F32 K and V with f32 accumulation |
+| `GGML_VK_FA_MR` | Multi-row flash attention; unset: default routing, 1: every eligible shape, 0: off |
+| `GGML_VK_FA_MR_H` | Heads per multi-row workgroup; 0 or unset: default |
+| `GGML_VK_FA_MR_LAZY` | 0: multi-row kernel rescales O at every step; default skips identity rescales |
+| `GGML_VK_FA_MR_LIST4_MIN_KV` | Smallest KV length for 4-token key lists in multi-row flash attention; 0: never; unset: built-in default |
+| `GGML_VK_FA_MR_LOG` | Non-zero: log each multi-row flash-attention dispatch |
+| `GGML_VK_FA_MR_NOEB` | 0: multi-row kernel keeps its loop-end barrier; default drops it |
+| `GGML_VK_FA_MR_VPOST` | 0: multi-row kernel loads V^T after the softmax barrier; default loads it before |
+| `GGML_VK_FA_MR_VSTAGE` | 0: the group-list kernel reads V^T instead of staging V rows in LDS; default stages |
+| `GGML_VK_FA_NOSUBGROUP` | Flash-attention override: non-zero builds the kernel without subgroup ops, 0 keeps them |
+| `GGML_VK_FA_PREP_FUSE` | 0: keep the flash-attention input preparation as separate passes; default on |
+| `GGML_VK_FA_RSPLIT` | Flash-attention split override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_SGS` | Flash-attention subgroup-size override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FA_SPARSE_DISABLE` | Set: never use the sparse flash-attention kernel |
+| `GGML_VK_FA_STAGING` | Flash-attention override: non-zero stages K/V in shared memory, 0 does not |
+| `GGML_VK_FA_VT` | V^T flash-attention kernel; unset: default routing, 1: everywhere, 0: off |
+| `GGML_VK_FA_WAVE32` | Wave32 pin for flash attention: 1 applies the rule (default), 0 off, 2 forces it; diagnostic |
+| `GGML_VK_FA_WG` | Flash-attention workgroup-size override, 1 to the build limit; invalid values are reported and ignored |
+| `GGML_VK_FIRST_NODES_PER_SUBMIT` | Nodes in the first command-buffer submit of a graph, clamped to the per-submit maximum |
+| `GGML_VK_FORCE_BF16_COPY_FAIL` | Non-zero: fail every BF16 weight-copy allocation, to test the F32 fallback |
+| `GGML_VK_FORCE_FA_FLIP` | Set: allow the flipped-ownership flash-attention kernel on every architecture |
+| `GGML_VK_FORCE_MAX_ALLOCATION_SIZE` | Override the maximum single allocation size, in bytes |
+| `GGML_VK_FORCE_MAX_BUFFER_SIZE` | Override the maximum buffer size, in bytes |
+| `GGML_VK_FORCE_MMVQ` | Set: use the quantized-B mat-vec (MMVQ) wherever it applies |
+| `GGML_VK_FORCE_STREAM_K` | Set: force stream-K scheduling |
+| `GGML_VK_FORCE_XE_FA` | Set: use the Xe flash-attention kernel on 32-wide subgroup devices with a 16x16x16 f32 cooperative matrix |
+| `GGML_VK_FUSE_ATTN_GATE_PACK` | 0: disable the attention gate pack fusion; default on |
+| `GGML_VK_FUSE_CONTROL_MIX` | 0: run the controller mix as separate passes; default on |
+| `GGML_VK_FUSE_DEPTH_MIX` | 0: run the depth mix as separate passes; default on |
+| `GGML_VK_FUSE_GDN_CACHE` | 0: keep the gated-delta-net and its state copy into the cache as two passes; default on |
+| `GGML_VK_FUSE_GDN_L2` | 0: disable the SSM input conv fusion that includes the L2 norm of Q and K; default on |
+| `GGML_VK_FUSE_GLU_MATVEC` | 0: do not fuse the GLU into the mat-vec; default on, RADV RDNA3 only |
+| `GGML_VK_FUSE_GLU_Q8_1` | 0: keep the SWIGLU apart from the pass that quantizes its result; default on |
+| `GGML_VK_FUSE_HC_ACT` | 0: disable the HC_ACT fusion and its graph reordering; default on |
+| `GGML_VK_FUSE_L2_CLIP` | 0: run the L2 clips as separate passes; default on |
+| `GGML_VK_FUSE_LOOP_CTRL` | 0: run the loop controller unfused; default on |
+| `GGML_VK_FUSE_MERGED_GATES` | 0: disable the four-node merged-gates fusion; default on |
+| `GGML_VK_FUSE_MMID_MUL_MUL` | 0: run the second MUL after a MUL_MAT_ID+MUL as its own pass; default on |
+| `GGML_VK_FUSE_MOE_GATE_ADD` | 0: disable the MoE gate-add fusion; default on |
+| `GGML_VK_FUSE_NORM_EXTRA` | 0: disable the RMS_NORM+MUL+MUL and RMS_NORM+SCALE fusions on the short-row kernel; default on |
+| `GGML_VK_FUSE_NORM_IMROPE` | 0: do not fuse RMS_NORM+MUL+IMROPE; default on |
+| `GGML_VK_FUSE_PLE_TAP` | 0: disable the PLE tap fusion; default on |
+| `GGML_VK_FUSE_SELECT_MASK` | 0: disable the select-mask fusion; default on |
+| `GGML_VK_FUSE_SHORT_CONV` | 0: disable the short-conv fusion; default on |
+| `GGML_VK_FUSE_SHORT_CONV_DYN` | 0: run the dynamic-tap short convs as separate passes; default on |
+| `GGML_VK_FUSE_SHORT_CONV_STATE` | 0: keep the concat and the state copy of a short conv as their own passes; default on |
+| `GGML_VK_FUSE_SHORT_CONV_STATE_ADD` | 0: leave the residual ADD behind the short-conv SCALE as its own pass; default on |
+| `GGML_VK_FUSE_SITU` | 0: keep the ten SITU nodes as separate passes; default on |
+| `GGML_VK_FUSE_SSM_CONV_SILU_STATE` | 0: disable the SSM conv SILU and state-write fusion; default on |
+| `GGML_VK_FUSE_SSM_IN_CONV` | 0: disable the packed SSM input conv fusion; default on |
+| `GGML_VK_FUSION_DEBUG` | Set: log at debug level why a direct SSM conv fusion did not match |
+| `GGML_VK_GDN_GATED_NORM` | 0: disable the gated-delta-net gated-norm fusion; default on |
+| `GGML_VK_GDN_OUT_F16B` | 0: keep the gated norm output in f32 for the GEMM to convert; default on |
+| `GGML_VK_GDN_REF` | 0: disable the reference gated-delta-net kernel, used from a minimum token count; default on |
+| `GGML_VK_GDN_WIDE` | 0: disable the wide gated-delta-net kernel; default on |
+| `GGML_VK_GET_ROWS_BCAST` | 0: disable the GET_ROWS broadcast fusion; default on |
+| `GGML_VK_HC_DEFER_POST` | 0: do not fuse the hyper-connection post step with the RMS norm after it; default on |
+| `GGML_VK_HC_GEMM` | 0: disable the hyper-connection GEMM path; default on |
+| `GGML_VK_HC_NORM_F16` | 0: do not use the f16 hyper-connection norm pipeline; default on |
+| `GGML_VK_HC_NORM_Q8` | 0: HC_PRE keeps a private F16 copy of the normalized input instead of reading the Q8 tiles; default on |
+| `GGML_VK_HC_PRODUCER_Q8` | 0: disable the hyper-connection producer Q8 route, which also needs HC_GEMM; default on |
+| `GGML_VK_HC_Q8_FOLD` | 0: disable the Q8 fold of the hyper-connection route; default on |
+| `GGML_VK_HC_SHARED_GATE` | 0: disable the shared-gate hyper-connection MoE fusion; default on |
+| `GGML_VK_HC_UP_PRE_DECODE` | 0: keep the decode hc_up mat-vec and DSV4_HC_PRE as two dispatches; default on |
+| `GGML_VK_INDEXER_FAST` | 0: disable the fast lightning-indexer kernel, which needs cooperative matrices; default on |
+| `GGML_VK_IRQ_KEEPER` | 0 off, other values on; unset: on for RADV gfx1151 only. Linux only, not Android |
+| `GGML_VK_KEEPALIVE` | Seconds between idle keep-alive writes to the device; 0 or unset: off |
+| `GGML_VK_MAX_NODES_PER_SUBMIT` | Nodes per command-buffer submit, at least 1; default 100 |
+| `GGML_VK_MEMORY_LOGGER` | Set: log device memory allocations |
+| `GGML_VK_MMID_EPILOGUE` | 0: disable the MUL_MAT_ID+MUL GEMM epilogue fusion (the mat-vec fusion is unaffected); default on |
+| `GGML_VK_MMID_PAIR_A_SELECT` | 0: use the plain exchange pipeline for the routed MoE pair; default uses A-select where the type has one |
+| `GGML_VK_MMID_PREFETCH` | 0: keep the MoE expert GEMMs on int8 MMQ instead of the prefetch route; default on, RADV GFX11 with cooperative matrices |
+| `GGML_VK_MMID_PREFETCH_LOG` | Non-zero: print the MUL_MAT_ID GEMM pipeline each time it changes |
+| `GGML_VK_MMID_ROUTED` | 0: keep every MUL_MAT_ID off the routed route; default on |
+| `GGML_VK_MMID_ROUTED_PAIR` | 0: disable the routed MoE pair route; default on |
+| `GGML_VK_MMQ_CM1_FEW_COLS` | 0: keep the one-wave and four-wave int8 coopmat tiles off below 65 columns on RADV RDNA3; default on |
+| `GGML_VK_MMQ_CM1_WIDE` | 0: keep the 32x32 warp tiles of the large int8 MMQ tile off on RDNA3; default on |
+| `GGML_VK_MMQ_PACKSTORE` | 0: keep the per-element store in int8 MMQ instead of the packed vec4 store; default on |
+| `GGML_VK_MMVQ_WIDE` | 0: keep 9-16 column dense mat-muls off the mat-vec; default on |
+| `GGML_VK_MMVQ_WMMA` | 0: keep the wide mat-vecs on the integer-dot shader instead of WMMA; default on |
+| `GGML_VK_MM_PREFETCH` | 0: run the f16-B GEMMs on the generic quant coopmat matmul, which has no XL tile; default on |
+| `GGML_VK_MM_XL` | 0: keep the prefetch matmuls on their 128x128 L tile; default on |
+| `GGML_VK_MOE_HC_COMBINE` | 0: disable the MoE hyper-connection combine; default on |
+| `GGML_VK_NORM_SMALL` | 0: disable the short-row RMS_NORM kernel and the fusions that only it has; default on |
+| `GGML_VK_PAIR_K256` | 0: disable the K256 pair-codes variant for Q4_K; default on |
+| `GGML_VK_PERF_LOGGER` | Set: log per-op timings |
+| `GGML_VK_PERF_LOGGER_CONCURRENT` | Set: the perf logger runs in its concurrent mode |
+| `GGML_VK_PERF_LOGGER_FREQUENCY` | Print the perf logger table once per this many graph computes |
+| `GGML_VK_PIPELINE_STATS` | Name filter: print compiler statistics for matching pipelines |
+| `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
+| `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
+| `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
+| `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
+| `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
+| `GGML_VK_SSMCONV_DIRECT` | 0: keep the CONCAT before SSM_CONV; default reads the state directly for ubatches of 8 or more tokens |
+| `GGML_VK_SUBALLOCATION_BLOCK_SIZE` | Suballocation block size, in bytes |
+| `GGML_VK_SYNC_LOGGER` | Set: log queue synchronization |
+| `GGML_VK_TBQ_COPY_SG_SIZE` | Override the subgroup size of the TBQ copy shader; invalid values are warned about and ignored |
+| `GGML_VK_TILING_DISABLE` | Set: do not tile large operations on Adreno |
+| `GGML_VK_VISIBLE_DEVICES` | Comma-separated device indices to expose, as CUDA_VISIBLE_DEVICES |
+
+### Test hooks
+
+`-DGGML_VULKAN_TEST_HOOKS=ON` (default `OFF`) adds test-only entry points to the Vulkan backend and builds the tests that use them, such as `test-vk-cover-check`, which checks the graph optimizer on a simulated device and needs no GPU.
+
+Tests that need an AMD GFX11 device carry the `vulkan-strix` label and are not part of `ctest -L main`. Before each merge into the Vulkan stack, run `ctest -L vulkan-strix` on a Radeon 8060S (RADV, gfx1151).
+
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
 

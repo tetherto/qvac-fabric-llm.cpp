@@ -12701,6 +12701,14 @@ static std::string var_to_str(mmid_prefetch_check check) {
     return "?";
 }
 
+// widest MUL_MAT_ID that the Vulkan backend runs as per-token mat-vecs, unless the backend reports its own
+static constexpr int64_t MMID_VEC_MAX_TOKENS = 8;
+
+static int64_t mmid_vec_max_tokens(ggml_backend_t backend) {
+    auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_vec_max_tokens");
+    return read != nullptr ? (int64_t) read(backend) : MMID_VEC_MAX_TOKENS;
+}
+
 // the prefetch counter of backend, and whether the backend runs the route
 static uint64_t mmid_prefetch_count(ggml_backend_t backend, bool & supported) {
     auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_prefetch_count");
@@ -13542,28 +13550,30 @@ struct test_mul_mat_id_fusion : public test_case {
     const bool mul2; // a second MUL after the first (per-expert scale, then router weights)
     mmid_prefetch_check prefetch_check = mmid_prefetch_check::none;
     mutable bool counter_supported = false;
+    int64_t vec_max_tokens = MMID_VEC_MAX_TOKENS;
 
     std::string vars() override {
         const std::string v = VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, mul2);
         return prefetch_check != mmid_prefetch_check::none ? v + ",prefetch=" + var_to_str(prefetch_check) : v;
     }
 
-    // mul2 counts the mat-vec's second scale, which takes one token: the router weights then have one row per expert slot
+    // mul2 counts the mat-vec's second scale, which takes up to vec_max_tokens tokens: the router weights then have one row per expert slot
     uint64_t fusion_count(ggml_backend_t backend) override {
         if (!mul2) {
             return mmid_prefetch_count(backend, counter_supported);
         }
+        vec_max_tokens = mmid_vec_max_tokens(backend);
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_mul_mul_fusion_count");
         counter_supported = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
 
     bool expect_fusion() override {
-        return counter_supported && (mul2 ? n == 1 : prefetch_check == mmid_prefetch_check::taken);
+        return counter_supported && (mul2 ? n <= vec_max_tokens : prefetch_check == mmid_prefetch_check::taken);
     }
 
     bool expect_no_fusion() override {
-        return counter_supported && (mul2 ? n > 1 : prefetch_check == mmid_prefetch_check::not_taken);
+        return counter_supported && (mul2 ? n > vec_max_tokens : prefetch_check == mmid_prefetch_check::not_taken);
     }
 
     double max_nmse_err() override {

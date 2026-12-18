@@ -1,0 +1,69 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+#include "dequant_funcs.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// The one-column decode hc_up mat-vec fused with DSV4_HC_PRE, for the f32-activation mat-vec of mul_mat_vec.comp
+// (Q8_0, K_PER_ITER 8): one subgroup per output channel i0 computes the four gate rows i0 + s * H with that shader's
+// per-lane arithmetic and one subgroupAdd per row, then mixes the four residual streams like dsv4_hc_pre.comp.
+
+#define K_PER_ITER 8
+const uint H = 2048;
+const uint STREAMS = 4;
+
+uint a_offset, b_offset, d_offset;
+
+float mix_streams(const float gate[STREAMS], const uint i0) {
+    float result = 0.0f;
+    [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+        const float w = 1.0f / (1.0f + exp(-gate[s]));
+        result = fma(data_fuse0[p.hx_offset + i0 + s * H], w, result);
+    }
+    return p.hc_scale * result;
+}
+
+void main() {
+    const uint i0 = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE temp[STREAMS];
+    [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+        temp[s] = FLOAT_TYPE(0);
+    }
+
+    uint num_iters = p.ncols / (K_PER_ITER * BLOCK_SIZE);
+    if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER * tid < p.ncols) {
+        num_iters++;
+    }
+    for (uint i = 0; i < num_iters; ++i) {
+        const uint col = (i * K_PER_ITER) * BLOCK_SIZE + K_PER_ITER * tid;
+        const uint iqs = (col % QUANT_K) / QUANT_R;
+        const uint iybs = col - col % QUANT_K;
+        const vec4 bv0 = vec4(data_b_v4[(b_offset + iybs + iqs) / 4]);
+        const vec4 bv1 = vec4(data_b_v4[(b_offset + iybs + iqs) / 4 + 1]);
+        [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+            const uint ib = (((i0 + s * H) * p.ncols) + col) / QUANT_K;
+            vec4 v = dequantize4(ib, iqs, a_offset);
+            vec4 v2 = dequantize4(ib, iqs + (4 / QUANT_R), a_offset);
+            const vec2 dm = get_dm(ib, a_offset);
+            FLOAT_TYPE rowtmp = dot(bv0, v);
+            rowtmp += dot(bv1, v2);
+            rowtmp *= dm.x;
+            temp[s] += rowtmp;
+        }
+    }
+
+    float gate[STREAMS];
+    [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+        gate[s] = float(subgroupAdd(temp[s]));
+    }
+    if (tid == 0) {
+        data_d[p.hd_offset + i0] = mix_streams(gate, i0);
+    }
+}

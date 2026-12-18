@@ -20,6 +20,9 @@ layout (push_constant) uniform parameter2
     uint nb[12][4];
 
     uint rms_partials;
+#ifdef MOE_GATE_ADD
+    uint shared_offset; uint gate_offset;
+#endif
 } p;
 
 // No readonly/writeonly decorations. Workaround for MoltenVK Bug, see https://github.com/ggml-org/llama.cpp/issues/15498
@@ -141,6 +144,28 @@ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 shared FLOAT_TYPE sumsh[num_threads];
 #endif
 
+#ifdef MOE_GATE_ADD
+float op_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x, row = gl_GlobalInvocationID.y;
+    if (col >= p.ne20) {
+        return;
+    }
+    precise float sum = 0.0f;
+    [[unroll]] for (uint s = 0; s < num_srcs - 1; ++s) {
+        sum += load_a(s, src_idx(s, col, row, 0, 0));
+    }
+    const uint shared_src = num_srcs - 1;
+    const float gate = load_a(num_srcs + 1, p.gate_offset + row);
+    // Keep SIGMOID_MUL's rounding boundary outside the unrolled slot loop.
+    precise float product = op_sigmoid(gate) * load_a(shared_src, p.shared_offset + src_idx(shared_src, col, row, 0, 0));
+    sum += product;
+    store_d(num_srcs, dst_idx(col, row, 0, 0), sum);
+}
+#else
 void main() {
     uint idx = get_idx();
     uint orig_idx = idx;
@@ -192,3 +217,4 @@ void main() {
     }
 #endif
 }
+#endif

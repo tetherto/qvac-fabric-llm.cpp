@@ -1,0 +1,48 @@
+#version 450
+
+const uint tile = 32;
+const uint rows = 8;
+layout(local_size_x = tile, local_size_y = rows) in;
+layout(binding = 0) readonly buffer Input { float input_data[]; };
+layout(binding = 1) readonly buffer Weights { float weights[]; };
+layout(binding = 2) readonly buffer Sum { float sum_data[]; };
+layout(binding = 3) writeonly buffer Output { float output_data[]; };
+layout(push_constant) uniform Params {
+    uint channels;
+    uint tokens;
+    uint channel_stride;
+    uint sequence_stride;
+    uint input_offset;
+    uint add_sum;
+} p;
+
+shared float block[tile][tile + 1];
+
+void main() {
+    const uint c0 = gl_WorkGroupID.x * tile;
+    const uint t0 = gl_WorkGroupID.y * tile;
+    const uint seq = gl_WorkGroupID.z;
+    const uint x = gl_LocalInvocationID.x;
+    const uint y = gl_LocalInvocationID.y;
+    for (uint r = y; r < tile; r += rows) {
+        const uint c = c0 + r;
+        const uint t = t0 + x;
+        if (c < p.channels && t < p.tokens) {
+            block[r][x] = input_data[p.input_offset + seq * p.sequence_stride + c * p.channel_stride + t];
+        }
+    }
+    barrier();
+
+    const uint c = c0 + x;
+    if (c < p.channels) {
+        const float w = weights[c];
+        for (uint r = y; r < tile && t0 + r < p.tokens; r += rows) {
+            const uint i = (seq * p.tokens + t0 + r) * p.channels + c;
+            precise float term = block[x][r] * w;
+            if (p.add_sum != 0) {
+                term = sum_data[i] + term;
+            }
+            output_data[i] = term;
+        }
+    }
+}

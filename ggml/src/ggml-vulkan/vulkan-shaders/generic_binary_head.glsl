@@ -17,6 +17,9 @@ layout (push_constant) uniform parameter
 #if RMS_NORM_ROPE_FUSION
     rope_params rope;
 #endif
+#if SIGMOID_GATE
+    uint gate_nb1; uint gate_nb2; uint gate_nb3;
+#endif
 #if SITU_FUSION
     float gate_in_scale; float gate_in_bias; float gate_out_scale; float gate_out_bias;
     float up_in_scale;   float up_in_bias;   float up_out_scale;   float up_out_bias;
