@@ -5,8 +5,10 @@ constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
 constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
 constant int  FC_topk_moe_gating    [[function_constant(FC_TOPK_MOE + 3)]];
 constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
+constant bool FC_topk_moe_cat       [[function_constant(FC_TOPK_MOE + 5)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
+constant bool FC_moe_reduce_shexp         [[function_constant(FC_MOE_REDUCE + 1)]];
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -526,12 +528,15 @@ kernel void kernel_top_k_merge_chunks_f32_i32(
 
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
+// FC_topk_moe_cat: the ids are written into CONCAT(ids, extra) along the slots, extra holding one more id per row
+// (the shared expert slot of build_moe_ffn's extra ids)
 kernel void kernel_topk_moe_f32(
         constant   ggml_metal_kargs_topk_moe & args,
         device const char * src0,
         device       float * weights,
         device      int32_t * ids,
         device const float * probs_bias,
+        device const int32_t * extra,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]]) {
     const int row = (int) tgpig.x;
@@ -547,6 +552,10 @@ kernel void kernel_topk_moe_f32(
     device const float * logits_row = (device const float *) (src0 + row * args.nb01);
     device       float * weights_row = weights + row * top_k;
     device      int32_t * ids_row   = ids + row * (args.nb1_ids / sizeof(int32_t));
+
+    if (FC_topk_moe_cat && lane == 0) {
+        ids_row[top_k] = extra[row];
+    }
 
     // up to 256 experts and a top 32 in registers: the arrays of the general path below are indexed by the selected expert
     // and by k, values only known at run time, which puts them in thread memory. here every index is a compile-time one,
@@ -773,26 +782,65 @@ kernel void kernel_topk_moe_f32(
 
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.
+// FC_moe_reduce_shexp: + sh*sigmoid(dot(w_sh, x_sh)), a gated shared expert added to the sum as GGML_METAL_FUSION_SHEXP_GATE
+// does it (the same operations in the same order), so the two fusions run as one kernel
 kernel void kernel_moe_reduce_f32(
         constant   ggml_metal_kargs_moe_reduce & args,
         device const float * experts,
         device const float * weights,
         device       float * dst,
+        device const char  * w_sh,
+        device const char  * x_sh,
+        device const char  * sh,
+        threadgroup  float * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int64_t token = tgpig.x;
     const int64_t col   = (int64_t) tgpig.y * ntg.x + tpitg.x;
+
+    // the token's shared expert gate: every threadgroup of the token makes it, before any thread leaves
+    float g = 0.0f;
+    if (FC_moe_reduce_shexp) {
+        device const float4 * w4 = (device const float4 *) w_sh;
+        device const float4 * x4 = (device const float4 *) (x_sh + token*args.nbx1);
+
+        float s = 0.0f;
+        for (int i = tpitg.x; i < args.K/4; i += ntg.x) {
+            s += dot(w4[i], x4[i]);
+        }
+        s = simd_sum(s);
+        if (tiisg == 0) {
+            shmem[sgitg] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            s = tiisg < ntg.x/N_SIMDWIDTH ? shmem[tiisg] : 0.0f;
+            s = simd_sum(s);
+            if (tiisg == 0) {
+                shmem[0] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        g = 1 / (1 + exp(-shmem[0]));
+    }
+
     if (token >= args.ne02 || col >= args.ne00) {
         return;
     }
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
 
-    const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
+    const int64_t base = token * (int64_t) (args.nb02/sizeof(float)) + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
         sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+    }
+    if (FC_moe_reduce_shexp) {
+        sum = sum + ((device const float *) (sh + token*args.nbs1))[col]*g;
     }
     dst[token * args.ne00 + col] = sum;
 }

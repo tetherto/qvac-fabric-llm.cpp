@@ -47,6 +47,10 @@ struct ggml_metal {
 
     struct ggml_metal_fusion_info * finfo;
 
+    // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS) and of the skinny mat-muls' K
+    // slices (GGML_METAL_SK_CNT_SLOTS)
+    id<MTLBuffer> gdn_cnt;
+
     // capture state
     int capture_compute;
     bool capture_started;
@@ -196,12 +200,25 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
+        {
+            id<MTLDevice> mtl_device = ggml_metal_device_get_obj(dev);
+            const size_t size = (size_t) GGML_METAL_CTX_BUF_BYTES;
+            res->gdn_cnt = [mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (res->gdn_cnt) {
+                memset(res->gdn_cnt.contents, 0, size);
+            }
+        }
+
         return res;
     }
 }
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->gdn_cnt) {
+        [ctx->gdn_cnt release];
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -610,7 +627,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf enqueue];
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
-                        ctx->use_concurrency, false, ctx->debug_graph);
+                        ctx->use_concurrency, false, ctx->debug_graph,
+                        (struct ggml_metal_buffer_id) { (void *) ctx->gdn_cnt, 0 });
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -871,7 +889,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end,
             ctx->use_concurrency,
             ctx->capture_compute == 0,
-            ctx->debug_graph);
+            ctx->debug_graph,
+            (struct ggml_metal_buffer_id) { (void *) ctx->gdn_cnt, 0 });
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             const int res = ggml_metal_op_encode(ctx_op, idx);

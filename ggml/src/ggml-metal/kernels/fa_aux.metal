@@ -381,11 +381,15 @@ kernel void kernel_flash_attn_ext_vec_idx(
 
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
+// the attention gate (qwen4exp's QSA): sigmoid(gate)*o into out too, as GGML_METAL_FUSION_UNARY_MUL makes it
+constant bool    FC_flash_attn_ext_vec_reduce_gate [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 2)]];
 
 kernel void kernel_flash_attn_ext_vec_reduce(
         constant ggml_metal_kargs_flash_attn_ext_vec_reduce & args,
         device  const char * htmp,
         device        char * dst,
+        device  const char * gate,
+        device        char * out,
         uint   tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -414,11 +418,19 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     device const float4 * htmp4 = (device const float4 *) htmp + rid*DV4*NWG;
     device       float4 * dst4  = (device       float4 *) dst  + rid*DV4;
 
+    device const float4 * gate4 = (device const float4 *) (gate + (rid/args.ne1)*args.nbg2 + (rid%args.ne1)*args.nbg1);
+    device       float4 * out4  = (device       float4 *) out + rid*DV4;
+
     for (short i = sgitg; i < DV4; i += NWG) {
         const float4 v = simd_sum(act ? htmp4[i*NWG + iwg]*ms : 0.0f);
 
         if (iwg == 0) {
-            dst4[i] = v*S;
+            const float4 o = v*S;
+            dst4[i] = o;
+            if (FC_flash_attn_ext_vec_reduce_gate) {
+                // after dst: out may be dst itself (a MUL in place)
+                out4[i] = (1/(1 + exp(-gate4[i])))*o;
+            }
         }
     }
 

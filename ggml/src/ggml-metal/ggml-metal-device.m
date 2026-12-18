@@ -189,6 +189,9 @@ struct ggml_metal_library {
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
 
+    // ggml_metal_library_has_function's answers
+    NSMutableDictionary<NSString *, NSNumber *> * has_fn;
+
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
 
@@ -701,11 +704,48 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->override_fns release];
     }
 
+    if (lib->has_fn) {
+        [lib->has_fn release];
+    }
+
     ggml_metal_pipelines_free(lib->pipelines);
 
     [lib->lock release];
 
     free(lib);
+}
+
+bool ggml_metal_library_has_function(ggml_metal_library_t lib, const char * name) {
+    bool res = false;
+
+    [lib->lock lock];
+
+    @autoreleasepool {
+        NSString * fn = [NSString stringWithUTF8String:name];
+
+        if (!lib->has_fn) {
+            lib->has_fn = [[NSMutableDictionary alloc] init];
+        }
+
+        NSNumber * cached = lib->has_fn[fn];
+        if (cached) {
+            res = [cached boolValue];
+        } else {
+            // the same routing as ggml_metal_library_compile_pipeline
+            if (lib->override_fns && [lib->override_fns containsObject:fn]) {
+                res = true;
+            } else if (!lib->single_library) {
+                res = lib->fn_to_lib[fn] != nil;
+            } else if (lib->objs[0]) {
+                res = [[lib->objs[0] functionNames] containsObject:fn];
+            }
+            lib->has_fn[fn] = @(res);
+        }
+    }
+
+    [lib->lock unlock];
+
+    return res;
 }
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
@@ -905,6 +945,10 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+}
+
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buf, int tptg0, int tptg1, int tptg2) {
+    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>) buf.metal indirectBufferOffset:buf.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {

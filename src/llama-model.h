@@ -400,6 +400,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_shexp     = nullptr;
     struct ggml_tensor * ffn_up_shexp       = nullptr;
 
+    // the shared expert is also the last expert of ffn_*_exps (TENSOR_PAD_EXPERT, see load_shexp_slots)
+    bool ffn_shexp_slot = false;
+
     // ff adjugate experts (chexps)
     struct ggml_tensor * ffn_gate_chexps     = nullptr;
     struct ggml_tensor * ffn_down_chexps     = nullptr;
@@ -1148,6 +1151,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
+    const int TENSOR_PAD_EXPERT;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
@@ -1181,6 +1185,9 @@ struct llama_model_base : public llama_model {
 
     // helper: give FP8 weights their checkpoint's static input scale (op_params, read by the CUDA backend)
     void load_fp8_input_scales();
+
+    // helper: copy each shared expert into the extra expert slot of its layer's routed expert weights (TENSOR_PAD_EXPERT)
+    void load_shexp_slots();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

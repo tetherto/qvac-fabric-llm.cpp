@@ -474,6 +474,16 @@ kernel void kernel_mul_mm_id_map0(
 
         if (tpitg == ntg - 1) {
             tpe_u32[0] = tile;
+            if (args.ig_x0 > 0) {
+                tpe_u32[args.ig_off + 0] = args.ig_x0;
+                tpe_u32[args.ig_off + 1] = 1;
+                tpe_u32[args.ig_off + 2] = tile;
+            }
+            if (args.ig_x1 > 0) {
+                tpe_u32[args.ig_off + 3] = args.ig_x1;
+                tpe_u32[args.ig_off + 4] = 1;
+                tpe_u32[args.ig_off + 5] = tile;
+            }
         }
     }
 
@@ -536,6 +546,22 @@ kernel void kernel_mul_mm_id_map0(
     }
 }
 
+// the f32 src1 rows of a sorted MoE gate/up pass as half rows (GGML_METAL_FUSION_MOE_SRT), run beside the sort: 4 values a
+// thread, threadgroup (x: 1024 values, y: row)
+kernel void kernel_mul_mm_id_in_half(
+        constant ggml_metal_kargs_mul_mm_id_in_half & args,
+        device const char * src,
+        device       half * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int i = (tgpig.x*256 + tiitg)*4;
+    if (i >= args.ne10) {
+        return;
+    }
+    const float4 v = *((device const float4 *) (src + (uint64_t) tgpig.y*args.nb_src) + i/4);
+    *((device half4 *) (dst + (uint64_t) tgpig.y*args.ne10 + i)) = half4(v);
+}
+
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
 kernel void kernel_mul_mm_id_zero(
         constant ggml_metal_kargs_mul_mm_id_zero & args,
@@ -562,6 +588,9 @@ kernel void kernel_mul_mm_id_zero(
 
 typedef decltype(kernel_mul_mm_id_map0<1>) kernel_mul_mm_id_map0_t;
 
+// n_expert_used per token; 7, 11, 17 and 23 are the counts of 6, 10, 16 and 22 with qwen4exp's shared expert slot (the
+// extra ids of build_moe_ffn)
+
 template [[host_name("kernel_mul_mm_id_map0_ne20_1" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<1>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_2" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<2>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_3" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<3>;
@@ -578,6 +607,7 @@ template [[host_name("kernel_mul_mm_id_map0_ne20_14")]] kernel kernel_mul_mm_id_
 template [[host_name("kernel_mul_mm_id_map0_ne20_16")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<16>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_17")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<17>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_22")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<22>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_23")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<23>;
 
 // TODO: refactor into two seperate functions to avoid ifdef branching: with and without tensor support
 template<typename S0, typename S0_4x4, typename S0_8x8, typename S1, typename S1_2x4, typename S1_8x8, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread S0_4x4 &), typename T0, typename T0_4x4, typename T1, typename T1_2x4>
@@ -1368,6 +1398,18 @@ struct mmid_mm_iq4_xs {
     }
 };
 
+// R row tiles of 32 a threadgroup (grid x = the row tiles / R): simdgroup s takes row tile s % R and K part s / R of
+// nsg/R, so the row tiles of a threadgroup share their pairs' activation loads
+constant short FC_mul_mm_id_grp_r_v [[function_constant(FC_MUL_MM_ID_GRP + 1)]];
+constant short FC_mul_mm_id_grp_r = is_function_constant_defined(FC_mul_mm_id_grp_r_v) ? FC_mul_mm_id_grp_r_v : 1;
+// bit 1: the next block's activations loaded before the current block's are used (sorted, one block a unit)
+constant short FC_mul_mm_id_grp_pf_v [[function_constant(FC_MUL_MM_ID_GRP + 2)]];
+constant short FC_mul_mm_id_grp_pf = is_function_constant_defined(FC_mul_mm_id_grp_pf_v) ? FC_mul_mm_id_grp_pf_v : 0;
+// half rows (GGML_METAL_FUSION_MOE_SRT): bit 0 the GLU pass writes its output as half, at the start of each f32 row; bit 1
+// the pass reads its src1 rows as half (the gate/up pass: a half copy of its input, the down pass: the GLU output)
+constant short FC_mul_mm_id_grp_h_v [[function_constant(FC_MUL_MM_ID_GRP + 3)]];
+constant short FC_mul_mm_id_grp_h = is_function_constant_defined(FC_mul_mm_id_grp_h_v) ? FC_mul_mm_id_grp_h_v : 0;
+
 // GLU: gate (src0) and up (src0b) experts of the same layout, dst = silu(gate)*up (GGML_METAL_FUSION_MUL_MV_GLU of a
 // sorted MUL_MAT_ID pair): a threadgroup runs the same rows of both for its pairs, the src1 operand shared
 template<typename Q, bool SORTED, bool R32 = false, bool GLU = false>
@@ -1408,7 +1450,12 @@ kernel void kernel_mul_mm_id_grp(
         g = mmid_grp_init<NC>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
     }
 
-    const int r0 = tgpig.x*NR0;
+    const short R  = FC_mul_mm_id_grp_r;
+    const short KS = nsg/R;      // K parts of a row tile
+    const short rt = sgitg % R;  // the row tile of the simdgroup
+    const short ks = sgitg / R;  // its K part
+
+    const int r0 = (tgpig.x*R + rt)*NR0;
 
     if (!g.first) {
         // a pair with id -1 writes zeros to its rows
@@ -1454,11 +1501,17 @@ kernel void kernel_mul_mm_id_grp(
     // src1 columns m0 and m0 + 8 of the group, zeros past it
     bool bv[2];
     device const float4 * y[2];
+    device const half4  * yh[2];
     FOR_UNROLL (short c = 0; c < 2; ++c) {
         bv[c] = m0 + 8*c < g.nc;
         const int p = SORTED ? ents[ent0 + min(m0 + 8*c, g.nc - 1)] : mmid_grp_pair(g, m0 + 8*c);
-        y[c] = (device const float4 *) (src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12) + (Q::C8 ? 2*kb : kb)/4;
+        device const char * row = src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12;
+        y[c]  = (device const float4 *) row + (Q::C8 ? 2*kb : kb)/4;
+        yh[c] = (device const half4  *) row + (Q::C8 ? 2*kb : kb)/4;
     }
+
+    // src1 values as half: from half rows (FC_mul_mm_id_grp_h & 2) or f32
+    const bool hin = (FC_mul_mm_id_grp_h & 2) != 0;
 
     // src0 rows m0 + 8*t, clamped; R32: the tiles of rows r0 .. r0 + 31 (ne01 is a multiple of 32)
     device const uchar * x[4];
@@ -1480,23 +1533,36 @@ kernel void kernel_mul_mm_id_grp(
     // the weight bytes of the next unit of the simdgroup are loaded while the current unit is decoded and multiplied
     typename Q::raw w[4];
     typename Q::raw w2[4];
-    if (sgitg < n_blk) {
+    if (ks < n_blk) {
         if (R32) {
-            T::load(tile0 + (uint64_t) sgitg*T::tile_bytes, tiisg, m0, w);
+            T::load(tile0 + (uint64_t) ks*T::tile_bytes, tiisg, m0, w);
             if (GLU) {
-                T::load(tile0b + (uint64_t) sgitg*T::tile_bytes, tiisg, m0, w2);
+                T::load(tile0b + (uint64_t) ks*T::tile_bytes, tiisg, m0, w2);
             }
         } else {
             FOR_UNROLL (short t = 0; t < 4; ++t) {
-                w[t] = Q::load(x[t], sgitg, kb);
+                w[t] = Q::load(x[t], ks, kb);
                 if (GLU) {
-                    w2[t] = Q::load(x2[t], sgitg, kb);
+                    w2[t] = Q::load(x2[t], ks, kb);
                 }
             }
         }
     }
 
-    for (int ib = sgitg; ib < n_blk; ib += nsg) {
+    // PF bit 1 (NS = 1): the activations of the next block loaded before this block's are used (the weights of the block
+    // after next too were slower)
+    const bool pfa = Q::NS == 1 && (FC_mul_mm_id_grp_pf & 2);
+    half4 ya[2][2];
+    if (pfa && ks < n_blk) {
+        FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                const int ix = (NK*ks)/4 + (Q::C8 ? s2 : 4*s2);
+                ya[s2][c] = bv[c] ? (hin ? yh[c][ix] : half4(y[c][ix])) : half4(0.0h);
+            }
+        }
+    }
+
+    for (int ib = ks; ib < n_blk; ib += KS) {
         typename Q::raw wc[4];
         typename Q::raw wc2[4];
         FOR_UNROLL (short t = 0; t < 4; ++t) {
@@ -1506,17 +1572,35 @@ kernel void kernel_mul_mm_id_grp(
             }
         }
 
-        if (ib + nsg < n_blk) {
+        half4 yc[2][2];
+        if (pfa) {
+            FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
+                FOR_UNROLL (short c = 0; c < 2; ++c) {
+                    yc[s2][c] = ya[s2][c];
+                }
+            }
+            if (ib + KS < n_blk) {
+                FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
+                    FOR_UNROLL (short c = 0; c < 2; ++c) {
+                        const int ix = (NK*(ib + KS))/4 + (Q::C8 ? s2 : 4*s2);
+                        ya[s2][c] = bv[c] ? (hin ? yh[c][ix] : half4(y[c][ix])) : half4(0.0h);
+                    }
+                }
+            }
+        }
+
+        if (ib + KS < n_blk) {
+            const int ibn = ib + KS;
             if (R32) {
-                T::load(tile0 + (uint64_t) (ib + nsg)*T::tile_bytes, tiisg, m0, w);
+                T::load(tile0 + (uint64_t) ibn*T::tile_bytes, tiisg, m0, w);
                 if (GLU) {
-                    T::load(tile0b + (uint64_t) (ib + nsg)*T::tile_bytes, tiisg, m0, w2);
+                    T::load(tile0b + (uint64_t) ibn*T::tile_bytes, tiisg, m0, w2);
                 }
             } else {
                 FOR_UNROLL (short t = 0; t < 4; ++t) {
-                    w[t] = Q::load(x[t], ib + nsg, kb);
+                    w[t] = Q::load(x[t], ib + KS, kb);
                     if (GLU) {
-                        w2[t] = Q::load(x2[t], ib + nsg, kb);
+                        w2[t] = Q::load(x2[t], ib + KS, kb);
                     }
                 }
             }
@@ -1545,7 +1629,8 @@ kernel void kernel_mul_mm_id_grp(
 
             FOR_UNROLL (short s = 0; s < 2; ++s) {
                 FOR_UNROLL (short c = 0; c < 2; ++c) {
-                    const half4 v = bv[c] ? (half4) y[c][(NK*(Q::NS*ib + u))/4 + (Q::C8 ? s : 4*s)].xzyw : half4(0.0h);
+                    const int ixv = (NK*(Q::NS*ib + u))/4 + (Q::C8 ? s : 4*s);
+                    const half4 v = pfa ? yc[s][c].xzyw : bv[c] ? (hin ? yh[c][ixv].xzyw : (half4) y[c][ixv].xzyw) : half4(0.0h);
                     FOR_UNROLL (short e = 0; e < 4; ++e) {
                         cL[8*s + 4*c + e] = v[e];
                     }
@@ -1565,13 +1650,14 @@ kernel void kernel_mul_mm_id_grp(
     threadgroup float * red  = (threadgroup float *) shmem;
     threadgroup float * red2 = red + (nsg - 1)*NC*NR0; // GLU: the up parts
 
-    if (sgitg > 0) {
+    // the parts of K parts 1.. of each row tile: slot (ks - 1)*R + rt
+    if (ks > 0) {
         FOR_UNROLL (short h = 0; h < 2; ++h) {
             FOR_UNROLL (short c = 0; c < 2; ++c) {
                 FOR_UNROLL (short e = 0; e < 4; ++e) {
-                    red[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT[8*h + 4*c + e];
+                    red[(((ks - 1)*R + rt)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT[8*h + 4*c + e];
                     if (GLU) {
-                        red2[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT2[8*h + 4*c + e];
+                        red2[(((ks - 1)*R + rt)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT2[8*h + 4*c + e];
                     }
                 }
             }
@@ -1580,7 +1666,7 @@ kernel void kernel_mul_mm_id_grp(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sgitg > 0) {
+    if (ks > 0) {
         return;
     }
 
@@ -1592,18 +1678,20 @@ kernel void kernel_mul_mm_id_grp(
 
         const int p = SORTED ? ents[ent0 + j] : mmid_grp_pair(g, j);
         device float * dj = (device float *) dst + ((uint64_t) (p/args.nei0)*args.ne1 + p%args.nei0)*args.ne0 + r0;
+        // half output (FC_mul_mm_id_grp_h & 1): the row's values as half from the start of its f32 row
+        device half  * dh = (device half *) ((device float *) dst + ((uint64_t) (p/args.nei0)*args.ne1 + p%args.nei0)*args.ne0) + r0;
 
         FOR_UNROLL (short h = 0; h < 2; ++h) {
             float4 v;
             FOR_UNROLL (short e = 0; e < 4; ++e) {
                 float sum = cT[8*h + 4*c + e];
-                for (short sg = 1; sg < nsg; ++sg) {
-                    sum += red[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                for (short q = 1; q < KS; ++q) {
+                    sum += red[(((q - 1)*R + rt)*NC + j)*NR0 + kb + 16*h + e];
                 }
                 if (GLU) {
                     float up = cT2[8*h + 4*c + e];
-                    for (short sg = 1; sg < nsg; ++sg) {
-                        up += red2[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                    for (short q = 1; q < KS; ++q) {
+                        up += red2[(((q - 1)*R + rt)*NC + j)*NR0 + kb + 16*h + e];
                     }
                     sum = sum/(1.0f + exp(-sum))*up;
                 }
@@ -1611,7 +1699,17 @@ kernel void kernel_mul_mm_id_grp(
             }
 
             const short r = kb + 16*h;
-            if (r0 + r + 3 < args.ne01) {
+            if (GLU && (FC_mul_mm_id_grp_h & 1)) {
+                if (r0 + r + 3 < args.ne01) {
+                    *((device half4 *) (dh + r)) = half4(v);
+                } else {
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        if (r0 + r + e < args.ne01) {
+                            dh[r + e] = (half) v[e];
+                        }
+                    }
+                }
+            } else if (r0 + r + 3 < args.ne01) {
                 *((device float4 *) (dj + r)) = v;
             } else {
                 FOR_UNROLL (short e = 0; e < 4; ++e) {
@@ -1825,4 +1923,846 @@ template [[host_name("kernel_mul_mm_id_srt_q8_0_f32")]] kernel mul_mm_id_grp_t k
 template [[host_name("kernel_mul_mm_id_srt_q8_0_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, true>;
 template [[host_name("kernel_mul_mm_id_srt_glu_q8_0_f32")]]     kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, false, true>;
 template [[host_name("kernel_mul_mm_id_srt_glu_q8_0_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, true,  true>;
+
+// skinny mat-mul on the matrix units (ggml_metal_op_mul_mat_sk): a threadgroup computes 32 src0 rows for all src1 rows
+// (up to 64 tokens, in fragments of 16) over K slice tgpig.y of FC_mul_mm_sk_ns. The layout of Splash's matrix tile
+// (gguf_matrix_tile.h): the simdgroups take interleaved 32-wide K groups and run matmul2d(16, 32, 32) per fragment, each
+// lane decoding into registers the weights its right-operand elements hold, so the K loop has no stage and no barrier. The
+// activations go through registers as half: with a device tensor of floats as the left operand the matrix units are not
+// used (its cooperative layout is the 8x8 simdgroup one). The simdgroups' sums meet in threadgroup memory, the K slices in
+// partial sums after dst, which the last threadgroup of a row tile to finish adds up in slice order
+
+// a lane's values 4 c .. 4 c + 3 and 16 + 4 c .. 16 + 4 c + 3 of K group g of a row, as half
+struct mm_sk_bf16 {
+    static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
+        device const uint2 * p = (device const uint2 *) (row + 64*g + 8*c);
+        const uint2 a = p[0];
+        const uint2 b = p[4];
+        lo = half4(float4(as_type<float>(a.x << 16), as_type<float>(a.x & 0xFFFF0000u), as_type<float>(a.y << 16), as_type<float>(a.y & 0xFFFF0000u)));
+        hi = half4(float4(as_type<float>(b.x << 16), as_type<float>(b.x & 0xFFFF0000u), as_type<float>(b.y << 16), as_type<float>(b.y & 0xFFFF0000u)));
+    }
+};
+
+struct mm_sk_q8_0 {
+    static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
+        device const uchar * blk = (device const uchar *) row + 34*g;
+        const half d = *((device const half *) blk);
+        lo = half4(as_type<char4>(mmid_mm_q6_K::ld2x2(blk +  2 + 4*c)))*d;
+        hi = half4(as_type<char4>(mmid_mm_q6_K::ld2x2(blk + 18 + 4*c)))*d;
+    }
+};
+
+#define MM_SK_NSG 8
+
+constant short FC_mul_mm_sk_ns    [[function_constant(FC_MUL_MM_SK + 0)]]; // K slices (the grid's y)
+
+template<typename W, short F>
+kernel void kernel_mul_mm_sk(
+        constant ggml_metal_kargs_mul_mm_sk & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device       char * part,
+        device       char * cnt,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    const int nt  = args.ne11;
+    const int r0  = tgpig.x*32;
+    const int ns  = FC_mul_mm_sk_ns;
+    const int ng  = args.ne00/32;
+    const int gps = (ng + ns - 1)/ns;
+    const int gb  = tgpig.y*gps;
+    const int ge  = min(ng, gb + gps);
+
+    auto cr  = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cl0 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl1 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl2 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl3 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto d0  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d1  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d2  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d3  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d0.get_capacity(); ++e) {
+        d0[e] = 0.0f;
+        if (F > 1) { d1[e] = 0.0f; }
+        if (F > 2) { d2[e] = 0.0f; }
+        if (F > 3) { d3[e] = 0.0f; }
+    }
+
+    // the lane's K offset in a group (and of its weights) and its first token / src0 row (the layout checked at init,
+    // see has_tensor_mmid): left element 8 s + 4 c + e is token ly + 8 c, K value lx + 16 s + e; right element 16 s + 4 j + e
+    // is src0 row ly + 8 j, K value lx + 16 s + e; destination element 8 h + 4 c + e is token ly + 8 c, src0 row lx + 16 h + e
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+
+    device const char * w[4];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        w[j] = src0 + (uint64_t) min(r0 + ly + 8*j, args.ne01 - 1)*args.nb01;
+    }
+
+    // the activation rows of the lane: tokens ly and ly + 8 of each fragment (past the last token, the last token's row)
+    device const float * xr[4][2];
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            xr[f][c] = (device const float *) (src1 + (uint64_t) min(16*f + ly + 8*c, nt - 1)*args.nb11) + lx;
+        }
+    }
+
+    for (int g = gb + sgitg; g < ge; g += MM_SK_NSG) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            half4 lo;
+            half4 hi;
+            W::load(w[j], g, lx/4, lo, hi);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                cr[     4*j + i] = lo[i];
+                cr[16 + 4*j + i] = hi[i];
+            }
+        }
+
+        FOR_UNROLL (short f = 0; f < F; ++f) {
+            FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
+                FOR_UNROLL (short c = 0; c < 2; ++c) {
+                    const half4 v = half4(*((device const float4 *) (xr[f][c] + 32*g + 16*s2)));
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        if (f == 0) { cl0[8*s2 + 4*c + e] = v[e]; }
+                        if (f == 1) { cl1[8*s2 + 4*c + e] = v[e]; }
+                        if (f == 2) { cl2[8*s2 + 4*c + e] = v[e]; }
+                        if (f == 3) { cl3[8*s2 + 4*c + e] = v[e]; }
+                    }
+                }
+            }
+        }
+
+        mm.run(cl0, cr, d0);
+        if (F > 1) { mm.run(cl1, cr, d1); }
+        if (F > 2) { mm.run(cl2, cr, d2); }
+        if (F > 3) { mm.run(cl3, cr, d3); }
+    }
+
+    // the simdgroups' sums of a fragment, red[sg][16 tokens][32 rows], added up by all threads, two outputs each (8
+    // simdgroups). With K slices they go to the partial sums of the slice, [row tile][slice][token][32 rows]
+    constexpr short NO = 16*32/(32*MM_SK_NSG);
+
+    threadgroup float * red     = (threadgroup float *) shmem;
+    threadgroup uint  * arrival = (threadgroup uint  *) (red + MM_SK_NSG*16*32);
+
+    device coherent(device) float * pp = (device coherent(device) float *) part + (uint64_t) tgpig.x*FC_mul_mm_sk_ns*nt*32;
+
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short e = 0; e < 16; ++e) {
+            const short t = ly + 8*((e >> 2) & 1);
+            const short c = lx + 16*(e >> 3) + (e & 3);
+            red[(sgitg*16 + t)*32 + c] = f == 0 ? d0[e] : f == 1 ? d1[e] : f == 2 ? d2[e] : d3[e];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short o = 0; o < NO; ++o) {
+            const short i   = tiitg + o*32*MM_SK_NSG;
+            const short t   = i/32;
+            const short c   = i%32;
+            const int   tok = 16*f + t;
+
+            float sum = 0.0f;
+            FOR_UNROLL (short sg = 0; sg < MM_SK_NSG; ++sg) {
+                sum += red[(sg*16 + t)*32 + c];
+            }
+
+            if (tok < nt) {
+                if (FC_mul_mm_sk_ns == 1) {
+                    if (r0 + c < args.ne01) {
+                        *((device float *) (dst + (uint64_t) tok*args.nb1) + r0 + c) = sum;
+                    }
+                } else {
+                    pp[((uint64_t) tgpig.y*nt + tok)*32 + c] = sum;
+                }
+            }
+        }
+    }
+
+    if (FC_mul_mm_sk_ns == 1) {
+        return;
+    }
+
+    // the last threadgroup of the row tile to arrive adds the K slices up in slice order (Splash's split_reduce.h): a
+    // store reaches another threadgroup's load only between two device-scope fences, the storing thread's after it and
+    // the loading thread's before it, through coherent(device) pointers. The loads of a thread's 4 outputs of all slices
+    // are made before any is added
+    device atomic_uint * counter = (device atomic_uint *) cnt + args.cnt + tgpig.x;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_none);
+    if (tiitg == 0) {
+        *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*arrival != (uint) (FC_mul_mm_sk_ns - 1)) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    device coherent(device) float4 * pp4 = (device coherent(device) float4 *) pp;
+
+    for (int q = tiitg; q < nt*8; q += 32*MM_SK_NSG) {
+        float4 v[16];
+        FOR_UNROLL (short sl = 0; sl < 16; ++sl) {
+            if (sl < FC_mul_mm_sk_ns) {
+                v[sl] = pp4[(uint64_t) sl*nt*8 + q];
+            }
+        }
+        float4 sum = v[0];
+        FOR_UNROLL (short sl = 1; sl < 16; ++sl) {
+            if (sl < FC_mul_mm_sk_ns) {
+                sum += v[sl];
+            }
+        }
+
+        const int tok = q/8;
+        const int row = r0 + 4*(q%8);
+        device float * dj = (device float *) (dst + (uint64_t) tok*args.nb1) + row;
+        if (row + 3 < args.ne01) {
+            dj[0] = sum[0]; dj[1] = sum[1]; dj[2] = sum[2]; dj[3] = sum[3];
+        } else {
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                if (row + e < args.ne01) {
+                    dj[e] = sum[e];
+                }
+            }
+        }
+    }
+
+    if (tiitg == 0) {
+        atomic_store_explicit(counter, 0u, memory_order_relaxed);
+    }
+}
+
+typedef decltype(kernel_mul_mm_sk<mm_sk_bf16, 1>) mul_mm_sk_t;
+
+template [[host_name("kernel_mul_mm_sk_bf16_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_bf16, 1>;
+template [[host_name("kernel_mul_mm_sk_bf16_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_bf16, 2>;
+template [[host_name("kernel_mul_mm_sk_bf16_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_bf16, 3>;
+template [[host_name("kernel_mul_mm_sk_bf16_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_bf16, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 1>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4>;
+
+// the tail of a hyper-connection mixer of 4 streams on the matrix units (ggml_metal_op_hc_pre_mm_encode): the SCALE output,
+// silu of its first 256 rows, the up projection [256 -> 4*n_embd] and the gated mean of the streams. A threadgroup computes
+// the gates of 8 columns of each stream (a 32-row tile of the up projection whose row 8 s + e is stream s, column e) for
+// all tokens in fragments of 16, its 8 simdgroups one 32-wide K group each, the layout of kernel_mul_mm_sk; the silu
+// inputs are made in registers as half. The epilogue adds the simdgroups up, gates the 4 streams and averages them
+template<typename W, short F>
+kernel void kernel_hc_pre_mm_sk(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_r,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst_s,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tgpg [[threadgroups_per_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short nth = 32*MM_SK_NSG;
+
+    const int nt = args.nt;
+    const int c0 = tgpig.x*8;
+
+    // the SCALE output, a slice a threadgroup
+    for (int i = tgpig.x*nth + tiitg; i < args.n_li*nt; i += tgpg.x*nth) {
+        const int t = i / args.n_li;
+        const int k = i % args.n_li;
+        const float r = *(device const float *) (src_r + k*sizeof(float) + t*args.nb_r1);
+        *(device float *) (dst_s + k*sizeof(float) + t*args.nb_s1) = args.s_scale*r + args.s_bias;
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto cr  = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cl0 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl1 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl2 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cl3 = mm.template get_left_input_cooperative_tensor<half, half, float>();
+    auto d0  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d1  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d2  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+    auto d3  = mm.template get_destination_cooperative_tensor<decltype(cl0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d0.get_capacity(); ++e) {
+        d0[e] = 0.0f;
+        if (F > 1) { d1[e] = 0.0f; }
+        if (F > 2) { d2[e] = 0.0f; }
+        if (F > 3) { d3[e] = 0.0f; }
+    }
+
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+    const short g  = sgitg;
+
+    // the weights of tile row ly + 8 j: stream j, column c0 + ly
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        half4 lo;
+        half4 hi;
+        W::load(src_w + (uint64_t) (j*args.n_embd + c0 + ly)*args.nb_w1, g, lx/4, lo, hi);
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            cr[     4*j + i] = lo[i];
+            cr[16 + 4*j + i] = hi[i];
+        }
+    }
+
+    // the silu inputs of tokens ly and ly + 8 of each fragment (past the last token, the last token's)
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            device const float4 * y = (device const float4 *) (src_r + (uint64_t) min(16*f + ly + 8*c, nt - 1)*args.nb_r1) + (32*g + lx)/4;
+            FOR_UNROLL (short s2 = 0; s2 < 2; ++s2) {
+                const float4 u = args.s_scale*y[4*s2] + args.s_bias;
+                const half4  v = half4(u/(1.0f + exp(-u)));
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    if (f == 0) { cl0[8*s2 + 4*c + e] = v[e]; }
+                    if (f == 1) { cl1[8*s2 + 4*c + e] = v[e]; }
+                    if (f == 2) { cl2[8*s2 + 4*c + e] = v[e]; }
+                    if (f == 3) { cl3[8*s2 + 4*c + e] = v[e]; }
+                }
+            }
+        }
+    }
+
+    mm.run(cl0, cr, d0);
+    if (F > 1) { mm.run(cl1, cr, d1); }
+    if (F > 2) { mm.run(cl2, cr, d2); }
+    if (F > 3) { mm.run(cl3, cr, d3); }
+
+    // the simdgroups' gates of a fragment, red[sg][16 tokens][32 tile rows]; 128 threads gate and average the 4 streams of
+    // one (token, column) each
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short e = 0; e < 16; ++e) {
+            const short t = ly + 8*((e >> 2) & 1);
+            const short c = lx + 16*(e >> 3) + (e & 3);
+            red[(sgitg*16 + t)*32 + c] = f == 0 ? d0[e] : f == 1 ? d1[e] : f == 2 ? d2[e] : d3[e];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg < 128) {
+            const short t   = tiitg/8;
+            const short el  = tiitg%8;
+            const int   tok = 16*f + t;
+            if (tok < nt) {
+                device const char * xp = src_x + (c0 + el)*sizeof(float) + (uint64_t) tok*args.nb_x2;
+
+                float res = 0.0f;
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    float gate = 0.0f;
+                    FOR_UNROLL (short sg = 0; sg < MM_SK_NSG; ++sg) {
+                        gate += red[(sg*16 + t)*32 + 8*s + el];
+                    }
+                    res = fma(*(device const float *) (xp + s*args.nb_x1), 1.0f/(1.0f + exp(-gate)), res);
+                }
+
+                *(device float *) (dst + (c0 + el)*sizeof(float) + (uint64_t) tok*args.nb_d1) = args.p_scale*res;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm_sk<mm_sk_bf16, 1>) hc_pre_mm_sk_t;
+
+template [[host_name("kernel_hc_pre_mm_sk_bf16_f1")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_bf16, 1>;
+template [[host_name("kernel_hc_pre_mm_sk_bf16_f2")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_bf16, 2>;
+template [[host_name("kernel_hc_pre_mm_sk_bf16_f3")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_bf16, 3>;
+template [[host_name("kernel_hc_pre_mm_sk_bf16_f4")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_bf16, 4>;
+template [[host_name("kernel_hc_pre_mm_sk_q8_0_f1")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_q8_0, 1>;
+template [[host_name("kernel_hc_pre_mm_sk_q8_0_f2")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_q8_0, 2>;
+template [[host_name("kernel_hc_pre_mm_sk_q8_0_f3")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_q8_0, 3>;
+template [[host_name("kernel_hc_pre_mm_sk_q8_0_f4")]] kernel hc_pre_mm_sk_t kernel_hc_pre_mm_sk<mm_sk_q8_0, 4>;
+
+// the skinny mat-mul of kernel_mul_mm_sk reading half activations from device memory as the matmul's left operand
+// (Splash's matrix tile), whole 16-row fragments of a buffer that holds them (the skinny mixer path's xh rows, see
+// GGML_METAL_SK_XH_OFFS). FC_mul_mm_sk_epi: 0 dst = the products; 1 the mixer down projection's epilogue, dst = the SCALE
+// output s_scale*r + s_bias and silu of its first n_lo rows as half rows of ld_lo values (lo, the tail's input)
+constant short FC_mul_mm_sk_epi [[function_constant(FC_MUL_MM_SK + 6)]];
+
+static inline void mm_skh_store(constant ggml_metal_kargs_mul_mm_sk & args, device char * dst, device half * lo, int tok, int row, float r) {
+    if (FC_mul_mm_sk_epi == 1) {
+        const float u = args.s_scale*r + args.s_bias;
+        *((device float *) (dst + (uint64_t) tok*args.nb1) + row) = u;
+        if (row < args.n_lo) {
+            lo[(uint64_t) tok*args.ld_lo + row] = (half) (u/(1.0f + exp(-u)));
+        }
+    } else {
+        *((device float *) (dst + (uint64_t) tok*args.nb1) + row) = r;
+    }
+}
+
+constant bool FC_mul_mm_skh_fs [[function_constant(FC_MUL_MM_SK + 8)]]; // simdgroups split fragments x K parts
+
+// kernel_mul_mm_skh with FC_mul_mm_skh_fs: simdgroup sgitg takes fragment sgitg % F4 (F rounded up to a power of two) and
+// K part sgitg / F4 of 8/F4 of the slice's groups, so every fragment's parts meet in threadgroup memory at once (one
+// barrier instead of two a fragment); each group's weights are decoded once a fragment instead of once
+template<typename W, short F>
+static void mul_mm_skh_fs(
+        constant ggml_metal_kargs_mul_mm_sk & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device       char * part,
+        device       char * cnt,
+        device       char * lo_buf,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiitg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short F4 = F == 3 ? 4 : F;
+    constexpr short NP = 8/F4;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    const int nt  = args.ne11;
+    const int r0  = tgpig.x*32;
+    const int ns  = FC_mul_mm_sk_ns;
+    const int ng  = args.ne00/32;
+    const int gps = (ng + ns - 1)/ns;
+    const int gb  = tgpig.y*gps;
+    const int ge  = min(ng, gb + gps);
+
+    const short f  = sgitg % F4;
+    const short kp = sgitg / F4;
+
+    device half * xh = (device half *) src1;
+    device half * lo = (device half *) lo_buf;
+
+    const array<int, 2> strides({1, args.ne00});
+    auto a0 = tensor(xh, extents<int32_t, 32, 16>(), strides);
+
+    auto cr = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto d  = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d.get_capacity(); ++e) {
+        d[e] = 0.0f;
+    }
+
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+
+    device const char * w[4];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        w[j] = src0 + (uint64_t) min(r0 + ly + 8*j, args.ne01 - 1)*args.nb01;
+    }
+
+    // a fragment past the last token (F = 3) reads padding rows of the half buffer and computes rows no one reads
+    device half * xf = xh + (uint64_t) (16*f)*args.ne00;
+
+    for (int g = gb + kp; g < ge; g += NP) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            half4 lw;
+            half4 hw;
+            W::load(w[j], g, lx/4, lw, hw);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                cr[     4*j + i] = lw[i];
+                cr[16 + 4*j + i] = hw[i];
+            }
+        }
+
+        auto a = tensor(xf + 32*g, extents<int32_t, 32, 16>(), strides);
+        mm.run(a, cr, d);
+    }
+
+    // the parts: red[f][kp][16 tokens][32 rows]
+    threadgroup float * red     = (threadgroup float *) shmem;
+    threadgroup uint  * arrival = (threadgroup uint  *) (red + 8*16*32);
+
+    FOR_UNROLL (short e = 0; e < 16; ++e) {
+        const short t = ly + 8*((e >> 2) & 1);
+        const short c = lx + 16*(e >> 3) + (e & 3);
+        red[((f*NP + kp)*16 + t)*32 + c] = d[e];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device coherent(device) float * pp = (device coherent(device) float *) part + (uint64_t) tgpig.x*ns*nt*32;
+
+    for (short o = tiitg; o < F4*16*32; o += 256) {
+        const short ff  = o/512;
+        const short t   = (o%512)/32;
+        const short c   = o%32;
+        const int   tok = 16*ff + t;
+        if (ff >= F || tok >= nt) {
+            continue;
+        }
+
+        float sum = 0.0f;
+        FOR_UNROLL (short p = 0; p < NP; ++p) {
+            sum += red[((ff*NP + p)*16 + t)*32 + c];
+        }
+
+        if (ns == 1) {
+            if (r0 + c < args.ne01) {
+                mm_skh_store(args, dst, lo, tok, r0 + c, sum);
+            }
+        } else {
+            pp[((uint64_t) tgpig.y*nt + tok)*32 + c] = sum;
+        }
+    }
+
+    if (ns == 1) {
+        return;
+    }
+
+    device atomic_uint * counter = (device atomic_uint *) cnt + args.cnt + tgpig.x;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_none);
+    if (tiitg == 0) {
+        *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*arrival != (uint) (ns - 1)) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    device coherent(device) float4 * pp4 = (device coherent(device) float4 *) pp;
+
+    for (int q = tiitg; q < nt*8; q += 256) {
+        float4 v[16];
+        FOR_UNROLL (short sl = 0; sl < 16; ++sl) {
+            if (sl < ns) {
+                v[sl] = pp4[(uint64_t) sl*nt*8 + q];
+            }
+        }
+        float4 sum = v[0];
+        FOR_UNROLL (short sl = 1; sl < 16; ++sl) {
+            if (sl < ns) {
+                sum += v[sl];
+            }
+        }
+
+        const int tok = q/8;
+        const int row = r0 + 4*(q%8);
+        FOR_UNROLL (short e = 0; e < 4; ++e) {
+            if (row + e < args.ne01) {
+                mm_skh_store(args, dst, lo, tok, row + e, sum[e]);
+            }
+        }
+    }
+
+    if (tiitg == 0) {
+        atomic_store_explicit(counter, 0u, memory_order_relaxed);
+    }
+}
+
+template<typename W, short F>
+kernel void kernel_mul_mm_skh(
+        constant ggml_metal_kargs_mul_mm_sk & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device       char * part,
+        device       char * cnt,
+        device       char * lo_buf,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    if (FC_mul_mm_skh_fs) {
+        mul_mm_skh_fs<W, F>(args, src0, src1, dst, part, cnt, lo_buf, shmem, tgpig, tiitg, tiisg, sgitg);
+        return;
+    }
+
+    constexpr short NSG = MM_SK_NSG;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    const int nt  = args.ne11;
+    const int r0  = tgpig.x*32;
+    const int ns  = FC_mul_mm_sk_ns;
+    const int ng  = args.ne00/32;
+    const int gps = (ng + ns - 1)/ns;
+    const int gb  = tgpig.y*gps;
+    const int ge  = min(ng, gb + gps);
+
+    device half * xh = (device half *) src1;
+    device half * lo = (device half *) lo_buf;
+
+    const array<int, 2> strides({1, args.ne00});
+    auto a0 = tensor(xh, extents<int32_t, 32, 16>(), strides);
+
+    auto cr = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto d0 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d1 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d2 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d3 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d0.get_capacity(); ++e) {
+        d0[e] = 0.0f;
+        if (F > 1) { d1[e] = 0.0f; }
+        if (F > 2) { d2[e] = 0.0f; }
+        if (F > 3) { d3[e] = 0.0f; }
+    }
+
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+
+    device const char * w[4];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        w[j] = src0 + (uint64_t) min(r0 + ly + 8*j, args.ne01 - 1)*args.nb01;
+    }
+
+    for (int g = gb + sgitg; g < ge; g += NSG) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            half4 lw;
+            half4 hw;
+            W::load(w[j], g, lx/4, lw, hw);
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                cr[     4*j + i] = lw[i];
+                cr[16 + 4*j + i] = hw[i];
+            }
+        }
+
+        FOR_UNROLL (short f = 0; f < F; ++f) {
+            auto a = tensor(xh + 32*g + (uint64_t) (16*f)*args.ne00, extents<int32_t, 32, 16>(), strides);
+            if (f == 0) { mm.run(a, cr, d0); }
+            if (f == 1) { mm.run(a, cr, d1); }
+            if (f == 2) { mm.run(a, cr, d2); }
+            if (f == 3) { mm.run(a, cr, d3); }
+        }
+    }
+
+    // the simdgroups' sums, then the K slices as kernel_mul_mm_sk
+    constexpr short NO = 16*32/(32*NSG);
+
+    threadgroup float * red     = (threadgroup float *) shmem;
+    threadgroup uint  * arrival = (threadgroup uint  *) (red + NSG*16*32);
+
+    device coherent(device) float * pp = (device coherent(device) float *) part + (uint64_t) tgpig.x*ns*nt*32;
+
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short e = 0; e < 16; ++e) {
+            const short t = ly + 8*((e >> 2) & 1);
+            const short c = lx + 16*(e >> 3) + (e & 3);
+            red[(sgitg*16 + t)*32 + c] = f == 0 ? d0[e] : f == 1 ? d1[e] : f == 2 ? d2[e] : d3[e];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short o = 0; o < NO; ++o) {
+            const short i   = tiitg + o*32*NSG;
+            const short t   = i/32;
+            const short c   = i%32;
+            const int   tok = 16*f + t;
+
+            float sum = 0.0f;
+            FOR_UNROLL (short sg = 0; sg < NSG; ++sg) {
+                sum += red[(sg*16 + t)*32 + c];
+            }
+
+            if (tok < nt) {
+                if (ns == 1) {
+                    if (r0 + c < args.ne01) {
+                        mm_skh_store(args, dst, lo, tok, r0 + c, sum);
+                    }
+                } else {
+                    pp[((uint64_t) tgpig.y*nt + tok)*32 + c] = sum;
+                }
+            }
+        }
+    }
+
+    if (ns == 1) {
+        return;
+    }
+
+    device atomic_uint * counter = (device atomic_uint *) cnt + args.cnt + tgpig.x;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_none);
+    if (tiitg == 0) {
+        *arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*arrival != (uint) (ns - 1)) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    device coherent(device) float4 * pp4 = (device coherent(device) float4 *) pp;
+
+    for (int q = tiitg; q < nt*8; q += 32*NSG) {
+        float4 v[16];
+        FOR_UNROLL (short sl = 0; sl < 16; ++sl) {
+            if (sl < ns) {
+                v[sl] = pp4[(uint64_t) sl*nt*8 + q];
+            }
+        }
+        float4 sum = v[0];
+        FOR_UNROLL (short sl = 1; sl < 16; ++sl) {
+            if (sl < ns) {
+                sum += v[sl];
+            }
+        }
+
+        const int tok = q/8;
+        const int row = r0 + 4*(q%8);
+        FOR_UNROLL (short e = 0; e < 4; ++e) {
+            if (row + e < args.ne01) {
+                mm_skh_store(args, dst, lo, tok, row + e, sum[e]);
+            }
+        }
+    }
+
+    if (tiitg == 0) {
+        atomic_store_explicit(counter, 0u, memory_order_relaxed);
+    }
+}
+
+typedef decltype(kernel_mul_mm_skh<mm_sk_bf16, 1>) mul_mm_skh_t;
+
+template [[host_name("kernel_mul_mm_skh_bf16_f1")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_bf16, 1>;
+template [[host_name("kernel_mul_mm_skh_bf16_f2")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_bf16, 2>;
+template [[host_name("kernel_mul_mm_skh_bf16_f3")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_bf16, 3>;
+template [[host_name("kernel_mul_mm_skh_bf16_f4")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_bf16, 4>;
+template [[host_name("kernel_mul_mm_skh_q8_0_f1")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_q8_0, 1>;
+template [[host_name("kernel_mul_mm_skh_q8_0_f2")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_q8_0, 2>;
+template [[host_name("kernel_mul_mm_skh_q8_0_f3")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_q8_0, 3>;
+template [[host_name("kernel_mul_mm_skh_q8_0_f4")]] kernel mul_mm_skh_t kernel_mul_mm_skh<mm_sk_q8_0, 4>;
+
+// the mixer tail of kernel_hc_pre_mm_sk reading silu(lo) as half rows of 256 values from device memory as the matmul's
+// left operand (written by kernel_mul_mm_skh's mixer epilogue), whole 16-row fragments; the SCALE output is written there too
+constant bool FC_hc_pre_mm_skh_xh [[function_constant(FC_MUL_MM_SK + 7)]]; // the streams to gate as half rows (xh) of 4*n_embd
+
+template<typename W, short F>
+kernel void kernel_hc_pre_mm_skh(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_lo,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    // the 8 simdgroups: fragment f = sgitg % F4 of F4 (F rounded up to a power of two), K part sgitg / F4 of 8/F4, each
+    // part 8/(8/F4) = F4 of the 8 K groups; every fragment's parts meet in threadgroup memory at once
+    constexpr short F4 = F == 3 ? 4 : F;
+    constexpr short NP = 8/F4; // K parts a fragment
+
+    const int nt = args.nt;
+    const int c0 = tgpig.x*8;
+
+    const short f  = sgitg % F4;
+    const short kp = sgitg / F4;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    device half * lo = (device half *) src_lo;
+
+    const array<int, 2> strides({1, 256});
+    auto a0 = tensor(lo, extents<int32_t, 32, 16>(), strides);
+
+    auto cr = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto d  = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d.get_capacity(); ++e) {
+        d[e] = 0.0f;
+    }
+
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+
+    // a fragment past the last token (F = 3) only computes rows no one reads
+    FOR_UNROLL (short i = 0; i < F4; ++i) {
+        const short g = kp*F4 + i;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            half4 lw;
+            half4 hw;
+            W::load(src_w + (uint64_t) (j*args.n_embd + c0 + ly)*args.nb_w1, g, lx/4, lw, hw);
+            FOR_UNROLL (short q = 0; q < 4; ++q) {
+                cr[     4*j + q] = lw[q];
+                cr[16 + 4*j + q] = hw[q];
+            }
+        }
+
+        auto a = tensor(lo + 32*g + (uint64_t) (16*min((int) f, F - 1))*256, extents<int32_t, 32, 16>(), strides);
+        mm.run(a, cr, d);
+    }
+
+    // the parts: red[f][kp][16 tokens][32 tile rows]
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    FOR_UNROLL (short e = 0; e < 16; ++e) {
+        const short t = ly + 8*((e >> 2) & 1);
+        const short c = lx + 16*(e >> 3) + (e & 3);
+        red[((f*NP + kp)*16 + t)*32 + c] = d[e];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // F4*16 tokens x 8 columns, two a thread at F4 = 4
+    for (short o = tiitg; o < F4*16*8; o += 256) {
+        const short ff  = o/128;
+        const short t   = (o%128)/8;
+        const short el  = o%8;
+        const int   tok = 16*ff + t;
+        if (ff >= F || tok >= nt) {
+            continue;
+        }
+
+        device const char * xp = src_x + (c0 + el)*sizeof(float) + (uint64_t) tok*args.nb_x2;
+        device const half * xq = (device const half *) src_x + (uint64_t) tok*4*args.n_embd + c0 + el;
+
+        float res = 0.0f;
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            float gate = 0.0f;
+            FOR_UNROLL (short p = 0; p < NP; ++p) {
+                gate += red[((ff*NP + p)*16 + t)*32 + 8*s + el];
+            }
+            const float xv = FC_hc_pre_mm_skh_xh ? (float) xq[s*args.n_embd] : *(device const float *) (xp + s*args.nb_x1);
+            res = fma(xv, 1.0f/(1.0f + exp(-gate)), res);
+        }
+
+        *(device float *) (dst + (c0 + el)*sizeof(float) + (uint64_t) tok*args.nb_d1) = args.p_scale*res;
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm_skh<mm_sk_bf16, 1>) hc_pre_mm_skh_t;
+
+template [[host_name("kernel_hc_pre_mm_skh_bf16_f1")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_bf16, 1>;
+template [[host_name("kernel_hc_pre_mm_skh_bf16_f2")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_bf16, 2>;
+template [[host_name("kernel_hc_pre_mm_skh_bf16_f3")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_bf16, 3>;
+template [[host_name("kernel_hc_pre_mm_skh_bf16_f4")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_bf16, 4>;
+template [[host_name("kernel_hc_pre_mm_skh_q8_0_f1")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 1>;
+template [[host_name("kernel_hc_pre_mm_skh_q8_0_f2")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 2>;
+template [[host_name("kernel_hc_pre_mm_skh_q8_0_f3")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 3>;
+template [[host_name("kernel_hc_pre_mm_skh_q8_0_f4")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 4>;
 #endif // GGML_METAL_HAS_TENSOR

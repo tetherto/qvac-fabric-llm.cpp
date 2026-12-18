@@ -70,6 +70,9 @@ struct llama_model_loader {
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    // a 3D expert weight gets one more expert slot (ne[2] + 1) when its buffer type copies it in at load and changes its
+    // layout (a GPU extra type, e.g. the Metal repack buffer); the file fills the first ne[2] experts, the model the last
+    static const int TENSOR_PAD_EXPERT      = 1 << 6;
 
     int n_kv      = 0;
     int n_tensors = 0;

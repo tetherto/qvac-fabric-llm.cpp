@@ -542,9 +542,10 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
 // (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
 // 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection.
-// 4 streams take kernel_hc_pre_mm_mma, on the matrix units, to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens (see
-// ggml-metal-fusion.h); where the encoder cannot take it (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the
-// groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens unfused
+// 4 streams take kernel_hc_pre_mm_mma (simdgroup MMA) or kernel_hc_pre_mm_sk (the M5's matrix units, from 9 tokens), to
+// GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens (see ggml-metal-fusion.h); where the encoder cannot take them
+// (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS
+// tokens unfused
 
 static bool ggml_metal_fusion_check_hc_pre_mm(
         const ggml_metal_fusion      * fusion,
@@ -626,7 +627,8 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
 // MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE: the whole Qwen4 hyper-connection mixer after its norm. The
 // down projection [hc*n_embd -> 256 + hc] runs few threadgroups (one per 8 output rows), so it splits K over the grid
 // and the tail (kernel_hc_pre_mm_mma) adds the partial sums up as it reads them. The down projection must feed only the
-// SCALE; the encoder falls back to the mat-mul alone when it does not split (ggml_metal_op_mul_mat_mma_nsplit)
+// SCALE; the encoder falls back to the mat-mul alone when it does not split (ggml_metal_op_mul_mat_mma_nsplit). After the
+// combine + norm (GGML_METAL_FUSION_HC_POST_NORM) the skinny mixer path takes the group (ggml_metal_op_sk_mix_check)
 static bool ggml_metal_fusion_check_hc_mix(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
@@ -644,7 +646,7 @@ static bool ggml_metal_fusion_check_hc_mix(
 
     if (sc->src[0] != down || down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
         (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[2] != 1 || w->ne[3] != 1 ||
-        xd->type != GGML_TYPE_F32 || xd->ne[2] != 1 || xd->ne[3] != 1 || !ggml_metal_op_mul_mat_use_mma(down) ||
+        xd->type != GGML_TYPE_F32 || xd->ne[2] != 1 || xd->ne[3] != 1 ||
         x->ne[1] != 4 || pre->ne[0] % 8 != 0 || node_idxs[idx + 1] != node_idxs[idx] + 1) {
         return false;
     }
@@ -1559,6 +1561,15 @@ static const std::vector<ggml_op> ops_topk_moe_norm_scale = {
     GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
     GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE
 };
+// the same with the ids appended a column of extra ids (CONCAT along the slots), as build_moe_ffn's extra ids do
+static const std::vector<ggml_op> ops_topk_moe_norm_cat = {
+    GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
+    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_CONCAT
+};
+static const std::vector<ggml_op> ops_topk_moe_norm_scale_cat = {
+    GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
+    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE, GGML_OP_CONCAT
+};
 static const std::vector<ggml_op> ops_topk_moe_norm_bias = {
     GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
     GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_RESHAPE
@@ -1624,7 +1635,10 @@ static bool ggml_metal_fusion_check_topk_moe(
     GGML_ASSERT(fusion->ops.size() >= 3);
     GGML_UNUSED(nodes);
 
-    const int n_ops = (int) fusion->ops.size();
+    // a trailing CONCAT appends the extra ids to the selected ones; the routing pattern is the nodes before it
+    const bool with_cat = fusion->ops.back() == GGML_OP_CONCAT;
+
+    const int n_ops = (int) fusion->ops.size() - (with_cat ? 1 : 0);
 
     bool with_norm = false;
     for (int j = 0; j < n_ops; ++j) {
@@ -1653,7 +1667,7 @@ static bool ggml_metal_fusion_check_topk_moe(
     }
 
     const int raw_count = raw_end - raw_start + 1;
-    if (raw_count != (int) ops_all.size()) {
+    if (raw_count + (with_cat ? 1 : 0) != (int) ops_all.size()) {
         return false;
     }
 
@@ -1788,13 +1802,32 @@ static bool ggml_metal_fusion_check_topk_moe(
         return false;
     }
 
-    const int outputs[2] = { raw_start + ids_off, raw_end };
-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 2)) {
+    // the concat follows the routing directly: [ids | extra] along the slots, with one I32 extra id per row
+    const ggml_tensor * cat = nullptr;
+    if (with_cat) {
+        if (node_idxs[idx + n_ops] != raw_end + 1) {
+            return false;
+        }
+        cat = gf->nodes[raw_end + 1];
+        const ggml_tensor * extra = cat->src[1];
+        if (cat->op != GGML_OP_CONCAT || cat->src[0] != ids || ggml_get_op_params_i32(cat, 0) != 0 ||
+            cat->type != GGML_TYPE_I32 || !ggml_is_contiguous(cat) ||
+            cat->ne[0] != n_expert_used + 1 || cat->ne[1] != n_tokens || cat->ne[2] != 1 || cat->ne[3] != 1 ||
+            extra == nullptr || extra->type != GGML_TYPE_I32 || !ggml_is_contiguous(extra) ||
+            extra->ne[0] != 1 || extra->ne[1] != n_tokens || extra->ne[2] != 1 || extra->ne[3] != 1) {
+            return false;
+        }
+        raw_idxs[raw_count] = raw_end + 1;
+    }
+
+    // the ids are an output, or internal when the concat consumes them
+    const int outputs[2] = { with_cat ? raw_end + 1 : raw_start + ids_off, raw_end };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count + (with_cat ? 1 : 0), ops_all.data(), outputs, 2)) {
         return false;
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!logits->data || !out->data || !ids->data) {
+        if (!logits->data || !out->data || !ids->data || (cat && (!cat->data || !cat->src[1]->data))) {
             return false;
         }
     }
@@ -1874,7 +1907,11 @@ static bool ggml_metal_fusion_match_moe_reduce(
         return false;
     }
 
-    if (!ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
+    // the expert outputs of a token are contiguous; the tokens may be further apart (a slot after them that the sum leaves
+    // out, such as the shared expert slot of build_moe_ffn's extra ids)
+    if (experts->nb[0] != sizeof(float) || experts->nb[1] != n_embd*sizeof(float) ||
+        experts->nb[2] < n_expert_used*experts->nb[1] || experts->nb[2] % sizeof(float) != 0 ||
+        !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
         return false;
     }
 
@@ -2159,7 +2196,9 @@ static bool ggml_metal_fusion_check_moe_srt(
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * down = nodes[3];
 
-    // the same ids and the same number of experts: the tile list and the pair map of the sort depend on both
+    // the down pass reads the gate/up pass's tile list and grids at offsets sized by its own expert count
+    // (ggml_metal_op_mul_mat_id_max_tiles): the weights must hold the same number of experts (TENSOR_PAD_EXPERT pads each
+    // weight on its own buffer type, so the shared expert slot can be on gate/up and not on down)
     if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
         down->src[0]->ne[2] != gate->src[0]->ne[2] ||
         !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
@@ -3520,6 +3559,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_scale,               {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm,                {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale,          {1}, true, ggml_metal_fusion_check_topk_moe },
+    // the weights (the DIV, or the SCALE) are an output too: the concat ends these
+    { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_cat,            {1, 5}, true, ggml_metal_fusion_check_topk_moe },
+    { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale_cat,      {1, 6}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_bias,           {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale_bias,     {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sp,                  {3}, true, ggml_metal_fusion_check_topk_moe },
@@ -4049,6 +4091,39 @@ void ggml_metal_fusion_add_alloc_deps(
         add_alloc_dep(user_data, mul->src[0]->src[0], gated);
         add_alloc_dep(user_data, mul->src[1], gated);
         add_alloc_dep(user_data, act->src[0], gated);
+    }
+
+    // the gated RMS norm of a deferred GDN's output heads, which the GDN kernel makes (FC_gdn_deferred_norm, see
+    // ggml_metal_op_gated_delta_net_deferred): its output is written while the kernel still reads the GDN's inputs and
+    // writes its outputs, so they stay alive until it (the encoder also checks that their memory is apart)
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * gdn = gf->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET_DEFERRED) {
+            continue;
+        }
+        for (int j = i + 1; j < gf->n_nodes && j < i + 24; ++j) {
+            ggml_tensor * nrm = gf->nodes[j];
+            if (nrm->op != GGML_OP_RMS_NORM || (nrm->src[0] != gdn && nrm->src[0]->view_src != gdn)) {
+                continue;
+            }
+            // the MUL by the gate of the MUL by the weight
+            ggml_tensor * out = nullptr;
+            for (int k = j + 1; k < gf->n_nodes && k < j + 8 && out == nullptr; ++k) {
+                ggml_tensor * m = gf->nodes[k];
+                if (m->op == GGML_OP_MUL && m->src[0]->op == GGML_OP_MUL && m->src[0]->src[0] == nrm) {
+                    out = m;
+                }
+            }
+            if (out) {
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (gdn->src[s]) {
+                        add_alloc_dep(user_data, gdn->src[s], out);
+                    }
+                }
+                add_alloc_dep(user_data, gdn, out);
+            }
+            break;
+        }
     }
 
     for (int i = 0; i < gf->n_nodes; ++i) {

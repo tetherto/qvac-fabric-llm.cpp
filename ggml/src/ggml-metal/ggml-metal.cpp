@@ -306,8 +306,9 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
                 const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
-                const size_t extra = std::max(ggml_metal_op_mul_mat_extra_splitk(tensor, props->has_tensor),
-                        props->has_simdgroup_mm ? ggml_metal_op_mul_mat_extra_splitk_mma(tensor, props->gpu_family) : 0);
+                const size_t extra = std::max({ ggml_metal_op_mul_mat_extra_splitk(tensor, props->has_tensor),
+                        props->has_simdgroup_mm ? ggml_metal_op_mul_mat_extra_splitk_mma(tensor, props->gpu_family) : 0,
+                        ggml_metal_op_mul_mat_extra_sk(tensor, props->has_tensor_mmid) });
                 if (extra > 0) {
                     res = GGML_PAD(res, 256) + extra;
                 }
@@ -326,6 +327,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 if (mm && mm->op == GGML_OP_MUL_MAT_ID && mm->src[0] && mm->src[2]) {
                     res += ggml_metal_op_mul_mat_id_extra_tpe(mm);
                     res += ggml_metal_op_mul_mat_id_extra_ids(mm);
+                    res += ggml_metal_op_mul_mat_id_extra_in_half(mm);
                 }
             } break;
         case GGML_OP_FLASH_ATTN_EXT:

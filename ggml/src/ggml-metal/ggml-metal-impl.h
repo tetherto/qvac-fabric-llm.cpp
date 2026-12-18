@@ -185,6 +185,9 @@
 #define FC_HC_PRE_MM                   2800
 #define FC_TOP_K_ROWS                  2900
 #define FC_LIGHTNING_INDEXER_ROWS      3000
+#define FC_MUL_MM_SK                   3100
+#define FC_HC_POST_NORM                3200
+#define FC_MUL_MM_ID_GRP               3300
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -720,6 +723,11 @@ typedef struct {
 
 typedef struct {
     int32_t  nrows;
+    // the attention gate (FC_flash_attn_ext_vec_reduce_gate): output row r, head r % ne1 of token r / ne1, is also written
+    // multiplied by sigmoid of its gate row at token*nbg2 + head*nbg1
+    int32_t  ne1;
+    uint64_t nbg1;
+    uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
 typedef struct {
@@ -829,6 +837,24 @@ typedef struct {
     uint64_t nbi1;
 } ggml_metal_kargs_mul_mv_ext;
 
+// the skinny mat-mul on the matrix units (kernel_mul_mm_sk, see ggml_metal_op_mul_mat_sk): src0 [ne00, ne01] (bf16 or q8_0
+// rows) times src1 [ne00, ne11] (f32 rows, ne11 <= 64) in K slices along the grid's y dimension
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb1;  // dst: bytes between tokens
+    int32_t  cnt;  // K slices: the first count of the dispatch's slot (GGML_METAL_SK_CNT_SLOTS)
+    // the mixer epilogue (kernel_mul_mm_skh, FC_MUL_MM_SK + 6): dst is the SCALE output s_scale*r + s_bias, and the silu of
+    // its first n_lo rows goes to half rows of ld_lo values
+    float    s_scale;
+    float    s_bias;
+    int32_t  n_lo;
+    int32_t  ld_lo;
+} ggml_metal_kargs_mul_mm_sk;
+
 typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
@@ -837,7 +863,18 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    // the indirect grids of the sorted passes after the tile list (u32 index ig_off): {ig_x0, 1, tiles}, then
+    // {ig_x1, 1, tiles} (0: not written)
+    int32_t  ig_off;
+    int32_t  ig_x0;
+    int32_t  ig_x1;
 } ggml_metal_kargs_mul_mm_id_map0;
+
+// kernel_mul_mm_id_in_half: rows of ne10 f32 values nb_src bytes apart as dense half rows
+typedef struct {
+    int32_t  ne10;
+    uint64_t nb_src;
+} ggml_metal_kargs_mul_mm_id_in_half;
 
 typedef struct {
     int32_t  ne0;
@@ -1609,7 +1646,38 @@ typedef struct {
     int32_t  gates; // 1 => g and beta are raw: g = softplus(g + dt) * a, beta = sigmoid(beta)
     int32_t  n_idx; // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify), + 2 if ragged
     int32_t  ragged; // 1 => the row ends with {tok_off, n_tok}: the tokens of the seq in the one sequence axis of the inputs
+    // FC_gdn_deferred_norm: the gated RMS norm of the output heads, sigmoid(z)*((y*scale)*w), made by the last threadgroup
+    // of each head (see GGML_METAL_GDN_CNT_SLOTS)
+    int32_t  norm_cnt; // the first count of the dispatch's slot
+    float    norm_eps;
+    uint64_t nbz1;     // z: bytes between heads and between tokens
+    uint64_t nbz2;
+    uint64_t nbo1;     // the normed output: bytes between heads and between tokens
+    uint64_t nbo2;
 } ggml_metal_kargs_gated_delta_net_deferred;
+
+// the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
+// context: GGML_METAL_GDN_CNT_SLOTS slots of GGML_METAL_GDN_CNT_PER_SLOT counts (seqs x heads), the slot of a dispatch
+// its graph node modulo the slots. the last threadgroup zeroes its count again
+#define GGML_METAL_GDN_CNT_SLOTS    16
+#define GGML_METAL_GDN_CNT_PER_SLOT 4096
+
+// the counts of the K slices of the skinny mat-muls (kernel_mul_mm_sk), one a 32-row tile, after the GDN counts in the
+// same context buffer: a dispatch's slot is its graph node modulo the slots, the last threadgroup of a tile zeroes its count
+#define GGML_METAL_SK_CNT_BASE     (GGML_METAL_GDN_CNT_SLOTS*GGML_METAL_GDN_CNT_PER_SLOT)
+#define GGML_METAL_SK_CNT_SLOTS    32
+#define GGML_METAL_SK_CNT_PER_SLOT 64
+#define GGML_METAL_CNT_TOTAL       (GGML_METAL_SK_CNT_BASE + GGML_METAL_SK_CNT_SLOTS*GGML_METAL_SK_CNT_PER_SLOT)
+
+// the skinny mixer path's half rows, in the same context buffer after the counts (bytes): the normed streams of a
+// hyper-connection mixer (64 tokens of up to GGML_METAL_SK_XH_LD_MAX values), then the silu of its down rows (64 tokens of
+// up to GGML_METAL_SK_LO_LD_MAX). Fragments of 16 tokens read whole rows past the last token, never past the region. One
+// mixer at a time uses them: each depends on the one before
+#define GGML_METAL_SK_XH_OFFS    (((GGML_METAL_CNT_TOTAL*4 + 255)/256)*256)
+#define GGML_METAL_SK_XH_LD_MAX  16384
+#define GGML_METAL_SK_LO_OFFS    (GGML_METAL_SK_XH_OFFS + 64*GGML_METAL_SK_XH_LD_MAX*2)
+#define GGML_METAL_SK_LO_LD_MAX  1024
+#define GGML_METAL_CTX_BUF_BYTES (GGML_METAL_SK_LO_OFFS + 64*GGML_METAL_SK_LO_LD_MAX*2)
 
 typedef struct {
     int32_t  C;        // channels
@@ -1887,8 +1955,12 @@ typedef struct {
 } ggml_metal_kargs_topk_moe;
 
 typedef struct {
-    int32_t ne00; // n_embd
-    int32_t ne02; // n_tokens
+    int32_t  ne00; // n_embd
+    int32_t  ne02; // n_tokens
+    uint64_t nb02; // bytes between the tokens of the expert outputs (more than their slots when a slot after them is left out)
+    int32_t  K;    // with the shared expert (FC_moe_reduce_shexp): the inputs of its gate
+    uint64_t nbx1; // the gate input's row stride
+    uint64_t nbs1; // the shared expert output's row stride
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
@@ -2248,6 +2320,7 @@ typedef struct {
     uint64_t nb_n0; // xn strides
     uint64_t nb_n1;
     uint64_t nb_n2;
+    int32_t  xh_ld; // FC_HC_POST_NORM + 0: xn as half rows of xh_ld values a token (the skinny mixer down's input)
 } ggml_metal_kargs_hc_post_norm;
 
 // GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
