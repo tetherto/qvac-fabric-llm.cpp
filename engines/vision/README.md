@@ -69,7 +69,11 @@ For WorldGround3D, pass the head, text and projector GGUFs from the same
 [bundle](https://github.com/tetherto/qvac/blob/222173aaefe749a9e519c0b84e89bf3a3ec171c9/packages/classification-ggml/docs/worldground3d-conversion.md)
 to `worldground3d::Config`. For a fit check, use the head as the model path,
 supply the source image dimensions, and pass the text and projector paths
-after `maxInstances`.
+after `maxInstances`. Fit checks receive dimensions before the input format
+is known, so they reserve enough host memory to decode an interlaced 16-bit
+RGBA PNG. This can overestimate the memory needed for JPEG or packed RGB.
+Call `forgetImage()` when idle to release the cached prefix. The next query
+will encode its image again.
 
 MobileNet runs on CPU. The other models accept a ggml device name or an empty
 string for automatic selection. Use [`fit::assessModelFit`](model-interface/ModelFit.hpp)
@@ -111,18 +115,21 @@ lists the expected files and checksums.
 Both default to CPU.
 
 Set `QVAC_VISION_REQUIRE_CHECKPOINTS=public` to require both MegaLoc models and
-RTMDet, or `1` to require all six external checkpoints. Missing required paths
+RTMDet, or `1` to require all six external checkpoints and, when
+WorldGround3D is enabled, its complete bundle and reference pack. Missing required paths
 fail the affected tests. The Linux dynamic backend job downloads the public
 models and checks their SHA-256 digests. Pushes to `temp-12429` and manual runs
 also test the full set from the SDK bucket, including BridgeDepth and CleanPose.
 
 With `VISION_WORLDGROUND3D=ON`, the suite uses a converted tiny head and
-synthetic bundles to test loading, queries, cancellation, decoding and fit.
+a tiny synthetic Qwen3.5 model and vision projector. Every enabled PR build
+runs CPU detection, image-prefix reuse and fit checks without downloads.
 For full model tests, set `QVAC_WORLDGROUND3D_HEAD`, `QVAC_WORLDGROUND3D_TEXT`
 and `QVAC_WORLDGROUND3D_MMPROJ` to the three GGUF paths. Set
 `QVAC_WORLDGROUND3D_PACK` to the [reference pack](test/unit/worldground3d_reference.hpp)
 directory for comparisons and `QVAC_WORLDGROUND3D_BACKEND` to select a device.
-These optional files are separate from the six checkpoints above. Run just
+A head alone can run the saved head references. Setting either companion
+path requires all three GGUFs. Run just
 the bundle and reference checks with `ctest --test-dir build -C Release -R
 '^test-vision-worldground3d$' --output-on-failure`. They have a 30-minute
 timeout for CPU inference. The regular suite retains its 10-minute timeout.

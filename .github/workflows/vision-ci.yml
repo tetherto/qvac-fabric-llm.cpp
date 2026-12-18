@@ -7,6 +7,10 @@ on:
       - 'CMakeLists.txt'
       - 'engines/vision/**'
       - 'ggml/**'
+      - 'tools/mtmd/**'
+      - 'src/**'
+      - 'include/**'
+      - 'common/**'
   push:
     branches: [temp-12429]
     paths:
@@ -14,6 +18,10 @@ on:
       - 'CMakeLists.txt'
       - 'engines/vision/**'
       - 'ggml/**'
+      - 'tools/mtmd/**'
+      - 'src/**'
+      - 'include/**'
+      - 'common/**'
   workflow_dispatch:
 
 permissions:
@@ -26,6 +34,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-24.04
+            mode: Linux ggml-only
+            options: -DGGML_BLAS=OFF
           - os: ubuntu-24.04
             mode: Linux DL
             options: >-
@@ -69,11 +80,14 @@ jobs:
       - name: Install GoogleTest on macOS
         if: runner.os == 'macOS'
         run: brew install googletest
-      - name: Configure vision with WorldGround3D
+      - name: Configure vision
+        env:
+          WITH_LLAMA: ${{ matrix.mode == 'Linux ggml-only' && 'OFF' || 'ON' }}
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=ON \
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LLAMA="$WITH_LLAMA" -DVISION_WORLDGROUND3D="$WITH_LLAMA" \
             -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF -DVISION_WORLDGROUND3D=ON \
+            -DLLAMA_BUILD_APP=OFF -DLLAMA_OPENSSL=OFF \
             -DFABRIC_BUILD_VISION=ON -DVISION_BUILD_TESTS=ON ${{ matrix.options }}
       - run: cmake --build build --config Release --target test-vision --parallel 3
       - uses: actions/setup-node@v6
