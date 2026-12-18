@@ -812,7 +812,9 @@ kernel void kernel_gated_delta_net_verify_impl(
     constexpr short S   = GDN_VERIFY_S;
     constexpr short NTH = NSG*32;
     constexpr short NB  = S/(NSG*4); // batches of 4 rows a simdgroup
+    constexpr short CS  = GGML_METAL_GDN_VERIFY_NT_MAX; // the path coefficients of a token: one a lane
     static_assert(NB*NSG*4 == S, "");
+    static_assert(CS == N_SIMDWIDTH, "a token's path coefficients are one a lane of its simdgroup");
 
     const uint i23 = tgpig.x; // seq
     const uint i21 = tgpig.y; // v head
@@ -851,13 +853,13 @@ kernel void kernel_gated_delta_net_verify_impl(
     const int  np_tg   = min(pending, KP); // the pending rows staged
 
     // threadgroup memory (floats): zq [NT][128] the transformed queries, kp [KP][128] the pending keys, vv [128][NV] the v
-    // values of the head (the block's tokens, then the pending rows), cf [NT][32] the path coefficients, ge [NV] exp(g),
+    // values of the head (the block's tokens, then the pending rows), cf [NT][CS] the path coefficients, ge [NV] exp(g),
     // be [NV] beta
     threadgroup float * zq = (threadgroup float *) shmem;
     threadgroup float * kp = zq + NT*S;
     threadgroup float * vv = kp + KP*S;
     threadgroup float * cf = vv + S*NV;
-    threadgroup float * ge = cf + NT*32;
+    threadgroup float * ge = cf + NT*CS;
     threadgroup float * be = ge + NV;
 
     device const float * rec_in  = (device const float *) (rec + (uint64_t) idx[1]*args.nb61);
@@ -930,7 +932,7 @@ kernel void kernel_gated_delta_net_verify_impl(
             z  = ge[u]*(z - cu*ku);
         }
         ((threadgroup float4 *) (zq + t*S))[tiisg] = z;
-        cf[t*32 + tiisg] = cl;
+        cf[t*CS + tiisg] = cl;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -990,7 +992,7 @@ kernel void kernel_gated_delta_net_verify_impl(
                 x += dot(ls[i], ((threadgroup const float4 *) (zq + t*S))[8*i + jl]);
             }
             for (int u = jl; u < ntok; u += 8) {
-                x += cf[t*32 + u]*vv[r*NV + u];
+                x += cf[t*CS + u]*vv[r*NV + u];
             }
             x = gdn_verify_sum8(x);
             if (jl == 0) {
@@ -998,8 +1000,10 @@ kernel void kernel_gated_delta_net_verify_impl(
             }
         }
 
-        for (short i = 0; i < 4; ++i) {
-            ls[i] = nx[i];
+        if (bi + 1 < NB) {
+            for (short i = 0; i < 4; ++i) {
+                ls[i] = nx[i];
+            }
         }
     }
 

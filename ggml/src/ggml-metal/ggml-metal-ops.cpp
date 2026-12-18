@@ -2962,7 +2962,7 @@ static ggml_metal_sk_mix ggml_metal_op_sk_mix_check(ggml_metal_op_t ctx, int idx
         ((src1->op == GGML_OP_RESHAPE || src1->op == GGML_OP_VIEW) && src1->view_src == mul && src1->view_offs == 0);
 
     if (!of_mul || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || mul->ne[3] != 1 || src1->ne[0] != K ||
-        src1->ne[1] != T || src1->ne[2] != 1 || K > GGML_METAL_SK_XH_LD_MAX || K % 32 != 0 || T < mint || T > 64 ||
+        src1->ne[1] != T || src1->ne[2] != 1 || K > GGML_METAL_SK_XH_LD_MAX || K % 32 != 0 || T < mint || T > GGML_METAL_SK_XH_ROWS ||
         !ggml_metal_op_mul_mat_sk_shape(down)) {
         return res;
     }
@@ -3016,10 +3016,12 @@ static void ggml_metal_op_mul_mat_skh_encode(ggml_metal_op_t ctx, int idx, ggml_
     // up in two rounds past 32 tokens; the weights are read again from the cache. M5 Ultra, Qwen4-35B-A3B Q8_0, the merged
     // mixer (norm + down + tail) a call at 40/48/64 tokens: 35.6/36.4/39.9 us -> 31.9/32.7/34.4 with these groups, 30.9/
     // 31.5/33.3 with the tail's too (groups of 1 fragment: 30.1/31.0/35.2)
+    // the groups' fragments must end within the GGML_METAL_SK_XH_ROWS rows of xh (with 4 fragments: groups of 1, 2 or 4)
     static const int tg_f = ggml_metal_sk_env("GGML_METAL_SK_MIX_TG_F", 2);
     int nfk = nf; // fragments a threadgroup
     int ntg = 1;  // token groups (grid z), each with its own counts
-    if (tg_f >= 1 && tg_f < nf && tiles*((nf + tg_f - 1)/tg_f) <= GGML_METAL_SK_CNT_PER_SLOT) {
+    if (tg_f >= 1 && tg_f < nf && ((nf + tg_f - 1)/tg_f)*tg_f*16 <= GGML_METAL_SK_XH_ROWS &&
+        tiles*((nf + tg_f - 1)/tg_f) <= GGML_METAL_SK_CNT_PER_SLOT) {
         nfk = tg_f;
         ntg = (nf + tg_f - 1)/tg_f;
     }
@@ -3105,10 +3107,11 @@ static void ggml_metal_op_hc_pre_mm_skh_encode(ggml_metal_op_t ctx, int idx, con
     // the tokens over threadgroups of at most GGML_METAL_SK_MIX_TAIL_F fragments of 16 (default 2; 4 keeps them in one):
     // 3-4 fragments make every simdgroup run twice the K groups, each group's weights decoded once a fragment. M5 Ultra,
     // Qwen4-35B-A3B Q8_0, the merged mixer a call at 40/48/64 tokens with the down's groups: 31.9/32.7/34.4 -> 30.9/31.5/33.3 us
+    // the groups' fragments must end within the GGML_METAL_SK_XH_ROWS rows of xh and lo, as for the down projection
     static const int tail_f = ggml_metal_sk_env("GGML_METAL_SK_MIX_TAIL_F", 2);
     const int nf  = (nt + 15)/16;
-    const int nfk = tail_f >= 1 && tail_f < nf ? tail_f : nf; // fragments a threadgroup
-    const int ntg = (nf + nfk - 1)/nfk;                       // token groups (grid y)
+    const int nfk = tail_f >= 1 && tail_f < nf && ((nf + tail_f - 1)/tail_f)*tail_f*16 <= GGML_METAL_SK_XH_ROWS ? tail_f : nf; // fragments a threadgroup
+    const int ntg = (nf + nfk - 1)/nfk;                                                                                      // token groups (grid y)
 
     ggml_metal_kargs_hc_pre_mm args = {
         /*.n_embd  =*/ (int32_t) pre->ne[0],
@@ -4135,7 +4138,9 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     const int64_t n_seqs = st->ne[3];
     const int64_t nt_max = ragged ? std::min<int64_t>(v->ne[2], K) : v->ne[2];
 
-    bool   use_verify = verify_env && S_v == 128 && G == 1 && nt_max >= 1 && nt_max <= K && !gdn_tree_q;
+    // the kernel keeps a path coefficient a lane: at most GGML_METAL_GDN_VERIFY_NT_MAX (32) tokens a seq
+    bool   use_verify = verify_env && S_v == 128 && G == 1 && nt_max >= 1 && nt_max <= K &&
+        nt_max <= GGML_METAL_GDN_VERIFY_NT_MAX && !gdn_tree_q;
     int    kp_max     = 0;
     size_t smem_v     = 0;
     if (use_verify) {
@@ -4143,11 +4148,25 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         const size_t smem_max = ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size;
         auto smem_of = [&](int64_t kp) {
             const int64_t nv = nt_max + kp;
-            return (size_t) (nt_max*S_v + kp*S_v + S_v*nv + nt_max*32 + 2*nv)*sizeof(float);
+            return (size_t) (nt_max*S_v + kp*S_v + S_v*nv + nt_max*GGML_METAL_GDN_VERIFY_NT_MAX + 2*nv)*sizeof(float);
         };
         for (kp_max = (int) K; kp_max > 0 && GGML_PAD(smem_of(kp_max), 16) > smem_max; --kp_max) {}
         smem_v     = GGML_PAD(smem_of(kp_max), 16);
         use_verify = kp_max > 0;
+    }
+
+    // 16 simdgroups for one or two seqs, else 8; a pipeline the device can't run with 16 takes 8, and one it can't create
+    // or run at all leaves the block to the deferred kernel
+    int nsg_v = 0;
+    ggml_metal_pipeline_with_params pipeline_v = {};
+    if (use_verify) {
+        nsg_v      = verify_nsg_env == 8 || verify_nsg_env == 16 ? verify_nsg_env : (n_seqs <= 2 ? 16 : 8);
+        pipeline_v = ggml_metal_library_get_pipeline_gated_delta_net_verify(lib, op, nsg_v, n_norm > 0);
+        if (nsg_v == 16 && (!pipeline_v.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_v) < 32*nsg_v)) {
+            nsg_v      = 8;
+            pipeline_v = ggml_metal_library_get_pipeline_gated_delta_net_verify(lib, op, nsg_v, n_norm > 0);
+        }
+        use_verify = pipeline_v.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_v) >= 32*nsg_v;
     }
     const bool use_deferred = !use_verify || (ragged && v->ne[2] > nt_max);
 
@@ -4178,10 +4197,6 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     };
 
     if (use_verify) {
-        const int nsg_v = verify_nsg_env == 8 || verify_nsg_env == 16 ? verify_nsg_env : (n_seqs <= 2 ? 16 : 8);
-
-        auto pipeline_v = ggml_metal_library_get_pipeline_gated_delta_net_verify(lib, op, nsg_v, n_norm > 0);
-
         args.nt_max = (int32_t) nt_max;
         args.kp_max = kp_max;
 

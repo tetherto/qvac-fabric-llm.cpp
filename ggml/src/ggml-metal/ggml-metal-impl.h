@@ -1709,12 +1709,15 @@ typedef struct {
     uint64_t nbo1;     // the normed output: bytes between heads and between tokens
     uint64_t nbo2;
     int32_t  tree_q;   // 1 => a tree block from the base takes each token's output from its query carried up its path
-    // kernel_gated_delta_net_verify
+    // kernel_gated_delta_net_verify (nt_max <= GGML_METAL_GDN_VERIFY_NT_MAX)
     int32_t  nt_max;    // the tokens of a seq its threadgroup memory holds (seqs with more are left to the deferred kernel)
     int32_t  kp_max;    // the pending rows it stages in threadgroup memory (the rest are read from the record)
     // kernel_gated_delta_net_deferred: seqs of at most this many tokens are left to the verify kernel (0: none)
     int32_t  skip_ntok;
 } ggml_metal_kargs_gated_delta_net_deferred;
+
+// the most tokens of a seq that kernel_gated_delta_net_verify takes: a lane of a simdgroup keeps a token's path coefficient
+#define GGML_METAL_GDN_VERIFY_NT_MAX 32
 
 // the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
 // context: GGML_METAL_GDN_CNT_SLOTS slots of GGML_METAL_GDN_CNT_PER_SLOT counts (seqs x heads), the slot of a dispatch
@@ -1733,11 +1736,13 @@ typedef struct {
 // hyper-connection mixer (64 tokens of up to GGML_METAL_SK_XH_LD_MAX values), then the silu of its down rows (64 tokens of
 // up to GGML_METAL_SK_LO_LD_MAX). Fragments of 16 tokens read whole rows past the last token, never past the region. One
 // mixer at a time uses them: each depends on the one before
+// (GGML_METAL_SK_XH_ROWS rows each: the token groups' fragments must end within them)
+#define GGML_METAL_SK_XH_ROWS    64
 #define GGML_METAL_SK_XH_OFFS    (((GGML_METAL_CNT_TOTAL*4 + 255)/256)*256)
 #define GGML_METAL_SK_XH_LD_MAX  16384
-#define GGML_METAL_SK_LO_OFFS    (GGML_METAL_SK_XH_OFFS + 64*GGML_METAL_SK_XH_LD_MAX*2)
+#define GGML_METAL_SK_LO_OFFS    (GGML_METAL_SK_XH_OFFS + GGML_METAL_SK_XH_ROWS*GGML_METAL_SK_XH_LD_MAX*2)
 #define GGML_METAL_SK_LO_LD_MAX  1024
-#define GGML_METAL_CTX_BUF_BYTES (GGML_METAL_SK_LO_OFFS + 64*GGML_METAL_SK_LO_LD_MAX*2)
+#define GGML_METAL_CTX_BUF_BYTES (GGML_METAL_SK_LO_OFFS + GGML_METAL_SK_XH_ROWS*GGML_METAL_SK_LO_LD_MAX*2)
 
 typedef struct {
     int32_t  C;        // channels
