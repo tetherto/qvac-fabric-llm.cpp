@@ -30,6 +30,19 @@ add_library(fabric-vision STATIC
     model-interface/rtmdet/RtmDetGraph.cpp
     model-interface/rtmdet/RtmDetMasks.cpp
     model-interface/rtmdet/RtmDetModel.cpp)
+if (VISION_WORLDGROUND3D)
+    target_sources(fabric-vision PRIVATE
+        model-interface/worldground3d/WorldGround3DBackbone.cpp
+        model-interface/worldground3d/WorldGround3DCanvas.cpp
+        model-interface/worldground3d/WorldGround3DConfig.cpp
+        model-interface/worldground3d/WorldGround3DDecode.cpp
+        model-interface/worldground3d/WorldGround3DHead.cpp
+        model-interface/worldground3d/WorldGround3DHeadGraph.cpp
+        model-interface/worldground3d/WorldGround3DModel.cpp
+        model-interface/worldground3d/WorldGround3DQuery.cpp)
+    target_compile_definitions(fabric-vision PRIVATE VISION_WORLDGROUND3D)
+    target_link_libraries(fabric-vision PRIVATE llama-common mtmd)
+endif()
 target_compile_features(fabric-vision PUBLIC cxx_std_20)
 target_include_directories(fabric-vision PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(fabric-vision SYSTEM PRIVATE "${VISION_STB_INCLUDE_DIR}")
@@ -49,6 +62,16 @@ if (VISION_BUILD_TESTS)
         test/unit/mobilenet_gguf_test.cpp
         test/unit/preprocessor_test.cpp
         test/unit/rtmdet_masks_test.cpp)
+    if (VISION_WORLDGROUND3D)
+        target_sources(test-vision PRIVATE
+            test/unit/worldground3d_test.cpp
+            test/unit/worldground3d_decode_test.cpp
+            test/unit/worldground3d_detect_test.cpp
+            test/unit/worldground3d_head_test.cpp
+            test/unit/worldground3d_input_test.cpp)
+        target_include_directories(test-vision SYSTEM PRIVATE "${VISION_STB_INCLUDE_DIR}")
+        target_link_libraries(test-vision PRIVATE mtmd)
+    endif()
     target_compile_definitions(test-vision PRIVATE
         QVAC_VISION_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         QVAC_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
@@ -60,7 +83,15 @@ if (VISION_BUILD_TESTS)
             endif()
         endforeach()
     endif()
-    add_test(NAME test-vision COMMAND test-vision)
+    if (VISION_WORLDGROUND3D)
+        # The full bundle can take over 13 minutes on CPU.
+        set(reference_tests "WorldGround3D*Reference.*:WorldGround3DFit.*:WorldGround3DModelTest.LoadsTheBundle")
+        add_test(NAME test-vision COMMAND test-vision "--gtest_filter=-${reference_tests}")
+        add_test(NAME test-vision-worldground3d COMMAND test-vision "--gtest_filter=${reference_tests}")
+        set_tests_properties(test-vision-worldground3d PROPERTIES TIMEOUT 1800)
+    else()
+        add_test(NAME test-vision COMMAND test-vision)
+    endif()
     set_tests_properties(test-vision PROPERTIES TIMEOUT 600)
 endif()
 

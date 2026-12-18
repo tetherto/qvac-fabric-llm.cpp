@@ -1731,7 +1731,7 @@ struct mtmd_tokenizer {
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
                             expanded.push_back({ptr, nullptr, parse_special});
-                            LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
+                            LOG_DBG("%s: lazy callback returned text\n", __func__);
                         }
                     } else if (res == -1) {
                         // EOF: lazy part removes itself (not added to expanded)
@@ -1844,7 +1844,7 @@ struct mtmd_tokenizer {
         if (vocab == nullptr) {
             throw std::runtime_error("llama_vocab is not provided");
         }
-        LOG_DBG("%s: %s\n", __func__, txt.c_str());
+        LOG_DBG("%s: %zu bytes\n", __func__, txt.size());
         auto tokens = mtmd_tokenize_text_internal(vocab, txt, /* add_special */ false, parse_special);
         add_text(tokens);
     }
@@ -4680,21 +4680,20 @@ void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & 
     }
 }
 
-static void stub_log_callback(enum ggml_log_level, const char *, void *) {
-    // do nothing
-}
+thread_local bool mtmd_log_suppressed = false;
 
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                                         struct mtmd_context_params ctx_params) {
-    mtmd::context_ptr ctx;
-    auto saved_log_callback = g_logger_state.log_callback;
-    auto saved_log_user_data = g_logger_state.log_callback_user_data;
-
     ctx_params.progress_callback = nullptr;
 
     try {
-        mtmd_log_set(stub_log_callback, nullptr); // suppress logging
-        ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
+        // A probe must not replace the application logger or silence other threads.
+        struct scoped_silence {
+            bool previous = mtmd_log_suppressed;
+            scoped_silence()  { mtmd_log_suppressed = true; }
+            ~scoped_silence() { mtmd_log_suppressed = previous; }
+        } silence;
+        mtmd::context_ptr ctx(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
         // Qwen3-TTS can retain a predictor cache alongside the shared compute buffers.
         auto total_mem = ctx->ctx_gen_a && ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN
             ? ctx->ctx_gen_a->estimate_qwen3tts_compute()
@@ -4718,10 +4717,8 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         res.backend_mem_usage = std::move(total_mem);
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
-        mtmd_log_set(saved_log_callback, saved_log_user_data);
         return res;
     } catch (const std::exception & e) {
-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return {{}, -1, false};
     }

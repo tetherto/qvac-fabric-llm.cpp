@@ -91,15 +91,18 @@ FitDevice fitDevice(
 FitResult assessModelFit(
     const std::string& path, const std::string& backend,
     const std::string& backendsDir, int width, int height, int threads,
-    uint64_t marginBytes, std::optional<uint32_t> maxInstances) {
+    uint64_t marginBytes, std::optional<uint32_t> maxInstances,
+    const std::string& textModelPath, const std::string& mmprojPath) {
   // Measurement and loading select the same registered device under
   // backendRegistryMutex. Registered devices remain available by name.
   const ModelFootprint footprint = measureFootprint(
-      path, backend, backendsDir, width, height, threads, maxInstances);
+      path, backend, backendsDir, width, height, threads, maxInstances,
+      textModelPath, mmprojPath);
   const uint64_t hostBytes = checkedSum(
       {footprint.hostWeightBytes,
        footprint.hostComputeBytes,
        footprint.hostWorkBytes,
+       footprint.hostContextBytes,
        footprint.hostStagingBytes});
 
   // The selected device first, then the host CPU. A CPU load is one row that
@@ -127,7 +130,9 @@ FitResult assessModelFit(
         device,
         host,
         checkedSum(
-            {footprint.deviceWeightBytes, footprint.deviceComputeBytes})));
+            {footprint.deviceWeightBytes,
+             footprint.deviceComputeBytes,
+             footprint.deviceContextBytes})));
   }
   rows.push_back(fitDevice(host, host, hostBytes));
   if (!memoryIsReadable(rows))

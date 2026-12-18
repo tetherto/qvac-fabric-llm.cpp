@@ -94,11 +94,13 @@ fitVerdict(const std::vector<FitDevice>& rows, uint64_t marginBytes) {
 }
 
 // The model kind is read from the GGUF. `width` and `height` size MegaLoc,
-// BridgeDepth and RTMDet inputs. RTMDet also uses `maxInstances`. Throws for
+// BridgeDepth, RTMDet and WorldGround3D inputs. RTMDet also uses `maxInstances`.
+// WorldGround3D needs the text and mmproj paths from the same bundle. Throws for
 // unreadable or unsupported models, unavailable backends and invalid sizes.
 FitResult assessModelFit(
     const std::string& path, const std::string& backend,
     const std::string& backendsDir, int width, int height, int threads,
-    uint64_t marginBytes, std::optional<uint32_t> maxInstances = std::nullopt);
+    uint64_t marginBytes, std::optional<uint32_t> maxInstances = std::nullopt,
+    const std::string& textModelPath = {}, const std::string& mmprojPath = {});
 
 } // namespace classification_ggml::fit
