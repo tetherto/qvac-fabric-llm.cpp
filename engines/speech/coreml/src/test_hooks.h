@@ -30,6 +30,10 @@ struct TestHooks {
     std::atomic<void (*)()> pending_released{nullptr};
     // The bound on the exit wait in milliseconds; negative: the default.
     std::atomic<int64_t> exit_wait_ms{-1};
+    // Set by wait_for_jobs_at_exit(): how the exit waits with a positive
+    // bound ended. 0: none ran; 1: the counted work drained; 2: a wait's
+    // deadline passed with work still running (kept once set).
+    std::atomic<int> exit_wait_outcome{0};
 };
 
 TestHooks & test_hooks();
