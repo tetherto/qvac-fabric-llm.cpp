@@ -88,6 +88,134 @@ static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value) {
     return bits ^ mask;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Qwen4 prefill on GB10 has enough rows to keep the SMs busy with one block
+// per row. Keep the keys across the four radix passes instead of reading the
+// scores five times and exchanging block histograms through global memory.
+static constexpr int TOP_K_ROW_THREADS = 256;
+static constexpr int TOP_K_ROW_MAX_ITEMS = 128; // at most 32K pooled keys per query
+
+template<int ITEMS>
+static __global__ void top_k_radix_row(const float * src, int * dst, int ncols, int k) {
+    constexpr int WIDTH = WARP_SIZE;
+    constexpr int BINS  = TOP_K_ROW_THREADS; // one thread per byte value
+    constexpr int WARPS = BINS / WIDTH;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WIDTH;
+    const int warp = tid / WIDTH;
+    const int base = warp * WIDTH * ITEMS + lane;
+    src += (size_t) blockIdx.x * ncols;
+    dst += (size_t) blockIdx.x * k;
+
+    __shared__ int hist[WARPS][BINS];
+    __shared__ int totals[WARPS];
+    __shared__ uint32_t selected;
+    int rank = k;
+
+    uint32_t keys[ITEMS];
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        const int col = base + i * WIDTH;
+        keys[i] = col < ncols ? top_k_float_to_ordered(src[col]) : 0;
+    }
+
+    uint32_t prefix = 0;
+    uint32_t mask   = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            hist[w][tid] = 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            if ((keys[i] & mask) == prefix && base + i * WIDTH < ncols) {
+                atomicAdd(&hist[warp][(keys[i] >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+
+        // Scan the bins from largest to smallest. The bin containing rank
+        // supplies the next byte of the threshold and the rank within it.
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            count += hist[w][BINS - 1 - tid];
+        }
+        int sum = count;
+#pragma unroll
+        for (int d = 1; d < WIDTH; d *= 2) {
+            const int prev = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, sum, d);
+            if (lane >= d) {
+                sum += prev;
+            }
+        }
+        if (lane == WIDTH - 1) {
+            totals[warp] = sum;
+        }
+        const int target = rank;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            sum += w < warp ? totals[w] : 0;
+        }
+        if (sum - count < target && sum >= target) {
+            selected = ((target - (sum - count)) << 8) | (BINS - 1 - tid);
+        }
+        __syncthreads();
+        rank = selected >> 8;
+        prefix |= (selected & 255u) << shift;
+        mask   |= 255u << shift;
+    }
+
+    // Each warp owns a contiguous range. Skip ties already taken by earlier
+    // warps and use lane order within a tile, so the lowest columns win.
+    int nties = 0;
+    int above = 0;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        nties += base + i * WIDTH < ncols && keys[i] == prefix;
+        above += keys[i] > prefix;
+    }
+    nties = warp_reduce_sum<WIDTH>(nties);
+    above = warp_reduce_sum<WIDTH>(above);
+    if (lane == 0) {
+        totals[warp] = nties;
+    }
+    __syncthreads();
+    int left = rank;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        left -= w < warp ? totals[w] : 0;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        totals[warp] = above + min(nties, max(0, left));
+    }
+    __syncthreads();
+    int pos = 0;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        pos += w < warp ? totals[w] : 0;
+    }
+    const uint32_t lower = (1u << lane) - 1;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        const int col = base + i * WIDTH;
+        const bool tie = col < ncols && keys[i] == prefix;
+        const uint32_t ties = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, tie);
+        const bool take = keys[i] > prefix || (tie && __popc(ties & lower) < left);
+        const uint32_t votes = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, take);
+        if (take) {
+            dst[pos + __popc(votes & lower)] = col;
+        }
+        pos  += __popc(votes);
+        left -= __popc(ties);
+    }
+}
+#endif
+
 // one state per cache line, so the gather atomics of different rows do not compete
 struct alignas(128) top_k_radix_state {
     uint32_t prefix;
@@ -360,6 +488,26 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             return;
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Qwen4 selects 512 four-token pools. Leave decode and wider rows on the existing paths.
+    constexpr int pooled_top_k = 512;
+    constexpr int min_rows = 512; // a full prefill microbatch
+    constexpr int threads = TOP_K_ROW_THREADS;
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_DGX_SPARK &&
+            k == pooled_top_k && nrows >= min_rows && nrows <= INT_MAX && ncols <= threads * TOP_K_ROW_MAX_ITEMS) {
+        if (ncols <= threads * 16) {
+            top_k_radix_row<16><<<nrows, threads, 0, stream>>>(src0_d, dst_d, ncols, k);
+        } else if (ncols <= threads * 32) {
+            top_k_radix_row<32><<<nrows, threads, 0, stream>>>(src0_d, dst_d, ncols, k);
+        } else if (ncols <= threads * 64) {
+            top_k_radix_row<64><<<nrows, threads, 0, stream>>>(src0_d, dst_d, ncols, k);
+        } else {
+            top_k_radix_row<TOP_K_ROW_MAX_ITEMS><<<nrows, threads, 0, stream>>>(src0_d, dst_d, ncols, k);
+        }
+        return;
+    }
+#endif
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

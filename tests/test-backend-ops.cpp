@@ -22393,6 +22393,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // Exercise each GB10 per-row radix capacity and the fallback just beyond the largest tile.
+    constexpr int64_t prefill_rows = 512;
+    constexpr int indexer_pools = 512;
+    for (int64_t cols : {4096, 8192, 16384, 32768}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols + 1, prefill_rows, 1, 1}, indexer_pools, true));
+    }
+    test_cases.emplace_back(new test_top_k_inf({32768, prefill_rows, 1, 1}, indexer_pools));
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {

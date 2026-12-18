@@ -332,7 +332,8 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, const int32_t * K_rows, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -345,7 +346,6 @@ static __global__ void lightning_indexer_kernel_tile(
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
@@ -629,6 +629,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // On GB10 reuse each pooled key for twice as many queries. With 16 tokens
+        // and 48 keys the padded tile stays below 48 KiB of static shared memory.
+        constexpr int tokens = 16;
+        constexpr int keys   = 48;
+        constexpr int warps  = 8;
+        if (r && k->type == GGML_TYPE_F16 && n_batch >= tokens &&
+                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_DGX_SPARK) {
+            const dim3 grid((n_kv + keys - 1) / keys, (n_batch + tokens - 1) / tokens, n_stream);
+            lightning_indexer_kernel_tile<warps, keys, 128, 4, GGML_TYPE_F16, tokens>
+                <<<grid, dim3(WARP_SIZE, warps), 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, r_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3,
+                    nbq1, nbq2, nbq3, nbk1, nbk2, nbk3_k, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
