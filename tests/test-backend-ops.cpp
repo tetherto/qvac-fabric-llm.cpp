@@ -1719,7 +1719,21 @@ struct test_case {
             ggml_graph_add_node(gf, sentinel);
         }
 
-        // randomize tensors
+        // the fusion counters belong to the device, which the parallel workers share: a test that reads them runs alone
+        // ask the CPU backend of this worker: a read of a device counter can write state of the device
+        default_fusion_count = false;
+        fusion_count(backend2);
+        std::shared_lock<std::shared_mutex> shared_guard(device_fusion_counters_mutex, std::defer_lock);
+        std::unique_lock<std::shared_mutex> unique_guard(device_fusion_counters_mutex, std::defer_lock);
+        if (default_fusion_count) {
+            { std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile); }
+            shared_guard.lock();
+        } else {
+            std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile);
+            unique_guard.lock();
+        }
+
+        // randomize tensors, some tests also compute graphs on the device here
         initialize_tensors(ctx.get());
         if (ctx_weights) {
             initialize_tensors(ctx_weights.get());
@@ -1805,19 +1819,7 @@ struct test_case {
             fused_nodes_to_verify.push_back(out);
         }
         bool cmp_ok = true;
-        // the fusion counters belong to the device, which the parallel workers share: a test that reads them runs alone
-        default_fusion_count = false;
-        uint64_t initial_fusion_count = fusion_count(backend1);
-        std::shared_lock<std::shared_mutex> shared_guard(device_fusion_counters_mutex, std::defer_lock);
-        std::unique_lock<std::shared_mutex> unique_guard(device_fusion_counters_mutex, std::defer_lock);
-        if (default_fusion_count) {
-            { std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile); }
-            shared_guard.lock();
-        } else {
-            std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile);
-            unique_guard.lock();
-            initial_fusion_count = fusion_count(backend1);
-        }
+        const uint64_t initial_fusion_count = fusion_count(backend1);
         if (self_compare_nodes.first != nullptr) {
             cmp_ok = ggml_backend_graph_compute(backend1, gf) == GGML_STATUS_SUCCESS;
             if (cmp_ok) {
