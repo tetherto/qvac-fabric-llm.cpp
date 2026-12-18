@@ -13173,6 +13173,10 @@ enum class mmid_repack_variant {
     // glu_split_down with qwen4exp's shared expert slot: n_mats + 1 experts on all three weights, and the top k's ids get a
     // column of the extra expert (n_mats) appended, so every pass runs n_used + 1 ids a token
     glu_split_down_cat,
+    // glu_split_down with ids from a graph input that repeat an expert within a token: half the slots of every token pick
+    // expert 0, so one expert gets n_used/2 pairs a token (the sorted tiles hold up to 16 pairs of one expert even at 8 or
+    // fewer tokens)
+    glu_split_down_dup,
 };
 
 static const char * mmid_repack_variant_name(mmid_repack_variant v) {
@@ -13184,6 +13188,7 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_split_down: return "glu_split_down";
         case mmid_repack_variant::glu_split_down_pad: return "glu_split_down_pad";
         case mmid_repack_variant::glu_split_down_cat: return "glu_split_down_cat";
+        case mmid_repack_variant::glu_split_down_dup: return "glu_split_down_dup";
     }
     return "?";
 }
@@ -13235,7 +13240,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::mul:         return { "MUL_MAT_ID+MUL" };
             case mmid_repack_variant::glu_split_down:
             case mmid_repack_variant::glu_split_down_pad:
-            case mmid_repack_variant::glu_split_down_cat: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
+            case mmid_repack_variant::glu_split_down_cat:
+            case mmid_repack_variant::glu_split_down_dup: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
             default:                               return {};
         }
     }
@@ -13269,6 +13275,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         const bool glu_stacked = variant == mmid_repack_variant::glu_stacked;
         const bool down_pad    = variant == mmid_repack_variant::glu_split_down_pad;
         const bool down_cat    = variant == mmid_repack_variant::glu_split_down_cat;
+        const bool down_dup    = variant == mmid_repack_variant::glu_split_down_dup;
         const bool routed      = variant == mmid_repack_variant::glu_split_down || down_pad || down_cat;
 
         // the experts of the gate/up weights and of the down weight
@@ -13291,6 +13298,9 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                 ids = ggml_concat(ctx, ids, extra, 0);
                 ggml_set_name(ids, "ids_cat");
             }
+        } else if (down_dup) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+            ggml_set_name(ids, "ids_dup");
         } else {
             ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
             ggml_set_name(ids, "ids");
@@ -13337,6 +13347,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_split_down:
             case mmid_repack_variant::glu_split_down_pad:
             case mmid_repack_variant::glu_split_down_cat:
+            case mmid_repack_variant::glu_split_down_dup:
                 {
                     ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_gu);
                     ggml_set_name(as_up, "as_up");
@@ -13396,6 +13407,16 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
         }
 
+        // half the slots of every token on expert 0, the others on distinct experts of the token
+        if (ggml_tensor * ids_dup = ggml_get_tensor(ctx, "ids_dup")) {
+            std::vector<int32_t> data(ggml_nelements(ids_dup));
+            for (int64_t t = 0; t < ids_dup->ne[1]; ++t) {
+                for (int64_t i = 0; i < ids_dup->ne[0]; ++i) {
+                    data[t*ids_dup->ne[0] + i] = 2*i < ids_dup->ne[0] ? 0 : (int32_t) (1 + (t*7 + i) % (n_mats - 1));
+                }
+            }
+            ggml_backend_tensor_set(ids_dup, data.data(), 0, ggml_nbytes(ids_dup));
+        }
         // the extra slot is the last expert
         if (ggml_tensor * extra = ggml_get_tensor(ctx, "extra_ids")) {
             std::vector<int32_t> data(ggml_nelements(extra), n_mats);
@@ -23607,6 +23628,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, 8200, 256, mmid_repack_variant::plain,          false, false, t));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 256, 8200, 256, mmid_repack_variant::glu_split_down, false, false, t));
     }
+    // the few-token expert FFN on k-quant tiles (Metal kernel_moe_sp) at shapes off its usual path: 22 of 128 experts at 12
+    // tokens (more 16-pair tiles than 32-pair ones: the tile list sized for the former), 13 of 257 experts at 5 tokens (no
+    // sort kernel for 13 ids a token: not kernel_moe_sp), b a view at an offset not 16-byte aligned (not kernel_moe_sp), ids
+    // of a graph input repeating an expert in a token (tiles of up to 16 pairs at 8 or fewer tokens); the sorted GLU rows
+    // go after the GLU output at 5 and 8 tokens and in it at 12 (22 used)
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(128, 22, true, 256, 12, 2048, mmid_repack_variant::glu_split_down, false, false, t));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 13, true, 256, 5,  512,  mmid_repack_variant::glu_split_down, false, false, t));
+        for (int64_t n : { 5, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down,
+                false, false, t, 1));
+        }
+        for (int64_t n : { 5, 8, 12 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down_dup,
+                false, false, t));
+        }
+    }
+
     // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
     // several 128-row tiles, an odd number of blocks never reaches it (k = 96)
     for (int64_t n : { 256, 300, 1030 }) {

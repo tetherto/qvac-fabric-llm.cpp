@@ -3814,14 +3814,12 @@ static inline void moe_sp_tile(
 
     device const int32_t * ents = (device const int32_t *) hids;
 
-    // gate/up: grid x = column tile + (ne0/32)*(threadgroup K part)
-    const int   nct  = args.ne0/32;
+    // gate/up: grid x = column tile; down: two 32-row halves a threadgroup
     const short hf   = sgitg % 2;
-    const int   pg   = GU ? (int) tgpig.x / nct : 0;
     const short part = sgitg / 2;
-    const int   rg   = GU ? (int) tgpig.x % nct : (int) tgpig.x*2 + hf;
-    const int   npt  = GU ? args.kpg*KP : KP;
-    const int   pt   = GU ? pg*KP + part : part;
+    const int   rg   = GU ? (int) tgpig.x : (int) tgpig.x*2 + hf;
+    const int   npt  = KP;
+    const int   pt   = part;
 
     device const char * w0 = (GU && hf ? src0b : src0) + (uint64_t) ex*args.nb02 + (uint64_t) rg*32*args.nb01;
 
@@ -4047,7 +4045,7 @@ static inline void moe_sp_tile(
         if (sgitg != 1) {
             return;
         }
-        // the part's gate and up sums of each pair (kernel_moe_sp_glu adds the parts), or with one part the GLU rows
+        // the GLU rows of the tile's pairs from the K parts' gate and up sums
         for (int i = 0; i < np; ++i) {
             const int tok = gat ? i : ents[first + i]/args.ne20;
             float g = 0.0f;
@@ -4056,14 +4054,7 @@ static inline void moe_sp_tile(
                 g += pk0[(2*p    )*PKS + tok*32 + r];
                 v += pk0[(2*p + 1)*PKS + tok*32 + r];
             }
-            if (args.kpg == 1) {
-                // one threadgroup K part: the GLU row directly
-                ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = (half) (g/(1.0f + exp(-g))*v);
-            } else {
-                device float * o = (device float *) dst + ((uint64_t) pg*args.nsrt + first + i)*2*args.ne0 + rg*32 + r;
-                o[0]         = g;
-                o[args.ne0]  = v;
-            }
+            ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = (half) (g/(1.0f + exp(-g))*v);
         }
     } else {
         if (part != 0) {
@@ -4115,28 +4106,9 @@ kernel void kernel_moe_sp(
     }
 }
 
-// the GLU rows of kernel_moe_sp's gate/up partial sums: silu(gate)*up of the parts added in order, as half
-kernel void kernel_moe_sp_glu(
-        constant ggml_metal_kargs_moe_sp_glu & args,
-        device const float * src,
-        device       half  * dst,
-        uint   tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort ntg  [[threads_per_threadgroup]]) {
-    const int e = tgpig;
-    for (int c = 4*tiitg; c < args.nf; c += 4*ntg) {
-        float4 g = 0.0f;
-        float4 v = 0.0f;
-        for (int p = 0; p < args.kpg; ++p) {
-            device const float * s = src + ((uint64_t) p*args.nsrt + e)*2*args.nf + c;
-            g += *((device const float4 *) s);
-            v += *((device const float4 *) (s + args.nf));
-        }
-        *((device half4 *) (dst + (uint64_t) e*args.nf + c)) = half4(g/(1.0f + exp(-g))*v);
-    }
-}
-
 typedef decltype(kernel_moe_sp<true, MOE_I8_Q4_K, 8, 2>) kernel_moe_sp_t;
+
+// 16 rows and 4 K parts (38 KB of stages) never fit 32 KB of threadgroup memory: no instances
 
 #define MOE_SP_INST(T, WT_) \
 template [[host_name("kernel_moe_sp_gu_" #T "_8_1")]]  kernel kernel_moe_sp_t kernel_moe_sp<true,  WT_, 8,  1>; \
@@ -4144,13 +4116,11 @@ template [[host_name("kernel_moe_sp_gu_" #T "_16_1")]] kernel kernel_moe_sp_t ke
 template [[host_name("kernel_moe_sp_gu_" #T "_8_2")]]  kernel kernel_moe_sp_t kernel_moe_sp<true,  WT_, 8,  2>; \
 template [[host_name("kernel_moe_sp_gu_" #T "_16_2")]] kernel kernel_moe_sp_t kernel_moe_sp<true,  WT_, 16, 2>; \
 template [[host_name("kernel_moe_sp_gu_" #T "_8_4")]]  kernel kernel_moe_sp_t kernel_moe_sp<true,  WT_, 8,  4>; \
-template [[host_name("kernel_moe_sp_gu_" #T "_16_4")]] kernel kernel_moe_sp_t kernel_moe_sp<true,  WT_, 16, 4>; \
 template [[host_name("kernel_moe_sp_dn_" #T "_8_1")]]  kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 8,  1>; \
 template [[host_name("kernel_moe_sp_dn_" #T "_16_1")]] kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 16, 1>; \
 template [[host_name("kernel_moe_sp_dn_" #T "_8_2")]]  kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 8,  2>; \
 template [[host_name("kernel_moe_sp_dn_" #T "_16_2")]] kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 16, 2>; \
-template [[host_name("kernel_moe_sp_dn_" #T "_8_4")]]  kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 8,  4>; \
-template [[host_name("kernel_moe_sp_dn_" #T "_16_4")]] kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 16, 4>;
+template [[host_name("kernel_moe_sp_dn_" #T "_8_4")]]  kernel kernel_moe_sp_t kernel_moe_sp<false, WT_, 8,  4>;
 
 MOE_SP_INST(q4_K, MOE_I8_Q4_K)
 MOE_SP_INST(q5_K, MOE_I8_Q5_K)
