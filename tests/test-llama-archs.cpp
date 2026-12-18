@@ -4666,8 +4666,10 @@ int main(int argc, char ** argv) {
         check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);
         check_cross_attention_reuse(LLM_ARCH_T5);
         ggml_backend_load_all();
-        if (auto device = ggml_backend_dev_by_name("CUDA0")) {
-            check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device);
+        for (const char * name : {"CUDA0", "Vulkan0"}) {
+            if (auto device = ggml_backend_dev_by_name(name)) {
+                check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device);
+            }
         }
         return 0;
     }

@@ -1,6 +1,6 @@
 #include "models.h"
 
-#include <cstring>
+#include <string_view>
 #include <tuple>
 
 void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames) {
@@ -15,7 +15,8 @@ void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames)
         return;
     }
     const auto reg = ggml_backend_dev_backend_reg(device);
-    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+    const std::string_view backend = reg ? ggml_backend_reg_name(reg) : "";
+    if (backend != "CUDA" && backend != "Vulkan") {
         return;
     }
 
