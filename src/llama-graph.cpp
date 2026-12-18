@@ -520,7 +520,9 @@ static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_
     if (inp->rec_idx) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy_base->buffer));
         GGML_ASSERT(ggml_backend_buffer_is_host(inp->rec_idx->buffer));
-        mctx->set_input_gdn_deferred((int32_t *) inp->s_copy_base->data, (int32_t *) inp->rec_idx->data, *ubatch);
+        GGML_ASSERT(!inp->rec_idx_next || ggml_backend_buffer_is_host(inp->rec_idx_next->buffer));
+        mctx->set_input_gdn_deferred((int32_t *) inp->s_copy_base->data, (int32_t *) inp->rec_idx->data, *ubatch,
+                inp->rec_idx_next ? (int32_t *) inp->rec_idx_next->data : nullptr);
     }
 
     if (inp->s_copy) {

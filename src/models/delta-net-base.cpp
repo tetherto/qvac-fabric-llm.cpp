@@ -33,7 +33,17 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
     // K=1: output carries the final state only. state s is 4D [S_v, S_v, H_v, n_seqs].
-    ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
+    return split_delta_net_result(ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1), v);
+}
+
+// A standard step and a deferred step both return the output followed by one state per sequence.
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::split_delta_net_result(
+        ggml_tensor * result, const ggml_tensor * v) {
+    const int64_t S_v      = v->ne[0];
+    const int64_t H_v      = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
