@@ -9,7 +9,6 @@
 #include "hexagon_types.h"
 #include "hexagon_protos.h"
 
-#include "htp-arch.h"
 #include "hex-fastdiv.h"
 #include "hex-dump.h"
 #include "hex-common.h"
@@ -31,7 +30,7 @@ static inline uint64_t hex_get_pktcnt() {
 #endif
 
 static inline void hex_get_pmu(uint32_t counters[]) {
-#if HTP_PMU_DIRECT_READ
+#if __HVX_ARCH__ >= 79
     asm volatile("%0 = upmucnt0" : "=r"(counters[0]));
     asm volatile("%0 = upmucnt1" : "=r"(counters[1]));
     asm volatile("%0 = upmucnt2" : "=r"(counters[2]));

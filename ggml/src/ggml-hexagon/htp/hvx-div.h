@@ -14,7 +14,7 @@
 #include "hvx-inverse.h"
 #include "hvx-arith.h"
 
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
 #define HVX_OP_MUL_F32(a, b) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b))
 #define HVX_OP_MUL_F16(a, b) Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(a, b))
 #else
@@ -24,7 +24,7 @@
 
 // Compute div by scaler in f32. Requires first by expanding fp32 to fp16 and converting the result back to fp32.
 static inline HVX_Vector hvx_div_mul_f16_const_using_f32(HVX_Vector vec1_hf, HVX_Vector vec2_sf_const, HVX_Vector vec_hf_one_1_0) {
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
     HVX_VectorPair src_to_f32 = Q6_Wqf32_vmpy_VhfVhf(vec1_hf, vec_hf_one_1_0);
     HVX_Vector src_to_f32_0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(src_to_f32));
     HVX_Vector src_to_f32_1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(src_to_f32));
@@ -37,7 +37,7 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f32(HVX_Vector vec1_hf, HVX
     HVX_Vector div_f32_0 = HVX_OP_MUL_F32(src_to_f32_0, vec2_sf_const);
     HVX_Vector div_f32_1 = HVX_OP_MUL_F32(src_to_f32_1, vec2_sf_const);
 
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
     HVX_Vector res = hvx_vec_f32_to_f16(div_f32_0, div_f32_1);
 #else
     HVX_Vector res = Q6_Vhf_vcvt_VsfVsf(div_f32_0, div_f32_1);
@@ -66,7 +66,7 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
         _Pragma("unroll(4)")                                                                           \
         for (; i < nvec; i++) {                                                                        \
             HVX_Vector res;                                                                            \
-            if (!HTP_HVX_NATIVE_FP_ARITH) {                                                                   \
+            if (__HVX_ARCH__ < 79) {                                                                   \
                 res = hvx_div_mul_f16_const_using_f16(vsrc[i], val_vec_f16);                           \
             } else {                                                                                   \
                 res = hvx_div_mul_f16_const_using_f32(vsrc[i], val_vec_f32, hf_one);                   \
@@ -75,7 +75,7 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
         }                                                                                              \
         if (nloe) {                                                                                    \
             HVX_Vector res;                                                                            \
-            if (!HTP_HVX_NATIVE_FP_ARITH) {                                                                   \
+            if (__HVX_ARCH__ < 79) {                                                                   \
                 res = hvx_div_mul_f16_const_using_f16(vsrc[i], val_vec_f16);                           \
             } else {                                                                                   \
                 res = hvx_div_mul_f16_const_using_f32(vsrc[i], val_vec_f32, hf_one);                   \
@@ -111,7 +111,7 @@ static inline void hvx_div_scalar_f16_uu(uint8_t * restrict dst, const uint8_t *
 
 // Compute div by using hvx_vec_inverse_f32_guard. Requires first by exapnding fp32 to fp16 and convert the result back to fp32.
 static inline HVX_Vector hvx_vec_div_f16_using_f32(HVX_Vector vec1, HVX_Vector vec2, HVX_Vector f32_nan_inf_mask, HVX_Vector vec_hf_one_1_0) {
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
     // Convert first input to fp32
     HVX_VectorPair vec1_to_f32   = Q6_Wqf32_vmpy_VhfVhf(vec1, vec_hf_one_1_0);  // *1.0
     HVX_Vector     vec1_to_f32_0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vec1_to_f32));
@@ -142,7 +142,7 @@ static inline HVX_Vector hvx_vec_div_f16_using_f32(HVX_Vector vec1, HVX_Vector v
     HVX_Vector     div_f32_1 = HVX_OP_MUL_F32(vec1_to_f32_1, vec2_inv_f32_1);
 
     // Convert back to fp16
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
     HVX_Vector     recip = hvx_vec_f32_to_f16(div_f32_0, div_f32_1);
 #else
     HVX_Vector     recip = Q6_Vhf_vcvt_VsfVsf(div_f32_0, div_f32_1);
@@ -153,7 +153,7 @@ static inline HVX_Vector hvx_vec_div_f16_using_f32(HVX_Vector vec1, HVX_Vector v
 
 // Hybrid approach: f16 reciprocal for <v79, f32 precision for >=v79
 static inline HVX_Vector hvx_vec_hybrid_div_f16(HVX_Vector vec1, HVX_Vector vec2, HVX_Vector f32_nan_inf_mask, HVX_Vector f16_nan_inf_mask, HVX_Vector vec_hf_one_1_0) {
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
     // For older architectures, use f16 reciprocal to avoid NaN/-inf issues
     HVX_Vector vec2_inv = hvx_vec_inverse_f16_guard(vec2, f16_nan_inf_mask);
     return HVX_OP_MUL_F16(vec1, vec2_inv);

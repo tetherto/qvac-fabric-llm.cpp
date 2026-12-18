@@ -22,7 +22,7 @@ function(build_htp_llvm_skel version)
     set(arch -target hexagon -mcpu=hexagon${version} -fPIC)
     set(hvx -mhvx -mhvx-length=128B -mhmx -mhvx-ieee-fp)
     if(version STREQUAL "v79")
-        list(APPEND hvx -mhvx-qfloat=legacy -DHTP_LLVM_LEGACY_QFLOAT=1)
+        list(APPEND hvx -mhvx-qfloat=legacy)
     endif()
     execute_process(COMMAND "${cc}" ${arch} ${hvx} -ffreestanding -fsyntax-only "${empty_src}"
         RESULT_VARIABLE status ERROR_VARIABLE reason)

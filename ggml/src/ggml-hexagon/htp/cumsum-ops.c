@@ -63,7 +63,7 @@ struct htp_cumsum_context {
 // HVX prefix scan helpers
 // ---------------------------------------------------------------------------
 
-#if HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ > 75
 static inline HVX_Vector hvx_cumsum_vadd(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_vadd_VsfVsf(a, b);
 }
@@ -71,7 +71,7 @@ static inline HVX_Vector hvx_cumsum_vadd(HVX_Vector a, HVX_Vector b) {
 static inline HVX_Vector hvx_cumsum_vadd(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
 }
-#endif  // HTP_HVX_NATIVE_FP_ARITH
+#endif  // __HVX_ARCH__ > 75
 
 static inline HVX_Vector hvx_prefix_scan_f32(HVX_Vector v, HVX_Vector carry_in) {
     const HVX_Vector zero = Q6_V_vsplat_R(0);

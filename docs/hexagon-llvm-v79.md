@@ -51,9 +51,10 @@ directory. They do not add a library to the Android output directory,
 install it or enable runtime selection. A passing check establishes
 compiler compatibility only.
 
-When bringing up a device, review `htp/htp-arch.h` for instruction support,
-HMX column scale encoding, DMA and firmware requirements. Use a local
-test build with the candidate in `device_archs`. Before adding it to the
+When bringing up a device, review the kernels' `__HVX_ARCH__` checks for
+instruction support, HMX column scales and DMA. Check the firmware services
+in `htp/main.c` and the HMX eligibility and queue policy in `htp/htp-arch.h`.
+Use a local test build with the candidate in `device_archs`. Before adding it to the
 release list, verify loading, hardware resources, queue handling and
 numerical accuracy on that device. Record the results below.
 

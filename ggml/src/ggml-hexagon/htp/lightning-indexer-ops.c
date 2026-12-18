@@ -164,7 +164,7 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
     }
 }
 
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
 #define LID_MUL_F16(a, b) Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(a, b))
 #else
 #define LID_MUL_F16(a, b) Q6_Vhf_vmpy_VhfVhf(a, b)
@@ -326,7 +326,7 @@ static inline void lid_transpose_64x64_f16(HVX_Vector * restrict dst,
     lid_shuff_pass(dst, t0);
 }
 
-#if !HTP_HVX_NATIVE_FP_ARITH
+#if __HVX_ARCH__ < 79
 // qf32 accumulators, converted to sf once per head
 static inline HVX_VectorPair lid_mpyacc(HVX_VectorPair acc, HVX_Vector x, HVX_Vector y) {
     HVX_VectorPair m = Q6_Wqf32_vmpy_VhfVhf(x, y);
@@ -1249,7 +1249,7 @@ static inline void lid_hmx_build_sc_g(uint8_t * restrict sc, __fp16 * restrict g
     const HVX_Vector zero = Q6_V_vzero();
     const HVX_Vector wv   = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(nr * sizeof(float)), *(const HVX_Vector *) w, zero);
 
-#if HTP_HMX_EXPONENT_SCALE(__HVX_ARCH__)
+#if __HVX_ARCH__ == 69
     // The first pass computes ReLU(K Q^T). Put the signed channel weight
     // in the second matrix instead of scaling by |w| before summing signs.
     hmx_init_identity_scales(sc);

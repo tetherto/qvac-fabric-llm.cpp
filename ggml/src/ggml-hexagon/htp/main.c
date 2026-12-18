@@ -52,7 +52,7 @@ struct htp_handle {
 };
 
 static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
-#if HTP_HAS_EXTENDED_MAP(__HVX_ARCH__)
+#if __HVX_ARCH__ > 79 && !defined(GGML_HTP_LLVM)
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
@@ -83,7 +83,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 
     void * va = (void *)-1;
     for (int retry = 0; retry < 2; retry++) {
-#if HTP_HAS_MMAP2(__HVX_ARCH__)
+#if __HVX_ARCH__ > 73
         va = HAP_mmap2(NULL, (size_t) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
@@ -103,7 +103,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 }
 
 static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
-#if HTP_HAS_EXTENDED_MAP(__HVX_ARCH__)
+#if __HVX_ARCH__ > 79 && !defined(GGML_HTP_LLVM)
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
@@ -115,7 +115,7 @@ static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
     }
 #endif
 
-#if HTP_HAS_MMAP2(__HVX_ARCH__)
+#if __HVX_ARCH__ > 73
     HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
     HAP_munmap((void *) (uintptr_t) va, (int) size);
@@ -390,7 +390,7 @@ struct htp_power_profile {
     uint32_t core_max_corner;
     uint32_t core_target_corner;
     boolean  sleep_disable;
-    uint32_t hmx_min_corner;    // only used when HTP_POWER_HMX_V2
+    uint32_t hmx_min_corner;    // only used when __HVX_ARCH__ >= 75
     uint32_t hmx_max_corner;
     uint32_t hmx_target_corner;
     uint32_t hmx_perf_mode;
@@ -452,7 +452,7 @@ static bool htp_hmx_available(void) {
         return false;
     }
 #endif
-    return HTP_HAS_HMX_KERNELS(__HVX_ARCH__);
+    return htp_has_hmx_kernels(__HVX_ARCH__);
 }
 
 AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
@@ -626,7 +626,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.dcvs_v3.set_sleep_disable         = TRUE;
         request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
 
-#if HTP_PROTECTED_BUS_CORNERS
+#if (__HEXAGON_ARCH__ >= 79)
         HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
 #endif
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
@@ -643,7 +643,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 
-#if HTP_POWER_HMX_V2
+#if __HVX_ARCH__ >= 75
     if (n_hmx) {
         // Power on HMX and set HMX clock
         HAP_power_request_t request;
