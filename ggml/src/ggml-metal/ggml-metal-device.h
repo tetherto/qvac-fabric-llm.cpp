@@ -138,6 +138,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc  
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state    (ggml_metal_library_t lib, bool norm);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate            (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state_resid(ggml_metal_library_t lib, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify     (ggml_metal_library_t lib, bool tree);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm           (ggml_metal_library_t lib, enum ggml_type type, int nt);
@@ -389,6 +390,7 @@ struct ggml_metal_device_props {
     bool has_tensor_mmid; // the cooperative tensor layout of kernel_mul_mm_id_grp (checked at init)
     bool use_residency_sets;
     bool use_shared_buffers;
+    bool use_repack; // the REPACK buffer type for Q8_0 MUL_MAT_ID weights (see ggml_backend_metal_device_get_preferred_bufts)
 
     enum ggml_metal_device_id device_id;
     int gpu_family;

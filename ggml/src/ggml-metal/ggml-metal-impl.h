@@ -63,6 +63,23 @@
 #define N_SG_Q8_0_ROWS 4
 #define GGML_METAL_Q8_0_ROWS_MAX_K 1024
 
+// Q8_0 MUL_MAT_ID weights repacked by the Metal REPACK buffer type: per 32 rows and block of 32 values a tile of 1088
+// bytes (the same bytes as the 32 rows' blocks), first 32 bytes for each lane l of the matrix-unit layout of
+// kernel_mul_mm_id_grp (the quant bytes 2*kb .. 2*kb + 7 of tile rows m0 + 8*t, t = 0..3 in order, where
+// m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2)), then the 32 scales of the tile ordered (m0, t). The lane of
+// (m0, kb) is 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2
+#define GGML_METAL_R32_TILE_Q8_0 1088
+#define GGML_METAL_R32_ROWS 32
+// simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
+// down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
+#define N_SG_Q8_0_R32     4
+#define N_SG_Q8_0_R32_GLU 8
+
+// kernel_shexp_gate_f32: the threads of a token's threadgroup, and its simdgroups of 32 threads (N_SIMDWIDTH), whose
+// partial sums over K meet in threadgroup memory, one float per simdgroup
+#define GGML_METAL_SHEXP_GATE_NTH 256
+#define GGML_METAL_SHEXP_GATE_NSG (GGML_METAL_SHEXP_GATE_NTH/32)
+
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
 
@@ -2177,6 +2194,16 @@ typedef struct {
     int32_t syc;
 } ggml_metal_kargs_pad_replicate_1d;
 
+
+// GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
+typedef struct {
+    int32_t  K;    // inputs of the gate
+    int32_t  N;    // outputs of the shared expert
+    uint64_t nbx1; // token strides of x, sh, moe and dst
+    uint64_t nbs1;
+    uint64_t nbm1;
+    uint64_t nb1;
+} ggml_metal_kargs_shexp_gate;
 
 // Channels one thread holds in registers between the depthwise taps and the layer-norm reduction.
 #define GGML_METAL_DW_LN_MAX_PER_THREAD 8

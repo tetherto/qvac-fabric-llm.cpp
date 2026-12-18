@@ -907,7 +907,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    if (!qsa_idx_weights) {
+        qsa_idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    }
+    ggml_tensor * weights = qsa_idx_weights;
+    GGML_ASSERT(weights->ne[0] == n_idx_h && weights->ne[1] == n_tokens);
 
     ggml_tensor * score = nullptr;
     if (inp_kpool->n_group > 0) {
@@ -963,7 +967,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        if (!qsa_keep) {
+            qsa_keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        }
+        ggml_tensor * keep = qsa_keep;
+        GGML_ASSERT(keep->ne[0] == inp_kpool->n_kv && keep->type == type_mask);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
@@ -1324,6 +1332,50 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
+// a weight that the merged gate/up matrix below may stand for. That matrix is a plain tensor over the weight's bytes: it has
+// no backend extra, and lookups keyed on the weight do not find it. So the loader must have kept the weight in the file
+// layout (not repacked or split across devices: has_backend_layout(), and no extra, which CPU_REPACK, OpenCL and split
+// buffers set), and the weight must carry no state of its own: no input rotation (hdmd), activation precision
+// (prec_policy) or op_params (an FP8 input scale). -sm tensor is out too: a meta buffer hands out fake addresses and maps a
+// tensor to its per-device parts by address, so the merged matrix would map to the gate weight's parts alone
+static bool qwen4exp_shexp_weight_plain(const llm_graph_context & g, const llama_model & model, const ggml_tensor * w) {
+    if (w->extra != nullptr || model.has_backend_layout(w) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    for (const int32_t p : w->op_params) {
+        if (p != 0) {
+            return false;
+        }
+    }
+    if (g.hdmd && g.hdmd->rot.count(w) > 0) {
+        return false;
+    }
+    if (g.prec_policy && (g.prec_policy->prec_src1.count(w) > 0 || g.prec_policy->prec_acc.count(w) > 0)) {
+        return false;
+    }
+    return true;
+}
+
+// the shared expert's gate and up weights lie back to back in the GGUF (gate first, as the converter writes them): read as one
+// [n_embd, 2*n_ff] matrix over the same bytes, they take one matmul instead of two. null when they are not adjacent or not
+// plain (qwen4exp_shexp_weight_plain)
+static ggml_tensor * qwen4exp_shexp_gate_up(const llm_graph_context & g, const llama_model & model, ggml_context * ctx,
+        const ggml_tensor * gate, const ggml_tensor * up) {
+    if (!gate || !up || gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != 1 || gate->ne[3] != 1 ||
+        !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || gate->buffer == nullptr || gate->buffer != up->buffer ||
+        gate->view_src || up->view_src || (const char *) up->data != (const char *) gate->data + ggml_nbytes(gate) ||
+        !qwen4exp_shexp_weight_plain(g, model, gate) || !qwen4exp_shexp_weight_plain(g, model, up)) {
+        return nullptr;
+    }
+
+    ggml_tensor * gate_up = ggml_new_tensor_2d(ctx, gate->type, gate->ne[0], 2*gate->ne[1]);
+    gate_up->data   = gate->data;
+    gate_up->buffer = gate->buffer;
+    ggml_format_name(gate_up, "%s+up", gate->name);
+
+    return gate_up;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
@@ -1338,13 +1390,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     auto build_shared = [&]() {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+        const auto & layer = model.layers[il];
+
+        // scales, a clamp and LoRA deltas apply per weight, and an eval callback names the weights a matmul reads (imatrix
+        // collects per weight): these keep the two weights
+        ggml_tensor * gate_up = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && (!loras || loras->empty()) &&
+            cparams.cb_eval == nullptr && hparams.swiglu_clamp_shexp[il] <= 1e-6f ?
+            qwen4exp_shexp_gate_up(*this, model, ctx0, layer.ffn_gate_shexp, layer.ffn_up_shexp) : nullptr;
+
+        ggml_tensor * ffn_shexp = nullptr;
+        if (gate_up) {
+            ffn_shexp = build_lora_mm(gate_up, cur);
+            cb(ffn_shexp, "ffn_gate_up_shexp", il);
+            ffn_shexp = ggml_swiglu(ctx0, ffn_shexp);
+            cb(ffn_shexp, "ffn_swiglu", il);
+            ffn_shexp = build_lora_mm(layer.ffn_down_shexp, ffn_shexp, layer.ffn_down_shexp_s);
+        } else {
+            ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp, NULL, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, NULL, layer.ffn_gate_shexp_s,
+                layer.ffn_down_shexp, NULL, layer.ffn_down_shexp_s,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)

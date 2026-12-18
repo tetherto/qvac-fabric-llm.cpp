@@ -6159,6 +6159,72 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// a shared expert gated per token and added to the MoE output, as qwen4exp builds it: moe + sh*sigmoid(w . x). Metal fuses
+// the four nodes (GGML_METAL_FUSION_SHEXP_GATE)
+struct test_shexp_gate : public test_case {
+    const int64_t K;
+    const int64_t N;
+    const int64_t T;
+    const bool    moe_first; // operand order of the ADD
+    const bool    offset;    // sh and moe are views one float into larger tensors: 16-byte row strides, unaligned starts
+                             // (x, the gate's mat-vec input, stays aligned: Vulkan's mat-vec requires it)
+
+    mutable bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHEXP_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(K, N, T, moe_first, offset);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "MUL_MAT+UNARY+MUL+ADD");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    // the fused kernel reads float4 rows, so unaligned ones run unfused
+    bool expect_fusion() override { return has_fusion_label && !offset; }
+
+    test_shexp_gate(int64_t K = 2048, int64_t N = 2048, int64_t T = 8, bool moe_first = true, bool offset = false)
+        : K(K), N(N), T(T), moe_first(moe_first), offset(offset) {}
+
+    // the gate is a MUL_MAT, which a backend may run on rounded inputs, as for MUL_MAT
+    double max_nmse_err() override { return 5e-4; }
+
+    // a [ne0, ne1] tensor, or with offset a view of it one float into a tensor one float larger
+    ggml_tensor * input_2d(ggml_context * ctx, const char * name, int64_t ne0, int64_t ne1) {
+        if (!offset) {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_set_name(t, name);
+            return t;
+        }
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0*ne1 + 1);
+        ggml_set_name(base, name);
+        return ggml_view_2d(ctx, base, ne0, ne1, ne0*sizeof(float), sizeof(float));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_set_name(w, "w");
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_set_name(x, "x");
+        ggml_tensor * sh  = input_2d(ctx, "sh",  N, T);
+        ggml_tensor * moe = input_2d(ctx, "moe", N, T);
+
+        ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+        ggml_tensor * m = ggml_mul(ctx, sh, g);
+        ggml_tensor * out = moe_first ? ggml_add(ctx, moe, m) : ggml_add(ctx, m, moe);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -12413,6 +12479,193 @@ struct test_mul_mat_id_adreno_repack : public test_mul_mat_id {
     // failure. The matmul error on its own can stay under the threshold while
     // the packed weights are wrong, which is how the Adreno E031.47 packing
     // miscompile stayed hidden.
+    double err(const float * a, const float * b, size_t n) override {
+        if (!roundtrip_ok) {
+            return DBL_MAX;
+        }
+        return test_mul_mat_id::err(a, b, n);
+    }
+};
+
+// the REPACK weight buffer type of a Metal device (Q8_0 MUL_MAT_ID weights in the tile layout of its matrix-unit kernels),
+// or nullptr
+static ggml_backend_buffer_type_t test_metal_repack_buffer_type(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (strcmp(ggml_backend_reg_name(reg), "MTL") != 0) {
+        return nullptr;
+    }
+    auto get_preferred_bufts = (ggml_backend_dev_get_preferred_bufts_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_preferred_bufts");
+    if (get_preferred_bufts == nullptr) {
+        return nullptr;
+    }
+    for (ggml_backend_buffer_type_t * bufts = get_preferred_bufts(dev); bufts != nullptr && *bufts != nullptr; ++bufts) {
+        if (strstr(ggml_backend_buft_name(*bufts), "_REPACK") != nullptr) {
+            return *bufts;
+        }
+    }
+    return nullptr;
+}
+
+enum class mmid_repack_variant {
+    plain,       // MUL_MAT_ID
+    glu_stacked, // gate_up MUL_MAT_ID, the gate and up halves as views, SWIGLU (Qwen4-35B-A3B's ffn_gate_up_exps)
+    glu_split,   // gate and up MUL_MAT_IDs of two weights, SWIGLU
+    mul,         // MUL_MAT_ID times the routing weights
+};
+
+static const char * mmid_repack_variant_name(mmid_repack_variant v) {
+    switch (v) {
+        case mmid_repack_variant::plain:       return "plain";
+        case mmid_repack_variant::glu_stacked: return "glu_stacked";
+        case mmid_repack_variant::glu_split:   return "glu_split";
+        case mmid_repack_variant::mul:         return "mul";
+    }
+    return "?";
+}
+
+// MUL_MAT_ID with the Q8_0 weights in the Metal REPACK buffer: they are repacked when set and read back in the file layout,
+// also in part; 1 to 11 tokens run the tile mat-vec (fused with the GLU or the routing weights in the other variants), 12
+// to 1024 the sorted matrix-unit kernel, more mul_mm_id. m is the rows of one weight (of each half for glu_stacked)
+struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
+    const mmid_repack_variant variant;
+    bool roundtrip_ok = true;
+    mutable bool has_label = false;
+
+    test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
+                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false) :
+        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_REPACK";
+    }
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    bool use_weight_context_sentinels() override { return false; }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) override {
+        return test_metal_repack_buffer_type(backend);
+    }
+
+    // the fused variants on the mat-vec path (fewer than 12 tokens) run as one fused op
+    std::vector<std::string> fusion_labels() const {
+        switch (variant) {
+            case mmid_repack_variant::glu_stacked: return { "MUL_MAT_ID+GLU", "MUL_MAT_ID+VIEW+VIEW+GLU" };
+            case mmid_repack_variant::glu_split:   return { "MUL_MAT_ID+MUL_MAT_ID+GLU" };
+            case mmid_repack_variant::mul:         return { "MUL_MAT_ID+MUL" };
+            default:                               return {};
+        }
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        int64_t sum = 0;
+        has_label = false;
+        for (const std::string & l : fusion_labels()) {
+            const int64_t c = backend_fusion_label_count(backend, l.c_str());
+            if (c >= 0) {
+                has_label = true;
+                sum += c;
+            }
+        }
+        return (uint64_t) sum;
+    }
+
+    // the stacked GLU fuses only when the up half starts a tile of 32 rows (GGML_METAL_R32_ROWS)
+    bool expect_fusion() override {
+        return has_label && variant != mmid_repack_variant::plain && n < 12 &&
+            (variant != mmid_repack_variant::glu_stacked || m % 32 == 0);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        const bool glu_stacked = variant == mmid_repack_variant::glu_stacked;
+
+        ggml_tensor * as = ggml_new_tensor_3d(ctx_weights, type_a, k, glu_stacked ? 2*m : m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+
+        switch (variant) {
+            case mmid_repack_variant::plain:
+                break;
+            case mmid_repack_variant::glu_stacked:
+                {
+                    ggml_tensor * gate = ggml_view_3d(ctx, out, m, out->ne[1], out->ne[2], out->nb[1], out->nb[2], 0);
+                    ggml_tensor * up   = ggml_view_3d(ctx, out, m, out->ne[1], out->ne[2], out->nb[1], out->nb[2], m*out->nb[0]);
+                    out = ggml_swiglu_split(ctx, gate, up);
+                } break;
+            case mmid_repack_variant::glu_split:
+                {
+                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+                    ggml_set_name(as_up, "as_up");
+                    out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
+                } break;
+            case mmid_repack_variant::mul:
+                {
+                    ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+                    ggml_set_name(w, "w");
+                    out = ggml_mul(ctx, out, w);
+                } break;
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+
+        // the weights read back as written, whole and in part (a range that starts and ends inside blocks)
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != type_a || t->buffer == nullptr) {
+                continue;
+            }
+            const size_t nbytes = ggml_nbytes(t);
+            std::vector<uint8_t> want(nbytes);
+            std::vector<uint8_t> got(nbytes);
+            ggml_backend_tensor_get(t, want.data(), 0, nbytes);
+
+            std::vector<uint8_t> part(nbytes/3);
+            for (size_t i = 0; i < part.size(); ++i) {
+                part[i] = (uint8_t) (i*37 + 11);
+            }
+            const size_t offs = nbytes/5 + 7;
+            ggml_backend_tensor_set(t, part.data(), offs, part.size());
+            memcpy(want.data() + offs, part.data(), part.size());
+            ggml_backend_tensor_get(t, got.data(), 0, nbytes);
+            roundtrip_ok = roundtrip_ok && got == want;
+
+            std::vector<uint8_t> sub(part.size());
+            ggml_backend_tensor_get(t, sub.data(), offs, sub.size());
+            roundtrip_ok = roundtrip_ok && sub == part;
+        }
+
+        // valid weights again for the matmul
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+
     double err(const float * a, const float * b, size_t n) override {
         if (!roundtrip_ok) {
             return DBL_MAX;
@@ -22318,6 +22571,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_adreno_repack(type_a));
     }
 
+    // the Metal REPACK buffer (Q8_0 experts in tiles) through its kernels: the tile mat-vec (1-11 tokens), the sorted
+    // matrix-unit kernel (12-1024) and mul_mm_id (more), the mat-vec also fused with the GLU (both weight layouts) and the
+    // routing weights; then Qwen4-35B-A3B's expert shapes (gate_up [2048 -> 2x512], down [512 -> 2048], 8 used)
+    for (int64_t n : { 1, 3, 8, 11, 12, 20, 33 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 256));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  96, n, 128));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, 5,  256, mmid_repack_variant::plain, true));
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, 40, 256, mmid_repack_variant::plain, true));
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, 1040, 128));
+    for (int64_t n : { 1, 5, 11, 16 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, n, 256, mmid_repack_variant::glu_stacked));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, n, 256, mmid_repack_variant::glu_split));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 256, mmid_repack_variant::mul));
+    }
+    // stacked halves of 48 rows: the weight (96 rows) is repacked, but its up half starts inside a tile, so it runs unfused
+    for (int64_t n : { 1, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  48, n, 256, mmid_repack_variant::glu_stacked));
+    }
+    // K below 8 simdgroups x 32: the GLU tile mat-vec leaves the simdgroups past the last block idle
+    for (int64_t k : { 32, 128 }) {
+        for (int64_t n : { 1, 5 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, n, k, mmid_repack_variant::glu_stacked));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, n, k, mmid_repack_variant::glu_split));
+        }
+    }
+    for (int64_t n : { 1, 4, 8, 16, 32 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_stacked));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, false, 2048, n, 512,  mmid_repack_variant::mul));
+    }
+
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
     // n_tokens spans the GEMV (decode) and GEMM (prefill) kernel paths.
@@ -24176,6 +24460,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
     }
+
+    // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches
+    for (int64_t T : {1, 3, 8, 16, 32}) {
+        test_cases.emplace_back(new test_shexp_gate(2048, 2048, T, true));
+    }
+    test_cases.emplace_back(new test_shexp_gate(256, 64, 5, false));
+    test_cases.emplace_back(new test_shexp_gate(256, 64, 5, true, true));
 
     // tree verify: Qwen4-35B-A3B GDN conv (8192 channels, d_conv 4) and PLE conv (d_conv 4 dilated by 3), a chain, a star
     for (const std::vector<int32_t> & par : std::vector<std::vector<int32_t>>{
