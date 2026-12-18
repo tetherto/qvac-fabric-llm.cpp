@@ -837,7 +837,14 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build_wav() {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_enable_conv_1d_mm"));
         c2w.conv_backend = backend;
     }
+    size_t slot_index = 0;
     for (const auto & slot : list_c2w_state_slots(hparams, model, split_dac)) {
+        if (decoder_state) {
+            auto * state = decoder_state->slots.at(slot_index++);
+            GGML_ASSERT(state->ne[0] == slot.ne0 && state->ne[1] == slot.ne1);
+            c2w.state_in[slot.name] = state;
+            continue;
+        }
         ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
         ggml_set_name(t, ("state_in_" + slot.name).c_str());
         ggml_set_input(t);

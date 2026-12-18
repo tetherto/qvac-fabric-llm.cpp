@@ -81,6 +81,12 @@ static bool test_decoder_chunks(mtmd_context * ctx, double max_relative_rmse) {
         return false;
     }
 
+    std::unique_ptr<mtmd_gen_state, decltype(&mtmd_gen_state_free)> interleaved(
+        mtmd_gen_state_init(ctx, params), mtmd_gen_state_free);
+    if (!interleaved) {
+        return false;
+    }
+    std::vector<int32_t> other_codes(codebooks, 1);
     size_t offset = 0;
     double squared_error = 0.0;
     double signal_energy = 0.0;
@@ -95,6 +101,11 @@ static bool test_decoder_chunks(mtmd_context * ctx, double max_relative_rmse) {
             const double error = out.audio[i] - ref;
             squared_error += error * error;
             signal_energy += ref * ref;
+        }
+        if (decode(ctx, interleaved.get(), other_codes.data(), other_codes.size(), out) != 0 ||
+                out.n_samples != samples_per_frame) {
+            std::fprintf(stderr, "Qwen3-TTS interleaved decoder failed\n");
+            return false;
         }
         offset += frames;
     }

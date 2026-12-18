@@ -396,9 +396,9 @@ struct mtmd_graph_qwen3tts_spkenc : mtmd_graph {
 struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
                           int top_k, float top_p, float temp, int64_t wav_frames, bool split_dac,
-                          std::vector<uint8_t> * compute_meta)
+                          const mtmd_subctx_gen_state * decoder_state, std::vector<uint8_t> * compute_meta)
         : mtmd_graph(ctx, img, compute_meta), gen_process(gen_process), top_k(top_k), top_p(top_p), temp(temp),
-          wav_frames(wav_frames), split_dac(split_dac), backend(ctx->backends.backend) {}
+          wav_frames(wav_frames), split_dac(split_dac), decoder_state(decoder_state), backend(ctx->backends.backend) {}
     ggml_cgraph * build() override;
 
     // which sub-graph build() constructs, fixed at graph-build time
@@ -422,6 +422,7 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     float temp;
     int64_t wav_frames;
     bool split_dac;
+    const mtmd_subctx_gen_state * decoder_state;
     ggml_backend_t backend;
 
     //
