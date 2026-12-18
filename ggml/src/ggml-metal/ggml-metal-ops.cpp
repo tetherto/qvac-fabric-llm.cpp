@@ -7321,9 +7321,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             }
             nwg = (int32_t) w;
 
+            // the fallback above checked the threadgroup memory at the nsg of 32 workgroups: with fewer workgroups
+            // nsg only grows while the tuned nqptg still fits (D = 512 at nqptg 4 fits 2 simdgroups, not 4)
             if (nhptg == 1) {
                 nsg = 1;
-                while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
+                while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4 &&
+                        fa_vec_smem(2*nsg, nqptg) <= props_dev->max_theadgroup_memory_size) {
                     nsg *= 2;
                 }
             }

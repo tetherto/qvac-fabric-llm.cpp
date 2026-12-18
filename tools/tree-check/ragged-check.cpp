@@ -2,13 +2,15 @@
 // (LLAMA_RS_RAGGED=1) and one with the equal split (LLAMA_RS_RAGGED=0), must give the same logits up to the
 // rounding of different batch shapes.
 //
-// usage: llama-ragged-check -m model.gguf [-f prompt.txt] [-nrs 7] [-ub 512]
+// usage: llama-ragged-check -m model.gguf [-f prompt.txt] [-nrs 7] [-ub 512] [-tol 0.25]
 //
 // 1. prompts of different lengths for 4 sequences in one batch (ragged ubatches vs one per sequence)
 // 2. a verify-like batch of different draft counts per sequence, all logits, then a rollback of each sequence to an
 //    accepted prefix (seq_rm), as speculative decoding does
 // 3. 24 decode steps of one token per sequence (equal ubatches in both contexts)
 // A wrong recurrent state, conv window or rollback after 1-2 moves the logits of step 3 far more than batch rounding.
+// The exit code is 1 if a logit is not finite or the KL divergence of the two contexts' distributions passes -tol for
+// any output.
 
 #include "llama.h"
 
@@ -54,21 +56,56 @@ static void decode(run & r, const std::vector<llama_token> & toks, const std::ve
     llama_batch_free(b);
 }
 
-// max |diff| over the vocab and whether the argmax agrees, per output; returns the worst |diff|
-static double compare(const char * what, const run & a, const run & b, int & n_argmax_diff, bool verbose) {
+// per output: max |diff| of the logits, the KL divergence of the two distributions and whether the argmax agrees;
+// returns the worst KL, infinity if a logit of either context is not finite (std::max would drop a NaN difference).
+// the KL rather than the max |diff| decides: logits deep in the tail move by units between batch shapes (Q4_0, Metal)
+// while the distribution does not
+static double compare(const char * what, const run & a, const run & b, int & n_argmax_diff, double & worst_diff, bool verbose) {
     double worst = 0.0;
     for (size_t o = 0; o < a.out.size(); ++o) {
+        const std::vector<float> & la = a.out[o];
+        const std::vector<float> & lb = b.out[o];
+
         double m = 0.0;
+        int n_bad = 0;
         for (int i = 0; i < n_vocab; ++i) {
-            m = std::max(m, (double) std::fabs(a.out[o][i] - b.out[o][i]));
+            if (!std::isfinite(la[i]) || !std::isfinite(lb[i])) {
+                n_bad++;
+                continue;
+            }
+            m = std::max(m, (double) std::fabs(la[i] - lb[i]));
         }
-        const auto am = std::max_element(a.out[o].begin(), a.out[o].end()) - a.out[o].begin();
-        const auto bm = std::max_element(b.out[o].begin(), b.out[o].end()) - b.out[o].begin();
+
+        double kl = INFINITY;
+        if (n_bad == 0) {
+            const double max_a = *std::max_element(la.begin(), la.end());
+            const double max_b = *std::max_element(lb.begin(), lb.end());
+            double sum_a = 0.0;
+            double sum_b = 0.0;
+            for (int i = 0; i < n_vocab; ++i) {
+                sum_a += std::exp(la[i] - max_a);
+                sum_b += std::exp(lb[i] - max_b);
+            }
+            const double lse_a = max_a + std::log(sum_a);
+            const double lse_b = max_b + std::log(sum_b);
+            kl = 0.0;
+            for (int i = 0; i < n_vocab; ++i) {
+                const double lpa = la[i] - lse_a;
+                kl += std::exp(lpa)*(lpa - (lb[i] - lse_b));
+            }
+            kl = std::max(kl, 0.0);
+        } else {
+            printf("  %-24s out %2zu: %d logits not finite\n", what, o, n_bad);
+        }
+
+        const auto am = std::max_element(la.begin(), la.end()) - la.begin();
+        const auto bm = std::max_element(lb.begin(), lb.end()) - lb.begin();
         n_argmax_diff += am != bm;
         if (verbose || am != bm) {
-            printf("  %-24s out %2zu: max |diff| %8.4f  argmax %6d %6d %s\n", what, o, m, (int) am, (int) bm, am == bm ? "" : "DIFF");
+            printf("  %-24s out %2zu: max |diff| %8.4f  KL %.6f  argmax %6d %6d %s\n", what, o, m, kl, (int) am, (int) bm, am == bm ? "" : "DIFF");
         }
-        worst = std::max(worst, m);
+        worst      = std::max(worst, kl);
+        worst_diff = std::max(worst_diff, m);
     }
     return worst;
 }
@@ -79,15 +116,20 @@ int main(int argc, char ** argv) {
     int n_rs  = 7;
     int n_ub  = 512;
     int n_gpu = 99;
+    // a KL divergence that the rounding of different batch shapes does not reach. Qwen4-35B-A3B on an M5 Ultra (Metal):
+    // at most 0.072 (Q4_0) and 0.074 (Q8_0) over all the outputs, while one wrong token kept by a sequence of the ragged
+    // context gives 1.23 at the next decode step (and 11.9 at the verify)
+    double tol = 0.25;
     for (int i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "-m")   && i + 1 < argc) { model_path  = argv[++i]; }
         else if (!strcmp(argv[i], "-f")   && i + 1 < argc) { prompt_path = argv[++i]; }
         else if (!strcmp(argv[i], "-nrs") && i + 1 < argc) { n_rs  = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-ub")  && i + 1 < argc) { n_ub  = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-ngl") && i + 1 < argc) { n_gpu = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-tol") && i + 1 < argc) { tol   = atof(argv[++i]); }
     }
     if (model_path.empty()) {
-        fprintf(stderr, "usage: %s -m model.gguf [-f prompt.txt] [-nrs 7] [-ub 512]\n", argv[0]);
+        fprintf(stderr, "usage: %s -m model.gguf [-f prompt.txt] [-nrs 7] [-ub 512] [-tol 0.25]\n", argv[0]);
         return 1;
     }
 
@@ -109,15 +151,25 @@ int main(int argc, char ** argv) {
         "compare identical copies, which helped standardize spelling, grammar, and the layout of maps and tables. ";
     if (!prompt_path.empty()) {
         std::ifstream f(prompt_path);
+        if (!f) {
+            fprintf(stderr, "cannot read %s\n", prompt_path.c_str());
+            return 1;
+        }
         std::stringstream ss;
         ss << f.rdbuf();
         text = ss.str();
     }
     std::vector<llama_token> toks(text.size() + 16);
     const int n_tok = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), (int32_t) toks.size(), true, false);
-    toks.resize(std::max(n_tok, 0));
+    if (n_tok < 2) {
+        fprintf(stderr, "the prompt must give at least 2 tokens (got %d)\n", n_tok);
+        return 1;
+    }
+    toks.resize(n_tok);
+    // repeat the text after the first token (BOS) until there are enough tokens
+    const std::vector<llama_token> body(toks.begin() + 1, toks.end());
     while (toks.size() < 400) {
-        toks.insert(toks.end(), toks.begin() + 1, toks.end());
+        toks.insert(toks.end(), body.begin(), body.end());
     }
 
     const int n_seq = 4;
@@ -151,7 +203,8 @@ int main(int argc, char ** argv) {
     int n_pos[n_seq] = { 0 };
 
     int    n_argmax_diff = 0;
-    double worst1 = 0.0, worst2 = 0.0, worst3 = 0.0;
+    double worst1 = 0.0, worst2 = 0.0, worst3 = 0.0; // KL
+    double worst_diff = 0.0;
 
     // 1. the prompts
     {
@@ -165,7 +218,7 @@ int main(int argc, char ** argv) {
         for (auto & r : runs) {
             decode(r, t, p, q, w);
         }
-        worst1 = compare("prompt", runs[0], runs[1], n_argmax_diff, true);
+        worst1 = compare("prompt", runs[0], runs[1], n_argmax_diff, worst_diff, true);
     }
 
     // 2. uneven verify blocks, then the rollback to the accepted prefix
@@ -179,7 +232,7 @@ int main(int argc, char ** argv) {
         for (auto & r : runs) {
             decode(r, t, p, q, w);
         }
-        worst2 = compare("verify", runs[0], runs[1], n_argmax_diff, false);
+        worst2 = compare("verify", runs[0], runs[1], n_argmax_diff, worst_diff, false);
         for (int s = 0; s < n_seq; ++s) {
             n_pos[s] += nacc[s];
             for (auto & r : runs) {
@@ -203,10 +256,15 @@ int main(int argc, char ** argv) {
         }
         char what[64];
         snprintf(what, sizeof(what), "decode %d", step);
-        worst3 = std::max(worst3, compare(what, runs[0], runs[1], n_argmax_diff, step == 0 || step == 23));
+        worst3 = std::max(worst3, compare(what, runs[0], runs[1], n_argmax_diff, worst_diff, step == 0 || step == 23));
     }
 
-    printf("worst max |diff|: prompt %.4f, verify %.4f, decode %.4f; argmax differences %d\n", worst1, worst2, worst3, n_argmax_diff);
+    printf("worst KL: prompt %.6f, verify %.6f, decode %.6f; worst max |diff| %.4f; argmax differences %d\n",
+            worst1, worst2, worst3, worst_diff, n_argmax_diff);
+
+    const double worst = std::max({ worst1, worst2, worst3 });
+    const bool   ok    = worst <= tol;
+    printf("%s: worst KL %.6f %s tolerance %.6f\n", ok ? "OK" : "FAIL", worst, ok ? "within" : "above", tol);
 
     for (auto & r : runs) {
         llama_free(r.ctx);
@@ -214,5 +272,5 @@ int main(int argc, char ** argv) {
     llama_model_free(model);
     llama_backend_free();
 
-    return 0;
+    return ok ? 0 : 1;
 }

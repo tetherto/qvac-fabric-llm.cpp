@@ -3061,7 +3061,9 @@ extern "C" {
     //   state            : [S_v, S_v, H_v, n_seqs]
     //   rec_idx          : I32 [n_idx + 2, n_seqs], the row of ggml_gated_delta_net_deferred (n_idx = 3, or 3 + 2*K
     //                      with the tree layout) followed by {tok_off, n_tok}: the tokens of the seq are
-    //                      [tok_off, tok_off + n_tok) of the inputs
+    //                      [tok_off, tok_off + n_tok) of the inputs. the ranges are in seq order, disjoint and
+    //                      within the n_tokens inputs, each of at least one token: the kernels address the inputs
+    //                      and the attn rows with them unchecked (the CPU reference asserts them)
     // the record and the new base of a seq follow its own n_tok (R = min(n_tok, K)).
     // result 1D: attn [S_v, H_v, n_tokens] | new base [S_v, S_v, H_v, n_seqs]
     GGML_API struct ggml_tensor * ggml_gated_delta_net_deferred_ragged(
@@ -3140,8 +3142,8 @@ extern "C" {
             float                 eps);
 
     // ragged ggml_gdn_conv_deferred: x is [C, n_tokens, 1], all the tokens of the batch sequence after sequence, and
-    // rec_idx is [n_idx + 2, n_seqs] with {tok_off, n_tok} after the row of ggml_gdn_conv_deferred, as for
-    // ggml_gated_delta_net_deferred_ragged. result: [C, n_tokens, 1]
+    // rec_idx is [n_idx + 2, n_seqs] with {tok_off, n_tok} after the row of ggml_gdn_conv_deferred, with the same
+    // rules as for ggml_gated_delta_net_deferred_ragged. result: [C, n_tokens, 1]
     GGML_API struct ggml_tensor * ggml_gdn_conv_deferred_ragged(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
@@ -3174,7 +3176,9 @@ extern "C" {
     // ggml_lightning_indexer over the K rows that k_rows lists, instead of a gathered copy of them
     //
     // k:       [n_embd_idx, 1,          n_k,     1   ] rows of a larger storage, read in place
-    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k)
+    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k) for every entry: as for ggml_get_rows, no backend
+    //          checks the bounds (the CPU reference asserts them), so a padded entry names a valid row and the mask
+    //          hides its score
     // mask:    [n_kv,       n_batch,    1,       ne33]
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //

@@ -321,7 +321,7 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
-    // reserve a graph with a dummy ubatch of the specified size
+    // reserve a graph with a dummy ubatch of the specified size (of the kind reserve_lists asks for)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         bool ragged = false);
@@ -330,12 +330,16 @@ public:
     // row lists (or the others)
     bool sched_plan_kind(bool ragged, bool lists);
 
-    // a ubatch of this shape takes qwen4exp's QSA row lists where the prompt-size ubatches take the dense mask (Metal),
-    // a graph of another topology
+    // qwen4exp's decode-size ubatches take the QSA row lists where the prompt-size ones take the dense mask (Metal):
+    // graphs of two topologies
+    bool qsa_lists_graph() const;
+    bool qsa_lists_possible() const;
+
+    // a ubatch of this shape takes the row lists (llama_qsa_lists_shape)
     bool ubatch_lists(uint32_t n_tokens, uint32_t n_seqs_unq) const;
 
-    // the largest ubatch of n_seq_max sequences that takes the row lists
-    uint32_t n_tokens_lists() const;
+    // the shape of the worst-case reserve of the row-list (or dense) kind, built as that kind (reserve_lists)
+    void sched_kind_shape(bool lists, uint32_t & n_tokens, uint32_t & n_seqs) const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_active(llama_seq_id seq_id, bool active);
@@ -554,6 +558,17 @@ private:
     // ubatches that take the QSA row lists (else of the others)
     bool sched_ragged = false;
     bool sched_lists  = false;
+
+    // the kind of graph that graph_reserve builds where both kinds occur: -1 the kind that the shape takes, else the
+    // graph of the QSA row lists (1) or of the dense mask (0) whatever the shape (see sched_kind_shape)
+    int reserve_lists = -1;
+
+    struct reserve_lists_scope {
+        int & v;
+        const int prev;
+        reserve_lists_scope(int & v, int lists) : v(v), prev(v) { v = lists; }
+        ~reserve_lists_scope() { v = prev; }
+    };
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

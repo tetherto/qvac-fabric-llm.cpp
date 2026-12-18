@@ -780,11 +780,14 @@ public:
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     // without fused_kv_rows_grp (Metal) the prompt-size ubatches take the dense mask
+    // the shape rule is llama_qsa_lists_shape, which llama_context::ubatch_lists shares to plan each kind
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+        const bool lists = cparams.qsa_lists_reserve >= 0 ? cparams.qsa_lists_reserve != 0 :
+                                                            llama_qsa_lists_shape(ubatch.n_tokens, ubatch.n_seqs_unq);
+        if (lists) {
             return 1;
         }
         return cparams.fused_kv_rows_grp ? 8 : 0;
@@ -1863,12 +1866,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
     ggml_tensor * conv_states_all = mctx_cur->get_p_l(il);
     GGML_ASSERT(hist * channels == conv_states_all->ne[0]);
 
-    auto * inp_r = new llm_graph_input_qwen4exp_ple_ragged(hist, kern, dil, K);
-    inp_r->win  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kern - 1, n_tokens);
-    inp_r->tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tail*n_seqs);
-    ggml_set_input(inp_r->win);
-    ggml_set_input(inp_r->tail);
-    res->add_input(llm_graph_input_ptr(inp_r));
+    // the tables depend on the ubatch and the hparams only, so the PLE layers share them
+    if (ple_ragged == nullptr) {
+        auto * inp_r = new llm_graph_input_qwen4exp_ple_ragged(hist, kern, dil, K);
+        inp_r->win  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kern - 1, n_tokens);
+        inp_r->tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tail*n_seqs);
+        ggml_set_input(inp_r->win);
+        ggml_set_input(inp_r->tail);
+        res->add_input(llm_graph_input_ptr(inp_r));
+        ple_ragged = inp_r;
+    }
+    auto * inp_r = ple_ragged;
+    GGML_ASSERT(inp_r->hist == hist && inp_r->kern == kern && inp_r->dil == dil && inp_r->K == K);
 
     // the states of the seqs [hist, channels, n_seqs], then the state columns of all the seqs in one row per channel
     auto it = rs_rows.find(conv_states_all);

@@ -213,6 +213,7 @@ static void usage(char ** argv) {
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
     LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
+    LOG("  --qsa-lists-plan         Run only the test of the compute buffer plans of the QSA row lists\n");
     LOG("  --shexp-gate-up-repack   Run only the qwen4exp shared expert gate/up test on CPU-repacked weights and -sm tensor\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
@@ -4227,6 +4228,107 @@ static int test_hexagon_moe_overlap(const char * device, const char * model_path
     return 0;
 }
 
+// qwen4exp's QSA row lists (decode-size ubatches on Metal) and dense mask (prompt-size ones) are graphs of two
+// topologies, each planned at its worst case (llama_context::sched_kind_shape): with GGML_SCHED_DEBUG_REALLOC=1 a
+// ubatch whose graph outgrows the plan of its kind aborts. The shapes are those that outgrew the old plans: more than
+// 64 sequences, 64 list tokens of fewer sequences than n_seq_max, a dense n_ubatch of at most 64 tokens, and ragged
+// verify blocks. On a device without the row lists (CPU) the same batches check the dense and ragged plans.
+static int test_qsa_lists_plan() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    set_env_var("GGML_SCHED_DEBUG_REALLOC", "1");
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf.get(), "qwen4exp.attention.indexer.top_k", 8);
+
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    tensor_data_params tensor_params = { seed, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    // {seq, n_tokens} per sequence of a batch
+    using step_t = std::vector<std::pair<int, int>>;
+    auto seqs = [](int n_seqs, int n_tokens, int first = 0) {
+        step_t r;
+        for (int s = first; s < first + n_seqs; ++s) {
+            r.emplace_back(s, n_tokens);
+        }
+        return r;
+    };
+
+    struct config {
+        const char *        name;
+        uint32_t            n_seq_max;
+        uint32_t            n_ubatch;
+        uint32_t            n_rs_seq;
+        std::vector<step_t> steps;
+    };
+    const config configs[] = {
+        // 64 list tokens of 64 of the 128 sequences, the lists then of 8 sequences of 8 tokens
+        { "n_seq_max 128",     128, 512, 0, { seqs(128, 4), seqs(64, 1), seqs(128, 1), seqs(64, 1, 64), seqs(8, 8) } },
+        // 64 list tokens of 8 of the 12 sequences: more than the 60 of 12 sequences of 5
+        { "n_seq_max 12",       12, 512, 0, { seqs(12, 10), seqs(12, 1), seqs(12, 5), seqs(8, 8), seqs(12, 1) } },
+        // n_ubatch 64: the dense prompt of one sequence is no larger than the lists of 8 sequences of 8
+        { "n_ubatch 64, 9 seqs", 9,  64, 0, { seqs(1, 64), seqs(9, 7), seqs(1, 64, 1), seqs(9, 1), seqs(8, 8) } },
+        { "n_ubatch 64, 8 seqs", 8,  64, 0, { seqs(1, 64), seqs(8, 8), seqs(1, 60, 1), seqs(8, 1) } },
+        // rollback slots: ragged verify blocks (3 and 1 tokens), ragged prompts, then the equal split
+        { "ragged",              4, 512, 7, { { { 0, 37 }, { 1, 101 }, { 2, 5 }, { 3, 64 } }, { { 0, 3 }, { 1, 8 }, { 2, 1 }, { 3, 5 } },
+                                              { { 0, 3 }, { 1, 1 } }, seqs(4, 1), seqs(4, 8) } },
+    };
+
+    int n_fail = 0;
+    for (const auto & cfg : configs) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx      = 8192;
+        cp.n_batch    = 1024;
+        cp.n_ubatch   = cfg.n_ubatch;
+        cp.n_seq_max  = cfg.n_seq_max;
+        cp.n_rs_seq   = cfg.n_rs_seq;
+        cp.kv_unified = true;
+        cp.n_threads  = cp.n_threads_batch = 4;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+
+        std::vector<llama_pos> n_past(cfg.n_seq_max, 0);
+        std::mt19937 rng(seed);
+        for (const auto & step : cfg.steps) {
+            int32_t n_tokens = 0;
+            for (const auto & sq : step) {
+                n_tokens += sq.second;
+            }
+            llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+            for (const auto & [seq, n] : step) {
+                for (int i = 0; i < n; ++i) {
+                    const int32_t j = batch.n_tokens++;
+                    batch.token[j]     = (llama_token) (rng() % n_vocab);
+                    batch.pos[j]       = n_past[seq]++;
+                    batch.n_seq_id[j]  = 1;
+                    batch.seq_id[j][0] = seq;
+                    batch.logits[j]    = cfg.n_rs_seq > 0 || i == n - 1;
+                }
+            }
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                printf("FAIL: %s: decode of %d tokens returned %d\n", cfg.name, n_tokens, rc);
+                n_fail++;
+                break;
+            }
+            llama_synchronize(ctx.get());
+        }
+        printf("%s: %s\n", n_fail == 0 ? "ok" : "FAIL", cfg.name);
+    }
+
+    set_env_var("GGML_SCHED_DEBUG_REALLOC", nullptr);
+
+    if (n_fail == 0) {
+        printf("QSA row-list plan test passed\n");
+    }
+    return n_fail == 0 ? 0 : 1;
+}
+
 #ifdef LLAMA_TEST_INTERNALS
 // qwen4exp reads the shared expert's gate and up weights as one matrix over their bytes when they lie back to back
 // (qwen4exp_shexp_gate_up), which only holds for weights in the file layout. Q4_0 weights the CPU repacks into its own
@@ -4455,6 +4557,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 4 && strcmp(argv[1], "--hexagon-moe-overlap") == 0) {
         return test_hexagon_moe_overlap(argv[2], argv[3]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--qsa-lists-plan") == 0) {
+        return test_qsa_lists_plan();
     }
     std::random_device rd;
 

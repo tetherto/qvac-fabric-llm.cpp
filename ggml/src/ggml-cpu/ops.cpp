@@ -13266,6 +13266,10 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
         const int64_t tok0 = ragged ? idx[n_idx - 2] : 0;
         const int64_t ntok = ragged ? idx[n_idx - 1] : n_tokens;
 
+        // the token ranges of the seqs: in order, disjoint, within the inputs (ggml_gated_delta_net_deferred_ragged)
+        GGML_ASSERT(tok0 >= 0 && ntok >= 1 && tok0 + ntok <= n_tokens);
+        GGML_ASSERT(!ragged || iv3 == 0 || tok0 >= (int64_t) idx[n_idx - 2 - n_idx] + idx[n_idx - 1 - n_idx]);
+
         const int64_t R      = MIN(ntok, K); // rows recorded by this call
         const int64_t t_base = ntok - R;     // the new base is the state after t_base tokens
 
@@ -13444,6 +13448,10 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
         const int64_t i2       = ragged ? 0 : is;
         const int64_t tok0     = ragged ? idx[n_idx - 2] : 0;
         const int64_t n_tokens = ragged ? idx[n_idx - 1] : src_x->ne[1];
+
+        // the token ranges of the seqs: in order, disjoint, within the input (ggml_gdn_conv_deferred_ragged)
+        GGML_ASSERT(tok0 >= 0 && n_tokens >= 1 && tok0 + n_tokens <= src_x->ne[1]);
+        GGML_ASSERT(!ragged || is == 0 || tok0 >= (int64_t) idx[n_idx - 2 - n_idx] + idx[n_idx - 1 - n_idx]);
 
         const int64_t R = MIN(n_tokens, K);
 
@@ -15480,6 +15488,14 @@ void ggml_compute_forward_lightning_indexer(
     // row range for this thread
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
+
+    // every entry of k_rows is a row of k, the padding of a list too (as for ggml_get_rows): a row past k is out of
+    // bounds on every backend, so the reference rejects it
+    if (k_rows) {
+        for (int ik = ir0; ik < ir1; ++ik) {
+            GGML_ASSERT(k_rows[ik] >= 0 && k_rows[ik] < k->ne[2]);
+        }
+    }
 
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {

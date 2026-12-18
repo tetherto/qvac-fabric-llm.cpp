@@ -26114,6 +26114,26 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
         }
     }
 
+    // kv_rows lists take fewer workgroups than 32, and so more simdgroups each: at D = 512 and Q = 4 the threadgroup
+    // memory holds 2 simdgroups, not 4 (a list of 2624 rows, an odd number of 64-row blocks, over 32 threadgroups a
+    // workgroup: 20 workgroups). 3 queries a list keep the vec kernel (4 take the KV split), and no GQA keeps one head a
+    // threadgroup
+    for (int Q : { 2, 4 }) {
+        test_flash_attn_ext_kv_rows tc(512, 8, 1, 4096, 2624, /*nb=*/3, /*n_slices=*/4);
+        if (params_filter != nullptr && !std::regex_search(tc.vars(), params_filter_regex)) { continue; }
+        if (n_run == 0) { printf("Running FA vec slice tests (env LLAMA_TEST_FA_VEC_DISABLE=1 to skip)\n"); }
+
+        set_ov(Q, 4);
+        auto st = tc.eval(backend, backend_cpu, "FLASH_ATTN_EXT", nullptr);
+        clear_ov();
+
+        if (st == test_status_t::FAIL) {
+            printf("  FAIL fa_vec slice: kv_rows dk=512 Q=%d\n", Q);
+            n_fail++;
+        }
+        n_run++;
+    }
+
     if (n_run > 0) { printf("  fa_vec (Q,NE) slice: %d cases run, %d failed\n", n_run, n_fail); }
 
     return n_fail == 0;
