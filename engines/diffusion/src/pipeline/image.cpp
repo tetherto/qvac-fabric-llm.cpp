@@ -11,6 +11,7 @@
 #include "model/vae/vae.hpp"
 #include "request.h"
 #include "runtime/denoiser.hpp"
+#include "runtime/dflow_pipeline.h"
 #include "runtime/image_preprocess.h"
 #include "upscaler.h"
 
@@ -892,6 +893,9 @@ namespace sd::pipeline {
         }
         if (sd == nullptr || sd_img_gen_params == nullptr) {
             return false;
+        }
+        if (sd->dflow) {
+            return sd->dflow->generate(*sd, *sd_img_gen_params, images_out, num_images_out, infos_out);
         }
 
         if (!sd_version_supports_image_generation(sd->version)) {

@@ -2,6 +2,23 @@
 #include "dequantize.h"
 #include "quantize.h"
 
+#if defined(GGML_METAL_HAS_BF16)
+kernel void kernel_round_bf16_f32(
+        constant uint64_t & ne,
+        device const float * src,
+        device       float * dst,
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint64_t base = uint64_t(tgid)*1024 + tid;
+    for (uint j = 0; j < 4; ++j) {
+        const uint64_t i = base + j*256;
+        if (i < ne) {
+            dst[i] = float(bfloat(src[i]));
+        }
+    }
+}
+#endif
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,

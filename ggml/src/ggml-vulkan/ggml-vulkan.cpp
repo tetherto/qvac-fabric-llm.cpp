@@ -5046,6 +5046,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_i32_f32, "cpy_i32_f32", cpy_i32_f32_len, cpy_i32_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_i32, "cpy_f32_i32", cpy_f32_i32_len, cpy_f32_i32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_round_bf16_f32, "round_bf16_f32", round_bf16_f32_len, round_bf16_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_32, "contig_cpy_32", contig_cpy_32_len, contig_cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16, "contig_cpy_f32_f16", contig_cpy_f32_f16_len, contig_cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_16, "contig_cpy_16", contig_cpy_16_len, contig_cpy_16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -19071,7 +19072,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CPY:
     case GGML_OP_CONT:
     case GGML_OP_DUP:
-        ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        if (ctx->fused_round_bf16) {
+            ggml_tensor * out = cgraph->nodes[node_idx + 1];
+            vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, out, ggml_nelements(out));
+            ggml_vk_op_f32(ctx, compute_ctx, src0, nullptr, nullptr, nullptr, out, GGML_OP_CPY,
+                           std::move(p), ctx->device->pipeline_round_bf16_f32);
+        } else {
+            ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SET_ROWS:
@@ -20381,6 +20389,24 @@ static bool ggml_vk_can_fuse_unary_mul(const struct ggml_cgraph * cgraph, int un
         return ggml_can_repeat(other, unary);
     }
     return ggml_can_repeat(unary, mul->src[0]);
+}
+
+static bool ggml_vk_round_bf16_subgraph_ok(const ggml_cgraph * graph, int idx) {
+    if (idx + 1 >= graph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * cast = graph->nodes[idx];
+    const ggml_tensor * out  = graph->nodes[idx + 1];
+    const ggml_tensor * src  = cast->src[0];
+    // The cast counts its own destination as a use; only the second cast may also read it.
+    return cast->op == GGML_OP_CPY && out->op == GGML_OP_CPY && src &&
+           src->type == GGML_TYPE_F32 && cast->type == GGML_TYPE_BF16 && out->type == GGML_TYPE_F32 &&
+           out->src[0] == cast && cast->src[1] == cast && out->src[1] == out &&
+           !cast->view_src && !out->view_src && ggml_are_same_shape(src, cast) && ggml_are_same_shape(cast, out) &&
+           ggml_is_contiguous(src) && ggml_is_contiguous(cast) && ggml_is_contiguous(out) &&
+           ggml_nelements(out) <= UINT32_MAX - 512 &&
+           (cast->flags & GGML_TENSOR_FLAG_COMPUTE) && (out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+           !(cast->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(graph, idx) == 2;
 }
 
 static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, int node_idx) {
@@ -23208,6 +23234,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_extra_dst = nullptr;
         ctx->fused_short_conv_dyn = -1;
         ctx->fused_skip_node = false;
+        ctx->fused_round_bf16 = false;
         ctx->fused_fa_bias_sub = nullptr;
         ctx->fused_fa_bias_fold = nullptr;
         ctx->fused_get_rows_bcast = nullptr;
@@ -23218,6 +23245,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_skip_node = true;  // part of a block whose fused pass runs at a later node
             } else if (const char * skip_fusion = ggml_vk_skip_fusion_at(ctx, cgraph, i)) {
                 fusion_string = skip_fusion;
+            } else if (ggml_vk_round_bf16_subgraph_ok(cgraph, i) &&
+                       !ggml_vk_tensors_overlap(cgraph->nodes[i]->src[0], cgraph->nodes[i + 1], true)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_round_bf16 = true;
+                fusion_string = "ROUND_BF16";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
@@ -24267,6 +24301,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_topk_moe_pattern(topk_moe_late_softmax)) {
+            continue;
+        }
+        if (ggml_vk_round_bf16_subgraph_ok(graph, first_unused) &&
+            keep_pattern({ GGML_OP_CPY, GGML_OP_CPY })) {
             continue;
         }
         if (keep_pattern(snake_pattern)) {

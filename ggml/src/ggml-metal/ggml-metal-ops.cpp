@@ -3441,6 +3441,22 @@ static int ggml_metal_op_cont_fwht(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    if (op->op == GGML_OP_CPY && ctx->use_fusion()) {
+        int n = 1;
+        const auto * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ROUND_BF16) {
+            ggml_tensor * out = ctx->node(idx + 1);
+            int64_t ne = ggml_nelements(out);
+            ggml_metal_encoder_set_pipeline(ctx->enc, ggml_metal_library_get_pipeline_round_bf16(ctx->lib));
+            ggml_metal_encoder_set_bytes   (ctx->enc, &ne, sizeof(ne), 0);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(out), 2);
+            ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (ne + 1023)/1024, 1, 1, 256, 1, 1);
+            ctx->count_fusions(fusion);
+            return n;
+        }
+    }
+
     if (op->op == GGML_OP_CONT && ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);

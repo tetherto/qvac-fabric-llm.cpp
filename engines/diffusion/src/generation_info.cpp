@@ -123,7 +123,7 @@ namespace sd {
         return info;
     }
 
-    static json image_info(const sd_img_gen_params_t& p) {
+    json generation_info(const sd_img_gen_params_t& p) {
         auto info = common_info(p, "image");
         if (p.init_image.data)
             info["strength"] = p.strength;
@@ -156,7 +156,7 @@ namespace sd {
     json generation_info(const pipeline::GenerationRequest& request, const sd_img_gen_params_t& params) {
         auto p              = resolved_params(request, params);
         p.qwen_image_layers = request.qwen_image_layers;
-        auto info           = image_info(p);
+        auto info           = generation_info(p);
         if (!request.models.empty())
             info["models"] = request.models;
         if (request.is_layered_image)
@@ -185,7 +185,7 @@ namespace sd {
     }
 
     json adetailer_generation_info(const sd_adetailer_params_t& params, const sd_img_gen_params_t& inpaint_params) {
-        auto inpaint        = image_info(inpaint_params);
+        auto inpaint        = generation_info(inpaint_params);
         inpaint["strength"] = inpaint_params.strength;
         // ADetailer clears these inputs before generating each crop.
         for (const auto* key : {"control_strength", "pm_params", "pulid_params", "hires", "image_preprocess"})
