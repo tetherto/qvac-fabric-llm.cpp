@@ -695,6 +695,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         dma_ptr_curr += size_dma_q;
     }
 
+    ctx->moe_map = NULL;
     ctx->ddr_spad_size = HTP_DDR_SPAD_SIZE;
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
 
@@ -773,6 +774,10 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 
     vtcm_free(ctx);
 
+    if (ctx->moe_map) {
+        free(ctx->moe_map);
+        ctx->moe_map = NULL;
+    }
     if (ctx->ddr_spad_base) {
         free(ctx->ddr_spad_base);
         ctx->ddr_spad_base = NULL;
@@ -835,6 +840,7 @@ static inline void profile_start(uint32_t mode, struct profile_data * d) {
             hex_get_pmu(d->pmu_counters);
             // fallthrough
         case HTP_PROF_BASIC:
+        case HTP_PROF_SUMMARY:
         case HTP_PROF_TRACE:
             d->usecs  = HAP_perf_get_qtimer_count();
             d->cycles_start = hex_get_cycles();
@@ -854,6 +860,7 @@ static inline void profile_stop(uint32_t mode, struct profile_data * d) {
             }
             // fallthrough
         case HTP_PROF_BASIC:
+        case HTP_PROF_SUMMARY:
         case HTP_PROF_TRACE:
             d->usecs  = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - d->usecs);
             d->cycles_stop = hex_get_cycles();
@@ -1364,6 +1371,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     profile_start(HTP_PROF_BASIC, &batch_prof);
 
     memset(ctx->trace, 0, sizeof(ctx->trace));
+    if (ctx->profiler == HTP_PROF_SUMMARY) {
+        for (uint32_t t = 0; t < ctx->n_threads; ++t) ctx->trace[t].summary = 1;
+    }
     if (ctx->profiler == HTP_PROF_TRACE) {
         struct htp_trace_desc * trace_events = (struct htp_trace_desc *) (m_ptr + p_size);
         for (uint32_t t = 0; t < ctx->n_threads; t++) {
@@ -1400,6 +1410,15 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     for (uint32_t i = 0; i < n_ops; i++) {
         struct profile_data prof;
 
+        const bool expert = ctx->profiler == HTP_PROF_SUMMARY &&
+            (ops[i].opcode == HTP_OP_MUL_MAT_ID || ops[i].opcode == HTP_OP_MUL_MAT_ID_NX);
+        uint32_t before[4] = {0};
+        if (expert) {
+            for (unsigned t = 0; t < ctx->n_threads; ++t)
+                for (unsigned j = 0; j < 4; ++j) before[j] += ctx->trace[t].elapsed[j];
+            struct htp_thread_trace * tr = &ctx->trace[0];
+            tr->moe_push = tr->moe_wait = tr->moe_expansions = tr->moe_jobs = tr->moe_weighted = tr->moe_depth = 0;
+        }
         profile_start(ctx->profiler, &prof);
 
         op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
@@ -1414,7 +1433,19 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             pds[i].cycles_start = prof.cycles_start;
             pds[i].cycles_stop = prof.cycles_stop;
             for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
-                pds[i].pmu[j] = prof.pmu_counters[j];
+                pds[i].pmu[j] = ctx->profiler == HTP_PROF_PMU ? prof.pmu_counters[j] : 0;
+            }
+            if (expert && ctx->trace[0].moe_jobs) {
+                const struct htp_thread_trace * tr = &ctx->trace[0];
+                for (unsigned j = 0; j < 4; ++j) {
+                    uint32_t after = 0;
+                    for (unsigned t = 0; t < ctx->n_threads; ++t) after += ctx->trace[t].elapsed[j];
+                    pds[i].pmu[j] = after - before[j];
+                }
+                pds[i].pmu[4] = tr->moe_push;
+                pds[i].pmu[5] = tr->moe_wait;
+                pds[i].pmu[6] = tr->moe_expansions;
+                pds[i].pmu[7] = tr->moe_jobs | (tr->moe_weighted << 16) | (tr->moe_depth << 24);
             }
         }
     }
@@ -1444,6 +1475,15 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     rsp.usecs        = batch_prof.usecs;
     rsp.cycles_start = batch_prof.cycles_start;
     rsp.cycles_stop  = batch_prof.cycles_stop;
+
+    if (ctx->profiler == HTP_PROF_SUMMARY) {
+        uint64_t totals[4] = {0};
+        _Static_assert(sizeof(totals) <= sizeof(rsp.n_traces), "summary payload");
+        for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+            for (unsigned j = 0; j < 4; ++j) totals[j] += ctx->trace[t].elapsed[j];
+        }
+        memcpy(rsp.n_traces, totals, sizeof(totals));
+    }
 
     if (ctx->profiler == HTP_PROF_TRACE) {
         for (uint32_t t = 0; t < ctx->n_threads; t++) {

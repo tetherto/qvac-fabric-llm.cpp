@@ -110,6 +110,7 @@ struct htp_context {
     struct htp_dirty_range dirty_ranges[HTP_MAX_DIRTY_RANGES];
 
     // Persistent DDR scratchpad for MUL_MAT_ID mappings
+    struct htp_moe_map *   moe_map;
     void *                 ddr_spad_base;
     size_t                 ddr_spad_size;
 
