@@ -639,8 +639,8 @@ void check_stream_overlap(const char * device) {
     constexpr int width = 256;
     constexpr int rows = 32;
     constexpr int experts = 4;
-    constexpr int tokens = 16;
-    constexpr int splits = 3;
+    static constexpr int tokens = 16;
+    static constexpr int splits = 3;
     constexpr int graph_capacity = 32;
     auto run = [&](bool overlap, bool reserve_only, size_t & device_bytes) {
         ggml_context_ptr ctx_weights(ggml_init({ggml_tensor_overhead() * splits, nullptr, true}));
