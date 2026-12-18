@@ -1654,6 +1654,16 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
                 return false;
             }
             break;
+        case GGML_TYPE_Q2_K:
+            if (mm->op != GGML_OP_MUL_MAT_ID || src0->ne[1] % 8 != 0 || !ggml_metal_qwen_option("QWEN_Q2_FUSED")) {
+                return false;
+            }
+            break;
+        case GGML_TYPE_Q3_K:
+            if (mm->op != GGML_OP_MUL_MAT_ID || src0->ne[1] % 8 != 0 || !ggml_metal_qwen_option("QWEN_Q3_FUSED")) {
+                return false;
+            }
+            break;
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_K:

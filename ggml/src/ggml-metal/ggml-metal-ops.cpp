@@ -4703,12 +4703,15 @@ static bool ggml_metal_op_flash_attn_ext_use_kv_split(const ggml_tensor * op) {
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
     const int64_t ne11 = op->src[1]->ne[1]; // KV size
 
+    // Match the reduction order of the eight-token Qwen prefill as the KV cache grows.
+    const int64_t rows = ne01 > 8 && ne01 <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32") ? 8 : ne01;
+
     return op->src[5] == nullptr &&
-           ne01 >= GGML_METAL_FA_KV_SPLIT_MIN_ROWS &&
-           ne01 <= GGML_METAL_FA_KV_SPLIT_MAX_ROWS &&
+           rows >= GGML_METAL_FA_KV_SPLIT_MIN_ROWS &&
+           rows <= GGML_METAL_FA_KV_SPLIT_MAX_ROWS &&
            ne11 >= GGML_METAL_FA_KV_SPLIT_MIN_KV &&
-           ne01*ne00 >= GGML_METAL_FA_KV_SPLIT_MIN_Q_ELEMS &&
-           ne01*ne11*ne00 >= GGML_METAL_FA_KV_SPLIT_MIN_QK_ELEMS &&
+           rows*ne00 >= GGML_METAL_FA_KV_SPLIT_MIN_Q_ELEMS &&
+           rows*ne11*ne00 >= GGML_METAL_FA_KV_SPLIT_MIN_QK_ELEMS &&
            ne00 % 32 == 0;
 }
 
@@ -4719,7 +4722,8 @@ static bool ggml_metal_op_flash_attn_ext_vec_eligible(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
-    return (ne01 < 20) && (ne00 % 32 == 0);
+    // The vector attention scratch allocation already covers 32 queries.
+    return (ne01 < 20 || (ne01 <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"))) && (ne00 % 32 == 0);
 }
 
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
@@ -5454,7 +5458,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // (GGML_METAL_FA_TB=0 falls back to the half8x8 kernel; devices that use the tensor API kernel keep it)
     // not with kv_rows lists: the kernel takes ne11 as the KV length and the K/V layout from before the gather
     static const bool fa_tb_env = !getenv("GGML_METAL_FA_TB") || atoi(getenv("GGML_METAL_FA_TB")) != 0;
-    const bool use_tb = fa_tb_env && !use_sparse && !has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) &&
+    const bool use_tb = fa_tb_env && !(ne01 == 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32")) &&
+        !use_sparse && !has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) &&
         !ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor) &&
         (use_kv_f16 || op->src[1]->type == GGML_TYPE_F16) &&
         ne00 == 256 && ne20 == 256 && ne11 % 64 == 0 && ne01 >= 32 && ne02 % ne12 == 0 && ne03 % ne13 == 0 &&

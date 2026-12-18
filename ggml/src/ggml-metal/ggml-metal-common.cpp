@@ -55,7 +55,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 &&
+           !(ne21 == 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"));
 }
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
@@ -84,6 +85,9 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
+    if (op->src[1]->ne[1] > GGML_METAL_MMA_TILE_ROWS && op->src[1]->ne[1] <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32")) {
+        return 1;
+    }
     return op->src[1]->ne[1] > GGML_METAL_MMA_TILE_ROWS ? 2 : 1;
 }
 
@@ -187,9 +191,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
-
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) &&
+        (src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) ||
+         (src1->ne[1] <= 32 && ggml_metal_qwen_option("QWEN_M4_PREFILL32"))) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }

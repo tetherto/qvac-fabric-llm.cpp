@@ -6,6 +6,19 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+#include <cerrno>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
+#include "../ggml/src/ggml-quants.h"
+#include "ggml-metal.h"
+#include "llama-coreml-lin.h"
+#include <TargetConditionals.h>
+#endif
 #include "ggml-hexagon.h"
 #include "../ggml/src/ggml-impl.h"
 
@@ -50,6 +63,9 @@ struct moe_cache_lru {
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    bool count_batch = false;
+#endif
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
@@ -80,6 +96,9 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        count_batch = getenv("QWEN_BATCH_COUNT") != nullptr;
+#endif
     }
 
     // move slot s to the most recently used end of list c
@@ -177,6 +196,53 @@ struct moe_cache_lru {
         return res;
     }
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    // A full layer occupies consecutive slots. Repair both maps before decode resumes.
+    bool place_layer(int32_t il, int32_t base, bool * needed = nullptr) {
+        int32_t * slots = slot_map[il];
+        int32_t e = 0;
+        while (e < n_expert && slots[e] == base + e) {
+            ++e;
+        }
+        if (e == n_expert) {
+            return false;
+        }
+        for (e = 0; e < n_expert; ++e) {
+            if (needed) {
+                if (slots[e] == base + e) {
+                    needed[e] = false;
+                }
+                if (!needed[e]) {
+                    continue;
+                }
+            }
+            if (slots[e] < n_slots) {
+                const int32_t old = slots[e];
+                key_of[old] = -1;
+                --n_filled;
+                move(old, 0);
+                slots[e] = empty;
+            }
+        }
+        for (e = 0; e < n_expert; ++e) {
+            if (needed && !needed[e]) {
+                continue;
+            }
+            const int32_t s = base + e;
+            const int32_t key = key_of[s];
+            if (key >= 0) {
+                slot_map[key_layer(key)][key_expert(key)] = empty;
+            } else {
+                ++n_filled;
+            }
+            key_of[s] = make_key(il, e);
+            slots[e] = s;
+            move(s, 0);
+        }
+        return true;
+    }
+#endif
+
     struct fill {
         int32_t expert;
         int32_t slot;
@@ -216,6 +282,12 @@ struct moe_cache_lru {
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
             use(il, key);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+            // A batch installs each expert once, but several tokens may have selected it.
+            if (n_tokens > 1 && count_batch) {
+                crf[key] += std::count(ids, ids + n_ids, e) - 1;
+            }
+#endif
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -351,6 +423,14 @@ struct llama_moe_cache::impl {
     };
 
     struct layer {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        struct source {
+            int fd;
+            size_t offset;
+        };
+        std::vector<source> sources;
+        int32_t base = -1;
+#endif
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
@@ -364,6 +444,9 @@ struct llama_moe_cache::impl {
         int32_t il;
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        ggml_tensor * full = nullptr;
+#endif
     };
 
     struct stats {
@@ -397,6 +480,262 @@ struct llama_moe_cache::impl {
     std::vector<ggml_backend_hexagon_expert_upload_v1> pending_uploads;
 
     float    cpu_share = 0.0f;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    struct file_handle {
+        int fd = -1;
+        ~file_handle() {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    } pack_file;
+    std::shared_ptr<llama_coreml_lin> shared_expert;
+    bool bank_io = false;
+    static constexpr size_t max_queued_reads = TARGET_OS_OSX ? 12 : 8;
+    struct queued_read {
+        int fd;
+        uint8_t * dst;
+        size_t size;
+        off_t offset;
+    } queued_reads[max_queued_reads];
+    dispatch_group_t prefetch_group = nullptr;
+    bool prefetch_active = false;
+    void finish_prefetch() {
+        if (prefetch_active) {
+            dispatch_group_wait(prefetch_group, DISPATCH_TIME_FOREVER);
+            prefetch_active = false;
+        }
+    }
+
+    // For long prompts, keep whole layers in the existing banks and alternate the last two
+    // regions for the remaining layers. Each Metal matmul then sees only one layer of experts.
+    static constexpr int64_t stream_min_tokens = 128;
+    static constexpr int64_t whole_layer_min_tokens = 576;
+    static constexpr size_t read_chunk = 2u << 20;
+    bool stream_layers = false;
+    std::vector<int32_t> identity;
+    int32_t reading_layer = -1;
+
+    bool can_stream(int32_t il) const {
+        return stream_layers && size_t(il) < layers.size() && layers[il].base >= 0;
+    }
+
+    void read_layer(int32_t il, const bool * needed = nullptr) {
+        const auto & l = layers[il];
+        const auto & g = groups[l.ig];
+        struct piece {
+            int fd;
+            size_t offset;
+            size_t size;
+            uint8_t * dst;
+        };
+        std::vector<piece> pieces;
+        for (size_t p = 0; p < g.banks.size(); ++p) {
+            const auto * bank = g.banks[p];
+            auto * dst = (uint8_t *) bank->data + l.base*bank->nb[2];
+            const auto & src = l.sources[p];
+            const size_t stride = bank->nb[2];
+            const int count = l.experts[p]->ne[2];
+            int end = 0;
+            while (end < count) {
+                const int start = end++;
+                if (needed && !needed[start]) {
+                    continue;
+                }
+                while (end < count && (!needed || needed[end])) {
+                    ++end;
+                }
+                for (size_t i = start*stride; i < end*stride; i += read_chunk) {
+                    pieces.push_back({ src.fd, src.offset + i, std::min(read_chunk, end*stride - i), dst + i });
+                }
+            }
+        }
+        std::sort(pieces.begin(), pieces.end(), [](const piece & a, const piece & b) {
+            return a.fd != b.fd ? a.fd < b.fd : a.offset < b.offset;
+        });
+        dispatch_apply_f(pieces.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), pieces.data(),
+                [](void * data, size_t i) {
+                    const auto & p = static_cast<piece *>(data)[i];
+                    read_all(p.fd, p.dst, p.size, p.offset);
+                });
+    }
+
+    void stream_layer(ggml_backend_t backend, ggml_tensor * dst, int32_t il) {
+        const auto & l = layers[il];
+        // Earlier graphs can still read the slots that we are about to reuse.
+        ggml_backend_synchronize(backend);
+        if (groups[l.ig].lru.place_layer(il, l.base)) {
+            read_layer(il);
+        }
+        ggml_backend_tensor_set(dst, identity.data(), 0, ggml_nbytes(dst));
+
+        if (!can_stream(il + 1)) {
+            return;
+        }
+        const auto & next = layers[il + 1];
+        if ((l.ig != next.ig || l.base != next.base) && groups[next.ig].lru.place_layer(il + 1, next.base)) {
+            reading_layer = il + 1;
+            prefetch_active = true;
+            dispatch_group_async_f(prefetch_group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this,
+                    [](void * data) {
+                        auto * self = static_cast<impl *>(data);
+                        self->read_layer(self->reading_layer);
+                    });
+        }
+    }
+
+    void read_misses(const layer & l, const group & g) {
+        auto read = [&](size_t i) {
+            const size_t p = i % g.banks.size();
+            const auto & f = fills[i / g.banks.size()];
+            auto * b = g.banks[p];
+            const auto & src = l.sources[p];
+            read_all(src.fd, (uint8_t *) b->data + f.slot*b->nb[2], b->nb[2], src.offset + f.expert*b->nb[2]);
+        };
+        dispatch_apply_f(fills.size()*g.banks.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &read,
+                         [](void * p, size_t i) { (*static_cast<decltype(read) *>(p))(i); });
+    }
+
+    struct accuracy_bin {
+        int attempts = 0, hits = 0;
+    };
+    std::vector<accuracy_bin> confidence;
+    const bool overlap_reads = getenv("QWEN_IO_JOIN") != nullptr;
+    int calibration_layer = -1, calibration_bin = -1, calibration_id = -1;
+    int prepared_layer = -1;
+    std::vector<int32_t> prepared_ids;
+    std::vector<uint8_t> prepared_bytes;
+    std::vector<size_t> pack_base;
+    static void read_all(int fd, uint8_t * dst, size_t count, off_t offset) {
+        while (count) {
+            ssize_t n = pread(fd, dst, count, offset);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                GGML_ABORT("short expert read at %lld", (long long)offset);
+            }
+            dst += n;
+            offset += n;
+            count -= n;
+        }
+    }
+    bool mixed_pack = false;
+    ggml_type gate_up_type = GGML_TYPE_Q3_K;
+    ggml_type storage_type(const ggml_tensor * w) const {
+        if (mixed_pack && (strstr(w->name, ".ffn_gate_exps.weight") || strstr(w->name, ".ffn_up_exps.weight"))) {
+            if (w->type != GGML_TYPE_Q4_K) {
+                throw std::runtime_error("mixed expert packing requires Q4_K gate and up tensors");
+            }
+            return gate_up_type;
+        }
+        return w->type;
+    }
+    size_t expert_size_of(const ggml_tensor * w) const {
+        return mixed_pack ? ggml_row_size(storage_type(w), w->ne[0]) * w->ne[1] : w->nb[2];
+    }
+    void prepare_pack(const llama_model & model, const char * path, size_t total) {
+        struct stat st;
+        if (stat(path, &st) == 0) {
+            if (size_t(st.st_size) != total) {
+                throw std::runtime_error("unexpected expert pack size");
+            }
+            return;
+        }
+        for (const auto & layer : model.layers) {
+            for (const auto * w : llama_moe_cache_layer_experts(layer)) {
+                if (!w->data || !w->buffer || w->ne[2] % 8 || !ggml_is_contiguous(w) || !ggml_backend_buffer_is_host(w->buffer)) {
+                    throw std::runtime_error("expert packing requires contiguous host weights in groups of eight");
+                }
+            }
+        }
+        std::string tmp = std::string(path) + ".partial";
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(tmp.c_str(), "ab+"), fclose);
+        FILE * out = file.get();
+        if (!out) {
+            throw std::runtime_error("cannot create mixed expert pack");
+        }
+        if (fseeko(out, 0, SEEK_END) != 0) {
+            throw std::runtime_error("cannot seek in expert pack");
+        }
+        size_t done = ftello(out);
+        struct statvfs fs;
+        if (done > total || fstatvfs(fileno(out), &fs) || uint64_t(fs.f_bavail) * fs.f_frsize < total - done + (1ull << 30)) {
+            throw std::runtime_error("insufficient space for mixed expert pack");
+        }
+        for (size_t il = 0; il < model.layers.size(); il++) {
+            auto ws = llama_moe_cache_layer_experts(model.layers[il]);
+            if (ws.empty()) {
+                continue;
+            }
+            size_t stride = 0;
+            for (auto w : ws) {
+                stride += expert_size_of(w);
+            }
+            constexpr int batch = 8;
+            std::vector<uint8_t> block(batch * stride);
+            for (int first = 0; first < ws[0]->ne[2]; first += batch) {
+                size_t start = pack_base[il] + first * stride;
+                if (start + block.size() <= done) {
+                    continue;
+                }
+                if (done != start) {
+                    if (ftruncate(fileno(out), start) != 0 || fseeko(out, start, SEEK_SET) != 0) {
+                        throw std::runtime_error("cannot resume mixed pack");
+                    }
+                    done = start;
+                }
+                auto convert = [&](size_t j) {
+                    auto dst = block.data() + j * stride;
+                    std::vector<float> floats;
+                    for (auto w : ws) {
+                        const size_t sz = expert_size_of(w);
+                        const auto * src = static_cast<const uint8_t *>(w->data) + (first + j) * w->nb[2];
+                        if (storage_type(w) == w->type) {
+                            memcpy(dst, src, sz);
+                        } else {
+                            floats.resize(w->ne[0] * w->ne[1]);
+                            dequantize_row_q4_K((const block_q4_K *)src, floats.data(), floats.size());
+                            if (gate_up_type == GGML_TYPE_Q2_K) {
+                                quantize_row_q2_K_ref(floats.data(), (block_q2_K *)dst, floats.size());
+                            } else {
+                                quantize_row_q3_K_ref(floats.data(), (block_q3_K *)dst, floats.size());
+                            }
+                        }
+                        dst += sz;
+                    }
+                };
+                dispatch_apply_f(batch, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &convert,
+                                 [](void * p, size_t j) { (*static_cast<decltype(convert) *>(p))(j); });
+                if (fwrite(block.data(), 1, block.size(), out) != block.size() || fflush(out)) {
+                    throw std::runtime_error("mixed pack write failed");
+                }
+                done += block.size();
+            }
+        }
+        if (fclose(file.release()) || done != total || rename(tmp.c_str(), path)) {
+            throw std::runtime_error("incomplete mixed expert pack");
+        }
+    }
+    void open_pack(const llama_model & model, const char * path) {
+        size_t total = 0;
+        for (const auto & layer : model.layers) {
+            pack_base.push_back(total);
+            for (auto w : llama_moe_cache_layer_experts(layer)) {
+                total += expert_size_of(w) * w->ne[2];
+            }
+        }
+        prepare_pack(model, path, total);
+        pack_file.fd = open(path, O_RDONLY);
+        if (pack_file.fd < 0 || fcntl(pack_file.fd, F_NOCACHE, 1) < 0) {
+            throw std::runtime_error("cannot open packed experts");
+        }
+        bank_io = true;
+    }
+#else
+    static ggml_type storage_type(const ggml_tensor * w) { return w->type; }
+    static size_t expert_size_of(const ggml_tensor * w) { return w->nb[2]; }
+#endif
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
@@ -414,6 +753,23 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool automatic) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        const char * pack = getenv("QWEN_PACK_PATH");
+        if (pack && *pack && !no_alloc && model.arch == LLM_ARCH_QWEN4EXP) {
+            const char * mixed = getenv("QWEN_MIXED_PACK");
+            if (mixed && strcmp(mixed, "q2") && strcmp(mixed, "q3")) {
+                throw std::runtime_error("QWEN_MIXED_PACK must be q2 or q3");
+            }
+            mixed_pack = mixed != nullptr;
+            if (mixed && !strcmp(mixed, "q2")) {
+                gate_up_type = GGML_TYPE_Q2_K;
+            }
+            open_pack(model, pack);
+            if (const char * dir = getenv("LLAMA_COREML_LIN_DIR")) {
+                shared_expert = llama_coreml_lin_load(dir);
+            }
+        }
+#endif
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
             const auto dev_type = ggml_backend_dev_type(dev);
@@ -468,14 +824,20 @@ struct llama_moe_cache::impl {
             }
             it->layers.push_back(il);
             for (const ggml_tensor * t : experts) {
-                it->host_bytes         += ggml_nbytes(t);
-                devices[id].host_bytes += ggml_nbytes(t);
+                it->host_bytes         += expert_size_of(t)*t->ne[2];
+                devices[id].host_bytes += expert_size_of(t)*t->ne[2];
             }
         }
         if (groups.empty()) {
             LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
             return;
         }
+#if defined(LLAMA_QWEN_APPLE_STREAMING) && TARGET_OS_OSX
+        const char * stream = getenv("QWEN_LAYER_STREAM");
+        stream_layers = !no_alloc && !bank_io && cpu_share == 0.0f && devices.size() == 1 &&
+                        model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_expert == 256 &&
+                        stream && strcmp(stream, "1") == 0 && ggml_backend_metal_buft_is_shared(devices[0].buft);
+#endif
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
@@ -484,7 +846,7 @@ struct llama_moe_cache::impl {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD(t->nb[2]*(n_slots + n_zero + 1), alignment);
+                res += GGML_PAD(expert_size_of(t)*(n_slots + n_zero + 1), alignment);
             }
             return res;
         };
@@ -544,6 +906,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+            if (stream_layers && g.n_slots >= n_expert) {
+                n_tensors[g.id] += g.ref.size()*g.layers.size();
+            }
+#endif
             n_tensors[g.id] += g.ref.size() * (g.tiled_experts ? 1 : 1 + g.layers.size());
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
@@ -587,15 +954,35 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, storage_type(t), t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                GGML_ASSERT(bank->nb[2] == expert_size_of(t));
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
             }
-            for (int32_t il : g.layers) {
+            for (size_t i = 0; i < g.layers.size(); ++i) {
+                const int32_t il = g.layers[i];
                 layer & l = layers[il];
                 l.ig      = (int32_t) ig;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+                const int32_t n = g.lru.n_expert;
+                if (stream_layers && g.n_slots >= n && n == 256) {
+                    for (const auto * w : l.experts) {
+                        size_t offset = 0;
+                        const int fd = model.mapped_expert_file(w, offset);
+                        if (fd < 0 || !ggml_is_contiguous(w) || w->ne[2] != n || w->ne[3] != 1) {
+                            break;
+                        }
+                        l.sources.push_back({ fd, offset });
+                    }
+                    if (l.sources.size() == l.experts.size()) {
+                        const int32_t capacity = g.n_slots/n;
+                        const int32_t keep = std::max(0, capacity - 2);
+                        const int32_t idx = int32_t(i);
+                        l.base = n*(idx < keep ? idx : keep + (idx - keep) % (capacity - keep));
+                    }
+                }
+#endif
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = bank;
@@ -604,6 +991,13 @@ struct llama_moe_cache::impl {
                         ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+                    if (can_stream(il)) {
+                        auto * full = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], l.base*bank->nb[2]);
+                        ggml_format_name(full, "moe_layer.%s", l.experts[ip]->name);
+                        bindings[l.experts[ip]].full = full;
+                    }
+#endif
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -649,6 +1043,28 @@ struct llama_moe_cache::impl {
             }
         }
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers) {
+            for (const auto & g : groups) {
+                for (const auto * bank : g.banks) {
+                    stream_layers &= ggml_backend_metal_tensor_is_shared(bank);
+                }
+            }
+            const auto count = std::count_if(layers.begin(), layers.end(), [](const layer & l) { return l.base >= 0; });
+            stream_layers = stream_layers && count > 0;
+            if (stream_layers) {
+                for (int32_t e = 0; e < 256; ++e) {
+                    identity.push_back(e);
+                }
+                const char * dir = getenv("LLAMA_COREML_LIN_DIR");
+                if (dir && *dir) {
+                    shared_expert = llama_coreml_lin_load(dir);
+                }
+                prefetch_group = dispatch_group_create();
+                LLAMA_LOG_INFO("%s: streaming %zu MoE layers directly from GGUF into shared Metal buffers\n", __func__, size_t(count));
+            }
+        }
+#endif
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
             if (d.buf) {
@@ -706,7 +1122,7 @@ struct llama_moe_cache::impl {
             u64(ggml_backend_buft_get_alignment(d.buft));
             u32(g.ref.size());
             for (const ggml_tensor * t : g.ref) {
-                u64(t->nb[2]);
+                u64(expert_size_of(t));
             }
         }
     }
@@ -718,6 +1134,12 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        finish_prefetch();
+        if (prefetch_group) {
+            dispatch_release(prefetch_group);
+        }
+#endif
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -733,6 +1155,11 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (n_tokens >= stream_min_tokens && can_stream(il)) {
+            return l.slot_map;
+        }
+#endif
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }
@@ -762,8 +1189,15 @@ struct llama_moe_cache::impl {
         return layers[il].cpu_map;
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w) const {
+    ggml_tensor * get_experts(const ggml_tensor * w, int64_t n_tokens) const {
         const auto it = bindings.find(w);
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (n_tokens >= stream_min_tokens && it != bindings.end() && can_stream(it->second.il)) {
+            return it->second.full;
+        }
+#else
+        GGML_UNUSED(n_tokens);
+#endif
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
@@ -782,7 +1216,12 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
-        // large batches only read the cache, so the experts used in generation stay in it
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers && reading_layer == b.il) {
+            finish_prefetch();
+        }
+#endif
+        // The fallback path only reads the cache.
         const int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
@@ -793,6 +1232,9 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
+        if (bank->type != dst->type) {
+            return 0;
+        }
         ggml_reset(ctx_views.get());
         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
@@ -846,12 +1288,70 @@ struct llama_moe_cache::impl {
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (stream_layers) {
+            finish_prefetch();
+            if (sel->src[0]->ne[1] >= stream_min_tokens && can_stream(il)) {
+                if (sel->src[0]->ne[1] < whole_layer_min_tokens) {
+                    ggml_backend_synchronize(backend);
+                    ids.resize(ggml_nelements(sel));
+                    ggml_backend_tensor_get(sel, ids.data(), 0, ggml_nbytes(sel));
+                    bool needed[256] = {};
+                    for (int e : ids) {
+                        GGML_ASSERT(e >= 0 && e < 256);
+                        needed[e] = true;
+                    }
+                    if (g.lru.place_layer(il, l.base, needed)) {
+                        read_layer(il, needed);
+                    }
+                    ggml_backend_tensor_set(dst, identity.data(), 0, ggml_nbytes(dst));
+                } else {
+                    stream_layer(backend, dst, il);
+                }
+                return true;
+            }
+        }
+#endif
         ids.resize(ggml_nelements(sel));
         const int64_t route_start = timing ? ggml_time_us() : 0;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        const bool shared_maps = (can_stream(il) || (bank_io && getenv("QWEN_SHARED_MAPS"))) && ggml_backend_metal_tensor_is_shared(sel) &&
+                                 ggml_backend_metal_tensor_is_shared(dst);
+        std::vector<int> early_hints;
+        const int * shared_hints = nullptr;
+        const bool pp_hints = sel->view_src && !strcmp(sel->view_src->name, "prefill_ids_and_hints");
+        if (bank_io && getenv("QWEN_EARLY_GATE") && sel->view_src &&
+            (pp_hints || !strcmp(sel->view_src->name, "predict_ids_and_hints"))) {
+            // The prediction follows all selected IDs. Only decode appends calibration scores.
+            early_hints.resize(ids.size() + (!pp_hints && getenv("QWEN_ADAPT") ? g.lru.n_expert : 0));
+            GGML_ASSERT(sel->type == GGML_TYPE_I32 && sel->view_src->type == GGML_TYPE_I32);
+            GGML_ASSERT(ggml_nbytes(sel->view_src) >= (ids.size() + early_hints.size()) * sizeof(int));
+            if (shared_maps && getenv("QWEN_SHARED_HINTS") && ggml_backend_metal_tensor_is_shared(sel->view_src) &&
+                ggml_is_contiguous(sel->view_src)) {
+                shared_hints = static_cast<const int *>(sel->view_src->data) + ids.size();
+            } else {
+                ggml_backend_tensor_get_async(backend, sel->view_src, early_hints.data(), ggml_nbytes(sel),
+                                              early_hints.size() * sizeof(int));
+            }
+        }
+        if (!shared_maps) {
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        }
+        ggml_backend_synchronize(backend);
+#if TARGET_OS_OSX
+        llama_coreml_after_router(backend, il);
+#endif
+        if (shared_maps) {
+            memcpy(ids.data(), sel->data, ggml_nbytes(sel));
+        }
+        if (shared_hints) {
+            memcpy(early_hints.data(), shared_hints, early_hints.size() * sizeof(int));
+        }
+#else
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+#endif
         const int64_t route_us = timing ? ggml_time_us() - route_start : 0;
-
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -881,12 +1381,83 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         const int64_t upload_start = timing ? ggml_time_us() : 0;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        const bool defer = overlap_reads && prefetch_active && !fills.empty();
+        if (!defer) {
+            finish_prefetch();
+        }
+        if (can_stream(il) && !fills.empty()) {
+            read_misses(l, g);
+        }
+        if (bank_io && !fills.empty()) {
+            size_t record = 0;
+            for (auto bank : g.banks) {
+                GGML_ASSERT(ggml_backend_metal_tensor_is_shared(bank));
+                record += bank->nb[2];
+            }
+            auto read_one = [&](size_t j) {
+                off_t offset = pack_base[il] + fills[j].expert * record;
+                if (il == prepared_layer) {
+                    auto it = std::find(prepared_ids.begin(), prepared_ids.end(), fills[j].expert);
+                    if (it != prepared_ids.end()) {
+                        // Other workers can fetch missing weights while this one waits for its input.
+                        if (defer) {
+                            dispatch_group_wait(prefetch_group, DISPATCH_TIME_FOREVER);
+                        }
+                        auto * src = prepared_bytes.data() + (it - prepared_ids.begin()) * record;
+                        for (auto bank : g.banks) {
+                            memcpy((uint8_t *)bank->data + fills[j].slot * bank->nb[2], src, bank->nb[2]);
+                            src += bank->nb[2];
+                        }
+                        return;
+                    }
+                }
+                struct iovec spans[4];
+                GGML_ASSERT(g.banks.size() <= 4);
+                for (size_t k = 0; k < g.banks.size(); ++k) {
+                    auto bank = g.banks[k];
+                    spans[k] = {(uint8_t *)bank->data + fills[j].slot * bank->nb[2], bank->nb[2]};
+                }
+                size_t k = 0;
+                while (k < g.banks.size()) {
+                    ssize_t n = preadv(pack_file.fd, spans + k, int(g.banks.size() - k), offset);
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n <= 0) {
+                        GGML_ABORT("direct bank preadv failed");
+                    }
+                    offset += n;
+                    while (k < g.banks.size() && size_t(n) >= spans[k].iov_len) {
+                        n -= spans[k].iov_len;
+                        ++k;
+                    }
+                    if (n) {
+                        spans[k].iov_base = (uint8_t *)spans[k].iov_base + n;
+                        spans[k].iov_len -= n;
+                    }
+                }
+            };
+            dispatch_apply_f(fills.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &read_one,
+                             [](void * p, size_t j) { (*static_cast<decltype(read_one) *>(p))(j); });
+            // Unused predictions must finish before the next layer reuses the staging buffer.
+            if (defer) {
+                finish_prefetch();
+            }
+        }
+#endif
         const auto upload_experts = g.tiled_experts ? d.upload_experts : nullptr;
         pending_uploads.clear();
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+            if (bank_io || can_stream(il)) {
+                bytes += bank->nb[2] * fills.size();
+                continue;
+            }
+#endif
             const size_t expert_size = w->nb[2];
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
@@ -936,6 +1507,96 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (bank_io && getenv("QWEN_EARLY_GATE")) {
+            if (getenv("QWEN_ADAPT") && confidence.empty()) {
+                confidence.resize(layers.size() * 3);
+            }
+            if (calibration_layer == il) {
+                auto & bin = confidence[il * 3 + calibration_bin];
+                ++bin.attempts;
+                bin.hits += std::find(ids.begin(), ids.end(), calibration_id) != ids.end();
+                calibration_layer = -1;
+            }
+            prepared_layer = -1;
+            prepared_ids.clear();
+            if (!early_hints.empty() && il + 1 < int(layers.size()) && layers[il + 1].ig >= 0) {
+                const int next_layer = il + 1;
+                const auto & nl = layers[next_layer];
+                const auto & ng = groups[nl.ig];
+                if (pp_hints) {
+                    // Rank missing experts across the microbatch. Only the real router can install them.
+                    const char * ahead = getenv("QWEN_PP_AHEAD");
+                    const long limit = ahead ? std::min<long>(std::strtol(ahead, nullptr, 10), max_queued_reads) : 0;
+                    std::vector<int> scores(ng.lru.n_expert);
+                    for (size_t j = 0; j < early_hints.size(); ++j) {
+                        const int e = early_hints[j];
+                        if (e >= 0 && e < ng.lru.n_expert && ng.lru.slot_map[next_layer][e] >= ng.n_slots) {
+                            scores[e] += n_used - int(j % n_used);
+                        }
+                    }
+                    for (long i = 0; i < limit; ++i) {
+                        auto best = std::max_element(scores.begin(), scores.end());
+                        if (best == scores.end() || *best == 0) {
+                            break;
+                        }
+                        prepared_ids.push_back(int(best - scores.begin()));
+                        *best = 0;
+                    }
+                } else {
+                    const size_t ranks = std::min<size_t>(early_hints.size(), n_used);
+                    for (size_t rank = 0; rank < ranks; ++rank) {
+                        int e = early_hints[rank];
+                        if (e < 0 || e >= ng.lru.n_expert || ng.lru.slot_map[next_layer][e] < ng.n_slots) {
+                            continue;
+                        }
+                        if (getenv("QWEN_ADAPT") && !prepared_ids.empty()) {
+                            const int * logits = early_hints.data() + n_used;
+                            int spread = std::max(1, logits[early_hints[0]] - logits[early_hints[n_used - 1]]);
+                            double margin = double(logits[e] - logits[early_hints[n_used - 1]]) / spread;
+                            calibration_layer = next_layer;
+                            calibration_bin = margin < 0.12 ? 0 : margin < 0.40 ? 1 : 2;
+                            calibration_id = e;
+                            const auto & bin = confidence[next_layer * 3 + calibration_bin];
+                            if ((bin.hits + 1.0 + calibration_bin) / (bin.attempts + 5.0) < 0.35) {
+                                break;
+                            }
+                        }
+                        prepared_ids.push_back(e);
+                        if (prepared_ids.size() == 2) {
+                            break;
+                        }
+                    }
+                }
+                if (!prepared_ids.empty()) {
+                    size_t stride = 0;
+                    for (auto w : nl.experts) {
+                        stride += expert_size_of(w);
+                    }
+                    prepared_layer = next_layer;
+                    size_t base = pack_base[next_layer];
+                    GGML_ASSERT(prepared_ids.size() <= max_queued_reads);
+                    if (!prefetch_group) {
+                        prefetch_group = dispatch_group_create();
+                    }
+                    // Keep the byte buffer stable until the next layer joins these reads.
+                    if (prepared_bytes.size() < prepared_ids.size() * stride) {
+                        prepared_bytes.resize(prepared_ids.size() * stride);
+                    }
+                    prefetch_active = true;
+                    for (size_t j = 0; j < prepared_ids.size(); ++j) {
+                        queued_reads[j] = {pack_file.fd, prepared_bytes.data() + j * stride, stride,
+                                           off_t(base + prepared_ids[j] * stride)};
+                        dispatch_group_async_f(prefetch_group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                               &queued_reads[j], [](void * ptr) {
+                                                   auto & read = *static_cast<queued_read *>(ptr);
+                                                   read_all(read.fd, read.dst, read.size, read.offset);
+                                               });
+                    }
+                }
+            }
+        }
+#endif
         st.parallel_uploads += uploaded_in_parallel;
         st.overlapped_uploads += overlap && uploaded_in_parallel;
         if (timing) {
@@ -943,9 +1604,13 @@ struct llama_moe_cache::impl {
             st.upload_us += ggml_time_us() - upload_start;
         }
 
-        // the next copy synchronizes the backend before it changes the slot map again
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        if (shared_maps) {
+            memcpy(dst->data, l.slot_map->data, ggml_nbytes(l.slot_map));
+            return true;
+        }
+#endif
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
-
         return true;
     }
 
@@ -976,9 +1641,15 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
-    return pimpl->get_experts(w);
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int64_t n_tokens) const {
+    return pimpl->get_experts(w, n_tokens);
 }
+
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+llama_coreml_lin * llama_moe_cache::shared_expert() const {
+    return pimpl->shared_expert.get();
+}
+#endif
 
 bool llama_moe_cache::can_overlap(int32_t il) const {
     const int32_t ig = pimpl->layers[il].ig;
@@ -1010,7 +1681,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (w == nullptr) {
             continue;
         }
-        ggml_tensor * experts = pimpl->get_experts(w);
+        ggml_tensor * experts = pimpl->get_experts(w, selected_experts->ne[1]);
         if (experts == nullptr) {
             return {};
         }
@@ -1025,6 +1696,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     if (!ggml_is_contiguous(ids)) {
         ids = ggml_cont(ctx0, ids);
     }
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    if (pimpl->bank_io && getenv("QWEN_PP_AHEAD") && getenv("QWEN_EARLY_GATE") && ids->ne[1] > 1) {
+        auto hint = ggml_get_tensor(ctx0, ("predict_early_" + std::to_string(il)).c_str());
+        if (hint && hint->type == GGML_TYPE_I32 && ggml_are_same_shape(ids, hint)) {
+            auto both = ggml_concat(ctx0, ids, ggml_cont(ctx0, hint), 1);
+            ggml_set_name(both, "prefill_ids_and_hints");
+            ids = ggml_view_2d(ctx0, both, ids->ne[0], ids->ne[1], both->nb[1], 0);
+        }
+    }
+    if (pimpl->bank_io && getenv("QWEN_EARLY_GATE") && ids->ne[1] == 1) {
+        auto hint = ggml_get_tensor(ctx0, ("predict_early_" + std::to_string(il)).c_str());
+        if (hint) {
+            auto both = ggml_concat(ctx0, ids, ggml_cont(ctx0, hint), 0);
+            if (getenv("QWEN_ADAPT")) {
+                auto scores = ggml_get_tensor(ctx0, ("adaptive_scores_" + std::to_string(il)).c_str());
+                GGML_ASSERT(scores);
+                both = ggml_concat(ctx0, both, ggml_cast(ctx0, ggml_scale(ctx0, scores, 256.0f), GGML_TYPE_I32), 0);
+            }
+            ggml_set_name(both, "predict_ids_and_hints");
+            ids = ggml_view_2d(ctx0, both, ids->ne[0], 1, both->nb[1], 0);
+        }
+    }
+#endif
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback

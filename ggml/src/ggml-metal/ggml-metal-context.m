@@ -591,7 +591,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+        const bool chunk_commands = n_cb == 1 || (n_cb == 0 && ggml_metal_qwen_option("QWEN_ANE_CHUNK"));
+        if (chunk_commands && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {

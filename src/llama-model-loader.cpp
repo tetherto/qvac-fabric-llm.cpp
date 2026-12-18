@@ -769,7 +769,17 @@ llama_model_loader::llama_model_loader(
                     auto it = weights_map.find(tensor_name);
                     if (it != weights_map.end()) {
                         // only override tensors of the model, not of another extra shard
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+                        const char * hc_pack = getenv("QWEN_HC_Q4_FILE");
+                        const bool hc_projection = it->second.tensor->type == GGML_TYPE_BF16 &&
+                            tensor_name.find(".hc_") != std::string::npos;
+                        const bool hc_override = hc_pack && strcmp(fname_split, hc_pack) == 0 &&
+                            hc_projection && cur->type == GGML_TYPE_Q4_0 &&
+                            ggml_are_same_shape(cur, it->second.tensor);
+                        if ((!allow_override_tensor && !hc_override) || it->second.idx >= n_backbone_files) {
+#else
                         if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+#endif
                             throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                         }
                         LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);

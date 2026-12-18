@@ -1617,6 +1617,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    if (ggml_metal_qwen_option("QWEN_ROW_TILE") && ne11 == 1 && ne01 % 8 == 0 &&
+        (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K)) {
+        nr0 = tsrc0 == GGML_TYPE_Q4_K ? 2 : 4;
+        snprintf(base, 256, "kernel_mul_mv_%s_f32_r%d", ggml_type_name(tsrc0), nr0);
+    }
     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_add=%d_norm=%d_nc=%d", base, nsg, ne12, r2, r3, split, add, norm, nc);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1926,6 +1931,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     };
 
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    if (ggml_metal_qwen_option("QWEN_ROW_TILE") && op->src[2]->ne[1] == 1 && ne01 % 8 == 0 &&
+        (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K)) {
+        nr0 = tsrc0 == GGML_TYPE_Q4_K ? 2 : 4;
+        if (tsrc0 == GGML_TYPE_Q4_K && ggml_metal_qwen_option("QWEN_DOWN_Q4_WIDE") && ne00 == 512 && ne01 == 2048 &&
+            strstr(op->src[0]->name, "ffn_down_exps.weight")) {
+            nr0 *= 2;
+        }
+        snprintf(base, 256, "kernel_mul_mv_id_%s_f32_r%d", ggml_type_name(tsrc0), nr0);
+    }
     if (has_scale) {
         snprintf(name, 256, "%s_nsg=%d_split=%d_scale=1", base, nsg, split);
     } else {
@@ -2084,7 +2098,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    GGML_ASSERT(ggml_metal_mul_mv_glu_type_supported(tsrc0));
+    GGML_ASSERT(tsrc0 == GGML_TYPE_Q2_K || tsrc0 == GGML_TYPE_Q3_K || ggml_metal_mul_mv_glu_type_supported(tsrc0));
 
     const char * suffix = "";
 
@@ -2115,8 +2129,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
                 nsg = N_SG_Q4_0;
                 nr0 = N_R0_Q4_0_GLU;
             } break;
-        case GGML_TYPE_Q4_K:
-            {
+            case GGML_TYPE_Q2_K:
+                nsg = N_SG_Q2_K;
+                nr0 = N_R0_Q2_K;
+                break;
+            case GGML_TYPE_Q3_K:
+                nsg = N_SG_Q3_K;
+                nr0 = N_R0_Q3_K;
+                break;
+            case GGML_TYPE_Q4_K: {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
             } break;
@@ -2130,6 +2151,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
     }
 
     snprintf(base, 256, "kernel_mul_mv_id_glu_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    if (tsrc0 == GGML_TYPE_Q3_K && ggml_metal_qwen_option("QWEN_Q3_R4") && ne01 % 8 == 0) {
+        nr0 = 4;
+        snprintf(base, 256, "kernel_mul_mv_id_glu_q3_K_f32_r4");
+    }
+    if (ggml_metal_qwen_option("QWEN_ROW_TILE") && op->src[2]->ne[1] == 1 && ne01 % 8 == 0 && tsrc0 == GGML_TYPE_Q4_K) {
+        nr0 = 2;
+        snprintf(base, 256, "kernel_mul_mv_id_glu_q4_K_f32_r2");
+    }
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

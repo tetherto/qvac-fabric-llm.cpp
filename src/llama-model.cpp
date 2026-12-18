@@ -39,6 +39,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+#include <TargetConditionals.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -1422,7 +1427,15 @@ static buft_list_t make_gpu_buft_list(
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+        for (int fd : expert_files) {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+#endif
+    }
 
     uint64_t n_elements = 0;
 
@@ -1434,6 +1447,9 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+    std::vector<int> expert_files;
+#endif
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2318,6 +2334,23 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
     }
 
     if (use_mmap_buffer) {
+#if defined(LLAMA_QWEN_APPLE_STREAMING) && TARGET_OS_OSX
+        // The loader closes its files after loading. Keep the same file identity as the mapping.
+        const char * stream = getenv("QWEN_LAYER_STREAM");
+        if (arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc && stream && strcmp(stream, "1") == 0 && !getenv("QWEN_PACK_PATH")) {
+            pimpl->expert_files.resize(pimpl->mappings.size() + ml.mappings.size(), -1);
+            for (size_t i = 0; i < ml.mappings.size() && i < ml.files.size(); ++i) {
+                if (ml.mappings[i] && ml.files[i] && ml.files[i]->file_id() >= 0) {
+                    int fd = fcntl(ml.files[i]->file_id(), F_DUPFD_CLOEXEC, 0);
+                    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) != 0) {
+                        close(fd);
+                        fd = -1;
+                    }
+                    pimpl->expert_files[pimpl->mappings.size() + i] = fd;
+                }
+            }
+        }
+#endif
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
@@ -2325,6 +2358,23 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
 
     return true;
 }
+
+#ifdef LLAMA_QWEN_APPLE_STREAMING
+int llama_model::mapped_expert_file(const ggml_tensor * w, size_t & offset) const {
+    for (size_t i = 0; i < pimpl->expert_files.size(); ++i) {
+        const auto & map = pimpl->mappings[i];
+        if (!map || pimpl->expert_files[i] < 0) {
+            continue;
+        }
+        const uintptr_t start = uintptr_t(w->data) - uintptr_t(map->addr());
+        if (start < map->size() && ggml_nbytes(w) <= map->size() - start) {
+            offset = start;
+            return pimpl->expert_files[i];
+        }
+    }
+    return -1;
+}
+#endif
 
 // the buffer type a load that maps the file gives a context: it uses the CPU in place of a device's host buffer
 // type, as llama_model_loader::create_tensor decides
