@@ -60,6 +60,13 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
 // return true if the op's kv_rows lists take the matrix-unit kernel (kernel_flash_attn_ext_rows_tensor)
 bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const struct ggml_tensor * op, bool has_tensor);
 
+// return true if the op's kv_rows lists, shared by the 2, 4 or 8 query rows of a slice (any number with any_rows), take
+// the simdgroup-matrix kernel of the GPUs without the tensor API (kernel_flash_attn_ext_rows_sg)
+bool ggml_metal_op_flash_attn_ext_use_rows_sg(const struct ggml_tensor * op, const struct ggml_metal_device_props * props, bool any_rows);
+
+// threadgroup memory of kernel_flash_attn_ext_rows_sg for nrt query rows of a slice and K/V heads of dk/dv
+size_t ggml_metal_op_flash_attn_ext_rows_sg_smem(int32_t nrt, int64_t dk, int64_t dv);
+
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op, bool has_tensor);

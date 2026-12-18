@@ -795,10 +795,12 @@ public:
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
     // sequences of a unified cache cost nothing
     // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per
-    // kv_rows_grp_n tokens: 8, the query tile of the flash attention kernels, or 2 on Metal's matrix-unit kernel
+    // kv_rows_grp_n tokens: 8, the query tile of the flash attention kernels, or on Metal 2 (matrix-unit kernel) or 4
+    // (simdgroup-matrix kernel of M1-M4)
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    // without fused_kv_rows_grp (Metal without the matrix-unit kernel) the prompt-size ubatches take the dense mask
+    // without fused_kv_rows_grp (a Metal device whose backend runs the lists on neither row-list kernel) the
+    // prompt-size ubatches take the dense mask
     // the shape rule is llama_qsa_lists_shape, which llama_context::ubatch_lists shares to plan each kind
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
