@@ -77,6 +77,20 @@ int64_t steady_ns() {
         .count();
 }
 
+// Tests read how the exit waits ended (TestHooks::exit_wait_outcome).
+void note_exit_wait(bool ran_out) {
+#ifdef QVAC_COREML_TEST_HOOKS
+    int none = 0;
+    if (ran_out) {
+        test_hooks().exit_wait_outcome.store(2);
+    } else {
+        test_hooks().exit_wait_outcome.compare_exchange_strong(none, 1);
+    }
+#else
+    (void) ran_out;
+#endif
+}
+
 struct ExitGuard {
     ~ExitGuard() {
         // set_automatic_exit_guard(false) is honoured here too, whenever it
@@ -176,9 +190,13 @@ bool wait_for_jobs_at_exit(std::chrono::milliseconds bound) {
     // Polls: no mutex or condition variable that a static destructor could
     // already have destroyed.
     while (g_jobs.load() > own) {
-        if (steady_ns() >= deadline) return false;
+        if (steady_ns() >= deadline) {
+            note_exit_wait(true);
+            return false;
+        }
         ::usleep(1000);
     }
+    note_exit_wait(false);
     return done();
 }
 
@@ -287,6 +305,10 @@ void Slot::retire(const std::string & reason) { core_->rt->retire_slot(core_, re
 SlotState Slot::state() const { return core_->rt->state(core_); }
 
 SlotStatus Slot::status() const { return core_->rt->status(core_); }
+
+void Slot::adopt_cached() {
+    if (!detail::finalizing()) core_->rt->adopt_cached(core_);
+}
 
 std::optional<HintView> Slot::hint() const { return status().hint; }
 
@@ -527,13 +549,18 @@ Plan plan(const PlanInput & in, const Resolved & r) {
         return p;
     }
     if (!in.generation_built || !in.template_available) return none(SlotState::absent, "no sidecar");
-    if (!in.template_matched) return none(SlotState::no_template, "template does not match the GGUF");
+    if (!in.template_matched) {
+        // The template's own reason (e.g. "metadata <key>") reaches the
+        // slot's status and a strict acquisition's error.
+        std::string reason = "template does not match the GGUF";
+        if (!in.template_reason.empty()) reason += ": " + in.template_reason;
+        return none(SlotState::no_template, std::move(reason));
+    }
     if (r.generate == Generate::never) return none(SlotState::disabled, "generate=never");
     if (r.cache_dir.empty()) return none(SlotState::unsupported, "no_cache_dir");
     if (in.platform != Platform::macos) return none(SlotState::unsupported, "os");  // first deliverable: macOS
-    if (!os_at_least(in.os, 15, 0) || (in.multifunction_ane && !os_at_least(in.os, 15, 7))) {
-        return none(SlotState::unsupported, "os");
-    }
+    const OsVersion floor = in.multifunction_ane ? kMultifunctionAneMinMacos : kGenerationMinMacos;
+    if (!os_at_least(in.os, floor.major, floor.minor)) return none(SlotState::unsupported, "os");
     if (in.device_excluded) return none(SlotState::unsupported, "device");
     if (std::find(in.validated_units.begin(), in.validated_units.end(), in.units) == in.validated_units.end()) {
         return none(SlotState::unsupported, kUnvalidatedUnits);

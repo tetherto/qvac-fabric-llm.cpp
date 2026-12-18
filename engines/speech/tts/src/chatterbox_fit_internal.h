@@ -5,6 +5,8 @@
 // chatterbox_tts.cpp next to the stage graph builders it prices; consumed by
 // src/chatterbox_fit.cpp.
 
+#include "tts-cpp/chatterbox/fit.h"
+
 #include <cstdint>
 #include <string>
 
@@ -51,6 +53,11 @@ struct s3gen_fit_measure {
     bool meanflow       = true;
     bool used_b2        = false;
     bool on_cpu         = true;   // the resolved backend is the CPU
+
+    // The resolved backend's memory, as fit_params reads it from T3's.
+    bool     shares_host_memory = true;
+    uint64_t device_free_bytes  = 0;
+    uint64_t device_total_bytes = 0;
 };
 
 // Conditioning lengths of a caller-supplied voice.  Negative fields use the
@@ -70,5 +77,30 @@ bool s3gen_measure_fit(const std::string & gguf_path, int n_gpu_layers,
                        const std::string & backend,
                        int n_speech_tokens, s3gen_fit_measure & out,
                        std::string * error, const s3gen_fit_prompt & prompt = {});
+
+// What fit's memory-degrade compares (coreml_memory_degrades): the ggml
+// projection (with fit.margin_bytes), the generated route's Core ML envelope
+// and the free device memory. `generate` false without a generated route
+// (nothing else is projected); `assessed` false then, or when the
+// projection failed.
+struct coreml_memory_projection {
+    bool     assessed     = false;
+    bool     generate     = false;
+    uint64_t ggml_bytes   = 0;
+    uint64_t coreml_bytes = 0;
+    uint64_t device_free  = 0;
+};
+coreml_memory_projection project_coreml_memory(const FitOptions & fit, int speech_tokens = -1);
+
+// Fit's memory-degrade for a process about to run Chatterbox: true when
+// `fit.coreml` sets a memory budget, the S3Gen route is generated, and only
+// the ggml projection fits min(free memory, budget) (fit_params then reports
+// coreml.disabled_reason "memory" and the caller resolves use = off). With a
+// T3 GGUF the projection is fit_params' (T3 and S3Gen). Without one (tts-cli
+// on speech tokens alone) it is the S3Gen call of `speech_tokens` tokens on
+// the S3Gen GGUF's own backend: its weights, compute arenas and, on memory
+// shared with the host, its host extras, plus fit.margin_bytes. Without a
+// budget, a generated route or (no T3) positive `speech_tokens`, false.
+bool coreml_memory_degrades(const FitOptions & fit, int speech_tokens = -1);
 
 }  // namespace tts_cpp::chatterbox::detail

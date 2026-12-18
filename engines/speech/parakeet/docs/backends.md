@@ -528,8 +528,11 @@ python parakeet/scripts/bench-encoder-coreml.py \
 
 The default export uses Float16 input, output, weights, and intermediates.
 CTC/IndicConformer, Unified RNN-T, and TDT shorter inputs are zero-padded to the
-exported mel-frame capacity. Longer CTC and Unified RNN-T offline inputs use
-overlapping windows. Standard TDT sidecars fall back to ggml beyond capacity:
+exported mel-frame capacity. A CTC or Unified RNN-T encoder generated from the
+GGUF is the exception: under `use = automatic` an input that leaves most of its
+capacity as padding runs on ggml (see
+[CTC 0.6B and Unified RNN-T 0.6B encoders](#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized)). Longer CTC and Unified RNN-T
+offline inputs use overlapping windows. Standard TDT sidecars fall back to ggml beyond capacity:
 forcing their 15-second windows can truncate or corrupt the transcript. TDT
 Core ML windowing requires an export with a validated seam-context policy,
 such as the masked Neural Engine export described below. EOU uses exact-shape
@@ -621,6 +624,379 @@ Windowing bounds Core ML input shapes and memory, but full-context attention is
 then local to each overlapping window. The stitched result should therefore be
 treated as close to, rather than bit-identical with, a single full-length encode;
 validate accuracy on representative long recordings before production use.
+
+### Generated encoders
+
+With no `<model>-encoder.mlmodelc` beside the GGUF, the encoder slot of an
+EOU, TDT, CTC or RNN-T model probes the library's encoder templates against
+the GGUF. A matching
+template gives the slot route
+`generate`: the runtime writes the bundle's weights from the GGUF's tensors
+(dequantised by ggml, cast to fp16), compiles it on the device and publishes
+it in `cache_dir`, in the background, as for the
+[generated diarizers](#generated-diarizers). A GGUF that no template matches
+reports `no_template`; a bundle beside the GGUF always wins. `parakeet-fit-params`
+charges a generated encoder its template's memory envelope in the Core
+ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
+reads the cache, so fit is the same before and after generation.
+
+The library embeds four encoder templates: the EOU encoder at its stream
+window (fp16), and at 15 s with 6-bit palettized weights the TDT 0.6B v3, CTC
+0.6B (English) and Unified RNN-T 0.6B encoders. Another GGUF of those
+families (TDT 1.1B, IndicConformer) reports `no_template` and runs its
+encoder on ggml unless a bundle sits beside it. TranscribePsy EU, which loads
+its own encoder programs, is not probed.
+
+A full fp16 encoder of the 0.6B and 1.1B families does not place on the
+Neural Engine: on an M2 (macOS 27.2.1) the fixed-window Neural Engine export
+of TDT 0.6B v3 at fp16 (1501 mel frames, 1.1 GB of weights) places none of its
+1489 operations on the Neural Engine with `cpu_and_ane` and all of them on the
+GPU with `all`, while the same graph cut to 12 or 6 layers places every
+operation on the Neural Engine. With 6-bit grouped-channel palettized weights
+(coremltools `palettize_weights`, k-means, groups of 16 output channels), the
+exports place on the Neural Engine, so the generated 0.6B encoders use them.
+
+The EOU template, `parakeet-eou-120m-f1301`, is made from
+`export-encoder-coreml.py --n-mel-frames 1301 --precision fp16` (the EOU
+exact-shape export, without palettization):
+
+- its capacity is the default EOU stream window, 10 s left context, 1 s chunk
+  and 2 s lookahead, 208000 samples, so 1 + 208000 / 160 = 1301 mel frames;
+  every steady-state streaming window has exactly that shape, and EOU never
+  pads, so other lengths (a batch call, the first windows of a stream before
+  the left context fills, the final flush) run on ggml. The preprocessor
+  masks a window's last mel frame to zero (NeMo's length is 208000 / 160 =
+  1300 frames), and the window still runs on Core ML as a full exact-shape
+  call: the first causal subsampling stage has `n / 2 + 1` outputs, output
+  `j` reading frames `2j - 2` to `2j`, so the 1300-frame valid prefix ggml
+  subsamples and the 1301-frame window Core ML reads give the same 651
+  outputs (the one extra frame Core ML reads is the zeroed one, where ggml
+  reads its causal zero padding), and every later stage sees the same input.
+  A window with fewer valid frames is a padded call and runs on ggml: 1299
+  valid frames give the same final 164 encoder frames but 650 first-stage
+  outputs against Core ML's 651;
+- most weights are the GGUF tensor cast to fp16; the graph has no linear or
+  convolution biases in its layers (the compiler folded the zero biases of
+  the bias-free export into shared `zeros` constants), so a GGUF that holds
+  one of those optional biases (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
+  `conv.pw1`/`dw`/`pw2`), which the ggml encoder would add, gets
+  `no_template` (`match.absent_tensors`) and keeps its encoder on ggml;
+- the relative positional table over `pos_emb_max_len` (sin and cos of
+  position x frequency, 9999 x 256 each) is computed by the recipe (`sin`,
+  `cos`, `exp`) instead of being stored as the exporter's literal, which would
+  add 9.8 MiB of fp16 data to the template; the chunked attention mask of the
+  window is a literal. The computed table is not bit-identical to the
+  exporter's (torch's float32 `sin` and `cos`): on the registry f16 GGUF, 512
+  of the 2,559,744 sine entries and 532 of the cosine entries differ, each by
+  one fp16 step (at most 4.9e-4 absolute; at most 0.10 % and 0.23 % relative
+  where the entry is 0.01 or more), so the template gates compare those two
+  blobs with the `ulp` tolerance. The computed entries are the closer ones to
+  float64 `sin` and `cos` of the same float32 arguments in 1,002 of those
+  1,044 entries (largest error 2.44e-4 against the exporter's 2.61e-4). On
+  seven 13 s windows of the 160 s sample, the generated bundle's encoder
+  output differs from the exporter bundle's by 2.7e-4 to 4.1e-4 on average
+  (largest 0.21 on values up to 9.9, per-frame cosine at least 0.9995), about
+  a tenth of the exporter bundle's own difference between `cpu_only` and
+  `all` (3.1e-3 to 4.2e-3 on average, largest 1.14). Both bundles give the same
+  tokens and end-of-utterance chunks on the 160 s sample and on the tiled WER
+  clip;
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, or any
+  of the nine IQ types (`iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`,
+  `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`), each read through ggml's
+  dequantisation (`to_float`); norms are f32.
+
+Its default compute units are `all`: on an M2 (macOS 27.2.1) the exporter's
+fp16 bundle predicts one window in 25 ms warm with `all` (the Neural Engine
+plus a few GPU operations), 39 ms with `cpu_and_gpu`, and 91 ms with
+`cpu_and_ane`, where the attention-mask additions and casts fall back to the
+CPU in every layer.
+
+Its memory envelope is validated for `all` (`memory.validated_for`) on an M2
+(macOS 27.2.1) and an M4 Max (macOS 26.7.2, the CI macOS runner); other
+compute units report `unsupported(unvalidated_units)` and keep the encoder on
+ggml. Each constant is 1.25 x the largest value of the overlapped schedule
+(`diarizer-coreml-memory` on the EOU GGUF: encoder passes over one window
+while the encoder is generated, compiled, loaded and warmed in the background)
+over every run on both hosts, rounded up to 8 MiB, so the envelope's own
+margin is 1.0. The encoder has no warm-up prediction at load: its slot is
+ready once the model is open, and its first prediction runs on the first full
+window. The schedule therefore reports the load alone and the first Core ML
+pass separately, and the checker holds that first prediction to the same load
+charge. The M4 Max sets every constant: there the settled footprint
+grew by up to 314 MiB, in most runs more than the fp16 `weight.bin` (229 MiB),
+and on the M2 by at most 63 MiB. Under `all` the M4 Max's compiler grew by up
+to 550 MiB in cold runs, but by as little as 5 MiB in others, so this schedule
+runs the checker with `--cold-floor-ane-only`: its cold-run floor (64 MiB)
+then applies only to runs with a `cpu_and_ane` stage. The other schedules keep
+the floor. The 549.8 MiB, which raised
+the compiler reserve from 536 to 688 MiB, came from one load on the CI M4 Max
+in a run that started dirty: the service already held 203 MiB when the load
+began, so a cold compile on a clean host may grow it further.
+
+| Host | Runs | Prepare (MiB, charged 96) | Load (MiB, charged 424) | Resident step (MiB, charged 400) | ANECompilerService growth (MiB, reserve 688) | Peak increment (MiB, fit 824) |
+|---|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 3 | 67.9 | 77.3 | 63.0 | 215.6 | 77.0 |
+| Apple M4 Max, macOS 26.7.2 | 52 | 72.1 | 337.5 | 313.7 | 549.8 | 313.7 |
+
+The CI macOS runner runs the same schedule on every change and fails when a
+measurement times 1.25 exceeds a constant. Three further cold runs on the M2
+that also measured the first prediction gave first-prediction increments of
+47.2 to 47.4 MiB (charged 424), loads of 75.2 to 77.8 MiB, prepares up to
+70.3 MiB and peak increments up to 79.6 MiB, all within the constants. On the
+M4 Max the 36 CI runs that measured it gave first-prediction increments of
+56.3 to 63.8 MiB.
+
+`test-parakeet-coreml-stream-window-gate` streams a 160 s clip at the default
+options and checks that every full window ran on the generated encoder, with
+the tokens of a ggml stream and its end-of-utterance boundaries on the same
+chunks as ggml's, at most one differing (ggml alone differs by one boundary
+on that clip between the q8_0 and f16 GGUFs). On the M2 the generated encoder
+ran all 148 full windows with the ggml tokens from both GGUFs. The same gate
+plays the pinned WER clip (`jfk.wav`) three times against its reference
+transcript and holds the Core ML word error rate within 0.1 of ggml's (see
+[the test guide](testing.md#generated-core-ml-encoder)).
+
+A registry or hand-exported EOU bundle beside the GGUF outranks generation.
+The `jfk.wav` export example above makes a 1101-frame bundle, which serves no
+default streaming window; remove it to use the generated encoder.
+
+#### TDT 0.6B v3 encoder (6-bit palettized)
+
+The template `parakeet-tdt-600m-f1501-p6` is made from
+`export-encoder-coreml.py --n-mel-frames 1501 --precision fp16
+--palettize-bits 6 --palettize-group-size 16`, the fixed-capacity TDT export
+of the examples above with a `mel_valid_mask` input:
+
+- its capacity is 15 s, 1 + 240000 / 160 = 1501 mel frames. A shorter input
+  is zero-padded and masked; a longer one runs on ggml, as for any standard
+  TDT sidecar (the encoder's full context is kept, see
+  [Core ML family routing](#core-ml-family-routing));
+- the generator writes each palettized weight as coremltools does
+  (`lut_indices` and `lut_values` in the recipe, see the
+  [Core ML runtime README](../../coreml/README.md#recipe-vocabulary)): the
+  weight is dequantised by ggml and rounded to fp16, each group of 16 output
+  channels is clustered into 64 fp16 centroids over its distinct values, and
+  the indices are packed 6 bits each. A group that coremltools clusters with
+  `kmeans1d` (10000 values or more) gets the same optimal 1-D k-means and the
+  same bytes. A smaller group (the depthwise and subsampling convolutions',
+  144 to 4096 values), which coremltools clusters with scikit-learn's
+  k-means++, gets the clusters whose fp16 centroids reconstruct it with the
+  least squared error any 64 fp16 values allow, so its reconstruction error
+  is never larger than the exporter's (the optimum of exact centroids alone
+  is not enough: rounding them to fp16 can cost more than the exporter's
+  clustering does). The
+  macOS 15 export folds each layer's relative positional projection into a
+  constant, which the recipe computes (`matmul` of the positional table and
+  `pos.weight`);
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, or the
+  IQ types; the subsampling and depthwise convolution weights f32, f16 or
+  bf16; norms and biases f32;
+- the match records the reference geometry and its offline settings: no
+  x-scaling, full-context attention, non-causal downsampling and a non-causal
+  convolution (`conv_context_size` `None` or `default`: the converter writes
+  `None` for a null value in the NeMo config and `default` when the config
+  has none, and the engine treats both as non-causal). A causal TDT
+  checkpoint gets `no_template`, since the engine runs a causal encoder on
+  ggml only and a generated bundle would never serve it. As for the EOU template, the layers
+  have no linear or convolution biases, so a GGUF holding one of the optional
+  biases the ggml encoder adds (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
+  `conv.pw1`/`dw`/`pw2`) gets `no_template` (`match.absent_tensors`) and keeps
+  its encoder on ggml (`test-parakeet-tdt-encoder-template-match`).
+
+Generation runs the k-means on up to four threads: `qvac-coreml-tool
+generate` takes about 7 minutes on an M2 (25 CPU-minutes), longer when other
+work loads the CPU (13 to 30 minutes to ready in the M2 schedule runs below,
+3.6 to 9 on the M4 Max), once per GGUF and cache directory, before the
+on-device compile. The bundle takes 440 MB in the cache.
+
+Keep the engine loaded until its encoder is ready. A generation runs only
+while an engine waits for it: when the last one is released or evicted, or
+the process exits, the generation stops within a second (before the compile
+if it had finished) and removes what it wrote. Its progress is not kept, so
+the next load generates from the start again. An app that loads the model,
+transcribes a short clip and unloads within those minutes therefore keeps
+its encoder on ggml, however often it does so.
+
+Its default compute units are `cpu_and_ane`. On an M2 (macOS 27.2.1) the
+generated bundle places 1439 of its 1449 operations on the Neural Engine and
+10 on the CPU under both `cpu_and_ane` and `all`, the same as the exporter's
+6-bit bundle. Its memory envelope is validated for `cpu_and_ane` on the M2
+and on the M4 Max CI runners (macOS 26.7.2); other units report
+`unsupported(unvalidated_units)` and keep the encoder on ggml.
+
+The prepare charge, `load_peak_bytes.cpu_and_ane` and
+`ane_compile_reserve_bytes` are each 1.25 x the largest value of the
+overlapped schedule (`diarizer-coreml-memory --deadline-minutes 30` on the
+q8_0 GGUF: encoder passes over the 15 s capacity while the encoder is
+generated, compiled, loaded and warmed in the background), rounded up to 8
+MiB. The resident part is not a measurement: by the schema's convention
+(runtime weights + 2 x I/O + workspace) `runtime_weight_bytes` is the whole
+palettized `weight.bin` (439 MiB) and the workspace is 0. It only has to
+cover 1.25 x the measured step in the settled footprint, and does with room
+to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
+Engine keeps the weights outside the process. The fit envelope is 728 MiB.
+
+| Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1008) | Peak increment (MiB, fit 728) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 8 | 183.7 | 31.7 | 24.8 | 35.2 | 803.2 | 170.9 |
+| Apple M4 Max, macOS 26.7.2 (CI) | 16 | 226.2 | 45.7 | 25.4 | 42.9 | 775.8 | 216.6 |
+
+The compiler growth is from a clean start on both hosts (five M2 runs began
+on a dirty one and grew 472 to 741 MiB, ten M4 Max runs 458 to 677 MiB).
+An encoder's load has no warm-up prediction, so its first prediction, on the
+first Core ML pass, is held to the load charge; the earliest reports (three
+M2 runs, two M4 Max runs) predate that measurement. The CI macOS runner runs the same
+schedule on every change and fails when a measurement times 1.25 exceeds a
+constant.
+
+On 34 clips of 14 s (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s
+English recording), the generated encoder's transcripts equal the exporter's
+6-bit bundle's on every clip (0 of 960 words differ), and differ from ggml's
+(q8_0 GGUF) in 8 of 954 words (0.84%), on 4 clips. `test-transcribe-coreml-parity`
+on `jfk.wav` (tokens, segments and the streaming result equal to ggml's) and
+`test-parakeet-coreml-long-form-gate` (an input of 60 s or more runs on the
+ggml encoder alone, with the ggml tokens) run on it in CI, with the real-weights gate and the memory
+schedule.
+
+#### CTC 0.6B and Unified RNN-T 0.6B encoders (6-bit palettized)
+
+The templates `parakeet-ctc-600m-f1501-p6` (CTC 0.6B, English, 80 mel bins)
+and `parakeet-unified-600m-f1501-p6` (Unified RNN-T 0.6B, 128 mel bins) are
+made from the TDT template's exporter arguments, `--n-mel-frames 1501
+--precision fp16 --palettize-bits 6 --palettize-group-size 16`, on each
+family's GGUF:
+
+- the capacity is 15 s (1501 mel frames). As with an exporter bundle of
+  those families (see [Core ML family routing](#core-ml-family-routing)), a
+  longer offline input is split into overlapping 15 s windows, each of which
+  runs on the generated encoder; every window covers the capacity's 187 whole
+  encoder frames (1496 of its 1501 mel frames). The CTC and RNN-T exports take
+  no `mel_valid_mask`, so a shorter input would be zero-padded, which changes
+  some transcripts (see the accuracy below). Under `use = automatic` an input
+  shorter than 1496 mel frames runs on ggml instead, so generating these
+  encoders never changes a short transcript. The rule counts an input's valid
+  frames, the rows before its trailing zero rows plus the one zero frame the
+  engine's preprocessing ends hop-aligned audio with: a mel the caller
+  zero-padded to 1501 rows runs on ggml too, while a 15 s clip (1500 valid of
+  1501) and the last window of a long input (1495 valid of 1496) run on Core
+  ML. Such a call does not wait for the encoder under `wait = call` and does
+  not report `coreml_pending`: it runs on ggml whether or not the encoder is
+  ready, and the encoder is still generated and loaded for later calls. A host
+  that only sends clips under 15 s still pays for the generation and the fit
+  charge (728 MiB for CTC, 729 MiB for Unified) and can set
+  `generate = never`. `use = require` runs a short input on the generated
+  encoder, zero-padded, and so does a CTC push stream with each of its
+  windows (under `use = automatic` push-stream windows run on ggml); a
+  bundle beside the GGUF keeps its padded calls. Unified RNN-T's cache-aware
+  streaming stays on ggml;
+- the weights are written as for the TDT template: 6-bit grouped-channel
+  palettization with the same k-means, and each layer's relative positional
+  projection computed by the recipe. Both graphs x-scale their input and add
+  the linear and convolution biases, so a GGUF without one of those biases
+  gets `no_template`;
+- the match records the traced checkpoint's settings: model type, 24 layers of
+  width 1024, mel bins, x-scaling, biases, the non-causal downsampling and
+  convolution context (`conv_context_size` `None` or `default`, as for the
+  TDT template; a causal one gets `no_template`, since the offline encoder
+  route requires both), and the
+  attention and convolution styles (Unified records the chunked-limited attention and dynamic-chunked
+  convolution its checkpoint streams with; the offline trace runs full
+  context). The CTC template also records the 1025-token vocabulary, so
+  IndicConformer, with the same encoder geometry and 5633 tokens, gets
+  `no_template`;
+- matrices may be f32, f16, bf16, the legacy types (q4_0, q4_1, q5_0, q5_1,
+  q8_0), the K-quants (q2_K to q6_K), the nine IQ types (iq1_s, iq1_m,
+  iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs) or the ternary
+  TQ1_0 and TQ2_0, and no other type (MXFP4 and NVFP4, for example, are
+  not among them); the subsampling and depthwise convolution weights f32, f16
+  or bf16; norms and biases f32.
+
+Generation takes 6 to 9 minutes on an M2 (k-means on four threads, longer
+when other work loads the CPU) before the compile; each bundle takes about
+440 MB in the cache. The default units are `cpu_and_ane`. On an M2 (macOS
+27.2.1) both generated bundles place all 1264 of their operations on the
+Neural Engine under `cpu_and_ane` and `all`, as the exporter's 6-bit bundles
+do.
+
+Accuracy on the M2, q8_0 GGUFs, with each clip zero-padded on the encoder
+(`use = require`; under `use = automatic` these clips run on ggml). The clips
+are the 34 clips of 14 s used for the TDT template (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s English
+recording). The whole files are `diarization-sample-16k` (27 s), the 60 s
+recording, `abcba` (161 s) and `abcdba` (191 s), each transcribed whole with
+the Core ML encoder on 15 s windows against ggml's single pass. Word
+differences:
+
+| Template | Clips: generated vs exporter | Clips: generated vs ggml | Clips: exporter vs ggml | Whole files: generated vs ggml | Whole files: exporter vs ggml | `jfk.wav` vs reference |
+|---|---:|---:|---:|---:|---:|---:|
+| CTC 0.6B | 1 of 976 | 28 of 965 | 28 of 965 | 4 of 948 | 4 of 948 | 0 of 22 |
+| Unified RNN-T 0.6B | 29 of 950 | 45 of 959 | 16 of 959 | 3 of 948 | 3 of 948 | 0 of 22 |
+
+On the whole files the generated encoders give the exporter's bundles' text.
+The one CTC clip word is the last, cut-off word of a clip. The 29 Unified
+words are one clip (`abcba`, 112 to 126 s), on which the generated encoder
+gives no text while the exporter's bundle gives ggml's 29 words; on the other
+33 clips the two bundles' text is identical. Their encoder outputs on that
+clip agree to a cosine similarity of at least 0.999, and the RNN-T greedy
+decode of a zero-padded 14 s window is on a knife-edge for both: shifted by
+160 ms, the clip gives both bundles 17 words (ggml 29), while at shifts of 10,
+20, 40, 80, 320 and 640 ms the generated encoder's text is the exporter's. The
+clips differ from ggml more than the whole files do because a 14 s clip leaves
+about a second of zero padding in the unmasked window, which ggml's encoder of
+the clip alone does not see: cut into 15 s clips, which fill the window, the
+same recordings give the CTC exporter's bundle 3 of 955 words differing from
+ggml (28 of 31 clips identical). `jfk.wav` tiled to 60 s
+(`test-rnnt-coreml-long-form`, eight windows) gives a token similarity to
+ggml's single pass of 1.0 for CTC and 0.937 for Unified, as for the exporter's
+bundles.
+
+The memory envelopes are validated for `cpu_and_ane` on the M2 (macOS
+27.2.1) and the M4 Max CI runner (macOS 26.7.2); other units report
+`unsupported(unvalidated_units)` and keep the encoder on ggml. The table below
+gives the cold overlapped schedule runs (`diarizer-coreml-memory
+--deadline-minutes 30` on the q8_0 GGUF, as for the TDT template) per
+template: three on the M2 and two on the M4 Max. Folded per template (1.25 x
+the largest value over both hosts, rounded up to 8 MiB), they would charge
+232 MiB of preparation for each, and 24 MiB (CTC) or 32 MiB (Unified) of
+load. The templates do not charge that fold: they keep the TDT template's
+288 MiB of preparation and 64 MiB of load as a ceiling, since that encoder
+(the same 24 layers of width 1024, exporter arguments and 6-bit k-means) has
+peaked at 226.2 MiB of preparation and 45.7 MiB of load on the M4 Max CI
+runners, above these templates' runs so far. They keep its compiler reserve
+too (below). As for the TDT template, the resident part is not a
+measurement: by the schema's convention it is the palettized `weight.bin`,
+and the settled footprint did not grow when the encoder became ready.
+
+| Template | Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1008) | Peak increment (MiB, fit) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| CTC 0.6B | M2 | 3 | 177.8 | 15.5 | 2.1 | 0.0 (440) | 478.2 | 167.4 (728) |
+| CTC 0.6B | M4 Max | 2 | 183.5 | 17.8 | 2.2 | 0.0 (440) | 469.5 | 167.3 (728) |
+| Unified RNN-T 0.6B | M2 | 3 | 176.6 | 15.7 | 0.8 | 0.0 (441) | 465.7 | 164.8 (729) |
+| Unified RNN-T 0.6B | M4 Max | 2 | 184.4 | 19.5 | 0.8 | 0.0 (441) | 474.0 | 170.7 (729) |
+
+ANECompilerService already held 668 to 699 MiB on the M2 and 574 to 587 MiB
+on the M4 Max when these runs' loads began (a clean start needs root), so
+their compiler growth understates a cold compile, as the TDT template's
+dirty-start M2 runs did (472 to 741 MiB against 803.2 MiB from a clean
+start). The compiler reserve therefore
+keeps the TDT template's 1008 MiB, which covers that encoder geometry's
+clean-start growth on the M2 (803.2 MiB) and the M4 Max (775.8 MiB), until a
+clean-start run measures these templates.
+
+The CI macOS runner runs both schedules on every change and fails when a
+measurement times 1.25 exceeds a constant. In CI each generated encoder runs
+the long-form token gate on `jfk.wav` tiled to 16 s (two windows, at least
+0.95) and to 60 s (at least 0.95 for CTC, 0.90 for Unified), and
+`test-coreml-short-input-ggml` on `abcba.wav` from 112 to 126 s, the clip the
+padded Unified encoder emptied: the call must run on ggml with ggml's tokens
+while the generated encoder is active, and the CLI's `--stream` and
+`--stream-duplex` lines must report ggml. The same gate checks that the
+span's mel zero-padded by the caller to 1501 rows runs on ggml with ggml's
+tokens on that buffer while a full 15 s span runs on Core ML, that the span
+runs on Core ML under `use = require`, and that while the encoder is still
+being generated the span neither waits for it under `wait = call` nor reports
+`coreml_pending`; for CTC, that a push stream with the default options runs
+every window on Core ML under `use = require` and on ggml under
+`use = automatic`. Both templates run their real-weights gates.
 
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
@@ -748,7 +1124,7 @@ TranscribePsy EU keep their existing ownership behavior.
 
 | Family | Contract | Inputs the sidecar does not take |
 |---|---|---|
-| CTC (English, IndicConformer), Unified RNN-T | fixed capacity: shorter inputs are zero-padded to the compiled shape, longer offline inputs are split into overlapping windows | Unified RNN-T cache-aware streaming runs on ggml |
+| CTC (English, IndicConformer), Unified RNN-T | fixed capacity: shorter inputs are zero-padded to the compiled shape, longer offline inputs are split into overlapping windows; an encoder generated from the GGUF runs an input under 1496 of its 1501 mel frames on ggml under `use = automatic` ([details](#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized)) | Unified RNN-T cache-aware streaming runs on ggml; CTC push-stream windows run on ggml under `use = automatic` and zero-padded on Core ML under `use = require` |
 | TDT 0.6B-v3 / 1.1B | fixed capacity: shorter inputs are zero-padded; oversized inputs use ggml to preserve encoder context | standard TDT push streams require at least 30000 ms chunks; small PCM writes remain supported |
 | Full TranscribePsy EU | fixed ANE English/adapted/gate programs for offline encoding; native-context FP32 CPU/GPU programs for streaming and true unwindowed calls | all public transcription modes execute Core ML with the matching sidecar family; iOS precise programs use Core ML CPU; optional decoder batches offline calls only |
 | TDT with a fixed-window Neural Engine encoder (TranscribePsy EU-sub) | fixed window with padding masks: shorter inputs are padded and masked, longer offline inputs are split into overlapping windows with 16 frames of seam context, or into pause-cut independent segments when the TDT decoder sidecar is present | streaming runs on ggml; the decoder sidecar serves only the engine's offline transcribe path |
@@ -959,14 +1335,14 @@ passes on the same host:
 | Host | Runs | Peak increment | Largest prepare | Largest load and warm | Largest resident step | Steady growth | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 18 | 64.7-138.0 MiB | 64.8-86.1 MiB | 12.7-96.7 MiB | 6.6-108.8 MiB | 30.6-138.0 MiB | 280.0-557.1 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 559 | 55.4-153.8 MiB | 60.2-93.2 MiB | 12.9-121.0 MiB | 15.4-125.1 MiB | 23.7-153.8 MiB | 80.7-737.9 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 839 | 55.4-153.8 MiB | 51.2-105.5 MiB | 12.7-121.0 MiB | 11.8-127.9 MiB | 23.2-153.8 MiB | 80.7-836.1 MiB |
 
 The ranges are over runs, each run's largest value. The M4 Max row is every
-CI run of the current tool in which every capacity became ready (559 runs).
+CI run of the current tool in which every capacity became ready (839 runs).
 Steady growth comes from the runs that recorded the settled footprint (14 on
-the M2, all 559 on the M4 Max). One M4
-Max run started on a warm compiler and measured no compile, so the compiler's
-growth range leaves it out.
+the M2, all 839 on the M4 Max). Two M4
+Max runs started on a warm compiler and measured no compile, so the compiler's
+growth range leaves them out.
 The earlier runs recorded the footprint when each load started, which gives
 the resident steps of the first two capacities, and the compiler's growth is
 taken from its smallest size during their prepares, which all come before the
@@ -977,10 +1353,10 @@ on both hosts, rounded up to 8 MiB (`memory.measured` in `template.json`):
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 93.2 MiB (M4 Max) | 120 MiB |
+| prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 105.5 MiB (M4 Max) | 136 MiB |
 | `load_peak_bytes.cpu_and_ane` | 121.0 MiB (M4 Max) | 152 MiB |
-| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 125.1 MiB (M4 Max) | 160 MiB |
-| `ane_compile_reserve_bytes` | 737.9 MiB (M4 Max) | 928 MiB |
+| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 127.9 MiB (M4 Max) | 160 MiB |
+| `ane_compile_reserve_bytes` | 844.2 MiB (M4 Max, during one load) | 1056 MiB |
 
 The first prepare and load of a process pay Core ML's start-up whichever
 capacity they are for, so every template records the same values. On
@@ -991,13 +1367,13 @@ released when the capacity is ready, but in 7 of 18 runs on the M2 and 14 of
 the first 250 on the M4 Max one load grew the footprint by 59-113 MiB a few seconds in,
 and most of that stayed.
 Because the next load starts as soon as a capacity is ready, a step also takes
-in the start of the next load, so the largest step (125.1 MiB) is an upper
+in the start of the next load, so the largest step (127.9 MiB) is an upper
 bound for one capacity; the steady growth of all three stayed within
 153.8 MiB. For `prewarm = all`, fit charges 3 x 160 + 152 = 632 MiB, against
 a largest measured peak increment of 153.8 MiB. The compiler is checked on its
 growth because a shared runner's `ANECompilerService` holds whatever earlier jobs
-left it; its largest growth (737.9 MiB) came on the M4 Max on top of about
-646 MiB that earlier jobs had left it. The reserve only gates cold loads at run time (they wait for that much
+left it; its largest growth (844.2 MiB, during one load) came on the M4 Max on top of
+about 470 MiB that earlier jobs had left it. The reserve only gates cold loads at run time (they wait for that much
 available memory); it is not part of the fit charge.
 
 On the pinned diarization set (`abcba`, `abcdba`, 250 ms collar) the
@@ -1019,26 +1395,28 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 332 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.9 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 612 | 0.0-106.8 MiB | 60.4-132.9 MiB | 31.0-99.1 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (332 runs). Each constant
-is 1.25 times the largest value over the 354 runs, rounded up to 8 MiB:
+The M4 Max row is every CI run of the current tool (612 runs); two runs on
+another branch's ggml peaked below their own ggml-only baseline (a peak
+increment of 0.0). Each constant is 1.25 times the largest value over the 634
+runs, rounded up to 8 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 103.0 MiB (M4 Max) | 136 MiB |
-| `load_peak_bytes.cpu_and_ane` | 96.9 MiB (M4 Max) | 128 MiB |
+| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 132.9 MiB (M4 Max) | 168 MiB |
+| `load_peak_bytes.cpu_and_ane` | 99.1 MiB (M4 Max) | 128 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 144 MiB |
 | `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1240 MiB |
 
-The largest preparation increment, 108,020,168 bytes, came from a
-2026-12-03 CI run.
-Its 1.25 margin requires 129 MiB, which the 8 MiB rounding raises to
-136 MiB; the checker and its safety margin are unchanged.
+The largest preparation increment, 139,329,968 bytes, came from a
+2026-12-09 CI run on another branch.
+Its 1.25 margin requires 167 MiB, which the 8 MiB rounding raises to
+168 MiB; the checker and its safety margin are unchanged.
 
-Fit charges the capacity 144 + 136 = 280 MiB, against a largest measured
+Fit charges the capacity 144 + 168 = 312 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 20 of 332 on the M4 Max the load
+resident: in 3 of 22 runs on the M2 and 20 of the first 332 on the M4 Max the load
 grew the footprint by 83-96 MiB and the step to the settled footprint was
 89-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
@@ -1047,8 +1425,9 @@ load and the passes that overlapped the background work. Runs recorded before
 those fields existed count only towards the maxima.
 `diarizer-coreml-memory` labels the compiler's size before the load as a
 clean (at most 32 MiB), dirty or unknown baseline, because a service that
-already holds memory grows less than a clean one would. Every run here
-started from a dirty baseline (61-821 MiB held). The largest growth, 988.8 MiB,
+already holds memory grows less than a clean one would. All but 18 runs
+started from a dirty baseline (33-905 MiB held); the 18 clean ones grew at
+most 632.8 MiB. The largest growth, 988.8 MiB,
 came on the M4 Max from a service already holding 402 MiB, so a clean host may
 grow somewhat more.
 

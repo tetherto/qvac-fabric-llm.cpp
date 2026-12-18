@@ -76,7 +76,7 @@ uint64_t transient_bytes(const TemplateMemory & m, ComputeUnits units) {
 }
 
 uint64_t envelope_bytes(const TemplateMemory & m, ComputeUnits units) {
-    return scaled(sat_add(resident_bytes(m), transient_bytes(m, units)), m.margin > 0 ? m.margin : 1.25);
+    return scaled(sat_add(resident_bytes(m), transient_bytes(m, units)), margin_of(m));
 }
 
 uint64_t ane_compile_reserve_bytes(const TemplateMemory & m, ComputeUnits units) {
@@ -169,6 +169,14 @@ std::map<std::string, int64_t> expected_warm_of(const recipe::Template & t) {
     return out;
 }
 
+bool multifunction_ane_of(const recipe::Template & t) {
+    const recipe::TemplateFile * f = t.file("template.json");
+    const json j = json::parse(std::string(reinterpret_cast<const char *>(f->data), f->size), nullptr, false);
+    if (!j.is_object()) return false;
+    auto m = j.find("multifunction_ane");
+    return m != j.end() && m->is_boolean() && m->get<bool>();
+}
+
 std::vector<std::string> prefer_ggml_on_of(const recipe::Template & t) {
     std::vector<std::string> out;
     const recipe::TemplateFile * f = t.file("template.json");
@@ -250,58 +258,92 @@ cache::CompileResult compile_step(const std::string & pkg, const std::string & o
 #endif
 }
 
+// The GGUF of one probe, opened at the first template that needs it.
+struct ProbeSource {
+    const std::string & path;
+    std::unique_ptr<GgufSource> src;
+    Error open_error;
+    bool opened = false;
+};
+
+// An available candidate for `t`, matched against the probe's GGUF.
+Candidate candidate_of(const recipe::Template & t, ProbeSource & ps) {
+    Candidate c = internal::describe(t);
+    if (!ps.opened) {
+        ps.src = GgufSource::open(ps.path, ps.open_error);
+        ps.opened = true;
+    }
+    if (!ps.src) {
+        c.reason = "cannot read the GGUF: " + ps.open_error.message;
+    } else if (t.info().names.empty()) {
+        const recipe::MatchResult m = recipe::match(t, *ps.src);
+        c.matched = m.ok;
+        c.reason = m.reason;
+    } else {
+        const recipe::RenamedSource named(*ps.src, t.info().names);
+        const recipe::MatchResult m =
+            named.error().empty() ? recipe::match(t, named) : recipe::MatchResult{false, named.error()};
+        c.matched = m.ok;
+        c.reason = m.reason;
+    }
+    return c;
+}
+
 }  // namespace
 
 std::vector<Candidate> probe(const std::vector<std::string> & template_ids, const std::string & gguf_path,
                              const Resolved & resolved) {
     std::vector<Candidate> out;
-    std::unique_ptr<GgufSource> src;
-    Error open_error;
-    bool opened = false;
+    ProbeSource ps{gguf_path, nullptr, {}, false};
     for (const std::string & id : template_ids) {
-        Candidate c;
-        c.template_id = id;
         std::shared_ptr<const recipe::Template> t;
         try {
             t = find_kept(id, resolved.template_dir);
         } catch (const std::exception & e) {
+            Candidate c;
+            c.template_id = id;
             c.reason = std::string("template ") + id + " is invalid: " + e.what();
             out.push_back(std::move(c));
             continue;
         }
         if (!t) {
+            Candidate c;
+            c.template_id = id;
             c.reason = "the library has no template " + id;
             out.push_back(std::move(c));
             continue;
         }
-        c.available = true;
-        c.tmpl = t.get();
-        c.sha256_hex = t->sha256_hex();
-        c.default_units = parse_compute_units(t->info().default_compute_units);
-        c.memory = memory_of(*t);
-        c.prefer_ggml_on = prefer_ggml_on_of(*t);
-        c.expected_warm_load_ms = expected_warm_of(*t);
-        if (!opened) {
-            src = GgufSource::open(gguf_path, open_error);
-            opened = true;
-        }
-        if (!src) {
-            c.reason = "cannot read the GGUF: " + open_error.message;
-        } else if (t->info().names.empty()) {
-            const recipe::MatchResult m = recipe::match(*t, *src);
-            c.matched = m.ok;
-            c.reason = m.reason;
-        } else {
-            const recipe::RenamedSource named(*src, t->info().names);
-            const recipe::MatchResult m =
-                named.error().empty() ? recipe::match(*t, named) : recipe::MatchResult{false, named.error()};
-            c.matched = m.ok;
-            c.reason = m.reason;
-        }
-        out.push_back(std::move(c));
+        out.push_back(candidate_of(*t, ps));
     }
     return out;
 }
+
+namespace internal {
+
+Candidate describe(const recipe::Template & t) {
+    Candidate c;
+    c.template_id = t.id();
+    c.available = true;
+    c.tmpl = &t;
+    c.sha256_hex = t.sha256_hex();
+    c.default_units = parse_compute_units(t.info().default_compute_units);
+    c.memory = memory_of(t);
+    c.prefer_ggml_on = prefer_ggml_on_of(t);
+    c.expected_warm_load_ms = expected_warm_of(t);
+    c.functions = t.info().functions;
+    c.multifunction_ane = multifunction_ane_of(t);
+    return c;
+}
+
+std::vector<Candidate> probe_templates(const std::vector<std::shared_ptr<const recipe::Template>> & templates,
+                                       const std::string & gguf_path) {
+    std::vector<Candidate> out;
+    ProbeSource ps{gguf_path, nullptr, {}, false};
+    for (const std::shared_ptr<const recipe::Template> & t : templates) out.push_back(candidate_of(*t, ps));
+    return out;
+}
+
+}  // namespace internal
 
 bool source_stat(const std::string & path, SourceStat & out) {
     if (!stat_path(path, out)) return false;
@@ -379,6 +421,7 @@ PrepareResult result_of(cache::PrepareOutcome & o) {
             break;
         case cache::PrepareOutcome::Kind::failed:
             r.error = o.error.ok() ? Error::transient(o.reason.empty() ? "prepare failed" : o.reason) : o.error;
+            r.interrupted = o.reason == "interrupted";
             break;
     }
     return r;

@@ -46,6 +46,11 @@
 // `ggml_backend_dev_*` without linking the per-backend static init
 // symbols. Same shape as parakeet-cpp.
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -445,6 +450,9 @@ static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers,
                                  const std::string & backend, bool verbose,
                                  size_t * measure_bytes) {
     model_ctx m;
+    // Core ML generation makes the S3Gen sidecars only from the file these
+    // weights were streamed from: its identity before the first open here.
+    [[maybe_unused]] const auto coreml_source = measure_bytes ? nullptr : tts_cpp::chatterbox::detail::coreml_s3gen_source_before(path);
     // no_alloc=true: tmp_ctx carries tensor METADATA only; payloads are
     // streamed straight from the file into the backend buffer below so the
     // full ~1 GB data section is never staged in host memory.  This load
@@ -529,7 +537,19 @@ static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers,
             ggml_backend_free(m.backend);
             throw std::runtime_error(what);
         };
+#if defined(_WIN32)
         ::tts_cpp::detail::gguf_stream_reader reader(g, path);
+#else
+        // One descriptor for every weight byte, whose identity the Core ML
+        // generator then requires of the file it reads.
+        const int weights_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct fd_closer {
+            int fd;
+            ~fd_closer() { if (fd >= 0) ::close(fd); }
+        } weights_fd_guard{weights_fd};
+        if (weights_fd < 0) fail("failed to reopen GGUF for tensor data: " + path);
+        ::tts_cpp::detail::gguf_stream_reader reader(g, weights_fd);
+#endif
         if (!reader.ok()) {
             fail("failed to reopen GGUF for tensor data: " + path);
         }
@@ -539,6 +559,9 @@ static model_ctx load_s3gen_gguf(const std::string & path, int n_gpu_layers,
                      ggml_get_name(cur) + "' from " + path);
             }
         }
+#if !defined(_WIN32)
+        tts_cpp::chatterbox::detail::coreml_s3gen_source_loaded(coreml_source, weights_fd);
+#endif
     }
     }  // end !measure_bytes
     // NOTE: ALL scheduler setup (m.sched_fb's backends and the buffer_w
@@ -2867,6 +2890,14 @@ static int s3gen_synthesize_impl(
             opts, speech_tokens,
             std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget));
     }
+    // A plan acquired before this call's model was (re)loaded may hold
+    // generated stages made from weights the path no longer holds. A call
+    // overlapping T3 that lost CFM or HiFT that way runs nothing here: it is
+    // handed back and rendered again in sequence with T3.
+    if (plan && !coreml::plan_bind_to_load(*plan, gguf_path)) {
+        fprintf(stderr, "s3gen: the Core ML CFM or HiFT of this call is gone; rendering the call again in sequence\n");
+        throw coreml_redo{};
+    }
     const bool coreml_strict = plan && coreml::plan_strict(*plan);
     auto stage_label = [&](coreml::s3gen_stage stage, bool served) {
         return served ? coreml::plan_view(*plan, stage).label : std::string(coreml::GGML_STAGE_BACKEND);
@@ -3675,6 +3706,13 @@ bool s3gen_measure_fit(const std::string & gguf_path, int n_gpu_layers,
         out.weights_bytes = weights;
         out.meanflow      = m.meanflow;
         out.on_cpu        = ::tts_cpp::detail::backend_is_cpu(m.backend);
+        out.shares_host_memory = ::tts_cpp::detail::backend_shares_host_memory(m.backend);
+        {
+            size_t free_b = 0, total_b = 0;
+            ::tts_cpp::detail::backend_memory(m.backend, free_b, total_b);
+            out.device_free_bytes  = free_b;
+            out.device_total_bytes = total_b;
+        }
 
         // Workload shapes, exactly as s3gen_synthesize_to_wav derives them on
         // the batch path (finalize=true appends 3 lookahead-silence tokens).

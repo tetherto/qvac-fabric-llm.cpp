@@ -79,16 +79,6 @@
 
 namespace parakeet {
 
-// The totals of a memory-fit projection (FitResult::ggml_required_bytes and
-// FitResult::coreml.bytes from parakeet::fit_params).
-struct CoremlFitTotals {
-    uint64_t ggml_required_bytes = 0;
-    uint64_t coreml_bytes = 0;
-    // FitResult::coreml.required: an encoder-less GGUF has no ggml route, so
-    // a memory budget never turns Core ML off for it.
-    bool     coreml_required = false;
-};
-
 struct EngineOptions {
     std::string model_gguf_path;
 
@@ -314,8 +304,11 @@ struct EngineResult {
     // windows ran on Core ML and others on ggml (a Core ML failure part-way
     // through a call retires the sidecar and finishes the call on ggml).
     std::string encoder_backend = "ggml";
-    // True when the call ran on ggml only because its Core ML sidecar was
-    // still loading.
+    // True when the call ran on ggml because its Core ML sidecar was not
+    // ready yet (still being generated or loaded). A call that runs on ggml
+    // whatever the sidecar's state does not set it: in automatic mode, an
+    // input shorter than a generated CTC or Unified RNN-T encoder's capacity
+    // (see Engine::encoder_on_coreml).
     bool coreml_pending = false;
 
     double preprocess_ms = 0.0;
@@ -452,8 +445,14 @@ public:
     // ML; the per-call truth is EngineResult::encoder_used_coreml /
     // encoder_backend and the same fields of DiarizationResult.
     // CTC/IndicConformer, Unified RNN-T, and TDT pad shorter inputs to the
-    // compiled capacity. Longer TDT inputs use ggml unless the sidecar supplies
-    // a validated seam policy; CTC and Unified RNN-T use overlapping windows.
+    // compiled capacity, with one exception: a CTC or Unified RNN-T encoder
+    // generated from the GGUF (no bundle beside it) takes no valid-frame mask,
+    // so in automatic mode an input that leaves it mostly zero padding (under
+    // 1496 of its 1501 mel frames, counting the frames before a trailing run of
+    // zero rows) runs on ggml; use = require pads it on Core ML. Longer TDT
+    // inputs use ggml unless the sidecar supplies a validated seam policy; CTC
+    // and Unified RNN-T use overlapping windows, each of which fills the
+    // capacity.
     // EOU and Nemotron use
     // Core ML only at the exact compiled shape: shorter calls are never padded,
     // longer EOU inputs run on ggml, and longer Nemotron inputs take the

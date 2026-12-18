@@ -28,6 +28,7 @@ on:
       - 'engines/speech/scripts/ci/test_moss_gpu_e2e.py'
       - 'ggml/**'
       - '.github/workflows/speech-tts-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   pull_request:
     paths:
       - 'engines/speech/tts/**'
@@ -41,6 +42,7 @@ on:
       - 'engines/speech/scripts/ci/test_moss_gpu_e2e.py'
       - 'ggml/**'
       - '.github/workflows/speech-tts-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   workflow_dispatch:
     inputs:
       run_gpu:
@@ -422,6 +424,9 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
+
       - name: Install ccache
         run: echo "CCACHE_DIR=${{ github.workspace }}/engines/speech/.ccache" >> "$GITHUB_ENV"
 
@@ -462,12 +467,19 @@ jobs:
       # exported fixtures below, so the feature is functionally covered on
       # every PR, not just compiled. The parity binaries exit 77 when built
       # without it, which fails their steps on purpose.
+      - name: Install MOSS Core ML exporter test dependencies
+        run: |
+          coreml_python="$(command -v python3.11 || command -v python3)"
+          "$coreml_python" -m venv .venv-moss-coreml
+          .venv-moss-coreml/bin/python -m pip install -r parakeet/scripts/requirements-coreml.txt
+
       - name: Configure
         run: |
           cmake -S tts -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DTTS_CPP_BUILD_TESTS=ON \
             -DTTS_CPP_COREML=ON \
+            -DTTS_CPP_MOSS_EXPORTER_PYTHON="$PWD/.venv-moss-coreml/bin/python" \
             -DCMAKE_PREFIX_PATH="$PWD/ggml-install"
 
       - name: Build
@@ -524,6 +536,146 @@ jobs:
               ./build/test-cosyvoice-coreml --routing-fixture || routing_status=1
           done
           exit "$routing_status"
+
+      # CosyVoice3 flow and HiFT f32 GGUFs, converted by the repo's converters
+      # from the pinned Fun-CosyVoice3-0.5B-2512 checkpoint revision and checked
+      # against pinned SHA-256s: the real-weights inputs of the generated
+      # front-end, F0 and HiFT sidecars (templates cosyvoice3-frontend-f1024,
+      # cosyvoice3-hift-f0-m512, cosyvoice3-hift-m512), with the tokenizer files
+      # the Engine reads. Cache key: checkpoint revision + converter hashes.
+      - name: Cache CosyVoice3 flow and HiFT f32
+        if: runner.os == 'macOS'
+        id: cosyvoice3-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/cosyvoice3-staged
+          key: cosyvoice3-f32-29e01c4e-${{ hashFiles('engines/speech/tts/scripts/convert-cosyvoice3-flow-to-gguf.py', 'engines/speech/tts/scripts/convert-cosyvoice3-hift-to-gguf.py') }}
+
+      - name: Stage CosyVoice3 flow and HiFT f32
+        if: runner.os == 'macOS' && steps.cosyvoice3-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rev=29e01c4e8d000f4bcd70751be16fa94bf3d85a18
+          mkdir -p cosyvoice3-staged cosyvoice3-checkpoint
+          for f in flow.pt hift.pt cosyvoice3.yaml CosyVoice-BlankEN/vocab.json CosyVoice-BlankEN/merges.txt; do
+            curl -sSfL --retry 3 -o "cosyvoice3-checkpoint/$(basename "$f")" \
+              "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/$rev/$f"
+          done
+          printf '%s\n' \
+            "a6fab32a7825e5b0bc855ddd948f8db9370b0a786fbc249caa4595e95b608e4b  cosyvoice3-checkpoint/flow.pt" \
+            "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65  cosyvoice3-checkpoint/hift.pt" \
+            "f5a6b2c6f05139d0f18861a1fe506f751e787026b77c05f7e8fef9f8a4405965  cosyvoice3-checkpoint/cosyvoice3.yaml" \
+            "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  cosyvoice3-checkpoint/vocab.json" \
+            "ac8ff86a72bee70828fbc1119bc4398c6f3a9a6e490d7b0dbe917be025478bd0  cosyvoice3-checkpoint/merges.txt" \
+            | shasum -a 256 -c -
+          py=.venv-cosyvoice-coreml/bin/python
+          "$py" tts/scripts/convert-cosyvoice3-flow-to-gguf.py --flow cosyvoice3-checkpoint/flow.pt \
+            --config cosyvoice3-checkpoint/cosyvoice3.yaml --outfile cosyvoice3-staged/cosyvoice3-flow-f32.gguf --dtype f32
+          "$py" tts/scripts/convert-cosyvoice3-hift-to-gguf.py --hift cosyvoice3-checkpoint/hift.pt \
+            --config cosyvoice3-checkpoint/cosyvoice3.yaml --outfile cosyvoice3-staged/cosyvoice3-hift-f32.gguf --dtype f32
+          mv cosyvoice3-checkpoint/vocab.json cosyvoice3-checkpoint/merges.txt cosyvoice3-staged/
+          rm -rf cosyvoice3-checkpoint
+
+      # Checked on every run, whether the GGUFs were just converted or restored
+      # from the cache.
+      - name: Check CosyVoice3 flow and HiFT f32
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            "8cebfc7ed6dcb275c6787bc9fea33114e5a70f9a769eaa8a7e3981c71d72dfb6  cosyvoice3-staged/cosyvoice3-flow-f32.gguf" \
+            "0b244901847385662e60baf25817afa0e7293f41d63637e45bbc3b56a9e37bd8  cosyvoice3-staged/cosyvoice3-hift-f32.gguf" \
+            | shasum -a 256 -c -
+
+      # The generated CosyVoice3 front-end, F0 and HiFT sidecars on real
+      # weights:
+      # - the real-weights gate: the C++ generator on each staged GGUF is
+      #   byte-equal to the unchanged exporter run on it, and the specs match;
+      # - generated from the GGUFs alone into an empty cache, compiled and
+      #   loaded on the device: a call before they are ready runs on ggml and
+      #   equals the Core ML-off Engine; once ready every stage runs on its
+      #   sidecar; the existing stage parity gates (F0 cosine 0.9999, HiFT
+      #   waveform 0.999, flow mel 0.998) on the generated sidecars; a second
+      #   instance adopts them from the cache. The voice and the speech tokens
+      #   are seeded (prepare_cosyvoice_generated_fixture.py); the LM is never
+      #   loaded.
+      # The binary runs directly, so a skip (77) fails the step. The cache stays
+      # for the route step below.
+      - name: Test (Core ML CosyVoice3 generated sidecars, staged f32)
+        id: cosyvoice3-generated
+        if: runner.os == 'macOS'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          sw_vers
+          py=.venv-cosyvoice-coreml/bin/python
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real \
+            --template-dir tts/coreml-templates/cosyvoice3-frontend-f1024 \
+            --gguf cosyvoice3-staged/cosyvoice3-flow-f32.gguf
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real \
+            --template-dir tts/coreml-templates/cosyvoice3-hift-f0-m512 \
+            --template-dir tts/coreml-templates/cosyvoice3-hift-m512 \
+            --gguf cosyvoice3-staged/cosyvoice3-hift-f32.gguf
+          "$py" tts/test/prepare_cosyvoice_generated_fixture.py --out cosyvoice3-staged
+          rm -rf cosyvoice3-cache
+          ./build/test-cosyvoice-coreml --generated "$PWD/cosyvoice3-staged" "$PWD/cosyvoice3-cache"
+
+      # The memory validation behind the three templates' memory constants, on
+      # this runner's chip: ggml HiFT calls run while the three sidecars are
+      # generated, compiled, loaded and warmed in the background, three times,
+      # each from a re-signed copy of the test and an empty cache, so every
+      # Neural Engine load is cold. Each run prints its per-stage table and
+      # fails unless 1.25 x each phase it measured (each stage's prepare and
+      # load and warm-up, the steady state with every stage ready,
+      # ANECompilerService's absolute size while each stage loads) fits the
+      # template constant that charges it, and the whole run fits the envelope:
+      # the constants are 1.25 x the largest value of every run on every
+      # validated host, so a run that sets a new maximum fails until they are
+      # recomputed (docs/cosyvoice3.md). Runs whenever the generated-sidecar
+      # step ran, so a parity failure does not hide it.
+      - name: Memory schedule (generated CosyVoice3 stages, overlapped, this runner)
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.cosyvoice3-generated.outcome == 'success' || steps.cosyvoice3-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          rm -rf cosyvoice3-memory
+          mkdir -p cosyvoice3-memory
+          status=0
+          for i in 1 2 3; do
+            id="qvac-memory-$(uuidgen)"
+            cp build/test-cosyvoice-coreml "cosyvoice3-memory/$id"
+            codesign -s - -f -i "$id" "cosyvoice3-memory/$id"
+            "cosyvoice3-memory/$id" --memory-schedule "$PWD/cosyvoice3-staged" "$PWD/cosyvoice3-memory/cache-$i" \
+              || status=1
+            rm -rf "cosyvoice3-memory/cache-$i" "cosyvoice3-memory/$id" "$HOME/Library/Caches/$id"
+          done
+          rm -rf cosyvoice3-memory
+          exit "$status"
+
+      # The routes and the envelope are the same with an empty cache and with
+      # the cache the generated step populated, whose hints are also rewritten
+      # stale and non-stale. With --fit the public fitter runs on four GGUFs
+      # (a tiny LM written here, without a sidecar; the staged flow and HiFT;
+      # the seeded voice): it must succeed on the generated route with the
+      # same verdict in every cache state, and a budget at the Core
+      # ML-inclusive requirement keeps Core ML while one byte less drops it,
+      # in fit and in an Engine made with that budget.
+      - name: Test (CosyVoice3 Core ML routes with an empty and a populated cache)
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.cosyvoice3-generated.outcome == 'success' || steps.cosyvoice3-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          rm -rf cosyvoice3-fit-llm
+          .venv-cosyvoice-coreml/bin/python tts/test/prepare_cosyvoice_coreml_fixture.py --out cosyvoice3-fit-llm
+          ./build/test-cosyvoice-fit-stable --model-dir cosyvoice3-staged --fit \
+            --llm cosyvoice3-fit-llm/cosyvoice3-llm-f32.gguf --voice cosyvoice3-staged/voice.gguf \
+            --cache-dir "$PWD/cosyvoice3-cache"
+          rm -rf cosyvoice3-cache cosyvoice3-fit-llm
 
       # Chatterbox S3Gen Core ML rebuild: padding/masking equivalence, the
       # HiFT window walk against a whole decode, the Neural Engine conv and
@@ -621,6 +773,208 @@ jobs:
           ./build/test-chatterbox-coreml --engine-fixture --slow-load
           ./build/test-chatterbox-coreml --streaming-fixture
           ./build/test-chatterbox-coreml --stages-fixture
+
+      # Chatterbox Multilingual S3Gen q8_0 for the generated-sidecar checks
+      # (its CFM template carries the guidance pair in its batch and its HiFT
+      # the Multilingual variant name), converted from the pinned Hugging Face
+      # revision. Cache key: revision + script hashes.
+      - name: Cache Chatterbox Multilingual S3Gen fixture
+        if: runner.os == 'macOS'
+        id: chatterbox-mtl-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/chatterbox-mtl-fixture
+          key: chatterbox-mtl-s3gen-${{ runner.os }}-${{ runner.arch }}-5bb1f6ee-${{ hashFiles('engines/speech/tts/scripts/convert-s3gen-to-gguf.py', 'engines/speech/parakeet/scripts/requirements-coreml.txt') }}
+
+      - name: Build Chatterbox Multilingual S3Gen fixture
+        if: runner.os == 'macOS' && steps.chatterbox-mtl-cache.outputs.cache-hit != 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          rev=5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18
+          hf=chatterbox-mtl-checkpoint
+          mkdir -p "$hf" chatterbox-mtl-fixture
+          for f in s3gen.pt conds.pt; do
+            curl -sSfL --retry 3 -o "$hf/$f" "https://huggingface.co/ResembleAI/chatterbox/resolve/$rev/$f"
+          done
+          echo "9b9ff07e60b20c136e2b1b3d7563a24604e8d2c4c267888d1ee929dd0151d2a3  $hf/s3gen.pt" | shasum -a 256 -c -
+          echo "6552d70568833628ba019c6b03459e77fe71ca197d5c560cef9411bee9d87f4e  $hf/conds.pt" | shasum -a 256 -c -
+          coreml_python="$(command -v python3.11 || command -v python3)"
+          "$coreml_python" -m venv .venv-chatterbox-mtl
+          py=.venv-chatterbox-mtl/bin/python
+          "$py" -m pip install -r parakeet/scripts/requirements-coreml.txt \
+            'safetensors==0.8.0' 'huggingface_hub==1.31.0' 'librosa==0.10.2.post1' 'numba==0.68.1'
+          "$py" tts/scripts/convert-s3gen-to-gguf.py --variant mtl --ckpt-dir "$hf" --quant q8_0 \
+            --out chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf
+          rm -rf "$hf"
+
+      # The generated Chatterbox S3Gen sidecars on the staged Turbo and
+      # Multilingual q8_0 GGUFs:
+      # - the real-weights gate: the C++ generator on each GGUF equals the
+      #   unchanged exporter run on its f32 copy (every blob byte for byte
+      #   but the encoder's relative-position projections, within one fp16
+      #   ulp), and the specs match;
+      # - every encoder, CFM and HiFT function generated from the GGUF alone
+      #   into an empty cache, compiled and loaded on the device (the time
+      #   until all 15 are ready is printed), then each stage's parity
+      #   against ggml on the generated sidecars: encoder mu cosine > 0.9999,
+      #   CFM mel > 0.999, HiFT waveform > 0.995, all three mel > 0.999;
+      # - tts-cli with --coreml-wait construct on the generated route, and
+      #   near the --coreml-memory-budget-mib that degrades it to ggml.
+      # The binaries run directly; a skip (77) fails the step.
+      - name: Test (Core ML Chatterbox generated sidecars, staged Turbo and Multilingual)
+        id: chatterbox-generated
+        if: runner.os == 'macOS'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          sw_vers
+          py=.venv-chatterbox-coreml/bin/python
+          if [ ! -x "$py" ]; then
+            coreml_python="$(command -v python3.11 || command -v python3)"
+            "$coreml_python" -m venv .venv-chatterbox-coreml
+            .venv-chatterbox-coreml/bin/python -m pip install -r parakeet/scripts/requirements-coreml.txt
+          fi
+          turbo=chatterbox-turbo-fixture/chatterbox-s3gen-q8_0.gguf
+          mtl=chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real --gguf "$turbo" \
+            --template-dir tts/coreml-templates/chatterbox-enc --template-dir tts/coreml-templates/chatterbox-cfm-b1 \
+            --template-dir tts/coreml-templates/chatterbox-hift-w128
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real --gguf "$mtl" \
+            --template-dir tts/coreml-templates/chatterbox-enc --template-dir tts/coreml-templates/chatterbox-cfm-b2 \
+            --template-dir tts/coreml-templates/chatterbox-mtl-hift-w128
+          # Turbo with its T3: fit near the budget, the budget without a
+          # generated route, the Engine's fit probe, and the public fit verdict
+          # before and after the generation, with fresh and stale hints.
+          ./build/test-chatterbox-coreml-generated --generated "$turbo" \
+            --t3 chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf
+          ./build/test-chatterbox-coreml-generated --generated "$mtl"
+          # tts-cli with --coreml-wait construct on the generated route (the
+          # Turbo GGUFs alone in a directory, an empty cache, HiFT in the
+          # construction group): the group must succeed with HiFT generated
+          # and ready, within a bound (it waits after the CLI has loaded the
+          # S3Gen weights the generation reads).
+          cli=chatterbox-cli-generated
+          rm -rf "$cli" && mkdir -p "$cli/g"
+          ln -s "$PWD/$turbo" "$cli/g/chatterbox-s3gen-q8_0.gguf"
+          perl -e 'alarm shift; exec @ARGV' 900 ./build/tts-cli \
+            --model chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf \
+            --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --seed 42 \
+            --text "The morning train arrived beside the quiet river." --out "$cli/out.wav" \
+            --coreml-cache-dir "$cli/cache" --coreml-prewarm minimal --coreml-wait construct \
+            --coreml-status-json "$cli/status.json"
+          python3 - "$cli/status.json" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          c = s["construction"]
+          hift = [e for e in s["stages"] if e["stage"] == "hift"]
+          print("construction:", c["success"], [(e["route"], e["state"]) for e in hift])
+          ok = c["success"] and not c["nothing_to_prepare"] and hift
+          ok = ok and all(e["route"] == "generated" and e["state"] == "ready" for e in hift)
+          sys.exit(0 if ok else 1)
+          PY
+          # chatterbox-fit-params with no Core ML option projects the route
+          # tts-cli takes with none (the same default cache directory): the
+          # generated one, with both verdicts in its JSON.
+          ./build/chatterbox-fit-params --t3 chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf \
+            --s3gen "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --json > "$cli/fit.json" || true
+          python3 - "$cli/fit.json" <<'PY'
+          import json, sys
+          f = json.load(open(sys.argv[1]))
+          print("fit:", f["reason"], f["coreml"], f["ggmlOnly"])
+          sys.exit(0 if f["coreml"]["route"] == "generate" and f["coreml"]["bytes"] > 0 else 1)
+          PY
+          # tts-cli on speech tokens alone (no T3) with --coreml-wait
+          # construct: the S3Gen weights load, HiFT is generated and loaded,
+          # and only then does the one S3Gen call start, so its HiFT runs on
+          # Core ML.
+          python3 -c "import random; random.seed(7); print(' '.join(str(random.randrange(6561)) for _ in range(80)))" \
+            > "$cli/tokens.txt"
+          rm -rf "$cli/cache"
+          perl -e 'alarm shift; exec @ARGV' 900 ./build/tts-cli \
+            --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --tokens-file "$cli/tokens.txt" --n-gpu-layers 99 \
+            --seed 42 --out "$cli/tokens.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-prewarm minimal --coreml-wait construct \
+            --coreml-status-json "$cli/tokens-status.json" 2> "$cli/tokens.log"
+          grep '\[hift_decode\]' "$cli/tokens.log"
+          grep -q '\[hift_decode\].*(coreml-' "$cli/tokens.log"
+          python3 -c "import json,sys; c=json.load(open(sys.argv[1]))['construction']; sys.exit(0 if c['success'] else 1)" \
+            "$cli/tokens-status.json"
+          # tts-cli near the memory budget: a --coreml-memory-budget-mib
+          # halfway between the ggml and the Core ML-inclusive projections
+          # (computed by the test binary from fit's own projection) makes
+          # every S3Gen stage run on ggml and no slot exist, with T3 and on
+          # speech tokens alone.
+          degraded() {
+            grep 'memory-degrade' "$1"
+            grep '\[hift_decode\]' "$1"
+            grep -q '\[hift_decode\].*(ggml)' "$1"
+            if grep -q '(coreml-' "$1"; then return 1; fi
+            # No slot; every S3Gen stage listed disabled, reason memory.
+            python3 -c "import json,sys; st=json.load(open(sys.argv[1]))['stages']; sys.exit(0 if len(st) == 3 and all(e['route'] == 'none' and e['state'] == 'disabled' and e.get('reason') == 'memory' for e in st) else 1)" "$2"
+          }
+          t3=chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf
+          budget=$(./build/test-chatterbox-coreml-generated --degrade-budget "$cli/g/chatterbox-s3gen-q8_0.gguf" \
+            --t3 "$t3" --cache-dir "$cli/cache" | sed -n 's/^budget_mib=//p')
+          echo "T3 + S3Gen budget: $budget MiB"
+          ./build/tts-cli --model "$t3" --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --seed 42 \
+            --text "The morning train arrived beside the quiet river." --out "$cli/degraded.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-memory-budget-mib "$budget" \
+            --coreml-status-json "$cli/degraded-status.json" 2> "$cli/degraded.log"
+          degraded "$cli/degraded.log" "$cli/degraded-status.json"
+          budget=$(./build/test-chatterbox-coreml-generated --degrade-budget "$cli/g/chatterbox-s3gen-q8_0.gguf" \
+            --tokens "$cli/tokens.txt" --cache-dir "$cli/cache" | sed -n 's/^budget_mib=//p')
+          echo "S3Gen-only budget: $budget MiB"
+          ./build/tts-cli --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --tokens-file "$cli/tokens.txt" \
+            --n-gpu-layers 99 --seed 42 --out "$cli/degraded-tokens.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-memory-budget-mib "$budget" \
+            --coreml-status-json "$cli/degraded-tokens-status.json" 2> "$cli/degraded-tokens.log"
+          degraded "$cli/degraded-tokens.log" "$cli/degraded-tokens-status.json"
+          rm -rf "$cli"
+
+      # The memory validation behind the Chatterbox templates' memory
+      # constants, on this runner's chip, every stage on cpu_and_ane: S3Gen
+      # calls keep running on ggml while the encoder, CFM and HiFT sidecars
+      # are generated, compiled, loaded and warmed in the background (one
+      # Core ML job at a time), then on Core ML. For each staged GGUF, two
+      # runs whose calls need three widths per stage (the resident cap) plus
+      # HiFT, and one with prewarm all (all 15 functions), each from a
+      # re-signed copy of the test and an empty cache, so every Neural Engine
+      # load is cold. Each run prints its per-stage table and a `memory
+      # report:` line, and fails unless 1.25 x each phase it measured (each
+      # stage's prepare and load and warm-up, the steady state, the
+      # ANECompilerService size while a stage loads) fits the template
+      # constant that charges it, and the whole run fits the envelope: the
+      # constants are 1.25 x the largest value of every run on every
+      # validated host, so a run that sets a new maximum fails until they are
+      # recomputed (docs/chatterbox.md). Runs whenever the generated-sidecar
+      # step ran, so a parity failure does not hide it.
+      - name: Memory schedule (generated Chatterbox stages, overlapped, this runner)
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.chatterbox-generated.outcome == 'success' || steps.chatterbox-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          rm -rf chatterbox-memory
+          mkdir -p chatterbox-memory
+          status=0
+          for gguf in chatterbox-turbo-fixture/chatterbox-s3gen-q8_0.gguf \
+                      chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf; do
+            for prewarm in predicted predicted all; do
+              id="qvac-memory-$(uuidgen)"
+              cp build/test-chatterbox-coreml-generated "chatterbox-memory/$id"
+              codesign -s - -f -i "$id" "chatterbox-memory/$id"
+              "chatterbox-memory/$id" --memory-schedule "$PWD/chatterbox-memory/cache" "$gguf" \
+                --prewarm "$prewarm" || status=1
+              rm -rf "chatterbox-memory/cache" "chatterbox-memory/$id" "$HOME/Library/Caches/$id"
+            done
+          done
+          rm -rf chatterbox-memory
+          exit "$status"
 
       # Pocket Core ML FlowLM step and Mimi decoder, all on random weights (no
       # download): frame-by-frame decoding through the stateful step against a
@@ -921,6 +1275,154 @@ jobs:
           rm -rf parler-dac-cache
           exit "$status"
 
+      # MOSS stage-only GGUFs, the real-weights inputs of the generated
+      # speech tokenizer (template moss-speech-tokenizer-30s) and SoundEffect
+      # VAE (moss-sfx-vae-w320) sidecars: the repo's converters write only
+      # the tokenizer (--tokenizer-only) and only the VAE (--vae-only) from
+      # the pinned checkpoint revisions, so the job skips the GBs of text
+      # encoder, DiT and codec decoder these stages never read. The converters
+      # record the checkpoint directory's name as general.name, so the
+      # downloads go to directories named after the Hugging Face
+      # repositories. Cache key: checkpoint revisions + converter hashes.
+      - name: Cache MOSS stage GGUFs
+        if: runner.os == 'macOS'
+        id: moss-stage-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/moss-stage
+          key: moss-stage-eeec733e-e35df4d8-${{ hashFiles('engines/speech/tts/scripts/convert-moss-speech-codec-to-gguf.py', 'engines/speech/tts/scripts/convert-moss-sfx-to-gguf.py') }}
+
+      - name: Stage MOSS stage GGUFs
+        if: runner.os == 'macOS' && steps.moss-stage-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          codec_rev=eeec733e4e1dea7da444d332d8e1621ef257414c
+          sfx_rev=e35df4d82fbe87fcd5d14e5d100e349c0c3c076d
+          codec=MOSS-Speech-Codec
+          sfx=MOSS-SoundEffect-v2.0
+          mkdir -p moss-stage "$codec" "$sfx/vae" "$sfx/transformer" "$sfx/scheduler" "$sfx/text_encoder"
+          for f in config.json preprocessor_config.json model.safetensors; do
+            curl -sSfL --retry 3 -o "$codec/$f" \
+              "https://huggingface.co/OpenMOSS-Team/MOSS-Speech-Codec/resolve/$codec_rev/$f"
+          done
+          for f in model_index.json vae/config.json vae/vae_128d_48k.pth transformer/config.json \
+                   scheduler/scheduler_config.json text_encoder/config.json; do
+            curl -sSfL --retry 3 -o "$sfx/$f" \
+              "https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/$sfx_rev/$f"
+          done
+          shasum -a 256 -c - <<'SUMS'
+          d9a266ec22ad81910a4a2ac4241f8582ded172faba87693e0df32d6570186367  MOSS-Speech-Codec/model.safetensors
+          07e6139ff33bd21ba8a7a7f40ed24aab13ac0d100cd686f8a9f3e03dc5251cb1  MOSS-SoundEffect-v2.0/vae/vae_128d_48k.pth
+          SUMS
+          coreml_python="$(command -v python3.11 || command -v python3)"
+          "$coreml_python" -m venv .venv-moss-stage
+          .venv-moss-stage/bin/python -m pip install --upgrade pip
+          .venv-moss-stage/bin/python -m pip install -r parakeet/scripts/requirements-coreml.txt \
+            safetensors==0.8.0 transformers==4.46.1 tokenizers==0.20.3
+          .venv-moss-stage/bin/python tts/scripts/convert-moss-speech-codec-to-gguf.py "$codec" \
+            --tokenizer-only --outtype f16 --outfile moss-stage/moss-speech-tokenizer-f16.gguf
+          .venv-moss-stage/bin/python tts/scripts/convert-moss-sfx-to-gguf.py "$sfx" \
+            --vae-only --outfile moss-stage/moss-sfx-vae-f16.gguf
+          rm -rf "$codec" "$sfx" .venv-moss-stage
+
+      # Checked on every run, whether the GGUFs were just converted or
+      # restored from the cache.
+      - name: Check MOSS stage GGUFs
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          shasum -a 256 moss-stage/*.gguf
+          shasum -a 256 -c - <<'SUMS'
+          18881e238ab1e6cab9a9082785afbed410e2cd1b794086266412f53e959f0a1d  moss-stage/moss-speech-tokenizer-f16.gguf
+          32d7b98f1019fd3c880805575fd6901644bfccdfc22faa3e9be780823ad55c50  moss-stage/moss-sfx-vae-f16.gguf
+          SUMS
+
+      # The generated MOSS sidecars on real weights:
+      # - the real-weights gate per template: the C++ generator on the staged
+      #   GGUF is byte-equal to the template's exporter run on it, and the
+      #   specs match;
+      # - each stage generated from its GGUF alone into an empty cache,
+      #   compiled, loaded and warmed on the GPU (cpu_and_gpu), then parity
+      #   against ggml on the same weights: tokenizer codes on one full
+      #   segment agree at >= 0.95, the VAE waveform at cosine >= 0.999; the
+      #   routes, status, coreml_pending while a model generates, strict
+      #   mode, the cached second slot, an adjacent bundle's background load
+      #   and fallback, fit's envelope and memory-degrade for both stages.
+      # --require-coreml fails the step if a Core ML gate would skip. The
+      # cache stays for the fit step below.
+      - name: Test (Core ML MOSS generated tokenizer and VAE, staged GGUFs)
+        id: moss-generated
+        if: runner.os == 'macOS'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          sw_vers
+          py=.venv-moss-coreml/bin/python
+          tokenizer=moss-stage/moss-speech-tokenizer-f16.gguf
+          vae=moss-stage/moss-sfx-vae-f16.gguf
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real \
+            --template-dir tts/coreml-templates/moss-speech-tokenizer-30s --gguf "$tokenizer"
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real \
+            --template-dir tts/coreml-templates/moss-sfx-vae-w320 --gguf "$vae"
+          rm -rf moss-generated-cache
+          ./build/test-moss-coreml-generated --tokenizer "$tokenizer" --vae "$vae" \
+            --cache-dir "$PWD/moss-generated-cache" --require-coreml
+
+      # The memory validation behind the MOSS templates' memory constants on
+      # this runner's chip: ggml calls run while each stage's sidecar is
+      # generated, compiled, loaded and warmed in the background, and again
+      # while a copy of that sidecar next to the GGUF is loaded and warmed,
+      # three times, each from a re-signed copy of the test and an empty cache.
+      # Each run prints its per-phase table and fails unless 1.25 x each
+      # phase it measured (the prepare, the load and warm-up, the steady
+      # state) fits the template constant that charges it, and the whole run
+      # fits the envelope: the constants are 1.25 x the largest value of
+      # every run on every validated host, so a run that sets a new maximum
+      # fails until they are recomputed (docs/moss.md). The stages run on the
+      # GPU, so there is no ANECompilerService reserve to check. Runs
+      # whenever the generated-sidecar step ran, so a parity failure does not
+      # hide it.
+      - name: Memory schedule (generated MOSS tokenizer and VAE, overlapped, this runner)
+        id: moss-memory
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.moss-generated.outcome == 'success' || steps.moss-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          rm -rf moss-memory
+          mkdir -p moss-memory
+          status=0
+          for i in 1 2 3; do
+            id="qvac-memory-$(uuidgen)"
+            cp build/test-moss-coreml-generated "moss-memory/$id"
+            codesign -s - -f -i "$id" "moss-memory/$id"
+            "moss-memory/$id" --tokenizer moss-stage/moss-speech-tokenizer-f16.gguf \
+              --vae moss-stage/moss-sfx-vae-f16.gguf --memory-schedule "$PWD/moss-memory/cache-$i" \
+              --require-coreml 2>&1 | tee "moss-memory/run-$i.log" || status=1
+            rm -rf "moss-memory/cache-$i" "moss-memory/$id" "$HOME/Library/Caches/$id"
+          done
+          grep -hE 'memory report:|^FAIL:' moss-memory/run-*.log > moss-memory-summary.log || true
+          rm -rf moss-memory
+          exit "$status"
+
+      # The MOSS routes and the VAE's fit are the same with an empty cache
+      # and with the cache the generated step populated, whose hints are
+      # also rewritten stale and non-stale.
+      - name: Test (MOSS fit with an empty and a populated Core ML cache)
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.moss-generated.outcome == 'success' || steps.moss-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          status=0
+          ./build/test-moss-fit-stable --tokenizer moss-stage/moss-speech-tokenizer-f16.gguf \
+            --vae moss-stage/moss-sfx-vae-f16.gguf --cache-dir "$PWD/moss-generated-cache" || status=1
+          rm -rf moss-generated-cache
+          exit "$status"
+
       # Runs whenever the generated-sidecar step ran, so a failure there does
       # not hide the decoder results.
       - name: Test (Core ML Parler decoder state and recovery)
@@ -1219,7 +1721,10 @@ jobs:
       # code-signing identity and exits at a different point of the load. The
       # control sweep turns the exit wait off (the behaviour before it
       # existed) and only reports how often this runner crashes without it;
-      # the second sweep must not crash, hang or fail a load. Run directly:
+      # the second sweep must not crash, hang or fail a load. A load still in
+      # flight after the wait's whole bound (a busy runner) is let go by
+      # design: such a run is reported as having outlasted the exit wait, and
+      # fails the sweep only past one run in ten. Run directly:
       # ctest registers the test DISABLED, since the model is staged after
       # configure.
       - name: Test (Core ML exit during a load, on device)
@@ -1301,6 +1806,14 @@ jobs:
           SUPERTONIC_COREML_STRICT: '1'
           SUPERTONIC_COREML_VECTOR_COMPUTE_UNITS: cpu_only
         run: ./build/test-supertonic-coreml-vector
+
+      - name: Report MOSS memory measurements
+        if: >-
+          !cancelled() && (steps.moss-memory.outcome == 'success' || steps.moss-memory.outcome == 'failure')
+        run: |
+          if [ -s moss-memory-summary.log ]; then
+            cat moss-memory-summary.log
+          fi
 
       # Supertonic 2 at a pinned Hugging Face revision, converted by the
       # repo's converter (f16) and requantised by requantize-gguf.py (q8_0,
@@ -1404,7 +1917,9 @@ jobs:
       # measured (the prepare, the load and warm-up, the steady state,
       # ANECompilerService's absolute size while loading) fits the template
       # constant that charges it, and the whole run fits the envelope; a failed
-      # probe, or a call that fails or runs on another backend, fails it too.
+      # probe, or a call that fails or runs on another backend, fails it too
+      # (an ANECompilerService query is retried once, and an isolated failed
+      # one is skipped: coreml/test/memory_probe.h).
       # The constants are 1.25 x the largest value of every run on every
       # validated host, so a run that sets a new maximum fails until they are
       # recomputed (docs/supertonic.md). Each run also prints the service's

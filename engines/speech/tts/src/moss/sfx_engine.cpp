@@ -23,7 +23,6 @@ using detail::SfxModel;
 using detail::SfxTokenizer;
 using detail::ResolvedRequest;
 constexpr int TENTHS_PER_SECOND = 10;
-constexpr float UNGUIDED = 1.0f;
 
 struct PromptContexts {
     std::vector<float> positive;
@@ -45,11 +44,14 @@ struct SoundEffectEngine::Impl {
     std::unique_ptr<SfxModel> model;
     std::unique_ptr<SfxTokenizer> tokenizer;
     std::unique_ptr<detail::SfxDitSidecar> dit_sidecar;
-    std::unique_ptr<detail::SfxVaeSidecar> vae_sidecar;
-    bool strict = false;
+    std::shared_ptr<detail::CoremlStage> vae_stage;
+    bool dit_strict = false;
     detail::StageBackends dit_backends;
     detail::StageBackends vae_backends;
     std::atomic<bool> cancel_requested{false};
+    // Counts cancel() calls. A blocking coreml_wait() or coreml_prewarm()
+    // ends when it moves past the value seen when the wait started.
+    std::atomic<uint64_t> coreml_cancels{0};
     std::mutex generation_mutex;
 
     void load() {
@@ -59,17 +61,40 @@ struct SoundEffectEngine::Impl {
         if (!options.backends_dir.empty()) {
             ::tts_cpp::detail::set_backends_directory(options.backends_dir);
         }
+        const detail::GgufSample source(options.model_path);
         model = std::make_unique<SfxModel>(options.model_path, detail::backend_request(options), options.n_threads);
         validate_networks();
         tokenizer = std::make_unique<SfxTokenizer>(*model);
-        attach_sidecars();
+        attach_sidecars(source);
     }
 
-    void attach_sidecars() {
+    void attach_sidecars(const detail::GgufSample & source) {
         const detail::CoremlPolicy policy = detail::read_coreml_policy();
         dit_sidecar = detail::open_sfx_dit_sidecar(options.model_path, model->config(), policy);
-        vae_sidecar = detail::open_sfx_vae_sidecar(options.model_path, model->config(), policy);
-        strict = policy.strict;
+        dit_strict = policy.strict;
+
+        // The budget is assessed against the worst-case request's ggml
+        // projection and the free memory, as fit_params decides it.
+        std::optional<uint64_t> baseline;
+        std::optional<uint64_t> free_bytes;
+        if (detail::stage_needs_budget(detail::GeneratedStage::sfx_vae,
+                                       options.model_path, options.coreml)) {
+            try {
+                const detail::SfxBudgetBaseline measured = detail::sfx_ggml_budget_baseline(options);
+                baseline = measured.ggml_bytes;
+                free_bytes = measured.free_bytes;
+            } catch (const std::exception &) {
+                // Without an estimate the budget keeps generation off; ggml
+                // still runs.
+            }
+        }
+        const auto & config = model->config();
+        vae_stage = detail::make_coreml_stage(
+            detail::GeneratedStage::sfx_vae, options.model_path, source,
+            options.coreml,
+            {config.vae.latent_dim, config.vae.hop_length(),
+             config.latent_frames()},
+            baseline, free_bytes);
     }
 
     void validate_networks() const {
@@ -82,7 +107,7 @@ struct SoundEffectEngine::Impl {
                                      const std::vector<float> & positive, const std::vector<float> & negative,
                                      float guidance) {
         std::vector<float> conditioned = dit.velocity(latents, timestep, positive);
-        if (guidance == UNGUIDED) {
+        if (guidance == detail::SFX_UNGUIDED) {
             return conditioned;
         }
         return detail::guided_velocity(conditioned, dit.velocity(latents, timestep, negative), guidance);
@@ -108,8 +133,9 @@ struct SoundEffectEngine::Impl {
     bool denoise(std::vector<float> & latents, const ResolvedRequest & request, const std::vector<float> & positive,
                  const std::vector<float> & negative, const SoundEffectProgress & progress) {
         const std::vector<float> sigmas = detail::flow_sigmas(request.steps, request.shift);
-        SfxDitRunner dit(*model, model->config().latent_frames(), dit_sidecar, strict, dit_backends);
-        if (request.guidance == UNGUIDED) dit.prepare_contexts({positive});
+        SfxDitRunner dit(*model, model->config().latent_frames(), dit_sidecar,
+                         dit_strict, dit_backends);
+        if (request.guidance == detail::SFX_UNGUIDED) dit.prepare_contexts({positive});
         else dit.prepare_contexts({positive, negative});
         return run_steps(dit, latents, request, sigmas, positive, negative, progress);
     }
@@ -136,11 +162,15 @@ struct SoundEffectEngine::Impl {
         return (int) std::min<int64_t>(config.latent_frames(), (samples + hop - 1) / hop);
     }
 
-    std::vector<float> decode(const std::vector<float> & latents, int tenths) {
+    std::vector<float> decode(const std::vector<float> & latents, int tenths,
+                              const detail::StageCall & vae) {
         const int64_t samples = output_samples(tenths);
-        std::vector<float> pcm = detail::decode_sfx_latents(*model, vae_sidecar, strict, vae_backends, latents,
-                model->config().latent_frames(), kept_frames(samples), detail::SFX_DECODE_WINDOW_FRAMES,
-                [this](int, int) { return !cancel_requested.load(); });
+        auto sidecar = detail::sfx_vae_sidecar(vae.model);
+        std::vector<float> pcm = detail::decode_sfx_latents(
+            *model, sidecar, vae_stage->strict(), vae_backends, latents,
+            model->config().latent_frames(), kept_frames(samples),
+            detail::SFX_DECODE_WINDOW_FRAMES,
+            [this](int, int) { return !cancel_requested.load(); });
         pcm.resize(std::min(pcm.size(), (size_t) samples));
         return pcm;
     }
@@ -158,12 +188,25 @@ struct SoundEffectEngine::Impl {
     }
 
     void finish_decode(SoundEffectResult & result, const std::vector<float> & latents, int tenths) {
+        // The decode is the VAE's unit: its route is chosen here, once, and
+        // held through the decode, so a stage that became ready during
+        // diffusion serves it. A warm-hinted load is waited on while it ends
+        // within the decode's estimated ggml time.
+        const detail::StageCall vae = vae_stage->acquire(
+            &cancel_requested, detail::sfx_vae_acquire_budget(kept_frames(output_samples(tenths))));
+        if (cancel_requested) {
+            result.cancelled = true;
+            return;
+        }
         const auto decode_start = std::chrono::steady_clock::now();
-        result.pcm = decode(latents, tenths);
+        result.pcm = decode(latents, tenths, vae);
         result.decode_ms = elapsed_ms(decode_start);
         result.cancelled = cancel_requested;
         if (result.cancelled) {
             result.pcm.clear();
+        } else {
+            // Reported only once the decode really ran on ggml.
+            result.coreml_pending = vae.pending;
         }
     }
 
@@ -215,6 +258,7 @@ SoundEffectResult SoundEffectEngine::generate(const SoundEffectRequest & request
 
 void SoundEffectEngine::cancel() noexcept {
     impl_->cancel_requested = true;
+    impl_->coreml_cancels.fetch_add(1, std::memory_order_relaxed);
 }
 
 int SoundEffectEngine::sample_rate() const noexcept {
@@ -234,7 +278,23 @@ bool SoundEffectEngine::dit_on_coreml() const noexcept {
 }
 
 bool SoundEffectEngine::vae_on_coreml() const noexcept {
-    return impl_->vae_sidecar != nullptr;
+    return impl_->vae_stage->ready();
+}
+
+std::string SoundEffectEngine::coreml_status() const {
+    return impl_->vae_stage->status();
+}
+
+std::string SoundEffectEngine::coreml_construction_json() const {
+    return impl_->vae_stage->construction_json();
+}
+
+std::string SoundEffectEngine::coreml_prewarm(CoremlOptions::Prewarm scope, bool wait) {
+    return impl_->vae_stage->prewarm(scope, wait, impl_->coreml_cancels);
+}
+
+bool SoundEffectEngine::coreml_wait(int64_t timeout_ms) const {
+    return impl_->vae_stage->wait(timeout_ms, &impl_->coreml_cancels);
 }
 
 } // namespace tts_cpp::moss

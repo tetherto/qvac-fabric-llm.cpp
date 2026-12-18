@@ -97,6 +97,58 @@ void test_workloads() {
           "step schedule is included");
 }
 
+bool same_ggml_verdict(const FitResult & a, const FitResult & b) {
+    return a.status == b.status && a.fits == b.fits && a.device.total_bytes == b.device.total_bytes &&
+           a.host_bytes == b.host_bytes && a.coreml.ggml_only_fits == b.coreml.ggml_only_fits &&
+           b.coreml.bytes == 0;
+}
+
+// With generate = never or use = off and no prebuilt, fit is today's ggml
+// verdict against free memory: a memory budget (which applies to a generated
+// route only) does not change it. Runs with the kill switch cleared, so each
+// policy is what decides.
+void test_fit_with_generation_disabled() {
+    Model model;
+    const char * kill_switch = std::getenv("MOSS_COREML_DISABLE");
+    const std::string saved = kill_switch ? kill_switch : "";
+    unsetenv("MOSS_COREML_DISABLE");
+    const auto baseline = moss::fit_params(model.options(), request(), 0);
+    check(baseline.status == FitStatus::Success, "the default-options baseline fits");
+    auto never = model.options();
+    never.coreml.generate = CoremlOptions::Generate::never;
+    never.coreml.memory_budget_bytes = 1;
+    check(same_ggml_verdict(baseline, moss::fit_params(never, request(), 0)),
+          "generate = never with a one-byte budget keeps the default ggml fit");
+    auto off = model.options();
+    off.coreml.use = CoremlOptions::Use::off;
+    off.coreml.memory_budget_bytes = 1;
+    check(same_ggml_verdict(baseline, moss::fit_params(off, request(), 0)),
+          "use = off with a one-byte budget keeps the default ggml fit");
+    auto budget = model.options();
+    budget.coreml.memory_budget_bytes = 1;
+    check(same_ggml_verdict(baseline, moss::fit_params(budget, request(), 0)),
+          "a budget on a model with no generated route keeps the default ggml fit");
+    if (kill_switch) setenv("MOSS_COREML_DISABLE", saved.c_str(), 1);
+}
+
+// The engine's memory-budget baseline is the worst-case projection with the
+// options' margin, the same margin fit_params decides memory-degrade with.
+void test_budget_baseline_carries_margin() {
+    constexpr uint64_t MARGIN = 32ull << 20;
+    Model model;
+    auto options = model.options();
+    options.fit_margin_bytes = 0;
+    const auto bare = moss::detail::sfx_ggml_budget_baseline(options);
+    options.fit_margin_bytes = MARGIN;
+    const auto margined = moss::detail::sfx_ggml_budget_baseline(options);
+    check(bare.ggml_bytes > 0 && margined.ggml_bytes == bare.ggml_bytes + MARGIN && margined.free_bytes > 0,
+          "the budget baseline adds the options' margin to the worst case and reads free memory");
+    const auto longest = moss::fit_params(options, request(LONG_SECONDS), MARGIN);
+    const uint64_t required =
+        longest.device.total_bytes + MARGIN + (longest.device_shares_host_memory ? longest.host_bytes : 0);
+    check(margined.ggml_bytes >= required, "the worst case bounds a request's projection");
+}
+
 void test_errors() {
     Model model;
     auto invalid = request();
@@ -222,6 +274,8 @@ int main() {
     setenv("MOSS_COREML_DISABLE", "1", 1);
     test_weightless();
     test_workloads();
+    test_fit_with_generation_disabled();
+    test_budget_baseline_carries_margin();
     test_cache_memory();
     test_errors();
     test_explicit_backend();

@@ -449,7 +449,7 @@ private:
 struct RItem {
     bool let = false;
     std::string text;   // let: "name = expr"; blob, patch: the expression
-    std::string dtype;  // blob, patch: fp16 | fp32
+    std::string dtype;  // blob: fp16 | fp32 | int32 | uint<bits>; patch: fp16 | fp32
     uint64_t count = 0;
     bool patch = false;
     uint64_t spec_offset = 0;  // patch
@@ -481,7 +481,11 @@ inline std::string recipe_text(const std::string & id, const std::string & spec_
             continue;
         }
         body += "blob " + std::to_string(off) + " " + it.dtype + " " + std::to_string(it.count) + " " + it.text + "\n";
-        end = off + 64 + it.count * (it.dtype == "fp16" ? 2 : 4);
+        // fp16, fp32, or uint<bits> packed indices.
+        const uint64_t bits = it.dtype == "fp16"   ? 16
+                              : it.dtype == "fp32" || it.dtype == "int32" ? 32
+                                                   : std::stoull(it.dtype.substr(4));
+        end = off + 64 + (it.count * bits + 7) / 8;
         off = milblob::align_up(end);
         ++n;
     }

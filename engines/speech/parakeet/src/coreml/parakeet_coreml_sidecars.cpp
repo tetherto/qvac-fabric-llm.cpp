@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <filesystem>
 #include <system_error>
@@ -16,7 +17,6 @@ namespace parakeet {
 namespace {
 
 constexpr const char * kEngine = "parakeet";
-constexpr const char * kEnvPrefix = "PARAKEET";
 constexpr const char * kWeightsFile = "/weights/weight.bin";
 // Default ane_compile_reserve_bytes: ANECompilerService peaked at about
 // 1.6x the weights compiling a 199 MB model.
@@ -84,8 +84,8 @@ pcm::Options to_runtime_options(const CoremlOptions & o) {
     return r;
 }
 
-pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts) {
-    return pcm::resolve_coreml(to_runtime_options(opts), kEnvPrefix);
+pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts, const char * env_prefix) {
+    return pcm::resolve_coreml(to_runtime_options(opts), env_prefix);
 }
 
 pcm::Prewarm to_runtime_prewarm(CoremlOptions::Prewarm scope) {
@@ -133,8 +133,8 @@ uint64_t ane_compile_reserve_bytes(const std::string & mlmodelc, pcm::ComputeUni
 }
 
 CoremlSidecars::CoremlSidecars(const CoremlOptions & opts, std::shared_ptr<pcm::Manager> manager,
-                               bool memory_degraded)
-    : resolved_(resolve_parakeet_coreml(opts)),
+                               bool memory_degraded, const char * env_prefix)
+    : resolved_(resolve_parakeet_coreml(opts, env_prefix)),
       manager_(manager ? std::move(manager) : pcm::Manager::instance()) {
     if (memory_degraded) {
         pcm::FitVerdict verdict;
@@ -148,6 +148,30 @@ CoremlSidecars::~CoremlSidecars() = default;
 
 namespace {
 
+// The compiler reserve measured for `memory` when its units were validated;
+// 0 otherwise.
+uint64_t validated_reserve(const pcm::generation::TemplateMemory & memory, pcm::ComputeUnits units) {
+    const std::vector<pcm::ComputeUnits> & validated = memory.validated_units;
+    if (std::find(validated.begin(), validated.end(), units) == validated.end()) return 0;
+    return pcm::generation::ane_compile_reserve_bytes(memory, units);
+}
+
+// A prebuilt bundle of a model whose template matched it, or whose network
+// the engine names in SidecarRequest::prebuilt_memory, compiles the measured
+// network, so a cold load of it takes the compiler reserve measured for it
+// when its units were validated (the larger of the reserves is kept); 0
+// otherwise.
+uint64_t measured_prebuilt_reserve(const SidecarRequest & request, pcm::ComputeUnits units) {
+    uint64_t reserve = 0;
+    if (request.generated != nullptr && request.generated->matched) {
+        reserve = validated_reserve(request.generated->memory, units);
+    }
+    if (request.prebuilt_memory != nullptr) {
+        reserve = std::max(reserve, validated_reserve(*request.prebuilt_memory, units));
+    }
+    return reserve;
+}
+
 pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & resolved, const pcm::Manager & m) {
     pcm::PlanInput in;
     in.coreml_built = true;
@@ -156,6 +180,7 @@ pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & 
     if (request.generated != nullptr) {
         in.template_available = request.generated->available;
         in.template_matched = request.generated->matched;
+        in.template_reason = request.generated->reason;
         in.validated_units = request.generated->memory.validated_units;
     }
     in.units = resolved.units_or(request.stage_default);
@@ -195,6 +220,10 @@ std::shared_ptr<pcm::Slot> CoremlSidecars::add(const SidecarRequest & request, c
         spec.artifact_path = canonical_bundle_path(request.path);
         spec.ane_compile_reserve_bytes =
             plan.route == pcm::Route::prebuilt ? ane_compile_reserve_bytes(spec.artifact_path, in.units) : 0;
+        if (plan.route == pcm::Route::prebuilt) {
+            spec.ane_compile_reserve_bytes =
+                std::max(spec.ane_compile_reserve_bytes, measured_prebuilt_reserve(request, in.units));
+        }
     }
     if (request.generated != nullptr && !request.present) {
         const bool unvalidated = plan.route == pcm::Route::none && plan.reason == pcm::kUnvalidatedUnits;
@@ -261,11 +290,33 @@ pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wa
     return wait ? group->wait(std::nullopt, cancel) : group->result();
 }
 
+pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wait,
+                                           const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    std::vector<pcm::SlotStatus> skipped;
+    const auto reqs = requests(to_runtime_prewarm(scope), pcm::GroupKind::prewarm, skipped);
+    auto group = manager_->issue_group(pcm::GroupKind::prewarm, reqs, wait, std::move(skipped));
+    return wait ? group->wait(std::nullopt, cancels, since) : group->result();
+}
+
+namespace {
+
+std::optional<pcm::Clock::duration> wait_timeout(int64_t timeout_ms) {
+    if (timeout_ms < 0) return std::nullopt;
+    return std::chrono::milliseconds(timeout_ms);
+}
+
+}  // namespace
+
 bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<bool> * cancel) {
     if (!construction_) return true;  // no group issued: nothing to wait for
-    std::optional<pcm::Clock::duration> timeout;
-    if (timeout_ms >= 0) timeout = std::chrono::milliseconds(timeout_ms);
-    return construction_->wait(timeout, cancel).success;
+    return construction_->wait(wait_timeout(timeout_ms), cancel).success;
+}
+
+bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    if (!construction_) return true;
+    return construction_->wait(wait_timeout(timeout_ms), cancels, since).success;
 }
 
 std::string CoremlSidecars::construction_json() const {
@@ -286,6 +337,113 @@ std::vector<std::shared_ptr<pcm::Slot>> CoremlSidecars::slots() const {
     out.reserve(entries_.size());
     for (const Entry & e : entries_) out.push_back(e.slot);
     return out;
+}
+
+// ---- Encoder templates ---------------------------------------------------
+
+namespace {
+
+struct EncoderTemplate {
+    const char * id;
+    const char * model_type;  // the GGUF parakeet.model.type its template.json matches
+    int mel_frames;           // the mel frames its graph is traced at (its `mel` input)
+};
+
+const EncoderTemplate kEncoderTemplates[] = {
+    {"parakeet-eou-120m-f1301", "eou", 1301},          // EOU 120M, the steady-state streaming window
+    {"parakeet-tdt-600m-f1501-p6", "tdt", 1501},       // TDT 0.6B v3 at 15 s, 6-bit palettized weights
+    {"parakeet-ctc-600m-f1501-p6", "ctc", 1501},       // CTC 0.6B (English) at 15 s, 6-bit palettized weights
+    {"parakeet-unified-600m-f1501-p6", "rnnt", 1501},  // Unified RNN-T 0.6B at 15 s, 6-bit palettized weights
+};
+
+}  // namespace
+
+const std::vector<std::string> & encoder_template_ids() {
+    static const std::vector<std::string> ids = [] {
+        std::vector<std::string> out;
+        for (const EncoderTemplate & t : kEncoderTemplates) out.emplace_back(t.id);
+        return out;
+    }();
+    return ids;
+}
+
+std::string encoder_template_model_type(const std::string & id) {
+    for (const EncoderTemplate & t : kEncoderTemplates) {
+        if (id == t.id) return t.model_type;
+    }
+    return {};
+}
+
+int encoder_template_mel_frames(const std::string & id) {
+    for (const EncoderTemplate & t : kEncoderTemplates) {
+        if (id == t.id) return t.mel_frames;
+    }
+    return 0;
+}
+
+int generated_encoder_mel_frames(const SidecarRequest & request, pcm::Route route) {
+    if (route != pcm::Route::generate || request.present || request.generated == nullptr) return 0;
+    return encoder_template_mel_frames(request.generated->template_id);
+}
+
+std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
+                                                                const std::string & gguf_path) {
+    return probe_diarizer_templates(sidecars, gguf_path, encoder_template_ids());
+}
+
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed,
+                                                         const std::string & model_type) {
+    for (const pcm::generation::Candidate & c : probed) {
+        if (c.available && c.matched) return &c;
+    }
+    if (!model_type.empty()) {
+        for (const pcm::generation::Candidate & c : probed) {
+            if (c.available && encoder_template_model_type(c.template_id) == model_type) return &c;
+        }
+    }
+    for (const pcm::generation::Candidate & c : probed) {
+        if (c.available) return &c;
+    }
+    return nullptr;
+}
+
+SidecarRequest encoder_request(const std::string & stage, const std::string & path, bool present, bool prefers_ane,
+                               bool minimal, pcm::LoadFn load_fn, const pcm::generation::Candidate * generated,
+                               const pcm::SourceStat & source) {
+    SidecarRequest request;
+    request.stage = stage;
+    request.path = path;
+    request.present = present;
+    request.load_fn = load_fn;
+    request.geometry = sidecar_geometry(stage == "bypass-encoder" ? SidecarLoader::bypass_encoder
+                                                                  : SidecarLoader::encoder);
+    request.minimal = minimal;
+    if (present) {
+        request.stage_default = prefers_ane ? pcm::ComputeUnits::cpu_and_ane : pcm::ComputeUnits::all;
+    } else {
+        request.generated = generated;
+        request.source = source;
+        request.stage_default = generated != nullptr && generated->default_units ? *generated->default_units
+                                                                                  : pcm::ComputeUnits::all;
+    }
+    return request;
+}
+
+CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const SidecarRequest & request) {
+    if (request.generated == nullptr || sidecars.plan(request).route != pcm::Route::generate) return {};
+    const pcm::generation::TemplateMemory & memory = request.generated->memory;
+    const pcm::ComputeUnits units = sidecars.resolved().units_or(request.stage_default);
+    // The same split as a generated diarizer set: the envelope is
+    // (resident + transient) x margin, and its resident part is resident x margin.
+    const double margin = pcm::generation::margin_of(memory);
+    const uint64_t envelope = pcm::generation::envelope_bytes(memory, units);
+    const uint64_t resident = std::min(
+        envelope, fitutil::sat_u64_from_double(
+                      std::ceil(static_cast<double>(pcm::generation::resident_bytes(memory)) * margin)));
+    CoremlCharge charge;
+    charge.resident = resident;
+    charge.transient = envelope - resident;
+    return charge;
 }
 
 // ---- Diarizer capacities -------------------------------------------------

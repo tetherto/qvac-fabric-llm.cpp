@@ -21,6 +21,7 @@
 #include "qvac_coreml/status.h"
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 
@@ -77,6 +78,11 @@ const std::string & process_token();
 
 // Codes that never promote (the resource list lives here).
 bool is_resource(const std::string & domain, int64_t code);
+
+// The transient error for an exception the generator caught from its own
+// work or from a stop predicate: out of memory is OUT_OF_MEMORY (a resource
+// code), anything else carries its what(). `where` starts the message.
+Error exception_error(const std::exception_ptr & e, const std::string & where);
 
 bool expired(const Record & r, int64_t now_s);
 // In-process backoff after `attempts` failures: 30 s doubling, at most 5 min.

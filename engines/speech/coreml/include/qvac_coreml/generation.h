@@ -23,6 +23,9 @@ namespace generation {
 // Whether this library compiled the generator and its templates in.
 bool built();
 
+// The envelope margin when template.json gives none (or a non-positive one).
+constexpr double kDefaultMargin = 1.25;
+
 // template.json `memory` and the I/O of its functions: what the Core ML
 // envelope of a generated stage charges. Optional values are the template's
 // "use the default" nulls.
@@ -39,9 +42,15 @@ struct TemplateMemory {
     std::optional<uint64_t> load_peak_all;
     std::optional<uint64_t> load_peak_cpu_and_gpu;
     std::optional<uint64_t> load_peak_cpu_only;
-    double margin = 1.25;
+    double margin = kDefaultMargin;
     std::vector<ComputeUnits> validated_units;  // memory.validated_for[].units
 };
+
+// The margin envelope_bytes() applies: m.margin, or kDefaultMargin when that
+// is not positive.
+inline double margin_of(const TemplateMemory & m) {
+    return m.margin > 0 ? m.margin : kDefaultMargin;
+}
 
 // The Core ML envelope of one generated stage, from its template:
 //   resident  = runtime_weight_bytes + 2 x io_bytes + state + workspace
@@ -78,6 +87,12 @@ struct Candidate {
     // the bounded wait's expected warm load before this host observed one
     // (SlotSpec::expected_warm_load_ms).
     std::map<std::string, int64_t> expected_warm_load_ms;
+    // template.json functions[].name, in order ("main" for a one-function
+    // template): the functions of the generated artifact, one slot each.
+    std::vector<std::string> functions;
+    // template.json multifunction_ane: generation needs macOS 15.7
+    // (PlanInput::multifunction_ane).
+    bool multifunction_ane = false;
 };
 
 // Looks the templates up (embedded, or <resolved.template_dir>/<id> where the

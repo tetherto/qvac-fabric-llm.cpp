@@ -157,7 +157,7 @@ struct FitCoreml {
     uint64_t    bytes = 0;            // Core ML envelope charged on top of ggml_required_bytes
     bool        validated = false;    // the envelope was measured (memory.validated_for)
     std::string disabled_reason;      // "" when Core ML is enabled; "build", "use=off", PARAKEET_COREML_DISABLE, ...
-    std::string encoder_route;        // "prebuilt" | "none"
+    std::string encoder_route;        // "prebuilt" | "generate" (the generated EOU or MOSS-Transcribe encoder) | "none"
     // The model cannot run without its encoder sidecar (an encoder-less GGUF):
     // there is no ggml route, ggml_only_fits is false, and the engine never
     // resolves use = off for memory.

@@ -36,13 +36,28 @@ namespace parakeet {
 
 namespace pcm = QVAC_COREML_NS;
 
+// The prefix of Parakeet's environment (PARAKEET_COREML_*).
+constexpr const char * PARAKEET_COREML_ENV_PREFIX = "PARAKEET";
+
 // Public options -> the runtime's internal mirror (field by field).
 pcm::Options to_runtime_options(const CoremlOptions & opts);
 
-// Resolves once with Parakeet's environment prefix (PARAKEET_COREML_*).
-pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts);
+// Resolves once with Parakeet's environment prefix (PARAKEET_COREML_*), or
+// another engine's (MOSS-Transcribe resolves with MOSS_COREML_*).
+pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts, const char * env_prefix = PARAKEET_COREML_ENV_PREFIX);
 
 pcm::Prewarm to_runtime_prewarm(CoremlOptions::Prewarm scope);
+
+// The runtime's compute units as the fit projection's mirror of them.
+inline CoremlFitUnits fit_units(pcm::ComputeUnits units) {
+    switch (units) {
+        case pcm::ComputeUnits::all: return CoremlFitUnits::all;
+        case pcm::ComputeUnits::cpu_and_ane: return CoremlFitUnits::cpu_and_ane;
+        case pcm::ComputeUnits::cpu_and_gpu: return CoremlFitUnits::cpu_and_gpu;
+        case pcm::ComputeUnits::cpu_only: return CoremlFitUnits::cpu_only;
+    }
+    return CoremlFitUnits::all;
+}
 
 // The resolved compute units as the argument the synchronous loaders take
 // (the TDT decoder bundle and the encoder owner): their status name, or
@@ -88,7 +103,7 @@ uint64_t ane_compile_reserve_bytes(const std::string & mlmodelc, pcm::ComputeUni
 
 // The loader that opens a sidecar, first in its geometry: an encoder, bypass
 // encoder and diarizer bundle at one path are never one shared model.
-enum class SidecarLoader : int64_t { encoder = 1, bypass_encoder = 2, diarizer = 3 };
+enum class SidecarLoader : int64_t { encoder = 1, bypass_encoder = 2, diarizer = 3, transcribe_encoder = 4 };
 
 inline std::vector<int64_t> sidecar_geometry(SidecarLoader loader, std::vector<int64_t> rest = {}) {
     rest.insert(rest.begin(), static_cast<int64_t>(loader));
@@ -112,8 +127,18 @@ struct SidecarRequest {
     bool minimal = false;       // part of the minimal (construction) set
     // Route generate: the stage's template as probed against the GGUF (null:
     // prebuilt only) and the GGUF's stat tuple, taken when the model loaded.
+    // With a prebuilt bundle present, a matched template whose memory was
+    // validated for the resolved units also sets the bundle's cold-compile
+    // admission reserve: the larger of its measured reserve and the bundle's
+    // default (1.6 x weights/weight.bin).
     const pcm::generation::Candidate * generated = nullptr;
     pcm::SourceStat source;
+    // With a prebuilt bundle present: the measured memory of the network the
+    // bundle compiles, when the engine knows it without the generator (null:
+    // unknown). Validated for the resolved units, its compiler reserve sets
+    // the bundle's admission reserve as a matched template's does, so a build
+    // without the generator admits the same cold load.
+    const pcm::generation::TemplateMemory * prebuilt_memory = nullptr;
 };
 
 // The sidecar slots of one loaded model.
@@ -122,9 +147,12 @@ public:
     // `manager` null uses the library image's manager. `memory_degraded`:
     // the Core ML-inclusive fit failed where the ggml-only one passed, so
     // the instance resolves use = off with the reason "memory".
+    // `env_prefix` names the environment variables the options resolve
+    // with (<prefix>_COREML_DISABLE, _STRICT, _COMPUTE_UNITS).
     explicit CoremlSidecars(const CoremlOptions & opts,
                             std::shared_ptr<pcm::Manager> manager = nullptr,
-                            bool memory_degraded = false);
+                            bool memory_degraded = false,
+                            const char * env_prefix = PARAKEET_COREML_ENV_PREFIX);
     CoremlSidecars(const CoremlSidecars &) = delete;
     CoremlSidecars & operator=(const CoremlSidecars &) = delete;
     // Drops the slots; never waits.
@@ -158,10 +186,15 @@ public:
     // Another prewarm group (Engine::coreml_prewarm).
     pcm::PrewarmResult prewarm(CoremlOptions::Prewarm scope, bool wait,
                                const std::atomic<bool> * cancel = nullptr);
+    // The same, ended by a cancel counted after the call started: `cancels`
+    // moving past the value read when the wait began.
+    pcm::PrewarmResult prewarm(CoremlOptions::Prewarm scope, bool wait, const std::atomic<uint64_t> & cancels);
 
     // Waits for the construction group (timeout < 0: no limit). True when
     // every slot in it reached ready.
     bool wait_construction(int64_t timeout_ms, const std::atomic<bool> * cancel = nullptr);
+    // The same, ended by a cancel counted after the call started.
+    bool wait_construction(int64_t timeout_ms, const std::atomic<uint64_t> & cancels);
     std::string construction_json() const;
     std::string status_json() const;
 
@@ -184,6 +217,61 @@ private:
     int unvalidated_routes_ = 0;
     std::shared_ptr<pcm::Group> construction_;
 };
+
+// ---- Encoder templates ---------------------------------------------------
+
+// The encoder templates this library may embed, one per exported encoder
+// graph (the EOU 120M encoder at its stream window; the TDT, CTC and Unified
+// RNN-T 0.6B encoders at 15 s). Each template's `match` accepts exactly the
+// GGUFs it was made for.
+const std::vector<std::string> & encoder_template_ids();
+
+// encoder_template_ids() probed against `gguf_path` (nothing is read with
+// Core ML disabled), as probe_diarizer_templates does for diarizers.
+std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
+                                                                const std::string & gguf_path);
+
+// The GGUF `parakeet.model.type` the encoder template `id` was traced from
+// (its template.json match), "" for an id encoder_template_ids() does not list.
+std::string encoder_template_model_type(const std::string & id);
+
+// The mel frames the encoder template `id` is traced at (the length of its
+// `mel` input: its fixed capacity), 0 for an id encoder_template_ids() does
+// not list.
+int encoder_template_mel_frames(const std::string & id);
+
+// The capacity in mel frames of the template an encoder slot generates from,
+// from the request and the planned `route` that registered the slot: the
+// route is generate and the request names an encoder template (no bundle was
+// beside the GGUF). 0 otherwise: a prebuilt bundle wins whenever it is present
+// when the slot is registered, even if the probe before found a matching
+// template, and a slot without a route generates nothing.
+int generated_encoder_mel_frames(const SidecarRequest & request, pcm::Route route);
+
+// The encoder template of one GGUF from `probed` (encoder_template_ids()
+// probed against it): the first that matches; else one the library has,
+// whose plan() then reports no_template with that template's reason: the
+// one traced from the GGUF's `model_type` when there is one (an
+// IndicConformer GGUF gets the CTC template's vocabulary reason), otherwise
+// the first; else null (no generator or no template embedded: the stage is
+// prebuilt-only, as before generation).
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed,
+                                                         const std::string & model_type = {});
+
+// The sidecar request of an encoder stage (`encoder` or `bypass-encoder`)
+// for the bundle at `path`. Its stage default is cpu_and_ane for the
+// fixed-window Neural Engine export (`prefers_ane`, read from a present
+// bundle) and `all` for every other prebuilt export. With no bundle at
+// `path`, `generated` (may be null) is the template plan() routes to
+// generate from, and its default_compute_units are the stage default.
+SidecarRequest encoder_request(const std::string & stage, const std::string & path, bool present, bool prefers_ane,
+                               bool minimal, pcm::LoadFn load_fn, const pcm::generation::Candidate * generated,
+                               const pcm::SourceStat & source);
+
+// Fit: the Core ML charge of a generated encoder, both parts with its
+// template's margin, when plan() routes `request` to generate; zero
+// otherwise (a prebuilt bundle is charged from its own files).
+CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const SidecarRequest & request);
 
 // ---- Diarizer capacities -------------------------------------------------
 

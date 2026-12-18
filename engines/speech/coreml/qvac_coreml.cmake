@@ -3,7 +3,7 @@
 # are BUILD_INTERFACE only.
 #
 #   qvac_coreml_add_to(<engine-lib> NAMESPACE <ns> PREFIX <P> ENABLE <bool> [TEMPLATES <dirs>]
-#                      [PROVIDED <sources>])
+#                      [RETIRED_TEMPLATES <ids>] [PROVIDED <sources>])
 #       Compiles the runtime into <engine-lib> with QVAC_COREML_NS=<ns> when
 #       ENABLE is true (the engine's Apple-only <P>_COREML option). <P> is the
 #       engine's CMake option prefix (TTS_CPP, PARAKEET, AUDIOGEN).
@@ -14,7 +14,10 @@
 #       .incbin assembler stub per file in __TEXT,__const plus a generated
 #       {id, file, begin, end, sha256} table (src/templates.h). Configure fails
 #       when the embedded files exceed QVAC_COREML_TEMPLATE_BUDGET_MB (default
-#       32) per library. The template_dir / QVAC_COREML_TEMPLATE_DIR override is
+#       32) per library. RETIRED_TEMPLATES lists template ids the library
+#       generated from in an earlier version and no longer embeds: its cache
+#       prune still collects their artifacts (another library leaves them
+#       alone). The template_dir / QVAC_COREML_TEMPLATE_DIR override is
 #       compiled in only with <P>_BUILD_TESTS or QVAC_COREML_DEV. PROVIDED
 #       lists the engine's provided() implementations
 #       (engines/<engine>/coreml-provided/*.cpp), compiled into the generator
@@ -31,6 +34,11 @@
 #       silently dropping the GGUF cases and the tool; only the standalone
 #       coreml build leaves them optional. The first call wins in the
 #       umbrella build.
+#   qvac_coreml_add_host_test(<test> <engine-lib> <source>)
+#       <test> (<source>, linking <engine-lib>) checks the engine's public
+#       host API (coreml_cache.h) with test/host_api_check.h, against what the
+#       build compiled in: Core ML or not, the generator, the embedded template
+#       ids. Linux and macOS; labels unit and coreml-runtime.
 #   qvac_coreml_add_link_test(TARGETS <libs...>)
 #       macOS umbrella only: test-coreml-link links every listed engine library
 #       and all of their runtime copies into one binary.
@@ -45,6 +53,7 @@ function(_qvac_coreml_runtime_sources out_var with_objc)
     set(srcs
         "${dir}/src/generation.cpp"
         "${dir}/src/hints.cpp"
+        "${dir}/src/host.cpp"
         "${dir}/src/manager.cpp"
         "${dir}/src/options.cpp"
         "${dir}/src/pin.cpp"
@@ -72,6 +81,7 @@ function(_qvac_coreml_generator_sources out_var)
         "${dir}/src/interp.cpp"
         "${dir}/src/milblob.cpp"
         "${dir}/src/names.cpp"
+        "${dir}/src/palettize.cpp"
         "${dir}/src/recipe.cpp"
         "${dir}/src/source_stat.cpp"
         "${dir}/src/templates.cpp"
@@ -116,9 +126,22 @@ endfunction()
 
 # Writes one .incbin stub per template file and the {id, file, begin, end,
 # sha256} table, and fails configure over QVAC_COREML_TEMPLATE_BUDGET_MB.
-# Sets <out_var> to the generated sources. `dirs` may be empty (empty table).
+# Sets <out_var> to the generated sources. The template directories follow
+# <out_var> and may be none (empty table); ids after a RETIRED keyword are the
+# library's retired template ids (src/templates.h).
 function(_qvac_coreml_embed_templates target ns gen out_var)
-    set(dirs ${ARGN})
+    set(dirs "")
+    set(retired "")
+    set(in_retired OFF)
+    foreach (arg IN LISTS ARGN)
+        if (arg STREQUAL "RETIRED")
+            set(in_retired ON)
+        elseif (in_retired)
+            list(APPEND retired "${arg}")
+        else()
+            list(APPEND dirs "${arg}")
+        endif()
+    endforeach()
     file(MAKE_DIRECTORY "${gen}")
     set(srcs "")
     set(decls "")
@@ -186,6 +209,28 @@ __asm__(
         endforeach()
     endforeach()
 
+    list(SORT retired)
+    set(retired_rows "")
+    set(prev_retired "")
+    foreach (rid IN LISTS retired)
+        if (NOT rid MATCHES "^[A-Za-z0-9][A-Za-z0-9._-]*$")
+            message(FATAL_ERROR "qvac_coreml_add_to(${target}): '${rid}' in RETIRED_TEMPLATES is not a template id")
+        endif()
+        if (rid IN_LIST ids)
+            message(FATAL_ERROR "qvac_coreml_add_to(${target}): template id '${rid}' is both embedded and retired")
+        endif()
+        if (rid STREQUAL prev_retired)
+            message(FATAL_ERROR "qvac_coreml_add_to(${target}): template id '${rid}' is retired twice")
+        endif()
+        set(prev_retired "${rid}")
+        string(APPEND retired_rows "    \"${rid}\",\n")
+    endforeach()
+    if (retired_rows STREQUAL "")
+        set(retired_body "const char * const * retired_ids(size_t & count) {\n    count = 0;\n    return nullptr;\n}\n")
+    else()
+        set(retired_body "namespace {\nconst char * const RETIRED[] = {\n${retired_rows}};\n}  // namespace\n\nconst char * const * retired_ids(size_t & count) {\n    count = sizeof(RETIRED) / sizeof(RETIRED[0]);\n    return RETIRED;\n}\n")
+    endif()
+
     set(budget_mb "${QVAC_COREML_TEMPLATE_BUDGET_MB}")
     if (NOT budget_mb MATCHES "^[0-9]+$")
         message(FATAL_ERROR "QVAC_COREML_TEMPLATE_BUDGET_MB must be a whole number of MiB (got '${budget_mb}')")
@@ -211,12 +256,14 @@ namespace ${ns} {
 namespace templates {
 
 ${table_body}
+${retired_body}
 }  // namespace templates
 }  // namespace ${ns}
 " @ONLY)
     list(APPEND srcs "${gen}/qvac_coreml_templates.cpp")
     if (TARGET ${target})
         set_property(TARGET ${target} PROPERTY QVAC_COREML_TEMPLATE_IDS "${ids}")
+        set_property(TARGET ${target} PROPERTY QVAC_COREML_RETIRED_TEMPLATE_IDS "${retired}")
         set_property(TARGET ${target} PROPERTY QVAC_COREML_TEMPLATE_BYTES "${total}")
     endif()
     set(${out_var} ${srcs} PARENT_SCOPE)
@@ -227,7 +274,7 @@ ${table_body}
 endfunction()
 
 function(qvac_coreml_add_to target)
-    cmake_parse_arguments(QCA "" "NAMESPACE;PREFIX;ENABLE" "TEMPLATES;PROVIDED" ${ARGN})
+    cmake_parse_arguments(QCA "" "NAMESPACE;PREFIX;ENABLE" "TEMPLATES;RETIRED_TEMPLATES;PROVIDED" ${ARGN})
     if (NOT TARGET ${target})
         message(FATAL_ERROR "qvac_coreml_add_to: ${target} is not a target")
     endif()
@@ -266,7 +313,7 @@ function(qvac_coreml_add_to target)
         endif()
         _qvac_coreml_generator_sources(gen_srcs)
         _qvac_coreml_embed_templates(${target} ${QCA_NAMESPACE} "${CMAKE_CURRENT_BINARY_DIR}/qvac-coreml-${target}"
-                                     tpl_srcs ${QCA_TEMPLATES})
+                                     tpl_srcs ${QCA_TEMPLATES} RETIRED ${QCA_RETIRED_TEMPLATES})
         list(APPEND srcs ${gen_srcs} "${dir}/src/gguf_source.cpp" "${dir}/src/apple/compile.mm" ${tpl_srcs})
         foreach (p IN LISTS QCA_PROVIDED)
             get_filename_component(p "${p}" ABSOLUTE)
@@ -396,6 +443,11 @@ function(qvac_coreml_add_tests)
         if (t STREQUAL "recipe" AND have_ggml)
             set(args --tool $<TARGET_FILE:qvac-coreml-tool>)
         endif()
+        if (t STREQUAL "cache")
+            # The host API cases match GGUFs against the toy templates.
+            target_compile_definitions(test-coreml-${t} PRIVATE
+                QVAC_COREML_TOY_TEMPLATES="${dir}/test/toy-templates")
+        endif()
         add_test(NAME test-coreml-${t} COMMAND test-coreml-${t} ${args})
         set_tests_properties(test-coreml-${t} PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 300)
     endforeach()
@@ -450,6 +502,10 @@ function(qvac_coreml_add_tests)
         if (NOT QVAC_COREML_TEST_EXIT_MODEL OR NOT EXISTS "${QVAC_COREML_TEST_EXIT_MODEL}")
             set_property(TEST test-coreml-exit-load PROPERTY DISABLED TRUE)
         endif()
+        # How it classifies each run (a load that outlasted the exit wait, a
+        # wait that ended early), with no model.
+        add_test(NAME test-coreml-exit-load-self-test COMMAND test-coreml-exit-load --self-test)
+        set_tests_properties(test-coreml-exit-load-self-test PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 60)
     endif()
 
     if (APPLE)
@@ -475,9 +531,11 @@ function(_qvac_coreml_add_template_tests dir with_objc)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if (Python3_Interpreter_FOUND)
         # Tripwire: every template in the tree has a golden weight.bin digest for
-        # the current generator version (stdlib only).
+        # the current generator version (stdlib only). Templates with palettized
+        # weights (minutes of k-means) are listed here and regenerated by the
+        # Core ML templates CI job's full check.
         add_test(NAME test-coreml-golden
-                 COMMAND ${Python3_EXECUTABLE} -B "${dir}/python/golden.py" check
+                 COMMAND ${Python3_EXECUTABLE} -B "${dir}/python/golden.py" check --skip-palettized
                          --tool $<TARGET_FILE:qvac-coreml-tool> --root "${root}" --golden "${dir}/test/golden.txt")
         add_test(NAME test-coreml-golden-selftest
                  COMMAND ${Python3_EXECUTABLE} -B "${dir}/python/test_golden.py"
@@ -506,7 +564,7 @@ function(_qvac_coreml_add_template_tests dir with_objc)
         set(QVAC_COREML_TOY_COREML_GENERATE ON CACHE BOOL "test-only toy template library: always generates" FORCE)
         set(QVAC_COREML_TOY_BUILD_TESTS ON)  # the template_dir override is compiled in
         qvac_coreml_add_to(qvac-coreml-toy NAMESPACE qvac_coreml_toy PREFIX QVAC_COREML_TOY ENABLE ON
-                           TEMPLATES ${toys})
+                           TEMPLATES ${toys} RETIRED_TEMPLATES toy-retired)
         target_link_libraries(qvac-coreml-toy PUBLIC ggml)
         add_executable(test-coreml-toy "${dir}/test/test_toy.mm")
         target_compile_definitions(test-coreml-toy PRIVATE QVAC_COREML_NS=qvac_coreml_toy)
@@ -531,7 +589,51 @@ function(_qvac_coreml_add_template_tests dir with_objc)
         target_link_libraries(test-coreml-template-lifetime PRIVATE qvac-coreml-toy)
         add_test(NAME test-coreml-template-lifetime COMMAND test-coreml-template-lifetime)
         set_tests_properties(test-coreml-template-lifetime PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 60)
+
+        # The host API through the engines' entries, on the embedded toys and
+        # their retired id. No Core ML call, so it runs with the hermetic
+        # runtime tests.
+        add_executable(test-coreml-host "${dir}/test/test_host.cpp")
+        target_compile_definitions(test-coreml-host PRIVATE QVAC_COREML_NS=qvac_coreml_toy)
+        target_include_directories(test-coreml-host PRIVATE "${dir}/include" "${dir}/third_party" "${dir}/test")
+        target_compile_features(test-coreml-host PRIVATE cxx_std_17)
+        target_link_libraries(test-coreml-host PRIVATE qvac-coreml-toy)
+        add_test(NAME test-coreml-host COMMAND test-coreml-host)
+        set_tests_properties(test-coreml-host PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 60)
     endif()
+endfunction()
+
+function(qvac_coreml_add_host_test test lib source)
+    if (WIN32)
+        return()  # Linux and macOS, like the runtime's own tests
+    endif()
+    set(dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+    set(coreml OFF)
+    set(generate OFF)
+    set(ids "")
+    get_target_property(ns ${lib} QVAC_COREML_NS)
+    if (ns)
+        set(coreml ON)
+        get_target_property(generate ${lib} QVAC_COREML_GENERATE)
+        if (generate)
+            get_target_property(ids ${lib} QVAC_COREML_TEMPLATE_IDS)
+            if (NOT ids)
+                set(ids "")
+            endif()
+        endif()
+    endif()
+    string(REPLACE ";" "," ids "${ids}")
+    add_executable(${test} "${source}")
+    target_link_libraries(${test} PRIVATE ${lib})
+    target_include_directories(${test} PRIVATE "${dir}/test" "${dir}/third_party")
+    target_compile_features(${test} PRIVATE cxx_std_17)
+    target_compile_definitions(${test} PRIVATE
+        QVAC_HOST_EXPECT_COREML=$<BOOL:${coreml}>
+        QVAC_HOST_EXPECT_GENERATION=$<BOOL:${generate}>
+        "QVAC_HOST_EXPECT_TEMPLATES=\"${ids}\"")
+    add_test(NAME ${test} COMMAND ${test})
+    # No skip path: any non-zero exit fails.
+    set_tests_properties(${test} PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 120)
 endfunction()
 
 function(qvac_coreml_add_link_test)

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -172,6 +173,34 @@ bool parse_quarantine_name(const std::string & n, std::string & tid) {
         ++pos;
     }
     return false;
+}
+
+// <user temp>/qvac-coreml-<key32>-<pid>-<nonce>[_<UUID>].mlmodelc: what Core ML
+// compiles a prepare's package into.
+bool parse_compile_output_key(const std::string & n, std::string & key) {
+    constexpr std::string_view prefix = "qvac-coreml-", suffix = ".mlmodelc";
+    if (n.size() < prefix.size() + 33 + suffix.size() || n.compare(0, prefix.size(), prefix) != 0 ||
+        n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0 || n[prefix.size() + 32] != '-') {
+        return false;
+    }
+    key = n.substr(prefix.size(), 32);
+    return is_hex32(key);
+}
+
+// The directory Core ML compiles into: the user temp directory, which
+// $TMPDIR need not name.
+std::string compile_tmp_dir() {
+#if defined(__APPLE__)
+    char buf[PATH_MAX];
+    const size_t n = ::confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+    if (n > 0 && n <= sizeof(buf)) {
+        std::string d = buf;
+        while (d.size() > 1 && d.back() == '/') d.pop_back();
+        return d;
+    }
+#endif
+    const char * e = std::getenv("TMPDIR");
+    return e && *e ? e : "/tmp";
 }
 
 int64_t ms_since(std::chrono::steady_clock::time_point t0) {
@@ -599,7 +628,7 @@ bool fs_supported(const FsFacts & f) {
 // ---- Writing a package (step 5) ------------------------------------------------------
 
 Error write_package(const recipe::Template & t, recipe::TensorSource & src, const std::string & pkg,
-                    recipe::EvalStats * stats, const recipe::ReadObserver & observer) {
+                    recipe::EvalStats * stats, const recipe::ReadObserver & observer, const recipe::Stop & stop) {
     const std::string data = pkg + "/Data/com.apple.CoreML";
     std::error_code ec;
     fs::create_directories(data + "/weights", ec);
@@ -655,10 +684,9 @@ Error write_package(const recipe::Template & t, recipe::TensorSource & src, cons
         e = recipe::evaluate(
             r, src,
             [&](const recipe::BlobOut & b) {
-                return w.blob(b.offset, b.dtype == recipe::BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32,
-                              b.data, b.bytes);
+                return w.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
             },
-            stats, observer);
+            stats, observer, stop);
     }
     if (stats) {
         // The two passes run one after the other: the larger peak is the generator's.
@@ -744,7 +772,11 @@ struct Job {
             }
             return {};
         };
-        Error e = write_package(t, src, pkg, &stats, observer);
+        // A generation nobody waits for any more stops between blobs, between
+        // and within groups, and before the compile.
+        recipe::Stop stop;
+        if (ctx) stop = [c = ctx] { return c->abandoned(); };
+        Error e = write_package(t, src, pkg, &stats, observer, stop);
         out.generation_peak_bytes = stats.peak_bytes;
         if (e.ok()) {
             SourceStat st1;
@@ -755,6 +787,23 @@ struct Job {
         }
         out.write_ms = ms_since(t0);
         if (!e.ok()) return {e, failed::Stage::prepare};
+        // The last subscriber may have left after the last blob's question,
+        // during the final write or fsync: the compile starts only for a
+        // generation somebody still waits for. An exception from the question
+        // is reported as evaluate() reports one.
+        if (stop) {
+            bool gone = false;
+            try {
+                gone = stop();
+            } catch (...) {
+                return {failed::exception_error(std::current_exception(), "prepare: stop"), failed::Stage::prepare};
+            }
+            if (gone) {
+                return {
+                    Error::transient("prepare: stopped before the compile", failed::ERROR_DOMAIN, failed::INTERRUPTED),
+                    failed::Stage::prepare};
+            }
+        }
 
         // Step 6: compile into staging/.../publish/model.mlmodelc.
         phase(PreparePhase::compiling);
@@ -960,19 +1009,25 @@ PrepareOutcome prepare(const PrepareInputs & in, PrepareContext * ctx) {
             if (Error qe = quarantine_locked(l, t.id(), key); !qe.ok()) return failed_outcome(out, qe);
         }
         auto [ge, stage] = job.generate(key);
+        // An interrupted generation (nobody waited for it) is no failure of
+        // the key: it leaves no record, so the next request starts at once.
+        const bool interrupted = ge.domain == failed::ERROR_DOMAIN && ge.code == failed::INTERRUPTED;
         // Both outcomes are published under EX, so a failure record and the
         // clear of a later success are ordered by the key lock: a failure can
         // never land after another process's success and resurrect a streak.
         if (ge.ok()) {
             failed::clear(l.failed, key);  // a success ends the failure streak
-        } else {
+        } else if (!interrupted) {
             failed::record(l.failed, key, stage, ge, t.id(), in.os_build, now);
         }
         ex.release();
         if (in.after_key_unlock) in.after_key_unlock();
         if (!ge.ok()) {
             const bool changed = ge.domain == failed::ERROR_DOMAIN && ge.code == failed::SOURCE_CHANGED;
-            return failed_outcome(out, ge, changed ? "source_changed" : std::string(failed::to_string(stage)));
+            return failed_outcome(out, ge,
+                                  changed       ? "source_changed"
+                                  : interrupted ? "interrupted"
+                                                : std::string(failed::to_string(stage)));
         }
         // Step 8: adopt (the lease) and hand over to the load lane.
         Adoption mine = adopt(l, t.id(), key, &out.memo_id, &job.memo);
@@ -1070,6 +1125,11 @@ struct Pruner {
     int64_t now;
     std::vector<std::string> roots;
     PruneReport rep;
+    // The keys this cache root holds for this library (its artifacts, and
+    // staging it owns), and the compile-output stems of staging removed as
+    // dead: what tmp() may sweep.
+    std::set<std::string> owned_keys;
+    std::set<std::string> dead_stems;
 
     bool old(int64_t t) const { return t >= 0 && now - t > p.grace_s; }
 
@@ -1090,6 +1150,9 @@ struct Pruner {
         } else {
             remove_tree(src);
         }
+        // Deleted once it is gone from artifacts/: one that could be neither
+        // moved aside nor removed stays, and is not reported.
+        if (exists(src)) return;
         ::unlink(l.used_path(key).c_str());
         rep.deleted_artifacts.push_back(name);
     }
@@ -1172,10 +1235,13 @@ struct Pruner {
         if (p.mode == PrunePolicy::Mode::scoped) return;
         for (const std::string & n : list_dir(l.staging)) {
             const std::string dir = l.staging + "/" + n;
-            if (p.mode == PrunePolicy::Mode::routine && !(mtime_s(dir) >= 0 && now - mtime_s(dir) > 3600)) continue;
             // <key32>.<pid>.<rand>; anything else has no key lock to take.
             const std::string key = n.substr(0, 32);
             if (!is_hex32(key) || n.size() <= 32 || n[32] != '.') continue;
+            if (const std::optional<std::string> o = read_text(dir + "/" + STAGING_OWNER_FILE); o && c.owns(*o)) {
+                owned_keys.insert(key);
+            }
+            if (p.mode == PrunePolicy::Mode::routine && !(mtime_s(dir) >= 0 && now - mtime_s(dir) > 3600)) continue;
             KeyLock ex;
             if (KeyLock::take(l, key, KeyLock::Mode::exclusive, ex) != KeyLock::Result::ok) continue;  // in use
             // Under EX: only staging this library owns; an owner that cannot be
@@ -1184,21 +1250,36 @@ struct Pruner {
             if (!owner || !c.owns(*owner)) continue;
             remove_tree(dir);
             ++rep.staging;
+            // Its attempt is over (stale, and its key lock is free): so is its compile.
+            std::string stem = "qvac-coreml-" + n;
+            std::replace(stem.begin(), stem.end(), '.', '-');
+            dead_stems.insert(stem);
         }
+    }
+
+    // Compile outputs of keys this cache root holds for this library, older
+    // than an hour or left by staging removed as dead. Every library, process
+    // and cache root compiles into the same directory: any other output is
+    // left alone.
+    bool of_dead_attempt(const std::string & n) const {
+        for (const std::string & stem : dead_stems) {
+            if (n.size() > stem.size() && n.compare(0, stem.size(), stem) == 0 &&
+                (n[stem.size()] == '.' || n[stem.size()] == '_')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void tmp() {
         if (p.mode != PrunePolicy::Mode::routine) return;
-        std::string dir = p.tmp_dir;
-        if (dir.empty()) {
-            const char * e = std::getenv("TMPDIR");
-            dir = e && *e ? e : "/tmp";
-        }
+        const std::string dir = p.tmp_dir.empty() ? compile_tmp_dir() : p.tmp_dir;
         for (const std::string & n : list_dir(dir)) {
-            if (n.rfind("qvac-coreml-", 0) != 0 || n.size() < 9 || n.compare(n.size() - 9, 9, ".mlmodelc") != 0) continue;
+            std::string key;
+            if (!parse_compile_output_key(n, key) || owned_keys.count(key) == 0) continue;
             const std::string pth = dir + "/" + n;
             const int64_t t = mtime_s(pth);
-            if (t >= 0 && now - t > 3600) {
+            if ((t >= 0 && now - t > 3600) || of_dead_attempt(n)) {
                 remove_tree(pth);
                 ++rep.tmp;
             }
@@ -1277,6 +1358,7 @@ PruneReport prune(const std::string & cache_dir, const PrunePolicy & policy, con
     if (policy.mode == PrunePolicy::Mode::scoped) pr.roots = scope_roots(policy.dead_paths);
     std::set<std::string> seen;
     pr.artifacts(seen);
+    pr.owned_keys = seen;
     pr.orphan_memos(seen);
     pr.staging();
     pr.tmp();

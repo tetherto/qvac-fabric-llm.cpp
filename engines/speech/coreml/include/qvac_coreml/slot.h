@@ -7,7 +7,8 @@
 //    std::shared_ptr<SlotCore>. Jobs and groups hold only weak references, so
 //    dropping a Slot never waits: unstarted jobs left without a subscriber are
 //    cancelled, and a started job runs to completion and publishes only to live
-//    subscribers of the current epoch.
+//    subscribers of the current epoch (a generation stops early instead:
+//    PrepareContext::abandoned()).
 //  - Job inputs (LoadRequest, PrepareRequest) are immutable values. Callbacks
 //    are plain function pointers, so they cannot capture an engine, an addon
 //    environment or a ggml tensor.
@@ -122,8 +123,11 @@ class PrepareContext {
 public:
     virtual ~PrepareContext() = default;
     virtual void phase(PreparePhase p) = 0;
-    // True when no live subscriber remains or the process is exiting. A started
-    // job is never pre-empted; this only lets a generator skip optional work.
+    // True when no live subscriber remains or the process is exiting. The
+    // scheduler never pre-empts a started job; the generator asks this between
+    // blobs, from every palettization worker between and within groups, and
+    // once more before the compile, and stops (PrepareResult::interrupted)
+    // when it says yes. Thread-safe: several workers may ask at once.
     virtual bool abandoned() const = 0;
 };
 
@@ -133,6 +137,9 @@ struct PrepareResult {
     bool cache_hit = false;     // status route: cached vs generated
     Error error;
     bool would_block = false;   // a key lock was busy: re-queue with backoff
+    // The generator stopped because abandoned() said yes (`error` says so):
+    // re-queued if a subscriber came back meanwhile, else the job ends.
+    bool interrupted = false;
     // Non-empty: generation cannot run here, for this status reason (e.g.
     // "cache_fs"). The slot reports unsupported(<reason>), not failed.
     std::string unsupported;
@@ -302,6 +309,12 @@ public:
 
     SlotState state() const;
     SlotStatus status() const;
+    // Route generate with a lookup_fn: takes the artifact the cache already
+    // holds for this slot's source (a memo lookup, nothing is generated), so
+    // hint() and hint_mtime_ns() read its warm hint before any request. An
+    // acquisition with Demand::now does the same. Does nothing for other
+    // routes, once the slot has an artifact or a job, or when it is terminal.
+    void adopt_cached();
     std::optional<HintView> hint() const;
     // mtime of the hint record in nanoseconds (0 without one): "most recent".
     int64_t hint_mtime_ns() const;

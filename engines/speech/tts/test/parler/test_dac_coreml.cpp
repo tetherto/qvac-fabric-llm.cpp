@@ -517,12 +517,84 @@ void memory_schedule_gates() {
               classify_call(true, "coreml-gpu", "coreml-all") == schedule_call::bad &&
               classify_call(true, "mixed", "coreml-all") == schedule_call::bad,
           "memory schedule: a failed decode, or one on another backend, is not a ggml or Core ML call");
-    check(probe_failures(true, 0, true, f).size() == 1 && probe_failures(true, 0, false, f).empty() &&
+        check(probe_failures(true, 0, true, f).size() == 1 && probe_failures(true, 0, false, f).empty() &&
                   probe_failures(true, 0, true, growth({{700, false}, {900, true}})).empty(),
-              "memory schedule: failed compiler queries fail a Neural Engine run");
+              "memory schedule: failed compiler queries in more than one query in ten fail a Neural Engine run");
         check(probe_failures(false, 0, false, none).size() == 1 && probe_failures(true, 3, false, none).size() == 1 &&
                   probe_failures(true, 0, true, none).size() == 2,
               "memory schedule: a failed baseline, failed footprint samples or an unmeasured compiler fail the run");
+        // One failed query among successful ones, as on a busy CI host: skipped
+        // (the service went unsampled for one interval), not read as 0.
+        // Three queries before the load, then seven while loading; the third of those failed (0: no reading).
+        std::vector<AneSample> lone(3, AneSample{700, false});
+        for (const uint64_t rss : {800, 850, 0, 900, 950, 940, 930}) lone.push_back({rss, true, rss > 0});
+        const auto lg = growth(lone);
+        check(lg.failed_samples == 1 && lg.before == 700 && lg.peak == 950 && lg.loading_samples == 6 &&
+                  probe_failures(true, 0, true, lg).empty(),
+              "memory schedule: an isolated failed compiler query beside successful ones is skipped, not a failure");
+        std::vector<AneSample> pair = lone;
+        pair[6].ok = false;  // the query after the failed one fails too
+        check(probe_failures(true, 0, true, growth(pair)).size() == 1,
+              "memory schedule: two failed compiler queries in a row fail the run");
+        std::vector<AneSample> spread(20, AneSample{900, true});
+        spread[3].ok = spread[15].ok = false;
+        check(probe_failures(true, 0, true, growth(spread)).empty(),
+              "memory schedule: isolated failed compiler queries in one query in ten are skipped");
+        spread[9].ok = false;
+        check(probe_failures(true, 0, true, growth(spread)).size() == 1,
+              "memory schedule: isolated failed compiler queries in more than one query in ten fail the run");
+    }
+    {
+        // The compiler query is run again once before it counts as failed.
+        using qvac_coreml_memory::retry_once;
+        int calls = 0;
+        uint64_t v = 0;
+        std::string why;
+        const auto flaky = [&calls](uint64_t & out, std::string & reason) {
+            if (++calls == 1) {
+                reason = "ps exited with status 1";
+                return false;
+            }
+            out = 42;
+            return true;
+        };
+        check(retry_once(flaky, v, &why, std::chrono::milliseconds(0)) && calls == 2 && v == 42 &&
+                  why == "ps exited with status 1",
+              "memory schedule: a compiler query that fails once is retried, keeping the first attempt's reason");
+        calls = 0;
+        const auto broken = [&calls](uint64_t & out, std::string & reason) {
+            ++calls;
+            out = 7;
+            reason = "ps listed no process";
+            return false;
+        };
+        check(!retry_once(broken, v, &why, std::chrono::milliseconds(0)) && calls == 2 && v == 0 &&
+                  why == "ps listed no process; retried: ps listed no process",
+              "memory schedule: a compiler query that fails on its retry too is a failed query, with both reasons");
+        calls = 0;
+        const auto fine = [&calls](uint64_t & out, std::string &) {
+            ++calls;
+            out = 5;
+            return true;
+        };
+        check(retry_once(fine, v, &why, std::chrono::milliseconds(0)) && calls == 1 && v == 5 && why.empty(),
+              "memory schedule: a compiler query that succeeds at once runs once");
+        // The reasons reach the report and the failure.
+        std::vector<AneSample> noted(12, AneSample{900, true});
+        noted[2].why = "ps exited with status 1";
+        noted[6] = AneSample{0, true, false, "ps ended with signal 9; retried: ps ended with signal 9"};
+        const auto n = growth(noted);
+        const std::string note = qvac_coreml_memory::ane_compiler_query_note(n);
+        check(n.queries == 12 && n.retried_samples == 1 && n.failed_samples == 1 && n.longest_failed_run == 1 &&
+                  n.first_why == "ps exited with status 1" &&
+                  note.find("1 succeeded on their retry, 1 failed after it") != std::string::npos &&
+                  qvac_coreml_memory::ane_compiler_query_note(growth({{700, false}, {900, true}})).empty(),
+              "memory schedule: retried and failed compiler queries are reported with the first reason");
+        noted[7] = noted[6];
+        const std::optional<std::string> lost = qvac_coreml_memory::ane_compiler_query_failure(growth(noted));
+        check(lost && lost->find("2 of 12 ANECompilerService queries failed after a retry, 2 in a row") == 0 &&
+                  lost->find("(ps exited with status 1)") != std::string::npos,
+              "memory schedule: a compiler query failure says how many failed, how, and why");
     }
     const uint64_t clean = qvac_coreml_memory::ANE_COMPILER_CLEAN_BYTES;
     using qvac_coreml_memory::AneBaseline;
@@ -563,6 +635,85 @@ void memory_schedule_gates() {
     check(f.size() == 1 && f[0].find("warming") != std::string::npos, "memory schedule: a state never sampled fails");
 }
 
+// The baseline waits for the footprint to settle under ggml calls
+// (qvac_coreml_memory::settle_footprint), here on a fake probe and clock.
+void memory_settle_gates() {
+    using namespace qvac_coreml_memory;
+    using ms = std::chrono::milliseconds;
+    static constexpr uint64_t MIB = 1ull << 20;
+    const settle_rule rule;  // 3 reads over 3 s within 2 MiB, 30 s at most
+    {
+        std::vector<footprint_read> r = {{ms(0), 100 * MIB}, {ms(1500), 101 * MIB}};
+        check(!settled_from(r, rule), "memory settle: two reads are not enough");
+        r.push_back({ms(2900), 100 * MIB});
+        check(!settled_from(r, rule), "memory settle: three reads over less than the window are not enough");
+        r.push_back({ms(3000), 102 * MIB});
+        check(settled_from(r, rule) == std::optional<size_t>(0),
+              "memory settle: reads within the tolerance over the window settle");
+        r.push_back({ms(3100), 230 * MIB});
+        check(!settled_from(r, rule), "memory settle: a chunk that lands restarts the window");
+        r.push_back({ms(4600), 230 * MIB});
+        r.push_back({ms(6100), 231 * MIB});
+        check(settled_from(r, rule) == std::optional<size_t>(4),
+              "memory settle: the window counts from the read after the chunk");
+    }
+    // One ggml call per 500 ms; the process holds 100 MiB, then a 130 MiB
+    // chunk lands 1.5 s in, as on the CI's M4 Max.
+    ms clock(0);
+    const auto now = [&clock] { return clock; };
+    const auto call = [&clock] {
+        clock += ms(500);
+        return true;
+    };
+    const auto chunk_at = [&clock](ms at) {
+        return [&clock, at](uint64_t & v) {
+            v = (clock < at ? 100 : 230) * MIB;
+            return true;
+        };
+    };
+    {
+        const settled_baseline s = settle_footprint(call, chunk_at(ms(1500)), now, rule);
+        check(s.status == settle_status::settled && s.base == 230 * MIB && s.low == 100 * MIB &&
+                  s.waited == ms(4500) && s.calls == 9,
+              "memory settle: a chunk 1.5 s in lands before the baseline (" + settle_report(s) + ")");
+        check(settle_report(s) == "settled at 230.0 MiB after 9 ggml calls in 4.5 s (reads 100.0 to 230.0 MiB)",
+              "memory settle: the report gives the settled base, the calls and the wait (" + settle_report(s) + ")");
+    }
+    {
+        clock = ms(0);
+        const settled_baseline s = settle_footprint(call, chunk_at(ms(60000)), now, rule);
+        check(s.status == settle_status::settled && s.base == 100 * MIB && s.waited == ms(3500),
+              "memory settle: a flat footprint settles after the window (" + settle_report(s) + ")");
+    }
+    {
+        // A footprint that keeps growing by 1 MiB per call never settles.
+        clock = ms(0);
+        uint64_t grow = 100 * MIB;
+        const auto growing = [&grow](uint64_t & v) {
+            v = grow += MIB;
+            return true;
+        };
+        const settled_baseline s = settle_footprint(call, growing, now, rule);
+        check(s.status == settle_status::never_settled && s.waited == ms(30000) && s.calls == 60 &&
+                  settle_report(s).rfind("never settled; last read 160.0 MiB", 0) == 0,
+              "memory settle: a footprint that never settles ends the wait at the timeout (" + settle_report(s) + ")");
+    }
+    {
+        clock = ms(0);
+        int n = 0;
+        const auto failing = [&n] { return ++n < 3; };
+        const settled_baseline s = settle_footprint(failing, chunk_at(ms(0)), now, rule);
+        check(s.status == settle_status::unit_failed && s.calls == 2,
+              "memory settle: a failed ggml call ends the wait");
+        const auto no_probe = [](uint64_t & v) {
+            v = 0;
+            return false;
+        };
+        check(settle_footprint(call, no_probe, now, rule).status == settle_status::probe_failed,
+              "memory settle: a failed footprint probe ends the wait");
+    }
+}
+
 // The gates that need no model and no Core ML: --self-test runs only these
 // (a unit test in every build); a run with --gguf runs them first.
 void model_free_gates() {
@@ -570,6 +721,7 @@ void model_free_gates() {
     waveform_quality_gates();
     parity_floor_gates();
     memory_schedule_gates();
+    memory_settle_gates();
 }
 
 std::vector<int32_t> random_codes(const parler_hparams & hp, int n_frames, uint32_t seed) {
@@ -1514,16 +1666,25 @@ void memory_schedule(parler_model & model, const std::string & gguf, const std::
     model.dac_sidecar.reset();
     model.dac_pending.reset();
     std::vector<float> pcm;
-    for (int i = 0; i < 2; ++i) {  // warm the ggml arena
-        std::string warm_backend;
+    // The baseline once the footprint settles under the ggml decode
+    // (qvac_coreml_memory::settle_baseline).
+    std::string warm_backend;
+    const qvac_coreml_memory::settled_baseline settled = qvac_coreml_memory::settle_baseline([&] {
         const bool ok = decode(model, codes, n_frames, pcm, nullptr, 0, -1, &warm_backend);
-        if (classify_call(ok, warm_backend, "") != schedule_call::ggml) {
-            check(false, "memory schedule: the ggml warm-up decode succeeds (" + warm_backend + ")");
-            return;
-        }
+        return classify_call(ok, warm_backend, "") == schedule_call::ggml;
+    });
+    fprintf(stderr, "  baseline: %s\n", qvac_coreml_memory::settle_report(settled).c_str());
+    if (settled.status == qvac_coreml_memory::settle_status::unit_failed) {
+        check(false, "memory schedule: the ggml warm-up decode succeeds (" + warm_backend + ")");
+        return;
     }
-    uint64_t base = 0;
-    const bool base_ok = qvac_coreml_memory::phys_footprint(base);
+    if (settled.status == qvac_coreml_memory::settle_status::never_settled) {
+        check(false,
+              "memory schedule: the footprint never settled (" + qvac_coreml_memory::settle_report(settled) + ")");
+        return;
+    }
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == qvac_coreml_memory::settle_status::settled;
     size_t footprint_failures = 0;
     std::atomic<bool> stop{false};
     std::atomic<int> phase{(int) mem_phase::ggml};
@@ -1556,10 +1717,11 @@ void memory_schedule(parler_model & model, const std::string & gguf, const std::
         while (!stop.load()) {
             const mem_phase before = slot_phase();
             uint64_t a = 0;
-            const bool ok = qvac_coreml_memory::ane_compiler_rss(a);
+            std::string why;
+            const bool ok = qvac_coreml_memory::ane_compiler_rss(a, &why);
             const std::optional<bool> loading = ane_query_loading(before, slot_phase());
             if (loading) {
-                ane_samples.push_back({a, *loading, ok});
+                ane_samples.push_back({a, *loading, ok, why});
             } else {
                 ++ane_crossing;
             }
@@ -1639,18 +1801,22 @@ void memory_schedule(parler_model & model, const std::string & gguf, const std::
                 "loading\n");
     }
     fprintf(stderr,
-            "  memory report: {\"chip\":\"%s\",\"units\":\"%s\",\"base\":%llu,\"prepare\":%llu,\"generate\":%llu,"
+            "  memory report: {\"chip\":\"%s\",\"units\":\"%s\",\"base\":%llu,\"settle_ms\":%lld,\"settle_calls\":%zu,"
+            "\"prepare\":%llu,\"generate\":%llu,"
             "\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,\"warm\":%llu,\"steady\":%llu,\"steady_over_base\":%llu,\"workspace\":%llu,"
             "\"total\":%llu,\"ane_compiler_load_peak\":%llu,\"ane_compiler_before_load\":%llu,"
             "\"ane_compiler_growth\":%llu,\"ane_compiler_peak\":%llu,\"ane_compiler_baseline\":\"%s\",\"samples\":%zu,"
             "\"ane_compiler_loading_samples\":%zu,\"ane_compiler_crossing\":%zu}\n",
             host_chip().c_str(), route.compute_units.c_str(), (unsigned long long) base,
-            (unsigned long long) b.prepare, (unsigned long long) b.generate, (unsigned long long) b.compile,
+            (long long) settled.waited.count(), settled.calls, (unsigned long long) b.prepare,
+            (unsigned long long) b.generate, (unsigned long long) b.compile,
             (unsigned long long) b.load_warm, (unsigned long long) b.load, (unsigned long long) b.warm,
             (unsigned long long) b.steady, (unsigned long long) b.steady_over_base, (unsigned long long) workspace, (unsigned long long) b.total,
             (unsigned long long) ane.peak, (unsigned long long) ane.before, (unsigned long long) ane.growth,
             (unsigned long long) ane_peak, baseline_name, samples.size(), ane.loading_samples, ane_crossing);
     const bool ane_units = route.compute_units == "all" || route.compute_units == "cpu_and_ane";
+    const std::string ane_note = qvac_coreml_memory::ane_compiler_query_note(ane);
+    if (!ane_note.empty()) std::fprintf(stderr, "  %s\n", ane_note.c_str());
     std::vector<std::string> failures = probe_failures(base_ok, footprint_failures, ane_units, ane);
     for (const std::string & f : mem_failures(b, ane.peak, c)) failures.push_back(f);
     for (const std::string & f : failures) check(false, "memory schedule: " + f);
