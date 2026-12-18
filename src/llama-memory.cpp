@@ -165,6 +165,11 @@ bool llama_memory_gdn_deferred(const llama_memory_t mem) {
     return recr != nullptr && recr->gdn_deferred;
 }
 
+bool llama_memory_gdn_tree(const llama_memory_t mem) {
+    const llama_memory_recurrent * recr = llama_memory_get_recurrent(mem);
+    return recr != nullptr && recr->gdn_tree;
+}
+
 // appends whole blocks of a tensor of the given type to values, as F32
 static void llama_memory_append_f32(ggml_type type, const std::vector<uint8_t> & raw, std::vector<float> & values) {
     const size_t  type_size = ggml_type_size(type);

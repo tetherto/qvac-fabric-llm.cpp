@@ -7650,7 +7650,7 @@ struct ggml_tensor * ggml_gated_delta_net_deferred(
 
     const int64_t n_rec = ggml_gated_delta_net_rec_size(S_k, H_k, S_v, H, G, K);
     GGML_ASSERT(rec->ne[0] == n_rec && rec->ne[2] == 1 && rec->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(rec_idx) && rec_idx->ne[0] == 3 && ggml_nrows(rec_idx) == n_seqs);
+    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (rec_idx->ne[0] == 3 || rec_idx->ne[0] == 3 + 2*K) && ggml_nrows(rec_idx) == n_seqs);
 
     const int64_t n_attn = S_v * H * n_tokens * n_seqs;
     const int64_t n_base = S_v * S_v * H * n_seqs;
@@ -7707,7 +7707,7 @@ struct ggml_tensor * ggml_gdn_conv_deferred(
     GGML_ASSERT(x->ne[3] == 1 && w->ne[1] == C && d_conv >= 2);
     GGML_ASSERT(K >= 1 && head_dim >= 1 && n_norm >= 0 && n_norm * head_dim <= C);
     GGML_ASSERT(hist->ne[0] == (K + d_conv - 1) * C && hist->ne[2] == 1 && hist->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(rec_idx) && rec_idx->ne[0] == 3 && ggml_nrows(rec_idx) == n_seqs);
+    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (rec_idx->ne[0] == 3 || rec_idx->ne[0] == 3 + 2*K) && ggml_nrows(rec_idx) == n_seqs);
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, x->ne[1], n_seqs);
 

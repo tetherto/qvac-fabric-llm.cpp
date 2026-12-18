@@ -19,18 +19,30 @@
 #include <utility>
 #include <vector>
 
-// LLAMA_GDN_DEFERRED is set for an arch that implements it; init can still turn it off
+// the deferred gdn commit is requested for an arch that implements it (by default for qwen4exp, else with
+// LLAMA_GDN_DEFERRED=1; LLAMA_GDN_DEFERRED=0 turns it off). only a guess before a context exists: the default also needs
+// every layer on Metal with the states offloaded, and init can turn it off, so the cases that have a context ask
+// gdn_deferred_active() instead
 static bool gdn_deferred_requested(const llama_model * model) {
     char arch_name[64] = {};
     llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
     const llm_arch arch = llama_arch_from_string(arch_name);
     const char * env = getenv("LLAMA_GDN_DEFERRED");
-    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && env && atoi(env) != 0;
+    // the default of llama_memory_recurrent: qwen4exp with its layers on Metal
+    const int mode = env ? atoi(env) : (arch == LLM_ARCH_QWEN4EXP && ggml_backend_reg_by_name("MTL") != nullptr ? 1 : 0);
+    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) && mode != 0;
 }
 
 // the mode the context runs, after init may have turned a request off
 static bool gdn_deferred_active(llama_context * ctx) {
     return llama_memory_gdn_deferred(llama_get_memory(ctx));
+}
+
+// with the deferred gdn commit the gdn states keep no rollback snapshots, but qwen4exp's PLE conv history still does
+static bool deferred_keeps_snapshots(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    return llama_arch_from_string(arch_name) == LLM_ARCH_QWEN4EXP;
 }
 
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
@@ -276,8 +288,9 @@ struct case_rollback : ctx_test {
 
         // exact match - the same context configuration replaying the same tokens.
         // the deferred gdn commit saves the state through a host replay that sums in another order
-        // than the op, so the restored state matches the source only to rounding
-        const float nmse_eps = gdn_deferred_requested(mr.model) ? 1e-10f : 0.0f;
+        // than the op, so the restored state matches the source only to rounding: up to 4e-10 on
+        // Qwen4-35B-A3B Q8_0 (30 gdn layers), where a wrong replay row or conv window gives 1e-3 and more
+        const float nmse_eps = gdn_deferred_active(ctx_src.get()) ? 1e-8f : 0.0f;
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
@@ -385,12 +398,6 @@ struct case_rollback_bound : ctx_test {
         llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
         const llm_arch arch = llama_arch_from_string(arch_name);
 
-        // the DSV4 cache rebuilds snapshot d from the state before the ubatch, so d <= n is exact;
-        // the recurrent memory gets snapshots 0..n-1 from ggml_gated_delta_net, only for n <= n_rs_seq + 1
-        // the deferred gated delta net commit (LLAMA_GDN_DEFERRED) keeps the state before the ubatch too
-        const bool gdn_deferred = gdn_deferred_requested(mr.model);
-        const bool from_ubatch_start = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || gdn_deferred;
-
         const auto make_ctx = [&]() {
             ctx_opts opts;
             opts.n_batch   = 64;
@@ -409,6 +416,15 @@ struct case_rollback_bound : ctx_test {
         if (n_rs_seq == 0) {
             return case_result::skip("n_rs_seq is disabled");
         }
+
+        // the DSV4 cache rebuilds snapshot d from the state before the ubatch, so d <= n is exact;
+        // the recurrent memory gets snapshots 0..n-1 from ggml_gated_delta_net, only for n <= n_rs_seq + 1
+        // the deferred gated delta net commit keeps the state before the ubatch too, unless another state keeps
+        // snapshots (qwen4exp's PLE conv history), which then bound the rollback as they do without it
+        const bool gdn_deferred = gdn_deferred_active(ctx.get());
+        const bool from_ubatch_start = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
+            (gdn_deferred && !deferred_keeps_snapshots(mr.model));
+        TLOG_INF("%s: deferred gdn commit %d, rollback from the ubatch start %d\n", __func__, gdn_deferred, from_ubatch_start);
 
         for (const uint32_t n : { 1u, 2u, n_rs_seq + 1, n_rs_seq + 2 }) {
             const uint32_t r_max = from_ubatch_start ? std::min(n, n_rs_seq) : (n <= n_rs_seq + 1 ? n - 1 : 0);
@@ -865,8 +881,10 @@ struct case_multi_seq_swap_rollback : ctx_test {
             }
 
             // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, none in deferred mode
+            // unless a state other than the gdn ones keeps snapshots there (see deferred_keeps_snapshots)
             const size_t n_left_copies = std::count(rows.rows.begin(), rows.rows.end(), (int64_t) n_draft - 1);
-            const bool   rows_ok = gdn_deferred_active(ctx.get()) ? rows.rows.empty() : n_left_copies == rows.rows.size();
+            const bool   rows_ok = gdn_deferred_active(ctx.get()) && !deferred_keeps_snapshots(mr.model) ?
+                rows.rows.empty() : n_left_copies == rows.rows.size();
             TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, rows.rows.size());
             CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
 
@@ -1131,7 +1149,8 @@ struct case_rollback_graph_reuse : ctx_test {
 
         // with the deferred gdn commit the moved range only looks at plane 0, where the rolled back seq keeps its own
         // cell, so the rollback leaves the range empty and the graph is reused
-        const bool in_place = arch_reads_states_in_place(mr.model) && !gdn_deferred_requested(mr.model);
+        // (a guess here, checked against the context below)
+        bool in_place = arch_reads_states_in_place(mr.model) && !gdn_deferred_requested(mr.model);
 
         // a graph that reads the states in place is rebuilt after the rollback for a non-empty moved range, which the
         // reservation (made with an empty range) does not cover: the scheduler grows its buffers there, by an amount
@@ -1147,7 +1166,11 @@ struct case_rollback_graph_reuse : ctx_test {
             return mr.ctx(opts);
         };
 
-        llama_context_ptr ctx     = make_ctx();
+        llama_context_ptr ctx = make_ctx();
+        if (ctx && in_place != (arch_reads_states_in_place(mr.model) && !gdn_deferred_active(ctx.get()))) {
+            in_place = !in_place;
+            ctx = make_ctx();
+        }
         llama_context_ptr ctx_ref = make_ctx();
         if (!ctx || !ctx_ref) {
             return case_result::fail();
@@ -1220,7 +1243,7 @@ struct case_gdn_deferred_mode : ctx_test {
 
     std::string skip_reason(model_run & mr) const override {
         if (!gdn_deferred_requested(mr.model)) {
-            return "LLAMA_GDN_DEFERRED is not set for an arch that implements it";
+            return "the deferred gdn commit is not requested for this arch (LLAMA_GDN_DEFERRED)";
         }
 
         return ctx_test::skip_reason(mr);
@@ -1240,6 +1263,211 @@ struct case_gdn_deferred_mode : ctx_test {
     }
 };
 
+// tree verify (llama_batch_ext_set_tree_parent): after a prompt, two trees whose accepted paths llama_memory_tree_accept()
+// keeps, each followed by the rollback of the other entries, then one token. a reference context decodes the prompt, the
+// two accepted paths and the token as a chain: the logits of the last accepted entry of each tree and the final logits
+// must match, with the rollback snapshots and with the deferred gdn commit, which replays the accepted path.
+// the seq state is saved right after the first tree's rollback, before the next ubatch replays its path, and restored
+// into a fresh context, which then decodes what the first one does and must match the chain too.
+// with the deferred commit, tree_accept() refuses a mask that is not one root-to-node path, and seq_rm refuses every
+// rollback but the one to the accepted path's last token (the replay could not follow another).
+// the seq state is not compared: after a tree its conv windows (the gdn conv and the PLE history rows) differ from the
+// chain's with the snapshots and the deferred commit alike, though the gdn states and the logits match (to be found)
+struct case_tree_accept : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "tree"; }
+
+    const char * description() const override {
+        return "keep the accepted paths of two tree verifies, against a context that decodes their tokens as a chain";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        if (arch != LLM_ARCH_QWEN4EXP) {
+            return "the graphs of this arch do not verify trees";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos    n_prompt   = 12;
+        constexpr llama_seq_id seq        = 0;
+        constexpr double       nmse_eps   = 1e-4; // see case_multi_seq_split_replay
+        constexpr int32_t      n_tree_max = 16;   // the most nodes of a test tree, which also spaces their tokens
+
+        const auto make_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = 8;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx = make_ctx();
+        llama_context_ptr ref = make_ctx();
+        llama_context_ptr rst = make_ctx(); // the restored state
+        CTX_REQUIRE(ctx && ref && rst, "failed to init the contexts");
+
+        const bool gdn_deferred = gdn_deferred_active(ctx.get());
+        const bool gdn_tree     = llama_memory_gdn_tree(llama_get_memory(ctx.get()));
+        if (gdn_deferred && !gdn_tree) {
+            return case_result::skip("the deferred gdn commit of this device does not verify trees");
+        }
+
+        // node i follows parent[i] (-1: the last token before the tree), keep[i]: on the accepted path. the nodes come by
+        // depth (a batch keeps the positions of a sequence from decreasing); the paths branch at the root and below it,
+        // and end before the last node, so the other entries roll back. bad_keep: a mask that is not one path
+        struct tree_spec {
+            std::vector<int32_t> parent;
+            std::vector<bool>    keep;
+            std::vector<bool>    bad_keep;
+        };
+        const std::vector<tree_spec> trees = {
+            { { -1, 0, 0, 1, 2, 2, 4 }, { true, false, true, false, true, false, false }, { true, true, true, false, false, false, false } },
+            { { -1, 0, 0, 1, 1, 3 },    { true, true,  false, true, false, false },       { true, false, false, true, false, false } },
+        };
+
+        const auto decode = [&](llama_context * c, common_batch & batch) {
+            return llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        };
+
+        const auto accept = [&](llama_context * c, const std::vector<bool> & keep, llama_pos pos_last) {
+            std::vector<char> k(keep.begin(), keep.end());
+            return llama_memory_tree_accept(llama_get_memory(c), seq, (const bool *) k.data(), (int32_t) k.size(), pos_last);
+        };
+
+        // the contexts that decode the trees: rst joins after the first one
+        std::vector<llama_context *> tested = { ctx.get() };
+
+        // the prompt on both
+        {
+            common_batch b(ctx.get());
+            common_batch r(ref.get());
+            for (llama_pos p = 0; p < n_prompt; ++p) {
+                b.add(gen_token(n_vocab, seq, p), p, seq, p + 1 == n_prompt);
+                r.add(gen_token(n_vocab, seq, p), p, seq, p + 1 == n_prompt);
+            }
+            CTX_REQUIRE(decode(ctx.get(), b) && decode(ref.get(), r), "prompt decode failed");
+        }
+
+        llama_pos pos = n_prompt;
+        for (size_t it = 0; it < trees.size(); ++it) {
+            const tree_spec & tr = trees[it];
+            const int32_t n = (int32_t) tr.parent.size();
+            CTX_REQUIRE(n <= n_tree_max && tr.keep.size() == (size_t) n && tr.bad_keep.size() == (size_t) n, "bad test tree");
+            CTX_REQUIRE((uint32_t) n <= llama_n_rs_seq(ctx.get()) + 1, "a tree needs a rollback slot per node");
+
+            std::vector<int32_t> depth(n);
+            int32_t last = 0;
+            for (int32_t i = 0; i < n; ++i) {
+                depth[i] = tr.parent[i] < 0 ? 0 : depth[tr.parent[i]] + 1;
+                if (tr.keep[i]) {
+                    last = i;
+                }
+            }
+
+            const auto token_of = [&](int32_t i) { return gen_token(n_vocab, seq, 1000 + n_tree_max*(int32_t) it + i); };
+
+            const llama_pos pos_last = pos + depth[last];
+
+            // the accepted path as a chain
+            common_batch r(ref.get());
+            for (int32_t i = 0; i < n; ++i) {
+                if (tr.keep[i]) {
+                    r.add(token_of(i), pos + depth[i], seq, i == last);
+                }
+            }
+            CTX_REQUIRE(decode(ref.get(), r), "chain decode failed");
+            const float * l_ref = llama_get_logits_ith(ref.get(), -1);
+
+            for (size_t ic = 0; ic < tested.size(); ++ic) {
+                llama_context * c = tested[ic];
+
+                common_batch b(c);
+                for (int32_t i = 0; i < n; ++i) {
+                    b.add(token_of(i), pos + depth[i], seq, true);
+                    b.tokens.back().tree_parent = tr.parent[i];
+                }
+                CTX_REQUIRE(decode(c, b), "tree decode failed");
+
+                const float * l_tree = llama_get_logits_ith(c, last);
+                CTX_REQUIRE(l_tree != nullptr, "missing tree logits");
+
+                const double nmse = compare_logits(l_ref, l_tree, n_vocab).nmse();
+                if (nmse > nmse_eps) {
+                    TLOG_ERR("%s: context %zu, tree %zu: last accepted entry mismatch (logits nmse %g)\n", __func__, ic, it, nmse);
+                    return case_result::fail("tree " + std::to_string(it) + ": logits of the accepted path differ");
+                }
+                TLOG_INF("%s: context %zu, tree %zu: last accepted entry matched (logits nmse %g)\n", __func__, ic, it, nmse);
+
+                if (gdn_tree) {
+                    CTX_REQUIRE(!accept(c, tr.bad_keep, pos_last), "a mask that is not one path was accepted");
+                }
+                CTX_REQUIRE(accept(c, tr.keep, pos_last), "tree accept failed");
+                // one token deeper than the accepted path's last token, with the deferred commit and the snapshots alike
+                CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(c), seq, pos_last, -1),
+                        "a rollback past the accepted path was accepted");
+                CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(c), seq, pos_last + 1, -1), "rollback after the tree failed");
+            }
+
+            if (it == 0) {
+                // save the state while the accepted path is still to be replayed, and restore it into a fresh context
+                std::vector<uint8_t> buf(llama_state_seq_get_size(ctx.get(), seq));
+                CTX_REQUIRE(!buf.empty() && llama_state_seq_get_data(ctx.get(), buf.data(), buf.size(), seq) == buf.size(),
+                        "saving the state after the first tree failed");
+                CTX_REQUIRE(llama_state_seq_set_data(rst.get(), buf.data(), buf.size(), seq) == buf.size(),
+                        "restoring the state after the first tree failed");
+                tested.push_back(rst.get());
+            }
+
+            pos = pos_last + 1;
+        }
+
+        // one token after the trees
+        {
+            common_batch r(ref.get());
+            r.add(gen_token(n_vocab, seq, 999), pos, seq, true);
+            CTX_REQUIRE(decode(ref.get(), r), "final decode failed");
+        }
+        for (size_t ic = 0; ic < tested.size(); ++ic) {
+            common_batch b(tested[ic]);
+            b.add(gen_token(n_vocab, seq, 999), pos, seq, true);
+            CTX_REQUIRE(decode(tested[ic], b), "final decode failed");
+
+            const double nmse_logits = compare_logits(llama_get_logits_ith(ref.get(), -1), llama_get_logits_ith(tested[ic], -1), n_vocab).nmse();
+            if (nmse_logits > nmse_eps) {
+                TLOG_ERR("%s: context %zu, after the trees: mismatch (logits nmse %g)\n", __func__, ic, nmse_logits);
+                return case_result::fail(ic == 0 ? "the logits after the trees differ from the chain's"
+                                                 : "the logits of the state restored after the first tree differ from the chain's");
+            }
+            TLOG_INF("%s: context %zu, after the trees: matched (logits nmse %g)\n", __func__, ic, nmse_logits);
+        }
+
+        // the logits of these models barely depend on the recurrent state: the restored context's seq state must match the
+        // state of the context it was saved from, which decoded the same since (to rounding: the deferred commit saves
+        // through a host replay, see case_rollback)
+        {
+            seq_state st;
+            seq_state st_rst;
+            CTX_REQUIRE(get_seq_state_split(ctx.get(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st) &&
+                        get_seq_state_split(rst.get(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st_rst), "state read failed");
+            const double nmse_state = seq_state_nmse(st, st_rst);
+            if (nmse_state > 1e-8) {
+                TLOG_ERR("%s: the state restored after the first tree: mismatch (state nmse %g)\n", __func__, nmse_state);
+                return case_result::fail("the state restored after the first tree differs from the saved context's");
+            }
+            TLOG_INF("%s: the state restored after the first tree: matched (state nmse %g)\n", __func__, nmse_state);
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1253,6 +1481,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
     cases.push_back(std::make_unique<case_multi_seq_ragged>());
     cases.push_back(std::make_unique<case_gdn_deferred_mode>());
+    cases.push_back(std::make_unique<case_tree_accept>());
 
     return cases;
 }

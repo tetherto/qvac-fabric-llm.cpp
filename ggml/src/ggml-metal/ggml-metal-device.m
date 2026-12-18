@@ -2387,9 +2387,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     head_dim % 32 == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0;
             }
         case GGML_OP_GATED_DELTA_NET_DEFERRED:
+            // the tree layout of rec_idx: a path of at most GDN_DEFERRED_K_MAX tokens
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 128 &&
                 op->src[1]->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) &&
-                op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0;
+                op->src[5]->nb[0] == sizeof(float) && op->src[6]->nb[1] % 16 == 0 &&
+                (op->src[7]->ne[0] == 3 || ggml_get_op_params_i32(op, 0) <= 16);
         case GGML_OP_MUL_MAT_CONVROT:
             return ggml_metal_device_supports_mul_mat_convrot(dev, op);
         case GGML_OP_CONVROT:

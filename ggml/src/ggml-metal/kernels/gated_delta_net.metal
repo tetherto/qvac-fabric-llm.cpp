@@ -158,6 +158,8 @@ constant short FC_gdn_deferred_K   [[function_constant(FC_GATED_DELTA_NET_DEFERR
 constant short FC_gdn_deferred_RPS [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 3)]];
 
 #define GDN_DEFERRED_RPS_MAX 8
+// the longest path of a tree verify block (K, see ggml_metal_device_supports_op)
+#define GDN_DEFERRED_K_MAX 16
 
 // one recurrence step on a state row, the same arithmetic as kernel_gated_delta_net_impl
 template<typename T>
@@ -229,15 +231,19 @@ kernel void kernel_gated_delta_net_deferred_impl(
         ls[r] = ((device const T *) (s_rows + r*args.nb51))[tx];
     }
 
-    device const int * idx = (device const int *) rec_idx + 3*i23;
-    const int pending = clamp(idx[0], 0, (int) K);
+    // tree verify (args.n_idx > 3): {pending, read_row, write_row, path[K], parents[K]}
+    device const int * idx = (device const int *) rec_idx + args.n_idx*i23;
+    const bool tree    = args.n_idx > 3;
+    const int  pending = clamp(idx[0], 0, (int) K);
 
     device const float * rec_in  = (device const float *) (rec + (uint64_t) idx[1]*args.nb61);
     device       float * rec_out = (device       float *) (rec + (uint64_t) idx[2]*args.nb61);
 
     float vv[GDN_DEFERRED_RPS_MAX];
 
-    for (int p = 0; p < pending; ++p) {
+    for (int pp = 0; pp < pending; ++pp) {
+        // the recorded row of replay step pp: the accepted path of a recorded tree
+        const int p = tree ? idx[3 + pp] : pp;
         const T kt = ((device const T *) (rec_in + (p*args.ne11 + i11)*S_v))[tx];
         const float bb = rec_in[args.rec_b + p*H + i21];
         device const float * vp = rec_in + args.rec_v + (p*H + i21)*S_v + row0;
@@ -255,6 +261,14 @@ kernel void kernel_gated_delta_net_deferred_impl(
             for (short r = 0; r < RPS; ++r) {
                 gdn_deferred_step_g(ls[r], kt, vv[r], ge, bb);
             }
+        }
+    }
+
+    // the state after the replay, which a tree token whose parent is not the previous token restarts from
+    T ls_base[GDN_DEFERRED_RPS_MAX];
+    if (tree) {
+        for (short r = 0; r < RPS; ++r) {
+            ls_base[r] = ls[r];
         }
     }
 
@@ -279,10 +293,57 @@ kernel void kernel_gated_delta_net_deferred_impl(
     const float dt_h = args.gates ? ((device const float *) dt)[i21] : 0.0f;
     const float a_h  = args.gates ? ((device const float *) a)[i21]  : 0.0f;
 
+    // the inputs of token 0 of the block, for the ancestors of a tree token
+    device const char * k0 = (device const char *) k_ptr;
+    device const char * v0 = (device const char *) v_ptr;
+    device const char * b0 = (device const char *) b_ptr;
+    device const char * g0 = (device const char *) g_ptr;
+
     for (int t = 0; t < ntok; t++) {
         if (t == t_base) {
             for (short r = 0; r < RPS; ++r) {
                 ((device T *) (base_out + r*S_v))[tx] = ls[r];
+            }
+        }
+
+        // a tree token whose parent is not the previous token: the base, then its ancestors from the root on. a block of
+        // more than K tokens is a chain: its base is the state at t_base, which only a chain reaches
+        const int par = tree && ntok <= (int) K ? idx[3 + K + t] : t - 1;
+        if (par != t - 1) {
+            for (short r = 0; r < RPS; ++r) {
+                ls[r] = ls_base[r];
+            }
+            int anc[GDN_DEFERRED_K_MAX];
+            int n_anc = 0;
+            for (int u = par; u >= 0 && n_anc < GDN_DEFERRED_K_MAX; u = idx[3 + K + u]) {
+                anc[n_anc++] = u;
+            }
+            for (int i = n_anc - 1; i >= 0; --i) {
+                const int u = anc[i];
+                const T ku = *((device const T *) (k0 + (uint64_t) u*args.nb12) + tx);
+                device const float * vu = (device const float *) (v0 + (uint64_t) u*args.nb22);
+                for (short r = 0; r < RPS; ++r) {
+                    vv[r] = vu[r];
+                }
+                device const float * gu = (device const float *) (g0 + (uint64_t) u*args.nb32);
+                float gv = G == 1 ? gu[0] : 0.0f;
+                float bv = *((device const float *) (b0 + (uint64_t) u*args.nb42));
+                if (args.gates) {
+                    const float x = gv + dt_h;
+                    gv = ((x > 20.0f) ? x : log(1.0f + exp(x))) * a_h;
+                    bv = 1.0f/(1.0f + exp(-bv));
+                }
+                if (G == 1) {
+                    const float g_exp = exp(gv);
+                    for (short r = 0; r < RPS; ++r) {
+                        gdn_deferred_step_1(ls[r], ku, vv[r], g_exp, bv);
+                    }
+                } else {
+                    const T ge = exp(((device const T *) gu)[tx]);
+                    for (short r = 0; r < RPS; ++r) {
+                        gdn_deferred_step_g(ls[r], ku, vv[r], ge, bv);
+                    }
+                }
             }
         }
 
