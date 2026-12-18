@@ -12,10 +12,29 @@ endif()
 list(TRANSFORM HTP_C_SOURCES PREPEND "${htp}/")
 list(APPEND HTP_C_SOURCES "${dsp_src}/control.c")
 
-function(build_htp_llvm_skel version hvx)
+# Reuse the empty link stub source for Clang's target flag check.
+set(empty_src "${CMAKE_CURRENT_BINARY_DIR}/empty.c")
+if(NOT EXISTS "${empty_src}")
+    file(WRITE "${empty_src}" "")
+endif()
+
+function(build_htp_llvm_skel version)
+    set(arch -target hexagon -mcpu=hexagon${version} -fPIC)
+    set(hvx -mhvx -mhvx-length=128B -mhmx -mhvx-ieee-fp)
+    if(version STREQUAL "v79")
+        list(APPEND hvx -mhvx-qfloat=legacy -DHTP_LLVM_LEGACY_QFLOAT=1)
+    endif()
+    execute_process(COMMAND "${cc}" ${arch} ${hvx} -ffreestanding -fsyntax-only "${empty_src}"
+        RESULT_VARIABLE status ERROR_VARIABLE reason)
+    if(NOT status EQUAL 0)
+        if(version IN_LIST device_archs)
+            message(FATAL_ERROR "Cannot build Hexagon ${version}: ${reason}")
+        endif()
+        return()
+    endif()
+
     set(dsp_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-${version}")
     set(skel libggml-htp-${version}.so)
-    set(arch -target hexagon -mcpu=hexagon${version} -fPIC)
     # Supply just the declarations needed by the freestanding C sources.
     foreach(header assert math stdio stdlib string qurt qurt_futex qurt_thread qurt_hvx
                    qurt_memory HAP_farf HAP_perf HAP_mem HAP_power HAP_dcvs HAP_ps
@@ -39,10 +58,9 @@ function(build_htp_llvm_skel version hvx)
 
     # These empty link inputs only record DT_NEEDED names for the firmware loader.
     # Do not install them or put them in the Android library output folder.
-    file(GENERATE OUTPUT "${dsp_dir}/empty.c" CONTENT "/* No host code. */\n")
     add_custom_command(OUTPUT "${dsp_dir}/empty.o"
-        COMMAND "${cc}" ${arch} -c "${dsp_dir}/empty.c" -o "${dsp_dir}/empty.o"
-        DEPENDS "${dsp_dir}/empty.c" "${cc}" VERBATIM)
+        COMMAND "${cc}" ${arch} -c "${empty_src}" -o "${dsp_dir}/empty.o"
+        DEPENDS "${empty_src}" "${cc}" VERBATIM)
     foreach(soname libc.so libgcc.so)
         add_custom_command(OUTPUT "${dsp_dir}/${soname}"
             COMMAND "${ld}" -shared -soname "${soname}" "${dsp_dir}/empty.o" -o "${dsp_dir}/${soname}"
@@ -76,7 +94,7 @@ endfunction()
 # Promote a revision here only after testing on a matching device.
 set(device_archs v69 v79)
 add_custom_target(htp-llvm-check-all)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cc}" "${dsp_src}/probe.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cc}")
 
 # FastRPC ARCH_VER identifies numeric revisions only. Do not silently map
 # compiler variants such as v71t onto a different processor.
@@ -97,20 +115,7 @@ foreach(version IN LISTS device_archs)
 endforeach()
 
 foreach(version IN LISTS cpus)
-    set(hvx -mhvx -mhvx-length=128B -mhmx -mhvx-ieee-fp)
-    if(version STREQUAL "v79")
-        list(APPEND hvx -mhvx-qfloat=legacy -DHTP_LLVM_LEGACY_QFLOAT=1)
-    endif()
-    execute_process(COMMAND "${cc}" -target hexagon -mcpu=hexagon${version} ${hvx}
-            -ffreestanding -fsyntax-only "${dsp_src}/probe.c"
-        RESULT_VARIABLE status ERROR_VARIABLE reason)
-    if(NOT status EQUAL 0)
-        if(NOT version IN_LIST device_archs)
-            continue()
-        endif()
-        message(FATAL_ERROR "Cannot build Hexagon ${version}: ${reason}")
-    endif()
-    build_htp_llvm_skel(${version} "${hvx}")
+    build_htp_llvm_skel(${version})
 endforeach()
 
 message(STATUS "hexagon: shipping LLVM companions: ${device_archs}")

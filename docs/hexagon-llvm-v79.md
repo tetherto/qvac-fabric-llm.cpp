@@ -33,10 +33,12 @@ loading the companion.
 
 ## Check another revision without shipping it
 
-CMake queries Clang for numeric Hexagon targets and checks for 128-byte
-HVX, IEEE floating-point and HMX compiler support. FastRPC reports a
-numeric revision, so variants such as v71t cannot be selected separately.
-The following optional targets compile and link the kernels and apply
+CMake lists Clang's numeric Hexagon targets and checks which ones accept
+the flags for 128-byte HVX, IEEE floating point and HMX. This runs on the
+build machine with an empty C input. FastRPC reports a numeric revision,
+so variants such as v71t cannot be selected separately.
+
+The optional targets below compile and link the actual kernels and apply
 the same SWIV processing used for release binaries.
 
 ```sh
