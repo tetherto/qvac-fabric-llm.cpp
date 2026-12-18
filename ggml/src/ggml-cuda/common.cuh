@@ -1554,6 +1554,9 @@ struct ggml_backend_cuda_context {
     void * h3_flash_workspace = nullptr;
     size_t h3_flash_workspace_size = 0;
     uint64_t mlp_fusion_count = 0;
+    uint64_t moe_weighted_reduction_count = 0;
+    uint64_t depth_mix_fusion_count = 0;
+    uint64_t fattn_compact_count = 0;
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
 #ifdef USE_CUDA_GRAPH
