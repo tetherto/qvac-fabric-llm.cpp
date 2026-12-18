@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -712,11 +713,25 @@ static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size
     if (n_threads <= 1) {
         ggml_metal_r32_groups(tiles, file, offset, nb01, g0, g1, pack);
     } else {
+        // share i of n_threads: this thread converts share 0, the workers the others. a worker that cannot start (the
+        // vector or the thread throws) leaves its share and the later ones to this thread, and the started ones are
+        // joined before anything leaves this scope
+        const auto split = [&](int i) { return g0 + n_groups*i/n_threads; };
         std::vector<std::thread> workers;
-        for (int i = 0; i < n_threads; ++i) {
-            const size_t a = g0 + n_groups*i/n_threads;
-            const size_t b = g0 + n_groups*(i + 1)/n_threads;
-            workers.emplace_back(ggml_metal_r32_groups, tiles, file, offset, nb01, a, b, pack);
+        int n_started = 1;
+        try {
+            workers.reserve(n_threads - 1);
+            for (int i = 1; i < n_threads; ++i) {
+                workers.emplace_back(ggml_metal_r32_groups, tiles, file, offset, nb01, split(i), split(i + 1), pack);
+                n_started = i + 1;
+            }
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("%s: started %d of %d repack threads (%s), converting the rest on this thread\n",
+                    __func__, n_started - 1, n_threads - 1, e.what());
+        }
+        ggml_metal_r32_groups(tiles, file, offset, nb01, split(0), split(1), pack);
+        if (n_started < n_threads) {
+            ggml_metal_r32_groups(tiles, file, offset, nb01, split(n_started), g1, pack);
         }
         for (auto & w : workers) {
             w.join();

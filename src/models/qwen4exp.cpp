@@ -1336,9 +1336,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 // no backend extra, and lookups keyed on the weight do not find it. So the loader must have kept the weight in the file
 // layout (not repacked or split across devices: has_backend_layout(), and no extra, which CPU_REPACK, OpenCL and split
 // buffers set), and the weight must carry no state of its own: no input rotation (hdmd), activation precision
-// (prec_policy) or op_params (an FP8 input scale)
+// (prec_policy) or op_params (an FP8 input scale). -sm tensor is out too: a meta buffer hands out fake addresses and maps a
+// tensor to its per-device parts by address, so the merged matrix would map to the gate weight's parts alone
 static bool qwen4exp_shexp_weight_plain(const llm_graph_context & g, const llama_model & model, const ggml_tensor * w) {
-    if (w->extra != nullptr || model.has_backend_layout(w)) {
+    if (w->extra != nullptr || model.has_backend_layout(w) || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         return false;
     }
     for (const int32_t p : w->op_params) {

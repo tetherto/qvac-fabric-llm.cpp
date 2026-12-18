@@ -4033,7 +4033,8 @@ static int ggml_metal_op_mul_mv_glu(ggml_metal_op_t ctx, int idx, int n_fuse, co
             /*.nbs2          =*/ 0,
         };
 
-        if (ggml_is_quantized(src0->type)) {
+        // the tile kernel (r32) splits the blocks of K over its simdgroups, and those without a block idle
+        if (ggml_is_quantized(src0->type) && !ggml_metal_tensor_is_r32(src0)) {
             GGML_ASSERT(ne00 >= nsg*nr0);
         }
 

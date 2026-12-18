@@ -2745,7 +2745,6 @@ static bool ggml_metal_fusion_check_shexp_gate(
               int                      idx,
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
-    GGML_UNUSED(mode);
 
     const ggml_tensor * mm  = nodes[0];
     const ggml_tensor * sig = nodes[1];
@@ -2781,6 +2780,15 @@ static bool ggml_metal_fusion_check_shexp_gate(
     }
     if (N % 4 != 0) {
         return false;
+    }
+
+    // the kernel reads and writes float4: every row must start 16-byte aligned, which a view at an offset may not
+    if (mode == GGML_METAL_FUSION_FULL) {
+        for (const ggml_tensor * t : { w, x, sh, moe, (const ggml_tensor *) add }) {
+            if (!ggml_metal_fusion_float4_rows(t)) {
+                return false;
+            }
+        }
     }
 
     const int raw_idxs[4] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3] };

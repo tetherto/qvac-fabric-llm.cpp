@@ -6166,6 +6166,8 @@ struct test_shexp_gate : public test_case {
     const int64_t N;
     const int64_t T;
     const bool    moe_first; // operand order of the ADD
+    const bool    offset;    // sh and moe are views one float into larger tensors: 16-byte row strides, unaligned starts
+                             // (x, the gate's mat-vec input, stays aligned: Vulkan's mat-vec requires it)
 
     mutable bool has_fusion_label = false;
 
@@ -6175,7 +6177,7 @@ struct test_shexp_gate : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(K, N, T, moe_first);
+        return VARS_TO_STR5(K, N, T, moe_first, offset);
     }
 
     bool run_whole_graph() override { return true; }
@@ -6186,23 +6188,34 @@ struct test_shexp_gate : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion() override { return has_fusion_label; }
+    // the fused kernel reads float4 rows, so unaligned ones run unfused
+    bool expect_fusion() override { return has_fusion_label && !offset; }
 
-    test_shexp_gate(int64_t K = 2048, int64_t N = 2048, int64_t T = 8, bool moe_first = true)
-        : K(K), N(N), T(T), moe_first(moe_first) {}
+    test_shexp_gate(int64_t K = 2048, int64_t N = 2048, int64_t T = 8, bool moe_first = true, bool offset = false)
+        : K(K), N(N), T(T), moe_first(moe_first), offset(offset) {}
 
     // the gate is a MUL_MAT, which a backend may run on rounded inputs, as for MUL_MAT
     double max_nmse_err() override { return 5e-4; }
 
+    // a [ne0, ne1] tensor, or with offset a view of it one float into a tensor one float larger
+    ggml_tensor * input_2d(ggml_context * ctx, const char * name, int64_t ne0, int64_t ne1) {
+        if (!offset) {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_set_name(t, name);
+            return t;
+        }
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0*ne1 + 1);
+        ggml_set_name(base, name);
+        return ggml_view_2d(ctx, base, ne0, ne1, ne0*sizeof(float), sizeof(float));
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
         ggml_set_name(w, "w");
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
         ggml_set_name(x, "x");
-        ggml_tensor * sh = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
-        ggml_set_name(sh, "sh");
-        ggml_tensor * moe = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
-        ggml_set_name(moe, "moe");
+        ggml_tensor * sh  = input_2d(ctx, "sh",  N, T);
+        ggml_tensor * moe = input_2d(ctx, "moe", N, T);
 
         ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
         ggml_tensor * m = ggml_mul(ctx, sh, g);
@@ -22577,6 +22590,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : { 1, 8 }) {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  48, n, 256, mmid_repack_variant::glu_stacked));
     }
+    // K below 8 simdgroups x 32: the GLU tile mat-vec leaves the simdgroups past the last block idle
+    for (int64_t k : { 32, 128 }) {
+        for (int64_t n : { 1, 5 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, n, k, mmid_repack_variant::glu_stacked));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, n, k, mmid_repack_variant::glu_split));
+        }
+    }
     for (int64_t n : { 1, 4, 8, 16, 32 }) {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_stacked));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, false, 2048, n, 512,  mmid_repack_variant::mul));
@@ -24446,6 +24466,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_shexp_gate(2048, 2048, T, true));
     }
     test_cases.emplace_back(new test_shexp_gate(256, 64, 5, false));
+    test_cases.emplace_back(new test_shexp_gate(256, 64, 5, true, true));
 
     // tree verify: Qwen4-35B-A3B GDN conv (8192 channels, d_conv 4) and PLE conv (d_conv 4 dilated by 3), a chain, a star
     for (const std::vector<int32_t> & par : std::vector<std::vector<int32_t>>{
