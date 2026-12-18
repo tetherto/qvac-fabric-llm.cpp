@@ -127,22 +127,25 @@ timing synchronous HTP0 graph calls with resident tensors.
 
 `htp-kparams.cpp` uses the same shape, HMX availability and VTCM checks
 on both devices. Eligible matrix products run on HMX when enabled. HVX handles packing,
-elementwise math and conversions.
+elementwise math and precision corrections.
 
 | Source in `ggml/src/ggml-hexagon/htp/` | Implementation |
 | --- | --- |
+| `gated-delta-net-ops.c` | Use identity scaling for the matrix products. Keep gate prefixes in FP32 and finish up to four tokens per 64-token chunk with the FP32 HVX recurrence to preserve the outgoing state. |
+| `ssm-scan-ops.c`, `ssm-scan-ops.h` | Use identity scaling. Store high and residual halves of C, B transpose and state transpose in VTCM. HMX accumulates both first-order correction terms before storing the two C products. |
 | `flash-attn-ops.c` | On v69, use the HMX exponent for the power-of-two factor and multiply the packed query by any remaining factor once on HVX. Keep the v79 LLVM HVX softmax exponential out of line to avoid incorrect inlined results. |
 | `conv2d-ops.c` | Encode the anti-overflow scale as a negative exponent on v69 and restore the result in FP32 for both windowed and tiled kernels. |
 | `lightning-indexer-ops.c` | On v69, apply ReLU to the unscaled dot products in the first HMX pass. Use the signed channel weights in the second HMX pass. |
 
 ### Recurrent operators
 
-The original FP16 HMX paths for Gated Delta Net and SSM Scan exceeded
-the CPU comparison limits on both phones. In the LLVM build,
-`ggml-hexagon.cpp` caps `GGML_HEXAGON_GDN_SELECT` and
-`GGML_HEXAGON_SSM_SELECT` at 1. This keeps both operations on HVX even
-when HMX is enabled for other operations. A value of 0 still disables
-offload. The Qualcomm SDK build retains its existing selection policy.
+The HMX paths use the hardware-specific identity scale on both chips.
+Gated Delta Net keeps nearby gate prefixes distinct before subtraction
+and finishes the final state updates in FP32. SSM Scan keeps the error
+from rounding each operand to FP16 and adds the two first-order products
+before rounding the result. The additional tiles count toward the VTCM
+limit. These precision changes apply to the shared kernels, including
+the SDK build. The LLVM host allows HMX again for eligible shapes.
 
 ### Device checks
 
@@ -150,7 +153,7 @@ offload. The Qualcomm SDK build retains its existing selection policy.
 recurrent state, with a separate ggml CPU graph on the phone. For each of
 the seven cases, check the verbose HTP0 dispatch before timing. With
 `GGML_HEXAGON_NHMX=1` the expected paths in order are
-`hvx-recurrent-scalar`, `hvx-prefill`, `hmx-pipe`, `hmx-pipe`, `hmx-win`, `tiled` and
+`hmx-chunked-scalar`, `hmx`, `hmx-pipe`, `hmx-pipe`, `hmx-win`, `tiled` and
 `hmx`. With HMX disabled, direct Conv2D is unavailable. The HVX graph
 uses im2col, matmul and layout conversion for the same convolution and
 is checked against direct CPU Conv2D. Both graph timings include dispatch

@@ -4352,11 +4352,6 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
     opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
     opt_ssm_select    = str_ssm_select    ? atoi(str_ssm_select)          : opt_ssm_select;
-#ifdef GGML_HTP_LLVM
-    // The FP16 HMX recurrent kernels fail the state accuracy checks on v69 and v79.
-    opt_gdn_select = (std::min)(opt_gdn_select, 1);
-    opt_ssm_select = (std::min)(opt_ssm_select, 1);
-#endif
     opt_ar_select     = str_ar_select     ? atoi(str_ar_select)           : opt_ar_select;
     opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
 
