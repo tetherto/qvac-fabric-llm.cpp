@@ -111,6 +111,9 @@ class Driver(unittest.TestCase):
         self.assertTrue(any("timed calls" in e for e in bench.row_errors("metal", r, **bench.ARM_RULES["metal"])))
         r = self.row(status_file("ready", "cached"), labels="coreml-ane")
         self.assertTrue(any("used Core ML" in e for e in bench.row_errors("metal", r, **bench.ARM_RULES["metal"])))
+        r = self.row(status_file("disabled", "none"), labels="ggml")
+        r["compiler_idle"] = False
+        self.assertTrue(any("did not go idle" in e for e in bench.row_errors("metal", r, **bench.ARM_RULES["metal"])))
 
     def summary_of(self, rows):
         keys = ("first_call_ms", "coreml_stages_ms")
@@ -127,13 +130,24 @@ class Driver(unittest.TestCase):
         self.assertIn("no warm generated vs prebuilt comparison", v["errors"])
 
     def test_metal_and_cold_runs_alternate(self):
-        order = bench.run_order(bench.ARMS, 2)
+        order = bench.run_order(bench.arm_counts({}, bench.ARMS, 2))
         self.assertEqual(order[:6], [("metal", 0), ("cold_prebuilt", 0), ("cold_generate", 0),
                                      ("metal", 1), ("cold_prebuilt", 1), ("cold_generate", 1)])
         self.assertEqual(order[6:], [("time_to_ready", 0)])
-        self.assertEqual(bench.run_order(["metal", "cold_generate"], 2),
+        self.assertEqual(bench.run_order({"metal": 2, "cold_generate": 2}),
                          [("metal", 0), ("cold_generate", 0), ("metal", 1), ("cold_generate", 1)])
-        self.assertEqual(bench.run_order(["warm"], 3), [])
+        self.assertEqual(bench.run_order({"warm": 3}), [])
+        # An arm with fewer runs sits out the last rounds.
+        self.assertEqual(bench.run_order({"metal": 3, "cold_generate": 2}),
+                         [("metal", 0), ("cold_generate", 0), ("metal", 1), ("cold_generate", 1), ("metal", 2)])
+
+    def test_run_counts_come_from_the_manifest(self):
+        pinned = {"metal": 4, "cold_generate": 3, "warm": 2, "voice_sha256": "x"}
+        self.assertEqual(bench.arm_counts(pinned, ["metal", "cold_generate", "warm"], None),
+                         {"metal": 4, "cold_generate": 3, "warm": 2})
+        self.assertEqual(bench.arm_counts(pinned, ["metal", "warm"], 6), {"metal": 6, "warm": 3})
+        with self.assertRaises(SystemExit):
+            bench.arm_counts(pinned, ["metal", "time_to_ready"], None)
 
     def test_verdict(self):
         def r(arm, first, stages=None, work=None, errors=()):

@@ -191,7 +191,9 @@ so fit never approves more than the budget: a budget only the ggml
 projection fits reports `coreml.disabled_reason` `"memory"` and the ggml
 verdict, a budget under the ggml projection does not fit, and an Engine given the same budget and
 fit workload (`fit_text_tokens`, `fit_speech_tokens`, `fit_margin_bytes`)
-runs the three stages on ggml. The budget is inclusive: a budget equal to the
+runs the three stages on ggml. The Engine decides this before it creates its
+backend or reads its voice, so it reads the free memory the caller's fit read.
+The budget is inclusive: a budget equal to the
 Core ML-inclusive requirement keeps the stages, one byte less drops them.
 Prebuilt sidecars keep the `Error` above.
 

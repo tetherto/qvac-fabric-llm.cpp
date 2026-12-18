@@ -18,12 +18,20 @@ constexpr float rope_theta = 10000.0f;
 constexpr int spectrum_channels = 18;
 constexpr int stft_frames_per_mel = 120;
 constexpr double pi = 3.14159265358979323846;
+// The strict refusal of a call whose shapes the sidecar does not declare.
+constexpr const char * interface_mismatch = "the call does not match the sidecar's interface";
 
+// The frames `feature` holds along `axis`, or 0 when it cannot hold
+// `requested`; `too_long` is set when only the length is the reason.
 int frame_capacity(const std::shared_ptr<cosyvoice_coreml> & model, const char * feature, int axis,
-                    int rank, int requested) {
+                    int rank, int requested, bool * too_long = nullptr) {
     if (!model || requested < 1) return 0;
     const auto shape = model->dimensions(feature);
-    if (shape.size() != static_cast<size_t>(rank) || shape[axis] < requested || shape[axis] > INT_MAX) return 0;
+    if (shape.size() != static_cast<size_t>(rank) || shape[axis] > INT_MAX) return 0;
+    if (shape[axis] < requested) {
+        if (too_long) *too_long = true;
+        return 0;
+    }
     return static_cast<int>(shape[axis]);
 }
 
@@ -103,12 +111,14 @@ bool cosyvoice_coreml_frontend(const std::shared_ptr<cosyvoice_coreml> & model,
                                const std::vector<int32_t> & tokens, const std::vector<float> & speaker,
                                std::vector<float> & mu, std::vector<float> & spks) {
     if (!model) return false;
-    const int capacity = frame_capacity(model, "token_ids", 1, 2, static_cast<int>(tokens.size()));
+    bool too_long = false;
+    const int capacity = frame_capacity(model, "token_ids", 1, 2, static_cast<int>(tokens.size()), &too_long);
+    if (too_long) return cannot_serve(model, "front-end", "too many tokens");
     if (!capacity || !model->matches("token_ids", {1, capacity}) ||
         !model->matches("token_mask", {1, capacity, 1}) ||
         !model->matches("speaker", {1, static_cast<int64_t>(speaker.size())}) ||
         !model->matches("mu", {1, int64_t(capacity) * 2, mel_channels}) ||
-        !model->matches("spks", {1, mel_channels})) return cannot_serve(model, "front-end", "too many tokens");
+        !model->matches("spks", {1, mel_channels})) return cannot_serve(model, "front-end", interface_mismatch);
     std::vector<float> ids(capacity), mask(capacity), features(static_cast<size_t>(capacity) * 2 * mel_channels);
     std::copy(tokens.begin(), tokens.end(), ids.begin());
     std::fill_n(mask.begin(), tokens.size(), 1);
@@ -165,9 +175,11 @@ bool cosyvoice_coreml_euler(const std::shared_ptr<cosyvoice_coreml> & model, int
 bool cosyvoice_coreml_f0(const std::shared_ptr<cosyvoice_coreml> & model,
                         const std::vector<float> & mel, int frames, std::vector<float> & f0) {
     if (!model) return false;
-    const int capacity = frame_capacity(model, "mel", 2, 3, frames);
+    bool too_long = false;
+    const int capacity = frame_capacity(model, "mel", 2, 3, frames, &too_long);
+    if (too_long) return cannot_serve(model, "F0", "too many mel frames");
     if (!capacity || !model->matches("mel", {1, mel_channels, capacity}) ||
-        !model->matches("f0", {1, capacity})) return cannot_serve(model, "F0", "too many mel frames");
+        !model->matches("f0", {1, capacity})) return cannot_serve(model, "F0", interface_mismatch);
     const auto padded = pad_channels(mel, mel_channels, frames, capacity);
     std::vector<float> output(capacity);
     if (!predict_or_retire(model, "F0", [&] {
@@ -184,14 +196,17 @@ bool cosyvoice_coreml_spectrum(const std::shared_ptr<cosyvoice_coreml> & model,
                               const std::vector<float> & source, int source_frames,
                               std::vector<float> & spectrum) {
     if (!model) return false;
-    const int capacity = frame_capacity(model, "mel", 2, 3, frames);
+    bool too_long = false;
+    const int capacity = frame_capacity(model, "mel", 2, 3, frames, &too_long);
+    if (too_long) return cannot_serve(model, "HiFT", "too many mel frames");
     if (!capacity || capacity > (INT_MAX - 1) / stft_frames_per_mel)
-        return cannot_serve(model, "HiFT", "too many mel frames");
+        return cannot_serve(model, "HiFT", interface_mismatch);
     const int source_capacity = capacity * stft_frames_per_mel + 1;
-    if (source_frames > source_capacity || !model->matches("mel", {1, mel_channels, capacity}) ||
+    if (source_frames > source_capacity) return cannot_serve(model, "HiFT", "too many source frames");
+    if (!model->matches("mel", {1, mel_channels, capacity}) ||
         !model->matches("source_stft", {1, spectrum_channels, source_capacity}) ||
         !model->matches("spec", {1, spectrum_channels, source_capacity}))
-        return cannot_serve(model, "HiFT", "too many source frames");
+        return cannot_serve(model, "HiFT", interface_mismatch);
     const auto padded_mel = pad_channels(mel, mel_channels, frames, capacity);
     const auto padded_source = pad_channels(source, spectrum_channels, source_frames, source_capacity);
     std::vector<float> output(static_cast<size_t>(spectrum_channels) * source_capacity);

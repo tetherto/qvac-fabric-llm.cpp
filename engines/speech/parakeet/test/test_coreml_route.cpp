@@ -2635,7 +2635,7 @@ void case_transcribe_encoder_generated() {
             r.host_bytes = ggml_host;
             r.device_free_bytes = b.budget;
             const bool charged = moss::apply_coreml_encoder(r, moss::transcribe_encoder_projection(fit));
-            moss::finish_coreml_fit(r, ggml_host, 0, true);
+            moss::finish_coreml_fit(r, ggml_host, 0, b.budget);
             const std::string what = state + " at " + std::to_string(b.budget) + " bytes: ";
             CHECK(charged && r.coreml.encoder_route == "generate" && r.coreml.validated &&
                       r.coreml.bytes == no_hint.charge.resident + no_hint.charge.transient,

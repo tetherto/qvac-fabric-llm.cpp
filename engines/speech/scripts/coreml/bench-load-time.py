@@ -337,9 +337,11 @@ def validate(m: dict, repo: Path = REPO, models: Path | None = None, check_model
         for k in ("voice_sha256", "tokens_sha256"):
             if not re.fullmatch(r"[0-9a-f]{64}", str(fx.get(k, ""))):
                 errors.append(f"workloads.cosyvoice3.fixture.{k} must be a sha256")
+        # The driver runs each arm this many times (unless --runs overrides).
         runs = cv.get("runs", {})
-        if not all(isinstance(runs.get(k), int) and runs[k] >= 1 for k in ("metal", "cold_generate", "warm")):
-            errors.append("workloads.cosyvoice3.runs needs metal, cold_generate and warm run counts")
+        arms = ("metal", "cold_prebuilt", "cold_generate", "time_to_ready", "cached_startup", "warm")
+        if not all(isinstance(runs.get(k), int) and runs[k] >= 1 for k in arms):
+            errors.append("workloads.cosyvoice3.runs needs a run count for each arm: " + ", ".join(arms))
 
     q = m.get("quality_sets", {})
     if not q.get("wer"):
