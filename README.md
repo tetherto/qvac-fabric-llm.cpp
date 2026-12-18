@@ -201,14 +201,14 @@ All engines use the backends of the one in-tree ggml, so a backend chosen at bui
 | LLM | CPU, Metal, Vulkan, CUDA, OpenCL and the other llama.cpp backends | Core ML sidecars, AMD XDNA |
 | Speech and audio | CPU, Metal, Vulkan, OpenCL, CUDA; opt-in [WebGPU (Dawn)](engines/speech/README.md#webgpu-dawn) | Core ML sidecars, Hexagon and AMD XDNA, each for selected models |
 | Diffusion | CPU, Metal, Vulkan, CUDA, OpenCL | Core ML sidecars |
-| Vision | The ggml backends in the build | - |
+| Vision | CPU for MobileNet; any ggml backend in the build for the other models | - |
 | Translation | CPU; IndicTrans can also select a GPU device | - |
 
 Model and backend coverage differ between engines; each engine's guide lists what has been validated.
 
 **Apple Neural Engine (Core ML sidecars).** An opt-in sidecar runs part of a model on the Neural Engine while Metal runs the rest.
 
-- LLM (`-DLLAMA_COREML=ON`, macOS 15 / iOS 18 or later): `--coreml-ffn` runs part of the Qwen3.8-27B prefill there, which took a 4372-token prompt from 341.7 to 470.5 tok/s on an M3 Ultra, and part of the Qwen3.5 (0.8B to 9B) prefill and batched decode, and `--coreml-model DIR` accelerates EmbeddingGemma 2 embeddings. If a model, build or context is unsupported, the model runs on Metal as usual. See [docs/coreml-ffn.md](docs/coreml-ffn.md) and [examples/embedding-coreml](examples/embedding-coreml/README.md).
+- LLM (`-DLLAMA_COREML=ON`, macOS 15 / iOS 18 or later): `--coreml-ffn` runs part of the Qwen3.5 (0.8B to 9B) prefill and batched decode and of the Qwen3.8-27B prefill there. On an M3 Ultra, Qwen3.8-27B prefill of a 4372-token prompt went from 341.7 to 470.5 tok/s. `--coreml-model DIR` accelerates EmbeddingGemma 2 embeddings. If a model, build or context is unsupported, the model runs on Metal as usual. See [docs/coreml-ffn.md](docs/coreml-ffn.md) and [examples/embedding-coreml](examples/embedding-coreml/README.md).
 - Speech and audio: encoders, vocoders and other stages of selected models. See [Apple Core ML sidecars](engines/speech/README.md#apple-core-ml-sidecars).
 - Diffusion: the diffusion model and the tiny decoder of selected models. See the [Core ML guide](engines/diffusion/docs/coreml.md).
 
