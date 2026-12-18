@@ -2645,7 +2645,7 @@ static int test_mtp_shared(bool cpu) {
     }
     mp.n_gpu_layers = 999;
     mp.load_mtp = true;
-    tensor_data_params tensor_params = { 1234, 0.1f };
+    tensor_data_params tensor_params = { 1234, 0.1f, false };
     init_normal_pool(tensor_params.seed, tensor_params.stdev); // fill_normal draws from the shared pool
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
@@ -3008,7 +3008,7 @@ static void test_hadamard_invalid_block() {
     auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
     add_hadamard_metadata(metadata.get(), 16384);
     auto params = llama_model_default_params();
-    tensor_data_params tensor_params = { 1234, 0.1f };
+    tensor_data_params tensor_params = { 1234, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, params));
     GGML_ASSERT(!model);
 }
@@ -3022,7 +3022,7 @@ static void test_hadamard_mtp_arch(llm_arch arch, bool moe) {
 
     auto mp = llama_model_default_params();
     mp.load_mtp = true;
-    tensor_data_params tensor_params = { 1234, 0.1f };
+    tensor_data_params tensor_params = { 1234, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
 
@@ -3140,7 +3140,7 @@ static gguf_context_ptr get_borrowing_dflash_metadata() {
 // a DFlash drafter as loaded from a file without token_embd and output, so it reads the target's through ctx_other
 static llama_model_ptr get_borrowing_dflash(size_t seed) {
     auto metadata = get_borrowing_dflash_metadata();
-    tensor_data_params tensor_params = { seed, 0.1f };
+    tensor_data_params tensor_params = { seed, 0.1f, false };
     llama_model_ptr draft(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, llama_model_default_params()));
     GGML_ASSERT(draft);
     // user-initialized models create optional tensors too
@@ -3507,7 +3507,7 @@ static int test_glm5_invalid_metadata() {
         auto metadata = get_gguf_ctx(LLM_ARCH_GLM5_NEXT, true);
         gguf_set_val_u32(metadata.get(), test.key, test.value);
         auto params = llama_model_default_params();
-        tensor_data_params tensor_params = { 1234, 0.1f };
+        tensor_data_params tensor_params = { 1234, 0.1f, false };
         llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, params));
         if (model) {
             printf("FAIL: GLM5 accepted %s=%u\n", test.key, test.value);
@@ -3979,7 +3979,7 @@ static int test_moe_no_output_ubatches() {
 
     auto mp = llama_model_default_params();
     mp.progress_callback = silent_model_load_progress;
-    tensor_data_params tensor_params = { NO_OUTPUT_SEED, 0.1f };
+    tensor_data_params tensor_params = { NO_OUTPUT_SEED, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(model);
 
