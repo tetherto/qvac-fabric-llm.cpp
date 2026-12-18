@@ -7,6 +7,10 @@ if(GGML_CUDA AND sd_ggml_rope_flux_ext_decl AND NOT SD_USE_UPSTREAM_GGML)
     set_tests_properties(test-ltx-rope-cuda PROPERTIES LABELS "gpu;cuda")
 endif()
 
+add_executable(test-dflow-upsample-interleave test-dflow-upsample-interleave.cpp)
+target_link_libraries(test-dflow-upsample-interleave PRIVATE stable-diffusion)
+add_test(NAME test-dflow-upsample-interleave COMMAND test-dflow-upsample-interleave)
+
 add_executable(test-vae-routing test-vae-routing.cpp)
 target_link_libraries(test-vae-routing PRIVATE stable-diffusion)
 add_test(NAME test-vae-routing COMMAND test-vae-routing)

@@ -30,6 +30,7 @@
 #include "htp/snake-ops.h"
 #include "htp/softmax-ops.h"
 #include "htp/solve-tri-ops.h"
+#include "htp/rope-flux-ops.h"
 #include "htp/timestep-ops.h"
 #include "htp/ssm-conv.h"
 #include "htp/ssm-scan-ops.h"
@@ -100,6 +101,13 @@ bool htp_kparams_solve_norm_affine(
     const struct ggml_tensor * weight,
     const struct ggml_tensor * dst,
     struct htp_unary_kernel_params * kparams
+);
+
+bool htp_kparams_solve_cpy_round_bf16(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * dst,
+    struct htp_copy_kernel_params * kparams
 );
 
 bool htp_kparams_solve_rms_norm_mul(

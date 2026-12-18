@@ -77,6 +77,20 @@ The CUDA validation build used FP32 accumulation with `GGML_CUDA_FORCE_CUBLAS=ON
 
 Native Vulkan uses strict rounding and samples process DRM VRAM+GTT allocation at a target 0.1-second interval, deduplicating device/client counters; brief peaks can be missed. Its host RSS is the process OS high-water mark. Native Metal uses strict rounding and samples `MTLDevice.currentAllocatedSize` in the same process at a target 0.1-second interval. Its process RSS is the macOS high-water mark (`ru_maxrss`, in bytes). Brief allocation peaks can be missed. Unified-memory GPU allocations overlap host RSS, so do not add them. These measurements do not establish total physical RAM use or fit on a 3–4 GB phone.
 
+### Hexagon NPU
+
+Every compute stage also runs on the Snapdragon Hexagon NPU (`--backend HTP0`), with no stage left on the CPU. Measured on a Galaxy S25 (SM8750, Hexagon v79, 8 MB VTCM) on 17 December 2026 with v0.7 Q4_K, a 20-token prompt, PDG 2.5 and seed 7002, in a fresh process per run including stage weight reads:
+
+| Resolution | Text encoder and adapter | Denoiser step | VAE decode | Four steps end to end | CPU denoiser step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256x256 | 1.1 s | 0.50 s | 0.7 s | 5.3 s | not measured |
+| 512x512 | 1.0 s | 1.69 s | 1.6 s | 11.2 s | 25 s |
+| 1024x1024 | 1.9 s | 7.85 s | 18.0 s | 53.4 s | not measured |
+
+A 512x512 20-step render took 38.5 s with a steady 1.70 s per step; the same four-step 512x512 render on the phone's CPU took 121.7 s. Each step is one full and one path-drop denoiser pass. The 1024x1024 decode runs nine overlapping 42x42-latent head tiles, which is why it grows faster than the pixel count.
+
+HMX matrix products accumulate in half precision, so the NPU does not reproduce the CPU bit for bit. Against CPU renders of the same request the PNGs measured 50.7 dB PSNR at 256x256 (four steps), 49.8 dB at 512x512 (four steps, phone CPU) and 49.3 dB at 512x512 (20 steps, x86 CPU), with a maximum channel difference of 16 on the 0..255 scale. These are single prompts, not a broad image-quality study, and peak memory on the phone was not measured.
+
 ## Backend work retained
 
-Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.
+Exact eligible F32 -> BF16 -> F32 cast fusion remains in Fabric's normal Metal and Vulkan backends, preserving the original conversion and rejecting retained intermediates, extra readers, unsupported layouts and unsafe overlap. CUDA uses existing fused RoPE. The Hexagon backend adds F32/BF16 copy kernels with the same fused rounding pass, a fused RoPE kernel and `GGML_OP_MEAN`. On Hexagon the VAE head hands its channel-last activations to the direct convolution kernel as a permuted view and builds each 2x upsample from four phase convolutions interleaved in channel-last layout, which avoids both the im2col matrices and the transposed convolution. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate; this update does not claim to include it.

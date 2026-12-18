@@ -329,4 +329,103 @@ static inline void hvx_copy_f32_i32_uu(uint8_t * restrict dst, const uint8_t * r
     hvx_copy_f32_i32_loop_body(HVX_UVector, HVX_UVector, hvx_vec_store_u);
 }
 
+
+#define HVX_BF16_ROUND_BIAS     0x00007fff
+#define HVX_BF16_QUIET_NAN_BIT  0x00400000
+#define HVX_BF16_KEPT_BITS      0xffff0000
+#define HVX_F32_MAGNITUDE_BITS  0x7fffffff
+#define HVX_F32_INFINITY_BITS   0x7f800000
+#define HVX_BF16_SHIFT          16
+#define HVX_F32_PER_VECTOR      32
+#define HVX_BF16_PER_VECTOR     64
+
+static inline HVX_Vector hvx_vec_f32_round_to_bf16_words(HVX_Vector v) {
+    const HVX_Vector     tie_to_even = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v, HVX_BF16_SHIFT), Q6_V_vsplat_R(1));
+    const HVX_Vector     bias        = Q6_Vw_vadd_VwVw(Q6_V_vsplat_R(HVX_BF16_ROUND_BIAS), tie_to_even);
+    const HVX_Vector     rounded     = Q6_Vw_vadd_VwVw(v, bias);
+    const HVX_Vector     quiet       = Q6_V_vor_VV(v, Q6_V_vsplat_R(HVX_BF16_QUIET_NAN_BIT));
+    const HVX_Vector     magnitude   = Q6_V_vand_VV(v, Q6_V_vsplat_R(HVX_F32_MAGNITUDE_BITS));
+    const HVX_VectorPred is_nan      = Q6_Q_vcmp_gt_VuwVuw(magnitude, Q6_V_vsplat_R(HVX_F32_INFINITY_BITS));
+    return Q6_V_vmux_QVV(is_nan, quiet, rounded);
+}
+
+static inline HVX_Vector hvx_vec_f32_round_bf16(HVX_Vector v) {
+    return Q6_V_vand_VV(hvx_vec_f32_round_to_bf16_words(v), Q6_V_vsplat_R(HVX_BF16_KEPT_BITS));
+}
+
+static inline HVX_Vector hvx_vec_f32_to_bf16(HVX_Vector v0, HVX_Vector v1) {
+    return Q6_Vh_vpacko_VwVw(hvx_vec_f32_round_to_bf16_words(v1), hvx_vec_f32_round_to_bf16_words(v0));
+}
+
+static inline HVX_VectorPair hvx_vec_bf16_to_f32(HVX_Vector v) {
+    return Q6_W_vshuff_VVR(v, Q6_V_vzero(), -(int) sizeof(uint16_t));
+}
+
+static inline void hvx_copy_bf16_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const uint32_t nvec = n / HVX_BF16_PER_VECTOR;
+    const uint32_t nloe = n % HVX_BF16_PER_VECTOR;
+
+    uint32_t i = 0;
+    #pragma unroll(4)
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_f32_to_bf16(vsrc[i * 2], vsrc[i * 2 + 1]);
+    }
+    if (nloe) {
+        hvx_vec_store_a(&vdst[i], nloe * sizeof(uint16_t), hvx_vec_f32_to_bf16(vsrc[i * 2], vsrc[i * 2 + 1]));
+    }
+}
+
+static inline void hvx_copy_f32_bf16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const uint32_t nvec = n / HVX_BF16_PER_VECTOR;
+    const uint32_t nloe = n % HVX_BF16_PER_VECTOR;
+
+    uint32_t i = 0;
+    #pragma unroll(4)
+    for (; i < nvec; i++) {
+        const HVX_VectorPair p = hvx_vec_bf16_to_f32(vsrc[i]);
+        vdst[i * 2]     = Q6_V_lo_W(p);
+        vdst[i * 2 + 1] = Q6_V_hi_W(p);
+    }
+    if (nloe) {
+        const HVX_VectorPair p        = hvx_vec_bf16_to_f32(vsrc[i]);
+        const uint32_t       lo_elems = nloe < HVX_F32_PER_VECTOR ? nloe : HVX_F32_PER_VECTOR;
+        hvx_vec_store_a(&vdst[i * 2], lo_elems * sizeof(float), Q6_V_lo_W(p));
+        if (nloe > HVX_F32_PER_VECTOR) {
+            hvx_vec_store_a(&vdst[i * 2 + 1], (nloe - HVX_F32_PER_VECTOR) * sizeof(float), Q6_V_hi_W(p));
+        }
+    }
+}
+
+static inline void hvx_round_bf16_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const uint32_t nvec = n / HVX_F32_PER_VECTOR;
+    const uint32_t nloe = n % HVX_F32_PER_VECTOR;
+
+    uint32_t i = 0;
+    #pragma unroll(4)
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_f32_round_bf16(vsrc[i]);
+    }
+    if (nloe) {
+        hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_f32_round_bf16(vsrc[i]));
+    }
+}
+
 #endif // HVX_COPY_H

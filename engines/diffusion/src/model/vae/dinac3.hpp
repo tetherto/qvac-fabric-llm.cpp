@@ -6,12 +6,35 @@
 #include "model/common/dflow_native.hpp"
 
 namespace DFlowNative {
+    using ChannelLastPhases = std::array<ggml_tensor*, 4>;
+
+    inline ggml_tensor* interleave_columns(ggml_context* c, ggml_tensor* even, ggml_tensor* odd) {
+        return ggml_reshape_3d(c, ggml_concat(c, even, odd, 0), even->ne[0], 2 * even->ne[1], even->ne[2]);
+    }
+    inline ggml_tensor* interleave_rows(ggml_context* c, ggml_tensor* even, ggml_tensor* odd) {
+        const int64_t row = even->ne[0] * even->ne[1];
+        auto stacked      = ggml_concat(c, ggml_reshape_2d(c, even, row, even->ne[2]), ggml_reshape_2d(c, odd, row, odd->ne[2]), 0);
+        return ggml_reshape_3d(c, stacked, even->ne[0], even->ne[1], 2 * even->ne[2]);
+    }
+    inline ggml_tensor* interleave_channel_last_phases(ggml_context* c, const ChannelLastPhases& phases) {
+        return interleave_rows(c, interleave_columns(c, phases[0], phases[1]), interleave_columns(c, phases[2], phases[3]));
+    }
+
     class Dinac3Decoder {
         Weights weights_;
         ggml_context* folded_context_        = nullptr;
         ggml_backend_buffer_t folded_buffer_ = nullptr;
         std::map<std::string, ggml_tensor*> folded_;
-        bool phase_convolution_ = false;
+        bool phase_convolution_        = false;
+        bool channel_last_convolution_ = false;
+
+        static constexpr int phase_kernel_size_ = 2;
+        static constexpr const char* metal_registration_   = "MTL";
+        static constexpr const char* hexagon_registration_ = "HTP";
+
+        static bool is_registered_as(ggml_backend_reg_t registration, const char* name) {
+            return registration && std::strcmp(ggml_backend_reg_name(registration), name) == 0;
+        }
 
         ggml_tensor* rms(ggml_context* c, ggml_tensor* x, const std::string& name) {
             return bf16(c, ggml_mul(c, ggml_rms_norm(c, x, 1e-6f), f32(c, weights_.shape(name + ".weight", {x->ne[0]}))));
@@ -37,16 +60,45 @@ namespace DFlowNative {
                             ggml_reshape_2d(c, w, x->ne[0], output), weights_.shape(name + ".bias", {output}));
             return ggml_reshape_3d(c, y, output, x->ne[1], x->ne[2]);
         }
+        ggml_tensor* spatial_layout(ggml_context* c, ggml_tensor* x) {
+            auto spatial = ggml_permute(c, x, 2, 0, 1, 3);
+            return channel_last_convolution_ ? spatial : ggml_cont(c, spatial);
+        }
+        ggml_tensor* padded_convolution(ggml_context* c, ggml_tensor* kernel, ggml_tensor* spatial) {
+            if (channel_last_convolution_)
+                return ggml_conv_2d_direct(c, kernel, spatial, 1, 1, 1, 1, 1, 1);
+            return ggml_conv_2d(c, kernel, spatial, 1, 1, 1, 1, 1, 1);
+        }
         ggml_tensor* convolution(ggml_context* c, ggml_tensor* x, const std::string& name, int64_t output) {
-            auto w       = weights_.shape(name + ".weight", {3, 3, x->ne[0], output});
-            auto spatial = ggml_cont(c, ggml_permute(c, x, 2, 0, 1, 3));
-            auto y       = ggml_conv_2d(c, ggml_cast(c, f32(c, w), GGML_TYPE_F16), spatial, 1, 1, 1, 1, 1, 1);
+            auto w = weights_.shape(name + ".weight", {3, 3, x->ne[0], output});
+            auto y = padded_convolution(c, ggml_cast(c, f32(c, w), GGML_TYPE_F16), spatial_layout(c, x));
             y            = ggml_add(c, y, ggml_reshape_3d(c, f32(c, weights_.shape(name + ".bias", {output})), 1, 1, output));
             return bf16(c, ggml_cont(c, ggml_permute(c, y, 1, 2, 0, 3)));
         }
+        ggml_tensor* phase_kernel(ggml_context* c, ggml_tensor* kernel, int phase, int64_t channels) {
+            const int64_t elements = phase_kernel_size_ * phase_kernel_size_ * channels * channels;
+            return ggml_reshape_4d(c, ggml_view_1d(c, kernel, elements, phase * elements * sizeof(ggml_fp16_t)),
+                                   phase_kernel_size_, phase_kernel_size_, channels, channels);
+        }
+        ggml_tensor* channel_last_phase(ggml_context* c, ggml_tensor* spatial, ggml_tensor* kernel, int phase) {
+            const int64_t width = spatial->ne[0], height = spatial->ne[1], channels = spatial->ne[2];
+            auto part    = padded_convolution(c, phase_kernel(c, kernel, phase, channels), spatial);
+            auto cropped = ggml_view_3d(c, part, width, height, channels, part->nb[1], part->nb[2],
+                                        (phase % 2) * part->nb[0] + (phase / 2) * part->nb[1]);
+            return ggml_cont(c, ggml_permute(c, cropped, 1, 2, 0, 3));
+        }
+        ggml_tensor* upsample_channel_last(ggml_context* c, ggml_tensor* spatial, const std::string& name) {
+            auto kernel = folded_.at(name);
+            const ChannelLastPhases phases = {channel_last_phase(c, spatial, kernel, 0), channel_last_phase(c, spatial, kernel, 1),
+                                              channel_last_phase(c, spatial, kernel, 2), channel_last_phase(c, spatial, kernel, 3)};
+            auto bias = f32(c, weights_.shape(name + ".conv.bias", {spatial->ne[2]}));
+            return bf16(c, ggml_add(c, interleave_channel_last_phases(c, phases), bias));
+        }
         ggml_tensor* upsample(ggml_context* c, ggml_tensor* x, const std::string& name) {
             const int64_t channels = x->ne[0], width = x->ne[1] * 2, height = x->ne[2] * 2;
-            auto spatial = ggml_cont(c, ggml_permute(c, x, 2, 0, 1, 3));
+            auto spatial = spatial_layout(c, x);
+            if (channel_last_convolution_)
+                return upsample_channel_last(c, spatial, name);
             ggml_tensor* y;
             if (phase_convolution_) {
                 std::array<ggml_tensor*, 4> phases;
@@ -141,7 +193,8 @@ namespace DFlowNative {
         Dinac3Decoder(ggml_backend_t backend, const std::string& path) : weights_(backend) {
             auto device        = ggml_backend_get_device(backend);
             auto registration  = device ? ggml_backend_dev_backend_reg(device) : nullptr;
-            phase_convolution_ = registration && std::strcmp(ggml_backend_reg_name(registration), "MTL") == 0;
+            channel_last_convolution_ = is_registered_as(registration, hexagon_registration_);
+            phase_convolution_        = channel_last_convolution_ || is_registered_as(registration, metal_registration_);
             try {
                 weights_.load({{path, "", "decoder."}, {path, "", "latent_mean"}, {path, "", "latent_var"}});
                 folded_context_ = ggml_init({ggml_tensor_overhead() * 8, nullptr, true});
@@ -169,7 +222,7 @@ namespace DFlowNative {
                                     kernels[i][((in * n + out) * 4 + y) * 4 + x] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(rounded));
                                 }
                     if (phase_convolution_) {
-                        // Keep the rounded folded kernel; four spatial phases use Metal's matrix convolution.
+                        // Keep the rounded folded kernel; four spatial phases use the backend's matrix convolution.
                         auto original = kernels[i];
                         for (int phase = 0; phase < 4; ++phase)
                             for (int out = 0; out < n; ++out)
