@@ -59,7 +59,8 @@ runs:
             *) weights_dir "$p" || continue ;;
           esac
           stale "$p" || continue
-          kib="$(du -sk "$p" 2>/dev/null | cut -f1)"
+          # du fails on an entry it cannot fully read; the size is only reported.
+          kib="$(du -sk "$p" 2>/dev/null | cut -f1 || true)"
           if rm -rf -- "$p"; then
             removed=$((removed + 1))
             bytes=$((bytes + ${kib:-0} * 1024))

@@ -145,6 +145,12 @@ struct TranscribeCoremlEncoder::Impl {
     bool ready() const {
         return slot && static_cast<bool>(acquire_if_ready(*slot).model);
     }
+
+    bool pending() const {
+        if (!slot || slot->spec().route == pcm::Route::none) return false;
+        const pcm::SlotState state = slot->state();
+        return state != pcm::SlotState::ready && !pcm::is_terminal(state);
+    }
 };
 
 TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string & model_path, const CoremlOptions & options,
@@ -159,16 +165,19 @@ EncoderRoute TranscribeCoremlEncoder::acquire() { return impl_->acquire(); }
 
 bool TranscribeCoremlEncoder::ready() const { return impl_->ready(); }
 
+bool TranscribeCoremlEncoder::pending() const { return impl_->pending(); }
+
 std::string TranscribeCoremlEncoder::status_json() const { return impl_->sidecars.status_json(); }
 
 std::string TranscribeCoremlEncoder::construction_json() const { return impl_->sidecars.construction_json(); }
 
-bool TranscribeCoremlEncoder::wait(int64_t timeout_ms) {
-    return impl_->sidecars.wait_construction(timeout_ms, impl_->cancel);
+bool TranscribeCoremlEncoder::wait(int64_t timeout_ms, const std::atomic<uint64_t> & cancels) {
+    return impl_->sidecars.wait_construction(timeout_ms, cancels);
 }
 
-std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait) {
-    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, impl_->cancel));
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait,
+                                             const std::atomic<uint64_t> & cancels) {
+    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, cancels));
 }
 #else
 namespace {
@@ -211,13 +220,17 @@ EncoderRoute TranscribeCoremlEncoder::acquire() {
 
 bool TranscribeCoremlEncoder::ready() const { return false; }
 
+bool TranscribeCoremlEncoder::pending() const { return false; }
+
 std::string TranscribeCoremlEncoder::status_json() const { return "{}"; }
 
 std::string TranscribeCoremlEncoder::construction_json() const { return empty_group_json("construction"); }
 
-bool TranscribeCoremlEncoder::wait(int64_t) { return true; }
+bool TranscribeCoremlEncoder::wait(int64_t, const std::atomic<uint64_t> &) { return true; }
 
-std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool) { return empty_group_json("prewarm"); }
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) {
+    return empty_group_json("prewarm");
+}
 #endif
 
 // Drops the slot; never waits for a load in flight.

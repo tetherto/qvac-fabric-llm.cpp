@@ -3,6 +3,7 @@
 #include "parakeet/fit.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace parakeet::moss::detail {
@@ -24,10 +25,12 @@ bool charge_coreml_encoder(FitResult & result, uint64_t bytes);
 // charge has no estimate.
 bool apply_coreml_encoder(FitResult & result, const CoremlEncoderProjection & projection);
 void finish_transcribe_fit(FitResult &result, uint64_t margin);
-// The ggml-only and Core ML-inclusive verdicts. With `memory_degrade` (the
-// options carry a memory budget), a Core ML charge that fails where ggml alone
-// fits turns Core ML off for memory and the effective verdict is ggml's.
+// The ggml-only and Core ML-inclusive verdicts, against device_free_bytes.
+// With a memory `budget`, memory-degrade is decided as the engine decides it,
+// against the budget alone: a Core ML-inclusive total over it with the ggml
+// total within it turns Core ML off for memory, and the effective verdict is
+// ggml's.
 void finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin,
-                       bool memory_degrade = false);
+                       std::optional<uint64_t> budget = std::nullopt);
 
 }

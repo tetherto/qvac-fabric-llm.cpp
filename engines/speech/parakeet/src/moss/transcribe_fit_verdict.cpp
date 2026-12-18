@@ -65,7 +65,7 @@ void detail::finish_transcribe_fit(FitResult &result, uint64_t margin) {
 }
 
 void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin,
-                               bool memory_degrade) {
+                               std::optional<uint64_t> budget) {
     detail::finish_transcribe_fit(result, margin);
     result.ggml_required_bytes = sat_add(result.device.total_bytes, margin);
     if (result.device_shares_host_memory) {
@@ -74,7 +74,8 @@ void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uin
     result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
         result.ggml_required_bytes <= result.device_free_bytes;
     result.coreml.fits = result.fits;
-    if (memory_degrade && !result.coreml.fits && result.ggml_only_fits && result.coreml.bytes > 0) {
+    const uint64_t coreml_required = sat_add(result.ggml_required_bytes, result.coreml.bytes);
+    if (budget && result.coreml.bytes > 0 && result.ggml_required_bytes <= *budget && coreml_required > *budget) {
         // Memory-degrade: against this budget the engine resolves Core ML off
         // ("memory") and runs on ggml, so the effective verdict is the ggml
         // one and host memory holds no Core ML charge. coreml.bytes keeps the
