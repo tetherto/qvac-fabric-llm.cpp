@@ -4614,8 +4614,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-n-auto-confidence"},
         {"--no-spec-draft-n-auto-confidence"},
         "with --spec-draft-n-auto, use calibrated draft probabilities to choose the greedy DFlash2 verification "
-        "width for one generator or jointly for packed greedy batches with unrestricted widths, with fixed Strix Halo "
-        "step costs (default: disabled)",
+        "width for one generator, or jointly for packed greedy batches with unrestricted widths on RADV gfx1151 with fixed "
+        "Strix Halo step costs; other devices choose each request's width alone from its learned rate (default: disabled)",
         [](common_params & params, bool value) {
             params.speculative.draft.n_auto_confidence = value;
         }

@@ -147,6 +147,12 @@ public:
     static constexpr double packed_matrix_rows   = 32.0;
     static constexpr double packed_matrix_save_ms = 1.6;
 
+    // Joint packed pricing needs the fixed Strix Halo costs, a packed batch and unrestricted widths;
+    // every other draft chooses its own width from the learned rate.
+    static bool prices_jointly(bool radv_gfx1151, std::size_t n_seqs, const std::vector<int32_t> & widths) {
+        return radv_gfx1151 && n_seqs > 1 && widths.empty();
+    }
+
     // True once per owner: the first draft that priced its packed widths in more than one decode call.
     static bool note_split_draft(bool & warned, int chunks) {
         if (chunks <= 1 || warned) {

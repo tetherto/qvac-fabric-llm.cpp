@@ -2135,6 +2135,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
     bool                      split_draft_warned = false; // the split-draft warning is logged once per context
+    bool                      radv_gfx1151 = false;       // the fixed packed step costs are fitted on this device only
 
     // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
     // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
@@ -2184,6 +2185,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
+        radv_gfx1151 = params.radv_gfx1151.value_or(false);
         // DSpine also reports its lattice width here and reuses the DFlash2 lattice path
         is_dflash2 = !llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
@@ -2494,7 +2496,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
                             greedy_rate_policy(dp));
                     if (auto * rate = greedy_rate_policy(dp)) {
-                        if (n_seq == 1 || !params.widths.empty()) {
+                        if (!common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths)) {
                             const size_t k = rate->choose(params.widths);
                             result.resize(k);
                             rate->probs.resize(k);
