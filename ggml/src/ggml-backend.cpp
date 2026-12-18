@@ -2724,6 +2724,29 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
 
+    // the host arrays grow with graph_size (the context buffer by far the most): a failed allocation returns NULL here
+    // rather than abort later in ggml_init, so that the caller can do without the scheduler or report it
+    if (sched->hv_tensor_backend_ids == NULL || sched->hv_tensor_copies == NULL || sched->hv_tensor_requires_copy == NULL ||
+        sched->node_backend_ids == NULL || sched->leaf_backend_ids == NULL ||
+        sched->prev_node_backend_ids == NULL || sched->prev_leaf_backend_ids == NULL ||
+        sched->context_buffer == NULL || sched->splits == NULL || sched->graph_inputs == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate the host arrays of a scheduler for %zu nodes (context buffer %zu bytes)\n",
+                __func__, graph_size, sched->context_buffer_size);
+        ggml_hash_set_free(&sched->hash_set);
+        free(sched->splits);
+        free(sched->graph_inputs);
+        free(sched->hv_tensor_backend_ids);
+        free(sched->hv_tensor_copies);
+        free(sched->hv_tensor_requires_copy);
+        free(sched->node_backend_ids);
+        free(sched->leaf_backend_ids);
+        free(sched->prev_node_backend_ids);
+        free(sched->prev_leaf_backend_ids);
+        free(sched->context_buffer);
+        free(sched);
+        return NULL;
+    }
+
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);

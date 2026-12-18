@@ -31,6 +31,19 @@
 #include <string>
 #include <unordered_map>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+// iOS, iPadOS, tvOS, watchOS and visionOS (not macOS, Mac Catalyst included)
+static bool llama_mobile_apple_target() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
+    return true;
+#else
+    return false;
+#endif
+}
+
 //
 // llama_context
 //
@@ -466,9 +479,11 @@ llama_context::llama_context(
         if (LLAMA_GRAPH_CACHE_TOKENS) {
             graph_cache_tokens = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
         } else {
-            // on by default with Metal layers, where it was measured: tree drafts and --spec-draft-n-auto change the
+            // on by default with Metal layers on macOS, where it was measured: tree drafts and --spec-draft-n-auto change the
             // verify size from step to step, and each change rebuilt the graph (2.3-2.9 ms for Qwen4-35B-A3B on an M5 Ultra)
-            for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
+            // not on iOS and the other mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's
+            // node budget, which there can exhaust the memory of the process
+            for (int32_t il = 0; il < (int32_t) model.hparams.n_layer() && !llama_mobile_apple_target(); ++il) {
                 ggml_backend_dev_t dev = model.dev_layer(il);
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
@@ -954,6 +969,9 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    if (!sched) {
+        throw std::runtime_error(format("failed to create the scheduler for %zu graph nodes", params.max_nodes));
+    }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache);
@@ -3923,6 +3941,9 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 
         stream->sched.reset(ggml_backend_sched_new(
             stream->backend_ptrs.data(), backend_buft.data(), stream->backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+        if (!stream->sched) {
+            throw std::runtime_error(format("failed to create the stream scheduler for %zu graph nodes", max_nodes));
+        }
         ggml_backend_sched_set_copy_callback(stream->sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(stream->sched.get(), sched_graph_realloc, this);
         ggml_backend_sched_set_prefetch_weights(stream->sched.get(), cparams.prefetch_weights);
@@ -4071,6 +4092,18 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     e.last_use = graph_cache_tick;
     e.sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+    if (!e.sched) {
+        // each entry has its own scheduler host arrays (sized by the graph's node budget): without the memory for one
+        // more, run with the entries made so far
+        LLAMA_LOG_WARN("%s: no memory for the scheduler of another cached graph, caching at most %zu shapes\n", __func__,
+                graph_cache.size());
+        if (graph_cache.empty()) {
+            graph_cache_tokens = 0;
+            return nullptr;
+        }
+        graph_cache_n = (uint32_t) graph_cache.size();
+        return graph_cache_get(ubatch);
+    }
     ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(e.sched.get(), cparams.prefetch_weights);
