@@ -2089,18 +2089,6 @@ static bool common_qwen_draft_vocab_layout(const llama_model * model) {
     return eot != nullptr && ims != nullptr && strcmp(eot, "<|endoftext|>") == 0 && strcmp(ims, "<|im_start|>") == 0;
 }
 
-// the drafter runs on Metal, where the narrower tier was measured (and Splash, Metal only, drafts from it)
-static bool common_model_has_metal_device(const llama_model * model) {
-    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
-        ggml_backend_dev_t dev = llama_model_get_device(model, i);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;

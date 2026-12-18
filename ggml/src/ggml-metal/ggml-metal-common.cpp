@@ -609,8 +609,13 @@ struct ggml_mem_ranges {
     int debug = 0;
 };
 
+// initial slots of the table: a power of two (the slot index is masked), twice the 256 ranges reserved below so a
+// typical node set fits at half load; the table doubles when it gets more than half full
+static constexpr size_t GGML_MEM_RANGES_SLOTS_INIT = 512;
+
 static size_t ggml_mem_ranges_slot(const ggml_mem_ranges * mrs, uint64_t pb) {
     const size_t mask = mrs->tkey.size() - 1;
+    // Fibonacci hashing: 2^64 / golden ratio, so nearby buffer pointers spread over the slots
     uint64_t x = pb * 0x9E3779B97F4A7C15ull;
     size_t   h = (size_t) (x ^ (x >> 32)) & mask;
     while (mrs->tgen[h] == mrs->gen && mrs->tkey[h] != pb) {
@@ -651,7 +656,7 @@ ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
     res->next.reserve(256);
     res->debug = debug;
 
-    ggml_mem_ranges_table_resize(res, 512);
+    ggml_mem_ranges_table_resize(res, GGML_MEM_RANGES_SLOTS_INIT);
 
     return res;
 }
@@ -914,7 +919,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf
     std::vector<ggml_mem_range> r_all;
     std::vector<int32_t>        r_off(n + 1, 0);
     std::vector<int32_t>        r_nsrc(n, 0);
-    r_all.reserve(6*n);
+    // a capacity hint only: a typical node has 2-3 sources and 1 destination, a fused group a few more
+    constexpr int n_ranges_per_node_est = 6;
+    r_all.reserve(n_ranges_per_node_est*n);
     for (int i = 0; i < n; i++) {
         const node_info & node = nodes[i];
         r_off[i] = (int32_t) r_all.size();
