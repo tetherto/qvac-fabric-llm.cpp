@@ -190,3 +190,36 @@ with trailing whitespace normalized. Their BSD-3-Clause license is included
 in the same directory. The DSP declarations live in `llvm/dsp/platform.h`.
 The link-only shared objects produced in the intermediate build directory
 are not device libraries and must stay out of deployment packages.
+
+## Streaming expert weights on Android
+
+The optional direct reader expects the same immutable GGUF file used for
+the shared read-only mapping. It verifies the device, inode and byte range.
+Keep the mapping alive for the entire inference request. If the file cannot
+be opened for direct I/O or a read fails, the scheduler uses the mapped path.
+This option affects bulk prefill. Single-token cache misses use mapped weights.
+
+For a 2,048-token prefill with a 2 GiB expert cache, enable the Hexagon
+tiled backend, select the model in the runner, and set these process variables
+before loading the backend. Use an OpenMP-enabled Android build.
+
+```sh
+export GGML_HEXAGON_STREAM_FILE="$MODEL"
+export GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS=1024
+export GGML_HEXAGON_STREAM_OVERLAP=1
+export GGML_HEXAGON_STREAM_LANES=4
+export GGML_HEXAGON_STREAM_CHUNK_KB=8192
+export GGML_HEXAGON_STREAM_DEPTH=4
+export GGML_HEXAGON_IQ2_TILE_MAJOR=1
+export GGML_HEXAGON_MOE_PIPELINE=0
+```
+
+The cache budget is configured by the runner. The reader separately allocates
+up to four compressed tensors by default. Depth is bounded to 16 slots and
+the reader reduces it to keep allocations within 1 GiB. Keep the default
+depth on memory-constrained devices. Each slot is reused only after all
+reads and packing for that tensor have completed.
+
+`GGML_HEXAGON_MOE_PIPELINE` selects independent gate and up submissions (0),
+joining eligible adjacent splits (1), or joining only when the second weight
+is ready (2). The original allocation and dependency checks still apply.

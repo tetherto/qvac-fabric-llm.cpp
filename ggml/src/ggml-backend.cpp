@@ -1267,6 +1267,8 @@ static bool ggml_is_view_op(enum ggml_op op) {
 
 using ggml_backend_stream_pack_t = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
 using ggml_backend_stream_submit_t = void (*)(ggml_backend_t);
+using ggml_backend_stream_range_t = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+                                            ggml_tensor *, size_t, size_t);
 
 struct ggml_backend_sched_split {
     int backend_id;
@@ -1276,6 +1278,8 @@ struct ggml_backend_sched_split {
     int n_inputs;
     int inputs_capacity;
     struct ggml_tensor * streamed_weight;
+    bool join_stream_prev;
+    bool stage_pair;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1344,6 +1348,7 @@ struct ggml_backend_sched {
     ggml_backend_event_t copy_events[GGML_SCHED_MAX_BACKENDS];    // copy -> compute sync
     ggml_backend_event_t compute_events[GGML_SCHED_MAX_BACKENDS]; // compute -> copy sync
     ggml_backend_stream_pack_t stream_pack[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_stream_range_t stream_range[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_stream_submit_t stream_submit[GGML_SCHED_MAX_BACKENDS];
     bool stream_pack_enabled;
 
@@ -2138,6 +2143,8 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         auto & split = sched->splits[i];
         total_inputs += split.n_inputs;
         split.streamed_weight = nullptr;
+        split.join_stream_prev = false;
+        split.stage_pair = false;
         const auto pack = sched->stream_pack[split.backend_id];
         if (sched->stream_pack_enabled && pack && sched->stream_submit[split.backend_id] &&
                 !sched->callback_eval && !sched->prefetch_weights &&
@@ -2155,6 +2162,42 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
         }
     }
+#if defined(__ANDROID__)
+    // Keep individual disk reads, but submit the pair together so Hexagon can
+    // fuse the two projections into MUL_MAT_ID_NX. Only defer an isolated
+    // gate with no intervening work and exactly the same activation and IDs.
+    const char * pipeline = getenv("GGML_HEXAGON_MOE_PIPELINE");
+    if (has_stream_pack && pipeline && atoi(pipeline) != 0) {
+        for (int i = 1; i < sched->n_splits; ++i) {
+            auto * next = ggml_backend_sched_next_stream_split(sched, i - 1);
+            auto & prev = sched->splits[i - 1];
+            if (!next || prev.graph.n_nodes != 1 || prev.graph.nodes + 1 != next->graph.nodes ||
+                    prev.streamed_weight->type != GGML_TYPE_IQ2_XXS ||
+                    next->streamed_weight->type != GGML_TYPE_IQ2_XXS ||
+                    !strstr(prev.streamed_weight->name, "ffn_gate_exps") ||
+                    !strstr(next->streamed_weight->name, "ffn_up_exps")) {
+                continue;
+            }
+            const auto * a = prev.graph.nodes[0];
+            const auto * b = next->graph.nodes[0];
+            next->join_stream_prev = a->op == GGML_OP_MUL_MAT_ID && b->op == a->op &&
+                    a->src[1] == b->src[1] && a->src[2] == b->src[2] &&
+                    ggml_are_same_shape(a->src[0], b->src[0]) && a->ne[2] >= 1024;
+            if (next->join_stream_prev && i >= 2 && ggml_backend_sched_next_stream_split(sched, i-2) == &prev) {
+                // Both copies may be written while the preceding graph runs.
+                // Exclude graphs which still consume the up projection.
+                const auto * up = tensor_copy(next->streamed_weight, next->backend_id, sched->cur_copy);
+                const auto & prior = sched->splits[i-2].graph;
+                prev.stage_pair = true;
+                for (int j = 0; j < prior.n_nodes; ++j) {
+                    for (auto * input : prior.nodes[j]->src) {
+                        if (input && (input == up || input->view_src == up)) prev.stage_pair = false;
+                    }
+                }
+            }
+        }
+    }
+#endif
     const int nodes_per_input = sched->prefetch_weights || has_stream_pack ? 4 : 2;
     int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * nodes_per_input * sched->n_copies + n_dep_nodes;
 
@@ -2213,6 +2256,11 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         assert(graph_copy->size > graph_copy->n_nodes);
                         struct ggml_tensor * keepalive = ggml_view_tensor(sched->ctx, next_cpy);
                         keepalive->src[0] = next_cpy;
+                        if (next->stage_pair) {
+                            // Reserve up as early as gate, before this graph's intermediates.
+                            keepalive->src[1] = tensor_copy(sched->splits[i+2].streamed_weight,
+                                    split->backend_id, sched->cur_copy);
+                        }
                         sched->node_backend_ids[graph_copy->n_nodes] = next->backend_id;
                         graph_copy->nodes[graph_copy->n_nodes++] = keepalive;
                     }
@@ -2247,7 +2295,7 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
 
         // extend current split's weight copies lifetime to here (after next's are allocated above)
-        if (copy_prefetch || stream_next) {
+        if (copy_prefetch || stream_next || split->join_stream_prev) {
             for (int j = 0; j < split->n_inputs; j++) {
                 struct ggml_tensor * input = split->inputs[j];
                 if ((copy_prefetch || input == split->streamed_weight) && ggml_backend_sched_is_host_weight(input)) {
@@ -2256,6 +2304,11 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     assert(graph_copy->size > graph_copy->n_nodes);
                     struct ggml_tensor * keepalive = ggml_view_tensor(sched->ctx, curr_cpy);
                     keepalive->src[0] = curr_cpy;
+                    if (split->join_stream_prev) {
+                        // Down can be packed while the fused gate/up is in flight.
+                        keepalive->src[1] = tensor_copy(sched->splits[i-1].streamed_weight,
+                                split->backend_id, sched->cur_copy);
+                    }
                     sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
                     graph_copy->nodes[graph_copy->n_nodes++] = keepalive;
                 }
@@ -2540,6 +2593,290 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+#if defined(__ANDROID__)
+// Optional read-only lookahead for a single immutable, shared GGUF mapping.
+// The scheduler still owns both DSP buffers and decides when each is writable.
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+struct ggml_expert_reader {
+    struct request {
+        int split;
+        off_t pos;
+        size_t delta, bytes;
+        size_t done = 0;
+        bool failed = false;
+        size_t prefix = 0;
+        std::vector<uint8_t> complete = {};
+    };
+    static constexpr size_t max_depth = 16;
+    size_t depth = 4, reserved = 0, inflight = 0;
+    int64_t full_since = 0, full_us = 0;
+    int fd = -1, lanes = 4;
+    size_t chunk = 2 << 20;
+    std::vector<request> req;
+    std::vector<std::thread> workers;
+    void * slot[max_depth] = {};
+    std::mutex lock;
+    std::condition_variable cv;
+    size_t consumed = 0;
+    bool stop = false, verify = false;
+    long wait_us = 0, bytes = 0, errors = 0;
+    size_t current = 0, offset = 0;
+    unsigned pairs = 0, early_pairs = 0, late_pairs = 0;
+    bool adaptive = false;
+    int64_t pack_us = 0;
+    unsigned ready_count = 0, partial_count = 0, boundary_count = 0, range_count = 0;
+    int64_t max_wait = 0, boundary_wait = 0;
+    // Each lane records its own read intervals. Merge after joining the workers
+    // so parallel preads are counted once. Only collect them on diagnostic runs.
+    bool trace_reads = false;
+    using interval = std::pair<int64_t, int64_t>;
+    std::vector<interval> spans[12];
+
+    void run(int lane) {
+        // Readers take adjacent chunks in file order within each tensor. A fast
+        // lane can take the next free chunk even when another lane is delayed.
+        std::unique_lock<std::mutex> g(lock);
+        while (true) {
+            cv.wait(g,[&]{return stop || current == req.size() || current < consumed + depth;});
+            if (stop || current == req.size()) return;
+            const size_t i = current;
+            auto & r = req[i];
+            const size_t at = offset;
+            const size_t len = std::min(chunk, r.bytes-at);
+            offset += len;
+            if (offset == r.bytes) {
+                ++current;
+                offset = 0;
+            }
+            ++inflight;
+            g.unlock();
+            const auto begin = trace_reads ? ggml_time_us() : 0;
+            ssize_t got;
+            do {
+                got = pread(fd,(char *)slot[i%depth]+at,len,r.pos+at);
+            } while (got < 0 && errno == EINTR);
+            if (trace_reads) spans[lane].emplace_back(begin, ggml_time_us());
+            g.lock();
+            --inflight;
+            if (trace_reads && !inflight && current < req.size() && current == consumed + depth) {
+                full_since = ggml_time_us();
+            }
+            r.failed |= got != (ssize_t)len;
+            r.done += len;
+            // Completions can be out of order. Never expose a hole to the
+            // packer, even when later lanes finish the tail first.
+            r.complete[at / chunk] = 1;
+            const size_t old = r.prefix;
+            while (r.prefix < r.bytes && r.complete[r.prefix / chunk]) {
+                r.prefix += std::min(chunk, r.bytes - r.prefix);
+            }
+            if (r.prefix != old && i == consumed) cv.notify_all();
+        }
+    }
+
+    int64_t active_us() const {
+        std::vector<interval> all;
+        for (const auto & lane : spans) all.insert(all.end(), lane.begin(), lane.end());
+        std::sort(all.begin(), all.end());
+        int64_t end = 0, active = 0;
+        for (const auto & span : all) {
+            if (span.second <= end) continue;
+            active += span.second - std::max(span.first, end);
+            end = span.second;
+        }
+        return active;
+    }
+    void start(ggml_backend_sched_t sched) {
+        const char *path = getenv("GGML_HEXAGON_STREAM_FILE");
+        if (!path || !sched->stream_pack_enabled || sched->callback_eval ||
+            sched->prefetch_weights) return;
+        if (const char *v=getenv("GGML_HEXAGON_STREAM_LANES")) lanes=std::min(12,std::max(1,atoi(v)));
+        if (const char *v=getenv("GGML_HEXAGON_STREAM_CHUNK_KB")) chunk=std::min(8192,std::max(64,atoi(v)))/4*4096;
+        // Avoid opening the GGUF and scanning /proc/self/maps for decode.
+        int first = 0;
+        while (first < sched->n_splits && !sched->splits[first].streamed_weight) ++first;
+        if (first == sched->n_splits) return;
+        verify = getenv("GGML_HEXAGON_STREAM_VERIFY") != nullptr;
+        trace_reads = getenv("GGML_HEXAGON_STREAM_TRACE") != nullptr;
+        const char * fusion_mode = getenv("GGML_HEXAGON_MOE_PIPELINE");
+        adaptive = fusion_mode && atoi(fusion_mode) == 2;
+        fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        struct stat st;
+        if (fd < 0 || fstat(fd,&st) || !S_ISREG(st.st_mode)) return;
+        FILE *maps = fopen("/proc/self/maps","r");
+        if (!maps) return;
+        struct mapping { uintptr_t a,b; uint64_t off; };
+        std::vector<mapping> regions;
+        char line[2048], mode[5];
+        unsigned int maj, minr;
+        unsigned long a,b,off,ino;
+        while (fgets(line,sizeof(line),maps)) {
+            if (sscanf(line,"%lx-%lx %4s %lx %x:%x %lu",&a,&b,mode,&off,&maj,&minr,&ino)==7 &&
+                !strcmp(mode,"r--s") && ino==st.st_ino && maj==major(st.st_dev) && minr==minor(st.st_dev))
+                regions.push_back({a,b,off});
+        }
+        fclose(maps);
+        // A chain's first tensor also gets a host slot. It can be read now,
+        // but its DSP allocation is only writable in its own split.
+        for (int i=first; i<sched->n_splits; ++i) {
+            const auto *t = sched->splits[i].streamed_weight;
+            if (!t || !t->data || !ggml_is_contiguous(t) || ggml_is_view(t) ||
+                (t->type!=GGML_TYPE_IQ2_XXS && t->type!=GGML_TYPE_Q2_K)) continue;
+            const size_t n = ggml_nbytes(t);
+            const uintptr_t p = uintptr_t(t->data);
+            if (n < (8U<<20) || n > (128U<<20)) continue;
+            for (auto v:regions) {
+                if (p<v.a || p>=v.b || v.b-p<n) continue;
+                const uint64_t offset=v.off+(p-v.a);
+                const size_t delta=offset%4096;
+                const size_t count=(n+delta+4095)/4096*4096;
+                if (offset-delta+count > uint64_t(st.st_size)) continue;
+                req.push_back({i,off_t(offset-delta),delta,count});
+                req.back().complete.resize((count + chunk - 1) / chunk);
+                break;
+            }
+        }
+        if (req.empty()) return;
+        // The large ring is opt-in. Size each slot for the largest tensor
+        // that actually maps to it, keeping the total below 1 GiB even for
+        // mixed IQ2_XXS and Q2_K. Only compressed bytes live here.
+        if (const char * v = getenv("GGML_HEXAGON_STREAM_DEPTH")) {
+            depth = std::min(max_depth, size_t(std::max(1, atoi(v))));
+        }
+        depth = std::min(depth, req.size());
+        size_t capacity[max_depth];
+        for (;;) {
+            std::fill_n(capacity, depth, size_t(0));
+            for (size_t i = 0; i < req.size(); ++i) {
+                capacity[i % depth] = std::max(capacity[i % depth], req[i].bytes);
+            }
+            reserved = 0;
+            for (size_t i = 0; i < depth; ++i) reserved += capacity[i];
+            if (reserved <= (size_t(1) << 30) || depth == 1) break;
+            --depth;
+        }
+        for (size_t i = 0; i < depth; ++i) {
+            if (posix_memalign(&slot[i],65536,capacity[i])) return;
+        }
+        try {
+            for (int i=0;i<lanes;i++) workers.emplace_back([this,i]{run(i);});
+        } catch (const std::system_error &) {
+            finish();
+        }
+    }
+    void finish() {
+        {
+            std::lock_guard<std::mutex> g(lock);
+            stop=true;
+        }
+        cv.notify_all();
+        for(auto &w:workers) w.join();
+        workers.clear();
+    }
+    // The consumer alone advances consumed. A complete slot stays pinned
+    // until release(), so a positive check guarantees acquire won't wait.
+    bool ready(int split) {
+        if (workers.empty() || consumed == req.size()) return false;
+        std::lock_guard<std::mutex> g(lock);
+        const auto & r = req[consumed];
+        return r.split == split && !r.failed && r.done == r.bytes;
+    }
+    bool queued(int split) const {
+        return !workers.empty() && consumed < req.size() && req[consumed].split == split;
+    }
+    bool pack(ggml_backend_sched_t sched, int split_id, ggml_tensor * dst, bool boundary) {
+        const auto & split = sched->splits[split_id];
+        const int id = split.backend_id;
+        const auto * t = split.streamed_weight;
+        const auto range = sched->stream_range[id];
+        const auto * op = split.graph.nodes[0];
+        auto & r = req[consumed];
+        ggml_tensor staged = *t;
+        staged.data = static_cast<char *>(slot[consumed % depth]) + r.delta;
+        const size_t total = ggml_nbytes(t);
+        // Full experts have independent tiled storage. Pack ready groups
+        // while reads for later groups are still in flight. Coalesce all
+        // ready groups into one OpenMP launch when the reader is ahead.
+        const size_t group = range && !verify && t->ne[2] == 256 && t->type == GGML_TYPE_IQ2_XXS
+                ? 64 * t->nb[2] : total;
+        size_t offset = 0;
+        int64_t waited = 0;
+        bool ok = true;
+        while (offset < total) {
+            std::unique_lock<std::mutex> g(lock);
+            if (!offset) ready_count += r.done == r.bytes && !r.failed;
+            const auto start = ggml_time_us();
+            cv.wait(g, [&]{ return r.prefix >= r.delta + offset + group; });
+            waited += ggml_time_us() - start;
+            if (r.failed) {
+                // Drain all outstanding writes before recycling this slot.
+                cv.wait(g, [&]{ return r.done == r.bytes; });
+                ++errors;
+                ok = false;
+                break;
+            }
+            const size_t end = std::min(total, (r.prefix - r.delta) / group * group);
+            g.unlock();
+            if (verify) GGML_ASSERT(!memcmp(t->data, staged.data, total));
+            const auto begin = ggml_time_us();
+            if (offset == 0 && end == total) {
+                ok = sched->stream_pack[id](sched->backends[id], op, &staged, dst);
+            } else {
+                partial_count += offset == 0;
+                ++range_count;
+                ok = range(sched->backends[id], op, &staged, dst, offset, end - offset);
+            }
+            pack_us += ggml_time_us() - begin;
+            if (!ok) {
+                g.lock();
+                cv.wait(g, [&]{ return r.done == r.bytes; });
+                break;
+            }
+            offset = end;
+        }
+        wait_us += waited;
+        max_wait = std::max(max_wait, waited);
+        boundary_count += boundary;
+        if (boundary) boundary_wait += waited;
+        if (ok) bytes += total;
+        release();
+        return ok;
+    }
+    void release() {
+        std::lock_guard<std::mutex> g(lock);
+        if (full_since) {
+            full_us += ggml_time_us() - full_since;
+            full_since = 0;
+        }
+        ++consumed;
+        cv.notify_all();
+    }
+    ~ggml_expert_reader() {
+        finish();
+        if(fd>=0) {
+            close(fd);
+            if (!req.empty()) {
+                fprintf(stderr, "EXPERT_RING depth=%zu reserved=%zu full_idle_us=%lld\n", depth, reserved, (long long)full_us);
+                fprintf(stderr, "EXPERT_SCHEDULE ready=%u partial=%u ranges=%u boundary=%u boundary_wait_us=%lld max_wait_us=%lld\n",
+                        ready_count, partial_count, range_count, boundary_count, (long long)boundary_wait, (long long)max_wait);
+                fprintf(stderr, "EXPERT_PIPE pairs=%u early=%u pack_us=%lld read_active_us=%lld late=%u\n",
+                        pairs, early_pairs, (long long)pack_us, (long long)(trace_reads ? active_us() : -1), late_pairs);
+            }
+            fprintf(stderr,"EXPERT_IO planned=%zu consumed=%zu bytes=%ld lanes=%d chunk=%zu wait_us=%ld errors=%ld verify=%d\n",
+                    req.size(),consumed,bytes,lanes,chunk,wait_us,errors,int(verify));
+        }
+        for (auto p:slot) free(p);
+    }
+};
+#endif
+
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2550,6 +2887,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<ggml_tensor *> next_prefetched_inputs;
     std::future<bool> stream_pack;
     int n_stream_packed = 0;
+    bool join_pending = false;
+#if defined(__ANDROID__)
+    ggml_expert_reader reader;
+    reader.start(sched);
+    bool next_ready = false;
+#endif
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2557,6 +2900,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_backend_t split_backend = sched->backends[split_backend_id];
         const auto * stream_next = ggml_backend_sched_next_stream_split(sched, split_id);
         bool already_packed = false;
+#if defined(__ANDROID__)
+        if (next_ready) {
+            already_packed = true;
+            ++n_stream_packed;
+            next_ready = false;
+        }
+#endif
         if (stream_pack.valid()) {
             already_packed = stream_pack.get();
             n_stream_packed += already_packed;
@@ -2631,24 +2981,68 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 continue;
             }
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+#if defined(__ANDROID__)
+                if (input == split->streamed_weight && reader.queued(split_id)) {
+                    // This copy wasn't reserved by a preceding streamed split.
+                    ggml_backend_synchronize(split_backend);
+                    auto * dst = tensor_copy(input, split_backend_id, sched->cur_copy);
+                    if (reader.pack(sched, split_id, dst, true)) continue;
+                }
+#endif
                 ggml_backend_sched_copy_input(sched, split, input, &split_graph, &user_synced);
             }
         }
 
-        if (stream_next && already_packed) {
+        // For a deferred gate both staging allocations are already protected.
+        // Drain the prior graph at up, after packing both, before reusing down.
+        const bool candidate = stream_next && stream_next->join_stream_prev;
+        bool defer_gate = candidate;
+#if defined(__ANDROID__)
+        if (candidate && reader.adaptive) {
+            defer_gate = reader.ready(split_id + 1);
+        }
+#endif
+        const bool pair_in_flight = split->stage_pair && defer_gate;
+        if (stream_next && already_packed && !pair_in_flight) {
             // The weight copy normally drains earlier splits. With a prepared weight,
             // drain them here before the worker touches the next allocation.
             ggml_backend_synchronize(split_backend);
         }
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split_graph);
+#if defined(__ANDROID__)
+            // The previous graph must retire before reusing its allocations.
+            // If up arrived in that interval we can still fuse without waiting.
+            if (candidate && !defer_gate) defer_gate = reader.ready(split_id + 1);
+            reader.late_pairs += candidate && !defer_gate;
+            reader.pairs += join_pending;
+            reader.early_pairs += pair_in_flight && already_packed;
+#endif
+            if (join_pending) {
+                GGML_ASSERT(split->join_stream_prev);
+                split_graph.nodes = sched->splits[split_id - 1].graph.nodes;
+                ++split_graph.n_nodes;
+            }
+            // The same allocated graph may take different paths on each run.
+            if (split->join_stream_prev || candidate) split_graph.uid = 0;
+            join_pending = defer_gate;
+            enum ggml_status ec = defer_gate ? GGML_STATUS_SUCCESS :
+                    ggml_backend_graph_compute_async(split_backend, &split_graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
             if (stream_next) {
                 auto * weight = stream_next->streamed_weight;
                 auto * dst = tensor_copy(weight, split_backend_id, sched->cur_copy);
-                sched->stream_submit[split_backend_id](split_backend);
+                if (!defer_gate) {
+                    sched->stream_submit[split_backend_id](split_backend);
+                }
+#if defined(__ANDROID__)
+                // The submitted DSP work runs asynchronously. The next split immediately
+                // waits on pack.get(), so pack on this thread to keep its OpenMP team.
+                if (reader.queued(split_id + 1)) {
+                    next_ready = reader.pack(sched, split_id + 1, dst, false);
+                } else
+#endif
                 try {
                     stream_pack = std::async(std::launch::async, sched->stream_pack[split_backend_id],
                             split_backend, stream_next->graph.nodes[0], weight, dst);
@@ -2801,6 +3195,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
             sched->stream_pack[b] = reinterpret_cast<ggml_backend_stream_pack_t>(
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_pack_v1"));
             if (sched->stream_pack[b]) {
+                sched->stream_range[b] = reinterpret_cast<ggml_backend_stream_range_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_pack_range_v1"));
                 sched->stream_submit[b] = reinterpret_cast<ggml_backend_stream_submit_t>(
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_submit_v1"));
             }
