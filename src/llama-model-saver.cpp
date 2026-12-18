@@ -107,6 +107,17 @@ void llama_model_saver::add_kv(const enum llm_kv key, const std::vector<std::str
     gguf_set_arr_str(gguf_ctx, llm_kv(key).c_str(), tmp.data(), tmp.size());
 }
 
+// the routed expert weights that TENSOR_PAD_EXPERT can pad
+static bool llama_model_saver_is_padded_expert(const struct llama_model * model, const struct ggml_tensor * tensor) {
+    for (const auto & layer : model->layers) {
+        if (tensor == layer.ffn_down_exps || tensor == layer.ffn_gate_exps || tensor == layer.ffn_up_exps ||
+            tensor == layer.ffn_gate_up_exps) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llama_model_saver::add_tensor(const struct ggml_tensor * tensor) {
     if (!tensor) {
         return;
@@ -116,6 +127,17 @@ void llama_model_saver::add_tensor(const struct ggml_tensor * tensor) {
         GGML_ASSERT(
             tensor_name == "rope_freqs.weight" || tensor_name == "rope_factors_long.weight" ||
             tensor_name == "rope_factors_short.weight"); // FIXME
+        return;
+    }
+    // an expert weight with the extra slot of TENSOR_PAD_EXPERT (the shared expert, see load_shexp_slots): the file holds
+    // the n_expert experts of its metadata, so write the view of those (a repacked weight reads back per expert)
+    const int64_t n_expert = model->hparams.n_expert;
+    if (n_expert > 0 && tensor->ne[2] == n_expert + 1 && tensor->ne[3] == 1 && ggml_is_contiguous(tensor) &&
+            llama_model_saver_is_padded_expert(model, tensor)) {
+        ggml_tensor view = *tensor;
+        view.ne[2] = n_expert;
+        view.nb[3] = view.nb[2]*view.ne[2];
+        gguf_add_tensor(gguf_ctx, &view);
         return;
     }
     gguf_add_tensor(gguf_ctx, tensor);

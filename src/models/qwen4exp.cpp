@@ -8,6 +8,13 @@
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+// the shared expert as an extra routed expert slot (TENSOR_PAD_EXPERT at load, the extra ids in the graph);
+// LLAMA_SHEXP_SLOT=0 turns off both
+static bool qwen4exp_shexp_slot_enabled() {
+    static const bool res = getenv("LLAMA_SHEXP_SLOT") == nullptr || atoi(getenv("LLAMA_SHEXP_SLOT")) != 0;
+    return res;
+}
+
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
         throw std::runtime_error(format("%s must be greater than zero, got %u", ml.llm_kv(kid).c_str(), value));
@@ -301,8 +308,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
-        // an expert slot for the shared expert where the routed weights are copied in at load (see load_shexp_slots)
-        const int pad = n_ff_shexp == n_ff_exp ? TENSOR_PAD_EXPERT : 0;
+        // an expert slot for the shared expert where the routed weights are copied in at load (see load_shexp_slots);
+        // none with LLAMA_SHEXP_SLOT=0, so the weights keep their file shape and size
+        const int pad = n_ff_shexp == n_ff_exp && qwen4exp_shexp_slot_enabled() ? TENSOR_PAD_EXPERT : 0;
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags | pad);
@@ -1468,10 +1476,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // the shared expert as one more selected expert of every token (Splash runs it the same way): it is the last expert
     // slot of the routed weights (load_shexp_slots), so the routed passes compute it and no shared expert mat-muls run.
-    // LLAMA_SHEXP_SLOT=0 keeps the separate mat-muls
-    static const bool shexp_slot_env = getenv("LLAMA_SHEXP_SLOT") == nullptr || atoi(getenv("LLAMA_SHEXP_SLOT")) != 0;
-    const bool shexp_slot = shexp_slot_env && layer.ffn_shexp_slot && layer.ffn_up_shexp && moe_cache == nullptr &&
-        (!loras || loras->empty()) && !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
+    // LLAMA_SHEXP_SLOT=0 keeps the separate mat-muls. An eval callback (imatrix) collects per weight and per expert: the
+    // slot would count the shared expert's activations as an extra expert of the routed weights, so it keeps them apart
+    const bool shexp_slot = qwen4exp_shexp_slot_enabled() && layer.ffn_shexp_slot && layer.ffn_up_shexp &&
+        moe_cache == nullptr && cparams.cb_eval == nullptr && (!loras || loras->empty()) && !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
         !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
         hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f;
 
@@ -1479,7 +1487,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         auto inp = std::make_unique<llm_graph_input_qwen4exp_const_i32>((int32_t) n_expert);
         inp->t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
         ggml_set_input(inp->t);
-        // the name tells backends that the column holds a valid expert id (see ggml_metal_op_mmid_ids_all_valid)
         ggml_set_name(inp->t, "shexp_ids");
         shexp_ids = inp->t;
         res->add_input(std::move(inp));

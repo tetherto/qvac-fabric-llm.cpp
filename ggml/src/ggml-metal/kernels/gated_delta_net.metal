@@ -502,6 +502,12 @@ template [[host_name("kernel_gated_delta_net_deferred_f32_1")]] kernel kernel_ga
 template [[host_name("kernel_gated_delta_net_deferred_f32_2")]] kernel kernel_gated_delta_net_deferred_t kernel_gated_delta_net_deferred_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_deferred_f32_4")]] kernel kernel_gated_delta_net_deferred_t kernel_gated_delta_net_deferred_impl<float4, 4>;
 
+#if __METAL_VERSION__ >= 320
+// never dispatched: its presence tells the host that the kernels above were built with the device-scope fences of the
+// gated norm (FC_gdn_deferred_norm), which a library built below MSL 3.2 lacks (ggml_metal_op_gated_delta_net_deferred)
+kernel void kernel_gated_delta_net_deferred_fences() {}
+#endif
+
 // Derived from MLX gated_delta_update.h (MIT License, Apple Inc.).
 /*
 MIT License

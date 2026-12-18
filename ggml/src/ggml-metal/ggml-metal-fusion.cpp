@@ -2196,7 +2196,9 @@ static bool ggml_metal_fusion_check_moe_srt(
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * down = nodes[3];
 
-    // the same ids and the same number of experts: the tile list and the pair map of the sort depend on both
+    // the down pass reads the gate/up pass's tile list and grids at offsets sized by its own expert count
+    // (ggml_metal_op_mul_mat_id_max_tiles): the weights must hold the same number of experts (TENSOR_PAD_EXPERT pads each
+    // weight on its own buffer type, so the shared expert slot can be on gate/up and not on down)
     if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
         down->src[0]->ne[2] != gate->src[0]->ne[2] ||
         !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {

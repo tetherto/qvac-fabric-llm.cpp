@@ -9394,9 +9394,13 @@ struct test_gated_delta_net_deferred : public test_case {
     const bool    tree; // the tree layout of rec_idx: a replay path and the parents of the block's tokens
     const std::vector<int64_t> seq_lens; // ragged (ggml_gated_delta_net_deferred_ragged): the token counts of the seqs
     const bool    norm_gate; // qwen4exp's gated RMS norm of the output heads after the op (Metal fuses it into the kernel)
+    // with norm_gate: this many independent copies of the op and its norm in one graph, computed several times (Metal: more
+    // fused norms than count slots, run concurrently, and the counts reused across the replays)
+    const int     n_layers;
 
     ggml_tensor * cpy_node = nullptr;
     ggml_tensor * out_node = nullptr;
+    std::vector<ggml_tensor *> layer_outs;
 
     mutable bool has_fusion_counter = false;
 
@@ -9406,18 +9410,20 @@ struct test_gated_delta_net_deferred : public test_case {
             (state_src != GDN_STATE_SEPARATE ? ",state_src=" + var_to_str(state_src) : "") +
             (tree ? ",tree=1" : "") +
             (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) +
-            (norm_gate ? ",norm_gate=1" : "");
+            (norm_gate ? ",norm_gate=1" : "") +
+            (n_layers > 1 ? ",n_layers=" + std::to_string(n_layers) : "");
     }
 
     test_gated_delta_net_deferred(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 2, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
             int v_repeat = 1, bool kda = false, int64_t K = 4, bool fuse_cache = false, bool gates = false,
             gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {},
-            bool norm_gate = false)
+            bool norm_gate = false, int n_layers = 1)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree),
-          seq_lens(std::move(seq_lens)), norm_gate(norm_gate) {
+          seq_lens(std::move(seq_lens)), norm_gate(norm_gate), n_layers(n_layers) {
         GGML_ASSERT(fuse_cache || state_src == GDN_STATE_SEPARATE);
+        GGML_ASSERT(n_layers == 1 || (norm_gate && !fuse_cache));
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
     }
 
@@ -9439,7 +9445,26 @@ struct test_gated_delta_net_deferred : public test_case {
     bool expect_fusion()    override { return has_fusion_counter && fuse_cache && state_src != GDN_STATE_SHIFTED; }
     bool expect_no_fusion() override { return has_fusion_counter && fuse_cache && state_src == GDN_STATE_SHIFTED; }
 
+    int graph_replays() override { return n_layers > 1 && mode == MODE_TEST ? 8 : 1; }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        layer_outs.clear();
+        // the copies in the test mode only (the other modes' contexts are sized for one)
+        const int nl = mode == MODE_TEST ? n_layers : 1;
+        if (nl == 1) {
+            return build_layer(ctx);
+        }
+        ggml_tensor * res = nullptr;
+        for (int il = 0; il < nl; ++il) {
+            res = build_layer(ctx);
+            ggml_set_output(res);
+            ggml_build_forward_expand(gf, res);
+            layer_outs.push_back(res);
+        }
+        return res;
+    }
+
+    ggml_tensor * build_layer(ggml_context * ctx) {
         const int64_t S   = head_size;
         const int64_t H_k = head_count;
         const int64_t H   = head_count * v_repeat;
@@ -9565,6 +9590,9 @@ struct test_gated_delta_net_deferred : public test_case {
 
     bool run_whole_graph() override { return fuse_cache || norm_gate; }
     std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (!layer_outs.empty()) {
+            return layer_outs;
+        }
         if (cpy_node) {
             return { cpy_node, out_node };
         }
@@ -12828,6 +12856,12 @@ enum class mmid_repack_variant {
     glu_split,   // gate and up MUL_MAT_IDs of two weights, SWIGLU
     mul,         // MUL_MAT_ID times the routing weights
     glu_split_down, // glu_split, then the down MUL_MAT_ID of the same ids, routed by an argsort's top k (a MoE FFN)
+    // glu_split_down with one more expert on the gate and up weights than on down (TENSOR_PAD_EXPERT pads each weight on
+    // its own buffer type): the two passes may not share one sort of the pairs
+    glu_split_down_pad,
+    // glu_split_down with qwen4exp's shared expert slot: n_mats + 1 experts on all three weights, and the top k's ids get a
+    // column of the extra expert (n_mats) appended, so every pass runs n_used + 1 ids a token
+    glu_split_down_cat,
 };
 
 static const char * mmid_repack_variant_name(mmid_repack_variant v) {
@@ -12837,6 +12871,8 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_split:   return "glu_split";
         case mmid_repack_variant::mul:         return "mul";
         case mmid_repack_variant::glu_split_down: return "glu_split_down";
+        case mmid_repack_variant::glu_split_down_pad: return "glu_split_down_pad";
+        case mmid_repack_variant::glu_split_down_cat: return "glu_split_down_cat";
     }
     return "?";
 }
@@ -12878,7 +12914,9 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_stacked: return { "MUL_MAT_ID+GLU", "MUL_MAT_ID+VIEW+VIEW+GLU" };
             case mmid_repack_variant::glu_split:   return { "MUL_MAT_ID+MUL_MAT_ID+GLU" };
             case mmid_repack_variant::mul:         return { "MUL_MAT_ID+MUL" };
-            case mmid_repack_variant::glu_split_down: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
+            case mmid_repack_variant::glu_split_down:
+            case mmid_repack_variant::glu_split_down_pad:
+            case mmid_repack_variant::glu_split_down_cat: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
             default:                               return {};
         }
     }
@@ -12908,17 +12946,30 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         const bool glu_stacked = variant == mmid_repack_variant::glu_stacked;
+        const bool down_pad    = variant == mmid_repack_variant::glu_split_down_pad;
+        const bool down_cat    = variant == mmid_repack_variant::glu_split_down_cat;
+        const bool routed      = variant == mmid_repack_variant::glu_split_down || down_pad || down_cat;
 
-        ggml_tensor * as = ggml_new_tensor_3d(ctx_weights, type_a, k, glu_stacked ? 2*m : m, n_mats);
+        // the experts of the gate/up weights and of the down weight
+        const int n_gu = n_mats + (down_pad || down_cat ? 1 : 0);
+        const int n_dn = n_mats + (down_cat ? 1 : 0);
+
+        ggml_tensor * as = ggml_new_tensor_3d(ctx_weights, type_a, k, glu_stacked ? 2*m : m, n_gu);
         ggml_set_name(as, "as");
 
         ggml_tensor * ids = nullptr;
-        if (variant == mmid_repack_variant::glu_split_down) {
+        if (routed) {
             // the experts of a router: never -1, so the sorted kernels skip their zeroing
             ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mats, n);
             ggml_set_name(logits, "logits");
             ids = ggml_argsort_top_k(ctx, logits, n_used);
             ggml_set_name(ids, "ids_top_k");
+            if (down_cat) {
+                ggml_tensor * extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n);
+                ggml_set_name(extra, "extra_ids");
+                ids = ggml_concat(ctx, ids, extra, 0);
+                ggml_set_name(ids, "ids_cat");
+            }
         } else {
             ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
             ggml_set_name(ids, "ids");
@@ -12928,7 +12979,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             }
         }
 
-        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : ids->ne[0], n);
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
@@ -12955,11 +13006,13 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     out = ggml_mul(ctx, out, w);
                 } break;
             case mmid_repack_variant::glu_split_down:
+            case mmid_repack_variant::glu_split_down_pad:
+            case mmid_repack_variant::glu_split_down_cat:
                 {
-                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_gu);
                     ggml_set_name(as_up, "as_up");
                     out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
-                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_mats);
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_dn);
                     ggml_set_name(as_down, "as_down");
                     out = ggml_mul_mat_id(ctx, as_down, out, ids);
                 } break;
@@ -12999,6 +13052,12 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
         // valid weights again for the matmul
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+
+        // the extra slot is the last expert
+        if (ggml_tensor * extra = ggml_get_tensor(ctx, "extra_ids")) {
+            std::vector<int32_t> data(ggml_nelements(extra), n_mats);
+            ggml_backend_tensor_set(extra, data.data(), 0, ggml_nbytes(extra));
+        }
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -23094,6 +23153,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split_down));
+    // gate/up with one more expert than down (each weight padded on its own), and the shared expert slot: 6, 8, 10 and 16
+    // routed experts make 7, 9, 11 and 17 ids a token (kernel_mul_mm_id_map0 has an instance per count)
+    for (int64_t n : { 5, 16, 33, 64 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_pad));
+    }
+    for (int n_used : { 6, 8, 10, 16 }) {
+        for (int64_t n : { 5, 16, 33 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, n_used, true, 256, n, 512, mmid_repack_variant::glu_split_down_cat));
+        }
+    }
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
@@ -25129,6 +25198,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64, 5, 2, 2, false, 4, fuse, true,
             GDN_STATE_SEPARATE, false, {}, true));
     }
+    // independent norm-gated ops in one graph (their nodes wrap the norm's 16 count slots), each graph computed 8 times
+    for (int64_t n : { 1, 4, 16 }) {
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, false, true,
+            GDN_STATE_SEPARATE, false, {}, true, 12));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 4, 2, false, 8, false, true,
+        GDN_STATE_SEPARATE, false, { 5, 1, 12, 3 }, true, 12));
     // past the norm's token limit of the kernel (the separate norm kernel)
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 70, 1, 2, false, 8, false, true,
         GDN_STATE_SEPARATE, false, {}, true));

@@ -137,6 +137,10 @@ struct ggml_metal_op {
     // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS), owned by the context
     ggml_metal_buffer_id gdn_cnt = { nullptr, 0 };
 
+    // the count slots taken by dispatches since the last barrier (GDN slots in the low bits, then the K-slice slots), see
+    // ggml_metal_op_cnt_slot: the memory ranges of the concurrency check do not see the count buffer
+    uint64_t cnt_slots = 0;
+
     // record that a fusion fired, indexed by the matching table entry
     void count_fusions(const ggml_metal_fusion * fusion) const {
         ggml_metal_fusion_info_count_fusion(finfo, fusion);
@@ -220,7 +224,29 @@ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
 
     ggml_mem_ranges_reset(ctx->mem_ranges);
 
+    ctx->cnt_slots = 0;
+
     return true;
+}
+
+static_assert(GGML_METAL_GDN_CNT_SLOTS + GGML_METAL_SK_CNT_SLOTS <= 64, "count slots");
+
+// the count slot of node idx's dispatch: GDN norm counts (gdn) or K-slice counts. A slot is the node's graph index modulo
+// the slots, and its count is back to zero only when the dispatch ends: a dispatch whose slot an earlier dispatch since
+// the last barrier took (concurrent encoding) waits for it behind a barrier. Returns the slot
+static int ggml_metal_op_cnt_slot(ggml_metal_op_t ctx, int idx, bool gdn) {
+    const int n_slots = gdn ? GGML_METAL_GDN_CNT_SLOTS : GGML_METAL_SK_CNT_SLOTS;
+    const int slot    = ctx->graph_idx(idx) % n_slots;
+    const uint64_t bit = 1ull << (gdn ? slot : GGML_METAL_GDN_CNT_SLOTS + slot);
+
+    if (ctx->mem_ranges) {
+        if (ctx->cnt_slots & bit) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+        ctx->cnt_slots |= bit;
+    }
+
+    return slot;
 }
 
 static bool ggml_metal_op_concurrency_check(ggml_metal_op_t ctx, const ggml_tensor * node) {
@@ -2977,12 +3003,15 @@ static void ggml_metal_op_mul_mat_skh_encode(ggml_metal_op_t ctx, int idx, ggml_
         /*.ne11    =*/ ne11,
         /*.nb11    =*/ 0,
         /*.nb1     =*/ tail ? sc->nb[1] : op->nb[1],
-        /*.cnt     =*/ GGML_METAL_SK_CNT_BASE + (ctx->graph_idx(idx) % GGML_METAL_SK_CNT_SLOTS)*GGML_METAL_SK_CNT_PER_SLOT,
+        /*.cnt     =*/ GGML_METAL_SK_CNT_BASE + ggml_metal_op_cnt_slot(ctx, idx, false)*GGML_METAL_SK_CNT_PER_SLOT,
         /*.s_scale =*/ s_scale,
         /*.s_bias  =*/ s_bias,
         /*.n_lo    =*/ 256,
         /*.ld_lo   =*/ 256,
     };
+    // the epilogue writes the silu of the first n_lo rows only (the tail's w->ne[0], checked by ggml_metal_op_sk_mix_check),
+    // ld_lo apart, whatever down->ne[0] is
+    static_assert(256 <= GGML_METAL_SK_LO_LD_MAX, "the silu rows of the tail fit their region");
 
     ggml_metal_buffer_id bid_part = ggml_metal_get_buffer_id(op);
     bid_part.offs += GGML_PAD(ggml_nbytes(op), 256);
@@ -3879,8 +3908,10 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
 
     const int64_t n_tok_all = v->ne[2]*v->ne[3];
 
-    // the kernels are built as MSL 4.0 on the devices with the tensor API: the norm's device-scope fences need MSL 3.2
-    const bool has_fences = ggml_metal_device_get_props(ctx->dev)->has_tensor;
+    // the norm's device-scope fences need MSL 3.2: the library tells (a library built ahead of time, or for iOS, can be
+    // older than the tensor API library that sets has_tensor); the merge stays on the devices with the tensor API
+    const bool has_fences = ggml_metal_device_get_props(ctx->dev)->has_tensor &&
+        ggml_metal_library_has_function(lib, "kernel_gated_delta_net_deferred_fences");
 
     if (use_fusion && norm_env && has_fences && ctx->gdn_cnt.metal != nullptr && idx + n_fuse < ctx->n_nodes() &&
             n_tok_all <= 64 && st->ne[3]*H <= GGML_METAL_GDN_CNT_PER_SLOT) {
@@ -3895,11 +3926,12 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * z   = act->src[0];
             const ggml_tensor * w   = mul->src[1];
 
-            // tokens of [S_v, H, ne2, ne3] f32 rows equally far apart
+            // tokens of [S_v, H, ne2, ne3] f32 rows equally far apart; the kernel reads and writes them as float4 (and w),
+            // so the rows and the start of the data are 16-byte aligned (a view can start anywhere)
             auto tok_ok = [&](const ggml_tensor * t) {
                 return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == S_v && t->ne[1] == H &&
                     t->ne[2]*t->ne[3] == n_tok_all && (t->ne[3] == 1 || t->nb[3] == t->nb[2]*t->ne[2]) && t->nb[1] % 16 == 0 &&
-                    t->nb[2] % 16 == 0;
+                    t->nb[2] % 16 == 0 && (uintptr_t) t->data % 16 == 0;
             };
 
             // the norm's output is written while the other threadgroups still read the op's inputs and write its outputs:
@@ -3915,7 +3947,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
                     x->view_src == op && x->view_offs == 0 && tok_ok(x) && x->nb[1] == S_v*sizeof(float) &&
                     x->nb[2] == H*S_v*sizeof(float) && tok_ok(z) && tok_ok(out) &&
                     w->type == GGML_TYPE_F32 && w->ne[0] == S_v && ggml_nelements(w) == S_v && ggml_is_contiguous(w) &&
-                    ggml_metal_op_gdn_deferred_whole_groups(lib, op)) {
+                    (uintptr_t) w->data % 16 == 0 && ggml_metal_op_gdn_deferred_whole_groups(lib, op)) {
                 nrm_z   = z;
                 nrm_w   = w;
                 nrm_out = out;
@@ -3973,7 +4005,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.gates =*/ ggml_get_op_params_i32(op, 1),
         /*.n_idx =*/ (int32_t) op->src[7]->ne[0],
         /*.ragged=*/ ggml_get_op_params_i32(op, 2),
-        /*.norm_cnt =*/ (int32_t) ((ctx->graph_idx(idx) % GGML_METAL_GDN_CNT_SLOTS)*GGML_METAL_GDN_CNT_PER_SLOT),
+        /*.norm_cnt =*/ n_norm ? (int32_t) (ggml_metal_op_cnt_slot(ctx, idx, true)*GGML_METAL_GDN_CNT_PER_SLOT) : 0,
         /*.norm_eps =*/ nrm_eps,
         /*.nbz1     =*/ nrm_z   ? nrm_z->nb[1]   : 0,
         /*.nbz2     =*/ nrm_z   ? nrm_z->nb[2]   : 0,
@@ -5496,7 +5528,7 @@ static int ggml_metal_op_mul_mat_sk(ggml_metal_op_t ctx, int idx) {
         /*.ne11 =*/ ne11,
         /*.nb11 =*/ src1->nb[1],
         /*.nb1  =*/ op->nb[1],
-        /*.cnt  =*/ GGML_METAL_SK_CNT_BASE + (ctx->graph_idx(idx) % GGML_METAL_SK_CNT_SLOTS)*GGML_METAL_SK_CNT_PER_SLOT,
+        /*.cnt  =*/ ns > 1 ? GGML_METAL_SK_CNT_BASE + ggml_metal_op_cnt_slot(ctx, idx, false)*GGML_METAL_SK_CNT_PER_SLOT : 0,
         /*.s_scale =*/ 1.0f,
         /*.s_bias  =*/ 0.0f,
         /*.n_lo    =*/ 0,
@@ -6011,14 +6043,14 @@ static int ggml_metal_op_mul_mat_id_grp(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// the ids of an argsort's top k (the MoE routing) are never -1: no row of a skipped slot needs zeroing. The same holds for
-// the top k with qwen4exp's shared expert slot appended (a CONCAT with the graph input "shexp_ids", always n_expert)
+// the ids of an argsort's top k (the MoE routing) are never -1: no row of a skipped slot needs zeroing. Only the graph's
+// structure counts: ids that pass through a graph input (such as qwen4exp's shared expert slot, a CONCAT of the top k
+// and an input column) keep the zeroing, which costs nothing measurable (M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench
+// pp16/32/64 with it forced on every pass: 17.91/22.76/30.12 vs 17.92-18.13/22.74-22.88/30.08-30.22 ms)
 static bool ggml_metal_op_mmid_ids_all_valid(const ggml_tensor * ids) {
     const ggml_tensor * base = ids->view_src ? ids->view_src : ids;
     if (base->op == GGML_OP_CONCAT && base->src[0] && base->src[1]) {
-        const ggml_tensor * col = base->src[1]->view_src ? base->src[1]->view_src : base->src[1];
-        return ggml_metal_op_mmid_ids_all_valid(base->src[0]) && (col->flags & GGML_TENSOR_FLAG_INPUT) &&
-            strcmp(col->name, "shexp_ids") == 0;
+        return ggml_metal_op_mmid_ids_all_valid(base->src[0]) && ggml_metal_op_mmid_ids_all_valid(base->src[1]);
     }
     return base->op == GGML_OP_ARGSORT || base->op == GGML_OP_TOP_K;
 }

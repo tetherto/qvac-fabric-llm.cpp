@@ -72,7 +72,7 @@ bool ggml_metal_mmid_map0_ok(int64_t ne20) {
     // the instantiations of kernel_mul_mm_id_map0 in kernels/mul_mm.metal
     switch (ne20) {
         case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
-        case 14: case 16: case 17: case 22:
+        case 14: case 16: case 17: case 22: case 23:
             return true;
         default:
             return false;

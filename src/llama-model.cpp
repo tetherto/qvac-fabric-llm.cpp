@@ -2635,6 +2635,31 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 void llama_model_base::load_shexp_slots() {
     const int64_t n_expert = hparams.n_expert;
 
+    // in the slot the shared expert gets what the graph applies to the routed weights: the Hadamard transform of the input
+    // (or of the output) and the src1 precision of the routed weights, and their op params (input scales). It must have
+    // the same ones of its own
+    auto same_hdmd = [](const llama_hadamard_rotations & m, const ggml_tensor * a, const ggml_tensor * b) {
+        const auto ia = m.find(a);
+        const auto ib = m.find(b);
+        if (ia == m.end() || ib == m.end()) {
+            return ia == m.end() && ib == m.end();
+        }
+        const llama_hadamard_transform & ta = ia->second;
+        const llama_hadamard_transform & tb = ib->second;
+        return ta.rot == tb.rot && ta.signs == tb.signs && ta.perm_hd == tb.perm_hd && ta.perm_nk == tb.perm_nk &&
+            ta.perm_rep == tb.perm_rep;
+    };
+    auto same_prec = [](const std::unordered_map<const ggml_tensor *, ggml_prec> & m, const ggml_tensor * a, const ggml_tensor * b) {
+        const auto ia = m.find(a);
+        const auto ib = m.find(b);
+        return (ia == m.end() ? GGML_PREC_UNDEFINED : ia->second) == (ib == m.end() ? GGML_PREC_UNDEFINED : ib->second);
+    };
+    auto shexp_slot_same_transform = [&](const ggml_tensor * exps, const ggml_tensor * sh) {
+        return same_hdmd(hdmd.rot, exps, sh) && same_hdmd(hdmd.inv, exps, sh) &&
+            same_prec(prec_policy.prec_src1, exps, sh) && same_prec(prec_policy.prec_acc, exps, sh) &&
+            memcmp(exps->op_params, sh->op_params, sizeof(exps->op_params)) == 0;
+    };
+
     std::vector<uint8_t> buf;
 
     int n_folded = 0;
@@ -2667,7 +2692,8 @@ void llama_model_base::load_shexp_slots() {
         for (const auto & c : copies) {
             ok = ok && c.exps && c.sh && c.exps->ne[2] == n_expert + 1 && c.exps->buffer && c.sh->buffer &&
                 c.sh->type == c.exps->type && c.sh->ne[0] == c.exps->ne[0] && c.sh->ne[2] == 1 && c.sh->ne[3] == 1 &&
-                ggml_is_contiguous(c.sh) && ggml_is_contiguous(c.exps) && c.offs + ggml_nbytes(c.sh) <= c.exps->nb[2];
+                ggml_is_contiguous(c.sh) && ggml_is_contiguous(c.exps) && c.offs + ggml_nbytes(c.sh) <= c.exps->nb[2] &&
+                shexp_slot_same_transform(c.exps, c.sh);
             if (ok) {
                 filled[c.exps] += ggml_nbytes(c.sh);
             }
