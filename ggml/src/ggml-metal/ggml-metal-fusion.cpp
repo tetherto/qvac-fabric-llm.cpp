@@ -2229,7 +2229,8 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
 
-// the weight types of the sorted MUL_MAT_ID passes (ggml_metal_op_mul_mat_id_use_srt), without the token counts they take
+// the weight types of the sorted MUL_MAT_ID passes (ggml_metal_op_mul_mat_id_use_srt) and kernel_moe_sp
+// (ggml_metal_op_moe_sp_ok), without the token counts they take
 static bool ggml_metal_fusion_moe_srt_type(const ggml_tensor * w) {
     switch (w->type) {
         case GGML_TYPE_IQ4_NL:
@@ -2294,10 +2295,10 @@ static bool ggml_metal_fusion_check_moe_srt(
         down->src[0]->ne[2] != gate->src[0]->ne[2]) {
         return false;
     }
-    // whether the sorted kernels take the group depends on the token count, and the last layer's token count is the
-    // ubatch's output count. the reorder packs the group without reading it, so that ubatches of any size and output
-    // count share the node order of the graph the scheduler reserved (a prompt ubatch with 1 output, planned against a
-    // reserve with outputs for all its tokens, was planned anew: GGML_SCHED_NO_REALLOC aborted)
+    // whether the sorted kernels or kernel_moe_sp take the group depends on the token count, and the last layer's token
+    // count is the ubatch's output count. the reorder packs the group without reading it, so that ubatches of any size
+    // and output count share the node order of the graph the scheduler reserved (a 106-token prompt ubatch without
+    // outputs, planned against a reserve with 8 outputs, was planned anew: GGML_SCHED_NO_REALLOC aborted)
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
         // a one-token graph never takes the group, and packing it there cost 2.5% in tg128 (Qwen4-35B-A3B UD-Q4_K_M, M5
         // Ultra): such graphs keep the packing they had

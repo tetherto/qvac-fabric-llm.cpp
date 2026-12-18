@@ -404,28 +404,46 @@ bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_t
 }
 
 // the half GLU rows by sorted entry (one padding entry an expert, 16 rows of slack): nf*(ne20*ne21 + ne02 + 16) halves
-static size_t ggml_metal_op_moe_sp_rows_size(const struct ggml_tensor * gate) {
+static size_t ggml_metal_op_moe_sp_rows_size_n(const struct ggml_tensor * gate, int64_t ne21) {
     const int64_t nf   = gate->src[0]->ne[1];
     const int64_t ne02 = gate->src[0]->ne[2];
     const int64_t ne20 = gate->src[2]->ne[0];
-    const int64_t ne21 = gate->src[2]->ne[1];
 
     return sizeof(uint16_t)*nf*(ne20*ne21 + ne02 + 16);
+}
+
+// the half rows of ne21 tokens fit in the GLU node's f32 output
+static bool ggml_metal_op_moe_sp_rows_fit_n(const struct ggml_tensor * gate, int64_t ne21) {
+    return ggml_metal_op_moe_sp_rows_size_n(gate, ne21) <= sizeof(float)*gate->src[0]->ne[1]*gate->src[2]->ne[0]*ne21;
 }
 
 bool ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate) {
     // kernel_moe_sp never writes the GLU node's f32 output (nf x ne20 x ne21): the half rows go there when they fit, that
     // is from ne20*ne21 >= ne02 + 16 pairs (Qwen4-35B-A3B, 9 of 257 experts: from 31 tokens)
-    return ggml_metal_op_moe_sp_rows_size(gate) <= sizeof(float)*gate->src[0]->ne[1]*gate->src[2]->ne[0]*gate->src[2]->ne[1];
+    return ggml_metal_op_moe_sp_rows_fit_n(gate, gate->src[2]->ne[1]);
 }
 
 size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
-    if (!ggml_metal_op_moe_sp_gate_ok(gate) || ggml_metal_op_moe_sp_rows_in_glu(gate)) {
+    if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
         return 0;
     }
 
+    // the extra must not shrink as the token count grows: the scheduler reserves the compute buffers with the largest
+    // ubatch, and a smaller one must fit in that plan (GGML_SCHED_NO_REALLOC aborts otherwise). where the rows fit in the
+    // GLU output, keep the extra of the largest token count whose rows did not (Qwen4-35B-A3B UD-Q4_K_M, 8 of 257
+    // experts: 34 tokens, 0.53 MiB; without it a 26-token ubatch outgrew a 48-token reserve)
+    int64_t ne21 = gate->src[2]->ne[1];
+    if (ggml_metal_op_moe_sp_rows_fit_n(gate, ne21)) {
+        const int64_t ne20 = gate->src[2]->ne[0];
+        const int64_t ne02 = gate->src[0]->ne[2];
+        ne21 = (ne02 + 16 + ne20 - 1)/ne20 - 1; // the first count that fits, less one
+        if (ne21 < 1) {
+            return 0;
+        }
+    }
+
     // after the half input rows, 16-byte aligned
-    return 32 + ggml_metal_op_moe_sp_rows_size(gate);
+    return 32 + ggml_metal_op_moe_sp_rows_size_n(gate, ne21);
 }
 
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
