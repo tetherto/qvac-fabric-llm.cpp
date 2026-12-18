@@ -390,7 +390,7 @@ planned_stage plan_stage(cosyvoice_stage s, const std::string & gguf, const pcm:
     }
     if (out.plan.route == pcm::Route::generate) {
         const pcm::generation::TemplateMemory & m = out.candidate->memory;
-        out.route.margin = m.margin > 0 ? m.margin : 1.25;
+        out.route.margin = m.margin > 0 ? m.margin : COSYVOICE_DEFAULT_TEMPLATE_MARGIN;
         out.route.resident_bytes = pcm::generation::resident_bytes(m);
         out.route.workspace_bytes = m.workspace_bytes;
         out.route.prepare_peak_bytes = pcm::generation::prepare_peak_bytes(m);

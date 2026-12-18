@@ -290,11 +290,33 @@ pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wa
     return wait ? group->wait(std::nullopt, cancel) : group->result();
 }
 
+pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wait,
+                                           const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    std::vector<pcm::SlotStatus> skipped;
+    const auto reqs = requests(to_runtime_prewarm(scope), pcm::GroupKind::prewarm, skipped);
+    auto group = manager_->issue_group(pcm::GroupKind::prewarm, reqs, wait, std::move(skipped));
+    return wait ? group->wait(std::nullopt, cancels, since) : group->result();
+}
+
+namespace {
+
+std::optional<pcm::Clock::duration> wait_timeout(int64_t timeout_ms) {
+    if (timeout_ms < 0) return std::nullopt;
+    return std::chrono::milliseconds(timeout_ms);
+}
+
+}  // namespace
+
 bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<bool> * cancel) {
     if (!construction_) return true;  // no group issued: nothing to wait for
-    std::optional<pcm::Clock::duration> timeout;
-    if (timeout_ms >= 0) timeout = std::chrono::milliseconds(timeout_ms);
-    return construction_->wait(timeout, cancel).success;
+    return construction_->wait(wait_timeout(timeout_ms), cancel).success;
+}
+
+bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    if (!construction_) return true;
+    return construction_->wait(wait_timeout(timeout_ms), cancels, since).success;
 }
 
 std::string CoremlSidecars::construction_json() const {
@@ -413,7 +435,7 @@ CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const Sid
     const pcm::ComputeUnits units = sidecars.resolved().units_or(request.stage_default);
     // The same split as a generated diarizer set: the envelope is
     // (resident + transient) x margin, and its resident part is resident x margin.
-    const double margin = memory.margin > 0 ? memory.margin : 1.25;
+    const double margin = pcm::generation::margin_of(memory);
     const uint64_t envelope = pcm::generation::envelope_bytes(memory, units);
     const uint64_t resident = std::min(
         envelope, fitutil::sat_u64_from_double(

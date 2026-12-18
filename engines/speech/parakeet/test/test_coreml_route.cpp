@@ -1952,6 +1952,37 @@ void case_underfilled_capacity() {
     CHECK(!route_underfills_capacity(EncoderRoute::ggml(), kSub, 160), "the ggml route is never under-filled");
 }
 
+// A smaller long-form window, from the caller or a GGUF hint, never leaves a
+// fixed-capacity encoder's windows under its capacity: the window resolves to
+// at least kLongFormMinWindowFrames encoder frames, more than the 15 s
+// capacity, so the Core ML plan is the smaller one and each of its windows
+// fills the capacity.
+void case_small_window_fills_capacity() {
+    FakeEncoder enc;
+    const int capacity = 1 + 16000 * 15 / 160;  // 1501 mel frames
+    EncoderRouteGeometry g;
+    g.fixed_mel_frames = capacity;
+    const EncoderRoute unmasked = EncoderRoute::coreml(reinterpret_cast<parakeet_coreml_context *>(&enc), g,
+                                                       kFakeLabel, nullptr, EncoderRoute::Ops{}, false);
+    const long long n_mel = 6001;  // 60 s
+    for (const int requested : {1, 100, capacity / kSub - 1, capacity / kSub, kLongFormMinWindowFrames, 750}) {
+        const LongFormPlan normal = resolve_long_form_plan_frames(requested, 0, kPosEmbMaxLen, kSub, n_mel);
+        const LongFormPlan plan = choose_long_form_plan(normal, requested, 0, CoremlShapeKind::fixed, true, capacity,
+                                                        0, kSub, n_mel);
+        const std::string label = "a requested window of " + std::to_string(requested) + " encoder frames";
+        CHECK(normal.window_frames >= kLongFormMinWindowFrames,
+              (label + " resolves to the window floor or more").c_str());
+        CHECK(plan.enabled && plan.window_frames == capacity / kSub,
+              (label + ": the input is tiled at the capacity").c_str());
+        const std::vector<LongFormWindow> windows = plan_long_form_windows_asymmetric(
+            n_mel, plan.center_frames * kSub, plan.left_context_frames * kSub, plan.right_context_frames * kSub);
+        for (const LongFormWindow & w : windows) {
+            CHECK(!route_underfills_capacity(unmasked, kSub, w.window_len),
+                  (label + ": every window fills the capacity").c_str());
+        }
+    }
+}
+
 // The short-input rule of a generated CTC or Unified RNN-T encoder (no
 // valid-frame mask) as run_encoder applies it, and before acquisition.
 void case_short_input_rule() {
@@ -2047,6 +2078,12 @@ void case_short_input_rule() {
     const EncoderRoute failed = held(true);
     failed.fail("test");
     CHECK(!stream_window_pads(failed, true), "a failed route: never padded");
+    // Before a window acquires: off require, it does not wait for the generated encoder.
+    CHECK(stream_window_skips_encoder_wait(capacity, true, false),
+          "automatic: a CTC / RNN-T push window does not wait for the generated encoder");
+    CHECK(!stream_window_skips_encoder_wait(capacity, true, true), "require: a push window acquires (padded)");
+    CHECK(!stream_window_skips_encoder_wait(0, true, false), "a prebuilt bundle: a push window acquires");
+    CHECK(!stream_window_skips_encoder_wait(capacity, false, false), "TDT / EOU push windows acquire");
     // What run_encoder then decides for a 1301-row window, 1300 valid: the
     // shape check passes padded calls only, and the capacity fits.
     CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) && route_fits_capacity(require, 1301),
@@ -2598,7 +2635,7 @@ void case_transcribe_encoder_generated() {
             r.host_bytes = ggml_host;
             r.device_free_bytes = b.budget;
             const bool charged = moss::apply_coreml_encoder(r, moss::transcribe_encoder_projection(fit));
-            moss::finish_coreml_fit(r, ggml_host, 0, true);
+            moss::finish_coreml_fit(r, ggml_host, 0, b.budget);
             const std::string what = state + " at " + std::to_string(b.budget) + " bytes: ";
             CHECK(charged && r.coreml.encoder_route == "generate" && r.coreml.validated &&
                       r.coreml.bytes == no_hint.charge.resident + no_hint.charge.transient,
@@ -2961,6 +2998,7 @@ int main() {
     case_coreml_verdicts_validated();
     case_eou_full_window();
     case_underfilled_capacity();
+    case_small_window_fills_capacity();
     case_short_input_rule();
     case_transcribe_encoder();
     case_transcribe_encoder_measured_admission();

@@ -12,10 +12,12 @@ namespace parakeet::moss {
 // without it. A bundle without a readable weights file, or a backend with a
 // separate memory pool, returns "coreml-memory-estimate-unavailable".
 //
-// With options.coreml.memory_budget_bytes set, both verdicts compare against
-// that budget instead of the device's free memory (device_free_bytes reports
-// it). When the Core ML-inclusive verdict then fails and the ggml-only one
-// passes, the engine applies memory-degrade: coreml.fits is false,
+// With options.coreml.memory_budget_bytes set (a Core ML build on a device
+// that shares host memory; elsewhere it is ignored), both verdicts compare
+// against the smaller of that budget and the device's free memory
+// (device_free_bytes reports it). Memory-degrade follows the budget alone, as
+// the engine decides it: when the Core ML-inclusive total exceeds the budget
+// and the ggml-only total fits it, coreml.fits is false,
 // coreml.disabled_reason is "memory", coreml.bytes keeps the charge, and the
 // top-level verdict and host_bytes are the ggml-only ones the engine runs
 // with.

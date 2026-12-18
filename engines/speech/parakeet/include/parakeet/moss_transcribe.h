@@ -79,12 +79,21 @@ public:
     TranscribeEngine & operator=(const TranscribeEngine &) = delete;
     TranscribeResult transcribe(const float * pcm, size_t samples, int sample_rate,
                                 const TranscribeRequest & request = {}, const TranscribeProgress & progress = {});
+    // Stops the transcription in progress, and a coreml_wait() or blocking
+    // coreml_prewarm() running at the time. A cancel made before either one
+    // starts does not end it.
     void cancel() noexcept;
     int sample_rate() const noexcept;
     const char * backend_name() const noexcept;
     // True when the Core ML encoder sidecar is loaded and ready now. It loads
     // in the background, so this is false while it is generated or loaded.
     bool encoder_on_coreml() const noexcept;
+    // True while the Core ML encoder sidecar has a route (an adjacent bundle,
+    // or one generated from the GGUF) and is not ready yet: windows run on
+    // ggml until it is. False once it is ready, after it failed, and when
+    // there is none (Core ML off, no bundle and no generation, or a build
+    // without PARAKEET_COREML).
+    bool encoder_coreml_pending() const noexcept;
     // Core ML sidecar status as JSON (state, route, compute units, label,
     // timings); "{}" on builds without PARAKEET_COREML.
     std::string coreml_status_json() const;

@@ -885,11 +885,11 @@ struct ScriptedVae {
     ScriptedVaeStage * operator->() const { return scripted_vae.get(); }
 };
 
-// The request is the VAE's unit: it acquires the stage once, at entry, before
-// any text or diffusion work, and keeps that route for its whole decode even
-// when the stage becomes ready partway through. Its result says whether the
-// ggml decode was only because the stage was not ready yet.
-void test_engine_vae_acquired_at_entry(const std::filesystem::path & path) {
+// The decode is the VAE's unit: a request acquires the stage once, after its
+// diffusion and right before the decode, and keeps that route through the
+// decode. A stage that becomes ready during diffusion serves that decode; one
+// still loading then leaves the decode on ggml, reported coreml_pending.
+void test_engine_vae_acquired_before_decode(const std::filesystem::path & path) {
     ScriptedVae stage;
     stage->pending = true;
     tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
@@ -901,22 +901,26 @@ void test_engine_vae_acquired_at_entry(const std::filesystem::path & path) {
         }
         return true;
     });
-    check(acquires_at_first_step == 1 && stage->acquires == 1,
-          "a request acquires the VAE once, before its diffusion");
+    check(acquires_at_first_step == 0 && stage->acquires == 1,
+          "a request acquires the VAE once, after its diffusion");
     check(stage->last_estimate.count() > 0,
           "the acquisition carries the decode's estimated ggml time as the bounded wait's deadline");
-    check(!result.cancelled && result.vae_backend == GGML_STAGE_BACKEND && result.coreml_pending,
-          "a stage that becomes ready during diffusion leaves that request on ggml, coreml_pending");
+    check(!result.cancelled && !result.coreml_pending,
+          "a stage that becomes ready during diffusion serves that request's decode");
     check(engine.vae_on_coreml(), "the stage reports ready after that request");
 
-    stage->pending = false;
     stage->ready_now = false;
+    const auto loading = engine.generate(request("rain", SHORT_CLIP, 1));
+    check(loading.vae_backend == GGML_STAGE_BACKEND && loading.coreml_pending,
+          "a stage still loading at the decode leaves it on ggml, coreml_pending");
+
+    stage->pending = false;
     const auto permanent = engine.generate(request("rain", SHORT_CLIP, 1));
     check(permanent.vae_backend == GGML_STAGE_BACKEND && !permanent.coreml_pending,
           "a stage with no route runs on ggml without coreml_pending");
 }
 
-// A cancel ends the VAE acquisition's wait and the request before any work.
+// A cancel ends the VAE acquisition's wait and the request before its decode.
 void test_engine_cancel_during_vae_acquisition(const std::filesystem::path & path) {
     ScriptedVae stage;
     stage->block_until_cancel = true;
@@ -935,8 +939,9 @@ void test_engine_cancel_during_vae_acquisition(const std::filesystem::path & pat
         threw = true;
     }
     canceller.join();
-    check(!threw && result.cancelled && result.pcm.empty() && steps == 0,
-          "a cancel during the VAE acquisition ends the request before diffusion, strict included");
+    check(!threw && result.cancelled && result.pcm.empty() && steps > 0,
+          "a cancel during the VAE acquisition, after diffusion, ends the request before its decode, strict "
+          "included");
 }
 
 // coreml_pending reports a ggml decode that ran: a request cancelled during
@@ -1025,7 +1030,7 @@ void test_engine(const std::filesystem::path & path) {
     test_engine_progress_cancel(engine);
     test_engine_threaded_cancel(engine);
     test_engine_validation(engine);
-    test_engine_vae_acquired_at_entry(path);
+    test_engine_vae_acquired_before_decode(path);
     test_engine_cancel_during_vae_acquisition(path);
     test_engine_cancel_reports_no_pending(path);
     test_engine_status_without_a_route(path);

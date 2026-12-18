@@ -1006,9 +1006,11 @@ private:
         }
         if (op == "exp" || op == "sin" || op == "cos") {
             // round_to_dtype(libm in f64), element-wise.
-            double (*fn)(double) = op == "exp"   ? static_cast<double (*)(double)>(std::exp)
-                                   : op == "sin" ? static_cast<double (*)(double)>(std::sin)
-                                                 : static_cast<double (*)(double)>(std::cos);
+            // Lambdas, not &std::exp: taking a standard function's address is
+            // unspecified behaviour.
+            double (*fn)(double) = op == "exp"   ? +[](double v) { return std::exp(v); }
+                                   : op == "sin" ? +[](double v) { return std::sin(v); }
+                                                 : +[](double v) { return std::cos(v); };
             V x = eval(*e.args[0]);
             V o = fresh();
             if (x->dt == DType::weak) {
@@ -1356,7 +1358,7 @@ Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(c
     } catch (const EvalError & e) {
         result = e.err;
     } catch (const std::bad_alloc &) {
-        result = Error::transient("recipe: out of memory", "qvac.coreml", 12 /* ENOMEM */);
+        result = failed::exception_error(std::current_exception(), "recipe");
     }
     if (stats) {
         stats->peak_bytes = in.tracker.peak;
@@ -1402,7 +1404,7 @@ Error evaluate_patches(const Recipe & r, TensorSource & src, const std::function
     } catch (const EvalError & e) {
         return e.err;
     } catch (const std::bad_alloc &) {
-        return Error::transient("recipe: out of memory", "qvac.coreml", 12 /* ENOMEM */);
+        return failed::exception_error(std::current_exception(), "recipe");
     }
     return {};
 }

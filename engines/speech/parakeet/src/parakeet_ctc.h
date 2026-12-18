@@ -775,6 +775,11 @@ EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float *
 // owns, for CTC and RNN-T. Engine::stream_start checks the windows with the
 // same contract (model_coreml_check_stream_window).
 bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route);
+
+// acquire_encoder_route for one push-stream window. A window that cannot run
+// on the generated CTC or Unified RNN-T encoder (stream_window_skips_encoder_wait)
+// gets the ggml route without waiting; the encoder is still requested.
+EncoderRoute acquire_stream_window_route(ParakeetCtcModel & m, const std::atomic<bool> * cancel = nullptr);
 // The route only if the sidecar is ready now; requests nothing, never waits
 // (the ggml prewarm pass).
 EncoderRoute encoder_route_if_ready(ParakeetCtcModel & m);

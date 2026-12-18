@@ -2536,7 +2536,7 @@ void StreamSession::Impl::process_window(const float * window_samples, int windo
 
     // Each streaming window is its own unit: it acquires its route
     // here, so a sidecar that becomes ready is picked up at the next window.
-    const EncoderRoute route = acquire_encoder_route(engine_impl->model, &engine_impl->cancel_flag);
+    const EncoderRoute route = acquire_stream_window_route(engine_impl->model, &engine_impl->cancel_flag);
     EncoderOutputs enc_out;
     const LongFormPlan plan = resolve_long_form_plan(
         engine_impl->model, engine_impl->opts, n_mel_frames, route, true);
