@@ -91,8 +91,6 @@ The LLM engine is llama.cpp plus qvac-fabric's own additions. Any GGUF model tha
 ./build/bin/llama-server -m model.gguf -ngl 99
 ```
 
-What qvac-fabric develops and maintains on top of llama.cpp is listed in [Fabric additions to llama.cpp](#fabric-additions-to-llamacpp).
-
 ---
 
 ## Speech and Audio Engine
@@ -204,38 +202,6 @@ Model and backend coverage differ between engines; each engine's guide lists wha
 **AMD XDNA NPU.** A ggml backend (`-DGGML_XDNA=ON`, Linux) that runs part of a graph on the XDNA2 NPU of Ryzen AI processors (Strix Point, Strix Halo, Krackan) through XRT. It is built around Qwen3.5-style models from 0.8B to 9B, where single-token decode runs almost entirely on the NPU, and it also runs the EmbeddingGemma 2 embedding model. In the speech engine, [Parakeet](engines/speech/parakeet/docs/backends.md#amd-xdna-npu) and [ACE-Step](engines/speech/audiogen/docs/backends.md#amd-xdna-npu) can use it. See [ggml/src/ggml-xdna/README.md](ggml/src/ggml-xdna/README.md) for requirements, supported quantizations, `llama-server` behaviour, environment variables and troubleshooting.
 
 **Qualcomm Hexagon NPU.** Selected speech models run on the Hexagon accelerator of Snapdragon devices with `--backend hexagon`. See [Hexagon NPU (Snapdragon)](engines/speech/README.md#hexagon-npu-snapdragon).
-
----
-
-## Fabric Additions to llama.cpp
-
-These capabilities are developed and maintained in qvac-fabric.
-
-- **Cluster inference.** Run one model across GPUs on several machines over RPC (`-DGGML_RPC=ON`, one `ggml-rpc-server` per GPU on a private network). `--split-mode layer` splits layers across GPUs and overlaps prompt microbatches (pipeline parallelism). `--split-mode tensor` splits work within each layer to speed up decoding on supported models, and with 2, 4, 8 or 16 RPC devices the servers exchange partial results directly instead of through the main host. TCP works everywhere; on Linux, RDMA over RoCEv2 (`-DGGML_RPC_RDMA=ON`) is negotiated automatically and falls back to TCP. See the [RPC guide](tools/rpc/README.md) and the [multi-GPU guide](docs/multi-gpu.md).
-
-  ```bash
-  # On GPU host 1 and GPU host 2
-  ./build/bin/ggml-rpc-server -H 192.168.88.10 -p 50052 --device CUDA0
-  ./build/bin/ggml-rpc-server -H 192.168.88.11 -p 50052 --device CUDA0
-
-  # On the main host
-  ./build/bin/llama-cli -m model.gguf --rpc 192.168.88.10:50052,192.168.88.11:50052 \
-      --device RPC0,RPC1 --split-mode tensor -ngl all
-  ```
-
-- **LoRA fine-tuning.** Native [LoRA](https://arxiv.org/abs/2106.09685) training on CPU, Vulkan, Metal and CUDA, including phones and integrated GPUs, and from iOS through the `llama.swiftui` example. It has FP32, FP16, Q8 and Q4 training paths, assistant-only masked loss for instruction tuning, checkpoints with resumable training, learning-rate schedulers with warmup, and adapter merging with `llama-export-lora`. It is verified with Qwen3, Qwen3.5 and Qwen3.6 (dense and MoE), Gemma3, and Gemma4 (dense and MoE). See the [fine-tuning guide](examples/training/README.md).
-- **BitNet.** Inference and LoRA fine-tuning of [BitNet](https://arxiv.org/abs/2402.17764) ternary models through the TQ2_0 data type on CPU, Vulkan (with cooperative matrices where the device has them) and Metal, plus HuggingFace-to-GGUF conversion. The official [microsoft/BitNet](https://github.com/microsoft/BitNet) framework covers CPU and CUDA; this brings BitNet to Apple silicon, mobile GPUs (Adreno, Mali) and AMD and Intel GPUs. Example models: [bitnet_b1_58-xl](https://huggingface.co/gianni-cor/bitnet_b1_58-xl-TQ2_0) and [bitnet_b1_58-3B](https://huggingface.co/1bitLLM/bitnet_b1_58-3B).
-- **Weight prefetch for offloaded models.** `-pw/--prefetch-weights 0|1|auto` overlaps CPU-to-GPU weight transfers with compute when only part of a model fits in VRAM. `auto` (the default) enables it for fitted dense models. The scheduler also exposes prefetch, reserve-size and shared-compute-buffer APIs (`ggml_backend_sched_*`) for embedding applications.
-- **Local vector search (TurboVec).** `ggml-vector-index` is a standalone C library for on-device retrieval, separate from the llama runtime and server. It stores f32, q8 and q4 vectors and TurboVec 2-, 3- and 4-bit codes (a byte-exact port of [turbovec](https://github.com/ryancodrai/turbovec)), searches with exact top-k, ID filters and optional IVF, and persists snapshots with read-only mmap loading. Enable it with `-DGGML_VECTOR_INDEX=ON` and link `ggml::vector-index`. See the [vector index guide](docs/vector-index.md).
-- **Apple Neural Engine and AMD XDNA NPU.** See [Backends and accelerators](#backends-and-accelerators).
-
----
-
-## Relationship with llama.cpp
-
-qvac-fabric is a maintained fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and regularly synchronizes with upstream releases. The current upstream baseline is llama.cpp b12429.
-
-All standard llama.cpp functionality, models and APIs remain compatible, and the [llama.cpp documentation](https://github.com/ggml-org/llama.cpp/tree/master/docs) applies to the shared functionality.
 
 ---
 
