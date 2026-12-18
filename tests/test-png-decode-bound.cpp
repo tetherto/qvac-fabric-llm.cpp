@@ -71,6 +71,9 @@ static void * track_calloc(size_t n, size_t sz) {
 #    pragma GCC diagnostic ignored "-Wcast-qual"
 #    pragma GCC diagnostic ignored "-Wunused-function"
 #    pragma GCC diagnostic ignored "-Wmissing-declarations"
+#    if defined(__clang__)
+#        pragma clang diagnostic ignored "-Wmissing-prototypes"
+#    endif
 #endif
 #include "wuffs/wuffs-v0.4-impl.c"
 #include "wuffs/wuffs-image.c"
