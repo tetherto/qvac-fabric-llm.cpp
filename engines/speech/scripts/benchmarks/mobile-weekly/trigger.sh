@@ -14,13 +14,18 @@ readonly ALL="all"
 readonly INCOMING_RUN_PREFIX=".incoming-"
 readonly RETIRED_RUN_PREFIX=".retired-"
 
+weekly_tools_dir() {
+  if [ -f "$MOBILE_DIR/weekly.sh" ]; then echo "$MOBILE_DIR"; else echo "$MOBILE_DIR/../desktop-weekly"; fi
+}
+
 MOBILE_HOME="${MOBILE_HOME:-$HOME/speech-bench-mobile}"
 export BENCH_HOME="$MOBILE_HOME"
 export CONFIG_FILE="${CONFIG_FILE:-$MOBILE_HOME/config.env}"
-. "$MOBILE_DIR/../desktop-weekly/weekly.sh"
+. "$(weekly_tools_dir)/weekly.sh"
 
 DEVICES="$ALL"
 FAMILIES_REQUEST="$ALL"
+DOWNLOADS_DIR=""
 
 trigger_usage() {
   cat <<USAGE >&2
@@ -28,6 +33,7 @@ usage: trigger.sh [--devices a,b|all] [--families a,b|all] [--quick] [--ref BRAN
   Starts the Device Farm benchmark workflow, waits for it, and saves each phone's results and report
   under \$MOBILE_HOME/<phone>/runs/<date>[-NAME] on this machine (MOBILE_HOME defaults to ~/speech-bench-mobile).
   A run directory of that name from an earlier attempt is replaced as a whole.
+  One trigger runs at a time for a MOBILE_HOME; a second one stops at once. install-trigger.sh schedules it weekly.
   --ref  the branch or tag to benchmark; the workflow of that ref runs (default: ENGINE_BRANCH)
 USAGE
 }
@@ -142,13 +148,26 @@ report_machines() {
   done
 }
 
+clean_up_trigger() {
+  if [ -n "$DOWNLOADS_DIR" ]; then rm -rf "$DOWNLOADS_DIR"; fi
+  release_locks
+}
+
+hold_trigger_home() {
+  mkdir -p "$MOBILE_HOME"
+  take_run_lock || trigger_fail "another trigger.sh run holds $(run_lock_dir) ($(run_lock_holder))"
+  trap clean_up_trigger EXIT
+}
+
 main() {
   parse_trigger_arguments "$@"
   load_trigger_config
+  hold_trigger_home
+  keep_awake
   local request run downloads
   request="$(new_request_id)"
-  downloads="$(mktemp -d)"
-  trap "rm -rf '$downloads'" EXIT
+  DOWNLOADS_DIR="$(mktemp -d)"
+  downloads="$DOWNLOADS_DIR"
   log "dispatch $WORKFLOW on $GITHUB_REPO@$FABRIC_REF devices=$DEVICES families=$FAMILIES_REQUEST request=$request"
   dispatch_workflow "$request" || trigger_fail "could not start the workflow"
   run="$(find_run "$request")" || trigger_fail "the workflow run for $request did not appear"

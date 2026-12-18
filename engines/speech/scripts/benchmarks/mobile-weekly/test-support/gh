@@ -6,6 +6,7 @@ readonly NEWER_RUN_WITH_LONGER_REQUEST=9999
 readonly RUN_ON_ANOTHER_REF=7777
 readonly RUN_TITLE_PREFIX="speech-benchmark-mobile"
 readonly DISPATCH_RECORD="$FAKE_GH_LOG.dispatch"
+readonly HOLD_POLL_SECONDS=0.1
 
 argument_after() {
   local flag="$1"
@@ -37,10 +38,14 @@ list_runs() {
 
 download() { cp -R "$FAKE_GH_RESULTS/." "$(argument_after --dir "$@")/"; }
 
+wait_while_held() {
+  while [ -e "${FAKE_GH_HOLD:-}" ]; do sleep "$HOLD_POLL_SECONDS"; done
+}
+
 main() {
   echo "$*" >> "$FAKE_GH_LOG"
   case "$1 $2" in
-    "workflow run") remember_dispatch "$@" ;;
+    "workflow run") remember_dispatch "$@"; wait_while_held ;;
     "run list") list_runs ;;
     "run watch") return 0 ;;
     "run download") download "$@" ;;

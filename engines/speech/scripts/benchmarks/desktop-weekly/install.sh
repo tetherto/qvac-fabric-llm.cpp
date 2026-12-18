@@ -2,7 +2,6 @@
 set -uo pipefail
 
 readonly SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly CRON_TAG="# speech-bench-weekly"
 readonly DEFAULT_WEEKDAY=0
 readonly DEFAULT_HOUR=18
 readonly DEFAULT_MINUTE=0
@@ -16,6 +15,9 @@ WEEKDAY="$DEFAULT_WEEKDAY"
 HOUR="$DEFAULT_HOUR"
 MINUTE="$DEFAULT_MINUTE"
 CRON=1
+CRON_TAG="# speech-bench-weekly"
+SCHEDULED_TOOL="weekly.sh"
+HOME_VARIABLE="BENCH_HOME"
 
 usage() {
   cat <<USAGE >&2
@@ -42,6 +44,13 @@ parse_args() {
 
 integer_within() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le "$2" ]; }
 
+absolute_path() {
+  case "$1" in
+    /*) echo "$1" ;;
+    *) echo "$PWD/${1#./}" ;;
+  esac
+}
+
 validate_schedule() {
   integer_within "$WEEKDAY" "$MAX_WEEKDAY" || { echo "weekday must be 0-6" >&2; exit 2; }
   integer_within "$HOUR" "$MAX_HOUR" || { echo "hour must be 0-23" >&2; exit 2; }
@@ -54,9 +63,13 @@ installing_in_place() {
   [ "$(cd "$BENCH_HOME/tools" && pwd -P)" = "$(cd "$SOURCE_DIR" && pwd -P)" ]
 }
 
+copy_tools() { find "$SOURCE_DIR" -maxdepth 1 -type f -exec cp {} "$BENCH_HOME/tools/" \; ; }
+
+copy_extra_tools() { :; }
+
 install_tools() {
   mkdir -p "$BENCH_HOME/tools" "$BENCH_HOME/runs"
-  if ! installing_in_place; then find "$SOURCE_DIR" -maxdepth 1 -type f -exec cp {} "$BENCH_HOME/tools/" \; ; fi
+  if ! installing_in_place; then copy_tools; copy_extra_tools; fi
   chmod +x "$BENCH_HOME"/tools/*.sh
 }
 
@@ -66,7 +79,7 @@ seed_config() {
 }
 
 cron_line() {
-  echo "$MINUTE $HOUR * * $WEEKDAY BENCH_HOME=$BENCH_HOME /bin/bash $BENCH_HOME/tools/weekly.sh >> $BENCH_HOME/cron.log 2>&1 $CRON_TAG"
+  echo "$MINUTE $HOUR * * $WEEKDAY $HOME_VARIABLE=$BENCH_HOME /bin/bash $BENCH_HOME/tools/$SCHEDULED_TOOL >> $BENCH_HOME/cron.log 2>&1 $CRON_TAG"
 }
 
 other_cron_lines() {
@@ -76,7 +89,7 @@ other_cron_lines() {
 scheduler_running() {
   local pid
   pid="$(cat "$BENCH_HOME/scheduler.pid" 2>/dev/null)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | grep -q -F "$BENCH_HOME/tools/scheduler.sh"
 }
 
 stop_scheduler() {
@@ -86,9 +99,10 @@ stop_scheduler() {
 
 start_scheduler() {
   stop_scheduler
-  BENCH_HOME="$BENCH_HOME" nohup /bin/bash "$BENCH_HOME/tools/scheduler.sh" "$WEEKDAY" "$HOUR" "$MINUTE" > "$BENCH_HOME/scheduler.log" 2>&1 < /dev/null &
+  env BENCH_HOME="$BENCH_HOME" "$HOME_VARIABLE=$BENCH_HOME" SCHEDULED_TOOL="$SCHEDULED_TOOL" \
+    nohup /bin/bash "$BENCH_HOME/tools/scheduler.sh" "$WEEKDAY" "$HOUR" "$MINUTE" > "$BENCH_HOME/scheduler.log" 2>&1 < /dev/null &
   echo $! > "$BENCH_HOME/scheduler.pid"
-  echo "scheduler: no cron on this host; scheduler.sh (pid $!) runs weekly.sh on weekday $WEEKDAY at $HOUR:$MINUTE and does not survive a reboot"
+  echo "scheduler: no cron on this host; scheduler.sh (pid $!) runs $SCHEDULED_TOOL on weekday $WEEKDAY at $HOUR:$MINUTE and does not survive a reboot"
 }
 
 crontab_holds_line() {
@@ -101,18 +115,19 @@ write_crontab() {
 
 install_cron() {
   [ "$CRON" = 1 ] || return 0
-  if command -v crontab > /dev/null && write_crontab; then echo "crontab: $(cron_line)"; return 0; fi
+  if command -v crontab > /dev/null && write_crontab; then stop_scheduler; echo "crontab: $(cron_line)"; return 0; fi
   echo "crontab is missing or refused the write on this host"
   start_scheduler
 }
 
 main() {
   parse_args "$@"
+  BENCH_HOME="$(absolute_path "$BENCH_HOME")"
   validate_schedule
   install_tools
   seed_config
   install_cron
-  echo "installed in $BENCH_HOME (edit $BENCH_HOME/config.env, then try: $BENCH_HOME/tools/weekly.sh --quick --no-mail)"
+  echo "installed in $BENCH_HOME (edit $BENCH_HOME/config.env, then try: $HOME_VARIABLE=$BENCH_HOME $BENCH_HOME/tools/$SCHEDULED_TOOL --quick --no-mail)"
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

@@ -7,6 +7,12 @@ SPEECH_SUBDIR="engines/speech"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 PASS=0
+readonly NEVER_A_PID=99999999
+readonly RUN_LOCK_CONTENDERS=8
+readonly RUN_LOCK_CONTESTS=20
+export HERE
+export CONTEST_POLLS=500
+export CONTEST_POLL_SECONDS=0.02
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
@@ -165,6 +171,56 @@ check_lib_lock() {
   ok "lock is taken atomically, released once, read only from regular files, and acquisition is bounded"
 }
 
+wait_for_path() {
+  local poll
+  for (( poll = 0; poll < CONTEST_POLLS; poll++ )); do
+    if [ -e "$1" ]; then return 0; fi
+    sleep "$CONTEST_POLL_SECONDS"
+  done
+  return 1
+}
+
+wait_for_lines() {
+  local poll
+  for (( poll = 0; poll < CONTEST_POLLS; poll++ )); do
+    if [ -f "$1" ] && [ "$(wc -l < "$1")" -ge "$2" ]; then return 0; fi
+    sleep "$CONTEST_POLL_SECONDS"
+  done
+  return 1
+}
+
+contend_for_run_lock() {
+  . "$HERE/weekly.sh"
+  wait_for_path "$1/start"
+  if take_run_lock; then echo won >> "$1/results"; wait_for_path "$1/over"; else echo lost >> "$1/results"; fi
+}
+
+start_run_lock_contenders() {
+  local contender
+  for (( contender = 0; contender < RUN_LOCK_CONTENDERS; contender++ )); do
+    bash -c "$(declare -f wait_for_path contend_for_run_lock); contend_for_run_lock \"\$1\"" contender "$1" > /dev/null 2>&1 &
+  done
+}
+
+run_lock_contest() {
+  local arena="$TMP/run-lock-contest-$1"
+  mkdir -p "$arena" "$BENCH_HOME/run.lock"
+  echo "$NEVER_A_PID stale" > "$BENCH_HOME/run.lock/owner"
+  start_run_lock_contenders "$arena"
+  touch "$arena/start"
+  wait_for_lines "$arena/results" "$RUN_LOCK_CONTENDERS" || true
+  touch "$arena/over"
+  wait
+  [ "$(grep -c won "$arena/results")" = 1 ] || fail "$(grep -c won "$arena/results") of $RUN_LOCK_CONTENDERS runs took one stale run lock over"
+  [ "$(grep -c lost "$arena/results")" = "$((RUN_LOCK_CONTENDERS - 1))" ] || fail "run lock contest results: $(tr '\n' ' ' < "$arena/results")"
+  [ ! -e "$BENCH_HOME/run.lock" ] || fail "the run that took the stale lock over left it behind"
+}
+
+check_stale_run_lock_has_one_taker() {
+  local contest
+  for (( contest = 0; contest < RUN_LOCK_CONTESTS; contest++ )); do run_lock_contest "$contest"; done
+}
+
 check_run_lock() {
   take_run_lock || fail "take_run_lock on a free bench home"
   [ -f "$BENCH_HOME/run.lock/owner" ] || fail "run lock owner file missing"
@@ -172,11 +228,15 @@ check_run_lock() {
   release_run_lock
   [ ! -e "$BENCH_HOME/run.lock" ] || fail "release_run_lock left the lock"
   mkdir "$BENCH_HOME/run.lock"
-  echo "99999999 stale" > "$BENCH_HOME/run.lock/owner"
+  echo "$NEVER_A_PID stale" > "$BENCH_HOME/run.lock/owner"
   take_run_lock || fail "take_run_lock did not reclaim a stale lock"
   release_run_lock
+  check_stale_run_lock_has_one_taker
   mkdir "$BENCH_HOME/run.lock"
   echo "$$ live" > "$BENCH_HOME/run.lock/owner"
+  if take_over_stale_run_lock; then fail "a takeover decided on an outdated stale check replaced a live lock"; fi
+  [ "$(cat "$BENCH_HOME/run.lock/owner")" = "$$ live" ] || fail "a refused takeover changed the live lock's owner"
+  [ -z "$(find "$BENCH_HOME/run.lock" -name 'owner.claim.*')" ] || fail "a refused takeover left its claim behind"
   local status=0
   bash "$HERE/weekly.sh" --no-update --no-mail --label concurrent > /dev/null 2>&1 || status=$?
   [ "$status" = 1 ] || fail "a second weekly.sh did not fail fast (exit $status)"
@@ -184,7 +244,7 @@ check_run_lock() {
   [ "$(cat "$BENCH_HOME/run.lock/owner")" = "$$ live" ] || fail "second run touched the live lock"
   rm -rf "${BENCH_HOME:?}/run.lock" "${BENCH_HOME:?}/runs/$(date +%F)-concurrent"
   trap 'rm -rf "$TMP"' EXIT
-  ok "a second weekly.sh on the same bench home fails fast; stale run locks are reclaimed"
+  ok "a second weekly.sh on the same bench home fails fast; a stale run lock is taken over by exactly one of the runs that find it"
 }
 
 check_cell_signature() {
@@ -1023,7 +1083,9 @@ check_input_validation() {
 check_entry_points() {
   bash "$HERE/weekly.sh" --help > /dev/null 2>&1 || fail "weekly.sh --help"
   bash "$HERE/install.sh" --help > /dev/null 2>&1 || fail "install.sh --help"
-  BENCH_HOME="$TMP/install" bash "$HERE/install.sh" --no-cron > /dev/null || fail "install.sh --no-cron"
+  BENCH_HOME="$TMP/install" bash "$HERE/install.sh" --no-cron > "$TMP/install.log" || fail "install.sh --no-cron"
+  grep -q -F "then try: BENCH_HOME=$TMP/install $TMP/install/tools/weekly.sh --quick --no-mail" "$TMP/install.log" ||
+    fail "the printed smoke command does not name the bench home: $(cat "$TMP/install.log")"
   mkdir -p "$TMP/stubcron"
   printf '#!/bin/sh\nexit 1\n' > "$TMP/stubcron/crontab"
   chmod +x "$TMP/stubcron/crontab"

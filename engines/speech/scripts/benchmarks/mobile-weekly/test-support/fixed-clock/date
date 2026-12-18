@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+  +%w) echo "${FIXED_WEEKDAY:?}" ;;
+  +%-H) echo "${FIXED_HOUR:?}" ;;
+  +%-M) echo "${FIXED_MINUTE:?}" ;;
+  +%F) echo "${FIXED_DAY:?}" ;;
+  *) echo "fixed clock: unsupported $*" >&2; exit 2 ;;
+esac

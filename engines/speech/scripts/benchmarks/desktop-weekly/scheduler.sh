@@ -2,7 +2,9 @@
 set -uo pipefail
 
 readonly POLL_SECONDS=60
+readonly DEFAULT_SCHEDULED_TOOL="weekly.sh"
 readonly BENCH_HOME="${BENCH_HOME:-$HOME/speech-bench}"
+readonly SCHEDULED_TOOL="${SCHEDULED_TOOL:-$DEFAULT_SCHEDULED_TOOL}"
 readonly WEEKDAY="${1:?weekday 0-6}"
 readonly HOUR="${2:?hour}"
 readonly MINUTE="${3:?minute}"
@@ -20,7 +22,7 @@ ran_today() { [ "$(cat "$STAMP_FILE" 2>/dev/null)" = "$(date +%F)" ]; }
 
 run_weekly() {
   date +%F > "$STAMP_FILE"
-  /bin/bash "$BENCH_HOME/tools/weekly.sh" >> "$BENCH_HOME/cron.log" 2>&1
+  /bin/bash "$BENCH_HOME/tools/$SCHEDULED_TOOL" >> "$BENCH_HOME/cron.log" 2>&1
 }
 
 wait_and_run() {
@@ -30,5 +32,4 @@ wait_and_run() {
   done
 }
 
-echo $$ > "$BENCH_HOME/scheduler.pid"
 wait_and_run
