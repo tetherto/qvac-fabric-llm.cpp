@@ -123,8 +123,14 @@ static bool test_predictor_graph_reuse(mtmd_context * ctx, int n_embd) {
     input.embd = hidden.data();
     std::array<std::vector<int32_t>, semantic_codes.size()> expected_codes;
     std::array<std::vector<float>, semantic_codes.size()> expected_hidden;
-    for (size_t frame = 0; frame < semantic_codes.size(); ++frame) {
+    const auto set_frame = [&](size_t frame) {
         input.code0 = semantic_codes[frame];
+        for (int i = 0; i < n_embd; ++i) {
+            hidden[i] = std::sin((float) (i + frame));
+        }
+    };
+    for (size_t frame = 0; frame < semantic_codes.size(); ++frame) {
+        set_frame(frame);
         mtmd_gen_out output{};
         if (mtmd_gen_audio_process(ctx, cached_state.get(), &input, &output) != 0 ||
                 output.n_codes != codebooks || !output.embd) {
@@ -138,7 +144,7 @@ static bool test_predictor_graph_reuse(mtmd_context * ctx, int n_embd) {
     }
 
     for (size_t frame = 0; frame < semantic_codes.size(); ++frame) {
-        input.code0 = semantic_codes[frame];
+        set_frame(frame);
         auto greedy = input;
         greedy.temp = 0.0f;
         mtmd_gen_out output{};
