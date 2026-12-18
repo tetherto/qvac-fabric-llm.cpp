@@ -20,6 +20,7 @@
 #include "hvx-base.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
+#include "hvx-sigmoid.h"
 #include "hmx-queue.h"
 #include "hmx-utils.h"
 
@@ -3207,6 +3208,73 @@ static void conv2d_dw_dma_thread(const htp_thread_t * th, unsigned int nth, unsi
          ith, nth, kp->w, kp->h, kp->c, kp->n, kp->ow, kp->oh, kp->c, kp->n, first, last);
 }
 
+// The packed time axis is tiled with four extra frames on either side. Each
+// worker owns a disjoint range of channel vectors, including its VTCM space.
+static void conv2d_dw_k9_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_ops_context * octx = data;
+    const struct htp_conv2d_dw_kernel_params * kp = (const struct htp_conv2d_dw_kernel_params *) octx->kernel_params;
+    const uint32_t groups = kp->total_tasks;
+    const uint32_t first  = groups * ith / nth;
+    const uint32_t count  = groups * (ith + 1) / nth - first;
+    const uint32_t pitch  = groups * sizeof(HVX_Vector);
+    const uint32_t bytes  = count * sizeof(HVX_Vector);
+    const uint32_t offset = first * sizeof(HVX_Vector);
+    const uint32_t tile   = kp->oh_chunk;
+    HVX_Vector * in  = (HVX_Vector *) octx->ctx->vtcm_base + first * htp_dw9_tile_rows(tile);
+    HVX_Vector * out = in + (tile + 8) * count;
+    const float * weights = (const float *) (uintptr_t) octx->src[0]->data;
+
+    for (uint32_t t = 0; t < kp->w; t += tile) {
+        const uint32_t len   = MIN(tile, kp->w - t);
+        const uint32_t right = MIN(kp->w - t - len, 4u);
+        const dma_addr_t src = octx->src[1]->data + t * pitch + offset;
+        const dma_addr_t dst = octx->dst->data + t * pitch + offset;
+        // Exact input/output aliasing is safe: reload only new frames from
+        // memory and carry the last four original frames forward in VTCM.
+        if (t == 0) {
+            memset(in, 0, 4 * bytes);
+        } else {
+            memcpy(in, in + tile * count, 4 * bytes);
+        }
+        dma_queue_push(th->dma_q, dma_make_data(in + 4 * count, src), bytes, pitch, bytes, len + right);
+        if (right < 4) {
+            memset(in + (4 + len + right) * count, 0, (4 - right) * bytes);
+        }
+        dma_queue_pop(th->dma_q);
+
+        for (uint32_t g = 0; g < count; ++g) {
+            const uint32_t channel = (first + g) * 32;
+            HVX_Vector w[9];
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                w[k] = hvx_vmemu(weights + k * kp->c + channel);
+            }
+            const HVX_Vector scale = kp->post_ops >= 1
+                ? hvx_vmemu((const float *) (uintptr_t) octx->src[2]->data + channel) : Q6_V_vzero();
+            const HVX_Vector shift = kp->post_ops >= 2
+                ? hvx_vmemu((const float *) (uintptr_t) octx->src[3]->data + channel) : Q6_V_vzero();
+            for (uint32_t i = 0; i < len; ++i) {
+                // Preserve the generic CWHN kernel's four-way reduction order.
+                HVX_Vector acc[4] = { Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero() };
+                #pragma unroll
+                for (uint32_t k = 0; k < 9; ++k) {
+                    HVX_Vector prod = Q6_Vqf32_vmpy_VsfVsf(in[(i + k) * count + g], w[k]);
+                    acc[k & 3] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[k & 3], prod);
+                }
+                HVX_Vector lo = Q6_Vqf32_vadd_Vqf32Vqf32(acc[0], acc[1]);
+                HVX_Vector hi = Q6_Vqf32_vadd_Vqf32Vqf32(acc[2], acc[3]);
+                HVX_Vector y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(lo, hi));
+                if (kp->post_ops >= 1) y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y, scale));
+                if (kp->post_ops >= 2) y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y, shift));
+                if (kp->post_ops >= 3) y = hvx_vec_silu_f32(y);
+                out[i * count + g] = y;
+            }
+        }
+        dma_queue_push(th->dma_q, dma_make_data(dst, out), pitch, bytes, bytes, len);
+        dma_queue_pop(th->dma_q);
+    }
+}
+
 int op_conv_2d_dw(struct htp_ops_context * octx) {
     const struct htp_conv2d_dw_kernel_params * kp =
         (const struct htp_conv2d_dw_kernel_params *) octx->kernel_params;
@@ -3218,6 +3286,14 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
     if (kp->kernel_type <= HTP_CONV2D_DW_KERNEL_UNSUPPORTED ||
         kp->kernel_type >= HTP_CONV2D_DW_KERNEL_COUNT) {
         return HTP_STATUS_NO_SUPPORT;
+    }
+
+    if (kp->kernel_type == HTP_CONV2D_DW_KERNEL_CWHN_K9) {
+        if (kp->vtcm_size > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+        work_queue_run(octx->ctx->hvx_queue, conv2d_dw_k9_thread, octx, kp->n_hvx);
+        return HTP_STATUS_OK;
     }
 
     const uint32_t pad_rows      = (kp->pad_top_stride > 0) ? 4 : 0;

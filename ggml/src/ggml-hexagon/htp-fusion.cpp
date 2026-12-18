@@ -822,12 +822,63 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     return f;
 }
 
+// Only elide the CWHN -> [C,T] views when the entire chain is private.
+static bool dw9_private_views(const ggml_cgraph * graph, int i) {
+    if (i + 2 >= graph->n_nodes || !ggml_node_has_n_uses(graph, i, 1)) return false;
+    const auto * perm = graph->nodes[i + 1];
+    const auto * flat = graph->nodes[i + 2];
+    return perm->op == GGML_OP_PERMUTE && perm->src[0] == graph->nodes[i] &&
+           flat->op == GGML_OP_RESHAPE && flat->src[0] == perm &&
+           ((perm->flags | flat->flags) & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+           ggml_node_get_use_count(graph, i + 1) == 1 && ggml_node_get_use_count(graph, i + 2) == 1;
+}
+
+// Inference batch norm is a per-channel scale and shift. Each prefix is
+// executable on its own if the next op is in another batch or has other uses.
+static bool fuse_dw9_affine(htp_opnode & prev, const htp_opnode & cur) {
+    if (!ggml_hexagon_tensor_is_fuseable(prev.dst())) return false;
+    auto * kp = prev.kparams<htp_conv2d_dw_kernel_params>();
+    if (kp->kernel_type != HTP_CONV2D_DW_KERNEL_CWHN_K9) return false;
+
+    const auto * x = cur.src0();
+    const auto * dst = cur.dst();
+    if (kp->post_ops == 0) {
+        if (cur.opcode != HTP_OP_MUL || !x || x->op != GGML_OP_RESHAPE || x->src[0]->op != GGML_OP_PERMUTE ||
+            x->src[0]->src[0] != prev.dst() || x->data != prev.dst()->data) return false;
+    } else if (x != prev.dst() || !((kp->post_ops == 1 && cur.opcode == HTP_OP_ADD) ||
+                                    (kp->post_ops == 2 && cur.opcode == HTP_OP_UNARY_SILU))) {
+        return false;
+    }
+    if (!ggml_is_matrix(x) || x->ne[0] != kp->c || x->ne[1] != kp->w ||
+        !ggml_is_contiguous(x) || !ggml_are_same_layout(x, dst) || dst->type != GGML_TYPE_F32) return false;
+
+    // The allocator can reuse the activation at exactly the same address.
+    // The kernel retains the input halo before overwriting each channel range.
+    for (const auto * in : prev.inputs) {
+        if (in == prev.src1() && dst->data == in->data) continue;
+        if (htp_tensors_overlap(dst, in)) return false;
+    }
+    if (kp->post_ops < 2) {
+        const auto * term = cur.src1();
+        if (!term || term->type != GGML_TYPE_F32 || !ggml_is_vector(term) || term->ne[0] != kp->c ||
+            !ggml_is_contiguous(term) || htp_tensors_overlap(dst, term)) return false;
+        prev.inputs.push_back(term);
+    }
+    ++kp->post_ops;
+    prev.outputs[0] = dst;
+    prev.fused.push_back(cur.node);
+    return true;
+}
+
 void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
         ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE);
 
         const ggml_op op = node->op;
+        if (op == GGML_OP_CONV_2D_DW && dw9_private_views(graph, i)) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
         if ((op == GGML_OP_RMS_NORM || op == GGML_OP_SCALE || op == GGML_OP_REPEAT || op == GGML_OP_NORM || op == GGML_OP_GLU ||
              op == GGML_OP_UNARY    || op == GGML_OP_ADD   || op == GGML_OP_SUB    ||
              op == GGML_OP_MUL      || op == GGML_OP_DIV   || op == GGML_OP_MUL_MAT_ID ||
@@ -841,6 +892,9 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
 
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur) {
     if (!opt_opfusion) return false;
+    if (prev.opcode == HTP_OP_CONV_2D_DW && htp_fusion_enabled(HTP_FUSE_DW9_AFFINE)) {
+        return fuse_dw9_affine(prev, cur);
+    }
 
     switch (cur.opcode) {
         case HTP_OP_ADD:

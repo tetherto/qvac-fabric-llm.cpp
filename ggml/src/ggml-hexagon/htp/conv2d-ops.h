@@ -95,8 +95,14 @@ enum htp_conv2d_dw_kernel_type {
     HTP_CONV2D_DW_KERNEL_WHCN_S2_K3X3_W32, // WHCN w=32->ow=16, 3x3 s=2 p=1 d=1 (2 rows per vector)
     HTP_CONV2D_DW_KERNEL_WHCN_S2_K3X3_W64, // WHCN w=64->ow=32, 3x3 s=2 p=1 d=1 (1 vector rolling kh)
     HTP_CONV2D_DW_KERNEL_WHCN_S2_K3X3,     // WHCN aligned w%32==0 (w>=96), 3x3 s=2 p=1 d=1
+    HTP_CONV2D_DW_KERNEL_CWHN_K9,       // independent 32-channel groups across HVX workers
     HTP_CONV2D_DW_KERNEL_COUNT,
 };
+
+// One input tile (including four frames of context on each side) and one output tile.
+static inline uint32_t htp_dw9_tile_rows(uint32_t frames) {
+    return 2 * frames + 8;
+}
 
 struct htp_conv2d_dw_kernel_params {
     uint8_t  kernel_type;
@@ -125,6 +131,7 @@ struct htp_conv2d_dw_kernel_params {
     uint32_t row_src_bytes;
     uint32_t row_dst_bytes;
     uint32_t pad_top_stride;
+    uint32_t post_ops; // CWHN_K9 prefixes: 0 = plain, 1 = scale, 2 = scale + shift, 3 = also SiLU
     struct fastdiv_values div_c;
     struct fastdiv_values div_n_chunks;
 };

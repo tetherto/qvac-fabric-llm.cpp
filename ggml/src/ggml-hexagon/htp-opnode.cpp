@@ -282,6 +282,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
     } else if (node.opcode == HTP_OP_TIMESTEP_EMBEDDING) {
         const auto * kparams = node.kparams<htp_timestep_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u chk %u vtcm %u", kparams->split_cols ? "cols" : "rows", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_rows, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_CONV_2D_DW) {
+        const auto * kp = node.kparams<htp_conv2d_dw_kernel_params>();
+        snprintf(str, max_size, "%s nhvx %u tasks %u vtcm %u",
+                 kp->kernel_type == HTP_CONV2D_DW_KERNEL_CWHN_K9 ? "dw9" : "dw",
+                 (unsigned int) kp->n_hvx, kp->total_tasks, kp->vtcm_size);
     } else if (node.opcode == HTP_OP_CONV_2D) {
         const auto * kparams = node.kparams<htp_conv2d_kernel_params>();
         snprintf(str, max_size, "%s rt %u/%u ct %u nhvx %u vtcm %u",
