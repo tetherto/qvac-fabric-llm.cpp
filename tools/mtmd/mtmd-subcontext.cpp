@@ -680,6 +680,14 @@ static void copy_gen_state_out(ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_tensor_set(dst, tmp.data(), 0, tmp.size());
 }
 
+const mtmd_subctx_gen_state * mtmd_subcontext::qwen3tts_decoder_state(const mtmd_subctx_encode_params & params) const {
+    if (params.gen_process != MTMD_SUBCTX_GEN_PROCESS_GEN_WAV || !params.gen_state) {
+        return nullptr;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends.backend));
+    return reg && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0 ? params.gen_state : nullptr;
+}
+
 mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
     auto st = std::make_unique<mtmd_subctx_gen_state>();
     st->rng.seed(seed == UINT32_MAX ? std::random_device{}() : seed);
@@ -2368,7 +2376,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         }
                     }
                     set_input_i32("inp_codes", codes);
-                    set_gen_state_in();
+                    if (!qwen3tts_decoder_state(*params)) {
+                        set_gen_state_in();
+                    }
                 } else {
                     std::vector<int32_t> code0 = { params->code0 };
                     set_input_i32("inp_code0", code0);

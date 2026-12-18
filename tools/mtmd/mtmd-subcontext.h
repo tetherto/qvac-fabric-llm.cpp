@@ -252,6 +252,7 @@ struct mtmd_subcontext {
 
     // seed UINT32_MAX means random, free the result with delete
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
+    const mtmd_subctx_gen_state * qwen3tts_decoder_state(const mtmd_subctx_encode_params & params) const;
 
 private:
     void init_qwen3tts_coreml(const mtmd_subctx_params & params);

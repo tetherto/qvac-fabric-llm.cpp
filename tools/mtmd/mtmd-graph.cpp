@@ -1169,7 +1169,8 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const int64_t wav_frames = gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV
                     ? params->codes->size() / n_codes : 1;
                 builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, wav_frames,
-                                                                  params && params->split_dac, compute_meta);
+                                                                  params && params->split_dac,
+                                                                  params ? ctx->qwen3tts_decoder_state(*params) : nullptr, compute_meta);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {
