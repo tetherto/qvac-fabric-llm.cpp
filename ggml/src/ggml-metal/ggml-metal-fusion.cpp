@@ -156,6 +156,19 @@ static int ggml_metal_fusion_raw_span(
 
 // ---- pattern checks ------------------------------------------------------
 
+// true if t is one of the first n nodes of the pattern. ggml_can_fuse_subgraph accepts an intermediate whose uses are
+// all inside the pattern, but a fused kernel never writes the intermediates, so an operand read from memory must not be
+// one of them (e.g. AdaLN's norm(x)*scale + norm(x))
+static bool ggml_metal_fusion_is_pattern_node(const ggml_tensor * const * nodes, int n, const ggml_tensor * t) {
+    for (int i = 0; i < n; i++) {
+        if (nodes[i] == t) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
 // width, be contiguous rows, and the fused outputs must stay F32
 static bool ggml_metal_fusion_check_norm(
@@ -187,6 +200,11 @@ static bool ggml_metal_fusion_check_norm(
     for (int j = 1; j < (int) fusion->ops.size(); j++) {
         // the fused MUL/ADD must read the previous node as src0
         if (nodes[j]->src[0] != nodes[j - 1]) {
+            return false;
+        }
+
+        // the weight/bias is read from memory, so it must not be an elided node of this pattern
+        if (ggml_metal_fusion_is_pattern_node(nodes, j, nodes[j]->src[1])) {
             return false;
         }
 
@@ -645,6 +663,11 @@ static bool ggml_metal_fusion_check_add_chain(
             return false;
         }
 
+        // the fused kernel reads every src1 from memory, so none may be an elided node of this pattern
+        if (ggml_metal_fusion_is_pattern_node(nodes, j, nodes[j]->src[1])) {
+            return false;
+        }
+
         if (!ggml_are_same_layout(nodes[j]->src[1], nodes[j - 1]->src[1])) {
             return false;
         }
@@ -1020,6 +1043,11 @@ static bool ggml_metal_fusion_check_rms_norm_gate(
         return false;
     }
 
+    // the kernel reads the weight and the gate from memory, so neither may be the elided norm or weighted norm
+    if (ggml_metal_fusion_is_pattern_node(nodes, 2, w) || ggml_metal_fusion_is_pattern_node(nodes, 2, z)) {
+        return false;
+    }
+
     int raw_idxs[GGML_METAL_FUSION_MAX];
     if (ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs) == 0) {
         return false;
@@ -1086,7 +1114,8 @@ static bool ggml_metal_fusion_check_rms_norm_fwht(
         x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(x) && ggml_is_contiguous(mul) && ggml_is_contiguous(w) &&
         ggml_are_same_shape(mul, norm) && ggml_are_same_shape(mul, mul_s) &&
-        w->ne[0] == x->ne[0] && ggml_nrows(w) == 1 && n >= GGML_METAL_FWHT_TG_MIN_N;
+        w->ne[0] == x->ne[0] && ggml_nrows(w) == 1 && n >= GGML_METAL_FWHT_TG_MIN_N &&
+        w != norm; // the kernel reads the weight from memory, and the norm is elided
 
     if (!ok) {
         return false;
@@ -1853,7 +1882,9 @@ static bool ggml_metal_fusion_check_rms_norm_mul_mv(
     }
 
     // a single weight row of the norm width
-    if (w->type != GGML_TYPE_F32 || w->ne[0] != norm->ne[0] || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+    // the kernel reads the weight from memory, so it must not be the elided norm
+    if (w == norm || w->type != GGML_TYPE_F32 || w->ne[0] != norm->ne[0] || ggml_nrows(w) != 1 ||
+        !ggml_is_contiguous(w)) {
         return false;
     }
 
@@ -1917,7 +1948,9 @@ static bool ggml_metal_fusion_check_rms_norm_mul_mv_glu(
         return false;
     }
 
-    if (w->type != GGML_TYPE_F32 || w->ne[0] != norm->ne[0] || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+    // the kernel reads the weight from memory, so it must not be the elided norm
+    if (w == norm || w->type != GGML_TYPE_F32 || w->ne[0] != norm->ne[0] || ggml_nrows(w) != 1 ||
+        !ggml_is_contiguous(w)) {
         return false;
     }
 
@@ -1997,7 +2030,8 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
         return false;
     }
 
-    if (w->type != GGML_TYPE_F32 || w->ne[0] != ne0 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+    // the kernel reads the weight from memory, so it must not be the elided norm
+    if (w == norm || w->type != GGML_TYPE_F32 || w->ne[0] != ne0 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
         return false;
     }
 
