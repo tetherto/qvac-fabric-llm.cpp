@@ -28,6 +28,7 @@ struct htp_copy_convert_params {
 struct htp_copy_strided_params {
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne02_ne01;
+    uint32_t transpose_f32_f16;
 };
 
 struct htp_copy_reshape_params {

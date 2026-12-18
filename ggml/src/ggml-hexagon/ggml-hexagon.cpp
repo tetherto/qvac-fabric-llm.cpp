@@ -3634,6 +3634,7 @@ static constexpr uint32_t HEXAGON_STRIDED_CONVERT_SCHED_MAX_ELEMS = 8192;
 
 static bool ggml_hexagon_cpy_beats_cpu_fallback(const struct htp_copy_kernel_params & kparams) {
     return kparams.kernel_type != HTP_COPY_KERNEL_STRIDED_CONVERT ||
+           kparams.u.strided.transpose_f32_f16 ||
            kparams.total_elems <= HEXAGON_STRIDED_CONVERT_SCHED_MAX_ELEMS;
 }
 
