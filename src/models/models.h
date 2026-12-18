@@ -3002,6 +3002,8 @@ struct llama_model_clef : public llama_model_qwen35 {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+class llm_graph_input_qwen4exp_ple_ragged;
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
@@ -3095,6 +3097,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
 
+        // the column tables of the ragged PLE conv depend on the ubatch only: one input for all the PLE layers
+        llm_graph_input_qwen4exp_ple_ragged * ple_ragged = nullptr;
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
@@ -3111,6 +3116,15 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * emb,
                     ggml_tensor * hidden,
+                            int   il);
+
+        // the dilated PLE conv of a ragged ubatch (seqs of different lengths), with its rollback windows stored
+        ggml_tensor * build_ple_conv_ragged(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * x,
+                        int64_t   hist,
+                        int64_t   kern,
+                        int64_t   dil,
                             int   il);
 
         // returns pair of qkv, z

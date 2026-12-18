@@ -7602,7 +7602,7 @@ int64_t ggml_gated_delta_net_rec_size(int64_t S_k, int64_t H_k, int64_t S_v, int
     return GGML_PAD(K * (S_k * H_k + S_v * H_v + G * H_v + H_v), 4);
 }
 
-struct ggml_tensor * ggml_gated_delta_net_deferred(
+static struct ggml_tensor * ggml_gated_delta_net_deferred_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
@@ -7614,7 +7614,8 @@ struct ggml_tensor * ggml_gated_delta_net_deferred(
         struct ggml_tensor  * rec_idx,
         struct ggml_tensor  * dt,
         struct ggml_tensor  * a,
-        int64_t               K) {
+        int64_t               K,
+        bool                  ragged) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
@@ -7633,26 +7634,30 @@ struct ggml_tensor * ggml_gated_delta_net_deferred(
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];
     const int64_t n_tokens = v->ne[2];
-    const int64_t n_seqs   = v->ne[3];
+    const int64_t n_seqs_x = v->ne[3];     // the sequence axis of the inputs: 1 if ragged
+    const int64_t n_seqs   = state->ne[3]; // the sequences
     const int64_t G        = g->ne[0];
 
     GGML_ASSERT(S_k == S_v);
     GGML_ASSERT(H % H_k == 0 && H % q->ne[1] == 0);
     GGML_ASSERT(q->ne[2] == n_tokens && k->ne[2] == n_tokens);
-    GGML_ASSERT(q->ne[3] == n_seqs && k->ne[3] == n_seqs);
+    GGML_ASSERT(q->ne[3] == n_seqs_x && k->ne[3] == n_seqs_x);
+    GGML_ASSERT(ragged ? n_seqs_x == 1 : n_seqs_x == n_seqs);
     GGML_ASSERT(G == 1 || G == S_v);
     GGML_ASSERT(beta->ne[0] == 1);
     GGML_ASSERT(K >= 1);
 
-    GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H && state->ne[3] == n_seqs);
+    GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H);
     // the state rows of one sequence must be contiguous (the base is read and written in place)
     GGML_ASSERT(state->nb[2] == (size_t) S_v * state->nb[1]);
 
     const int64_t n_rec = ggml_gated_delta_net_rec_size(S_k, H_k, S_v, H, G, K);
     GGML_ASSERT(rec->ne[0] == n_rec && rec->ne[2] == 1 && rec->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (rec_idx->ne[0] == 3 || rec_idx->ne[0] == 3 + 2*K) && ggml_nrows(rec_idx) == n_seqs);
+    // a ragged row ends with {tok_off, n_tok}
+    const int64_t n_idx = rec_idx->ne[0] - (ragged ? 2 : 0);
+    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (n_idx == 3 || n_idx == 3 + 2*K) && ggml_nrows(rec_idx) == n_seqs);
 
-    const int64_t n_attn = S_v * H * n_tokens * n_seqs;
+    const int64_t n_attn = S_v * H * n_tokens * n_seqs_x;
     const int64_t n_base = S_v * S_v * H * n_seqs;
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_attn + n_base);
@@ -7668,6 +7673,7 @@ struct ggml_tensor * ggml_gated_delta_net_deferred(
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
     ggml_set_op_params_i32(result, 1, dt ? 1 : 0);
+    ggml_set_op_params_i32(result, 2, ragged ? 1 : 0);
 
     result->op     = GGML_OP_GATED_DELTA_NET_DEFERRED;
     result->src[0] = q;
@@ -7684,7 +7690,84 @@ struct ggml_tensor * ggml_gated_delta_net_deferred(
     return result;
 }
 
+struct ggml_tensor * ggml_gated_delta_net_deferred(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * rec,
+        struct ggml_tensor  * rec_idx,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        int64_t               K) {
+    return ggml_gated_delta_net_deferred_impl(ctx, q, k, v, g, beta, state, rec, rec_idx, dt, a, K, false);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_deferred_ragged(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * rec,
+        struct ggml_tensor  * rec_idx,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        int64_t               K) {
+    return ggml_gated_delta_net_deferred_impl(ctx, q, k, v, g, beta, state, rec, rec_idx, dt, a, K, true);
+}
+
 // ggml_gdn_conv_deferred
+
+static struct ggml_tensor * ggml_gdn_conv_deferred_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * hist,
+        struct ggml_tensor  * rec_idx,
+        int64_t               K,
+        int64_t               n_norm,
+        int64_t               head_dim,
+        float                 eps,
+        bool                  ragged) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && hist->type == GGML_TYPE_F32);
+    GGML_ASSERT(rec_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && ggml_is_contiguous(w) && ggml_is_contiguous_rows(hist));
+
+    const int64_t C        = x->ne[0];
+    const int64_t n_seqs_x = x->ne[2];     // the sequence axis of the input: 1 if ragged
+    const int64_t n_seqs   = ggml_nrows(rec_idx);
+    const int64_t d_conv   = w->ne[0];
+
+    GGML_ASSERT(x->ne[3] == 1 && w->ne[1] == C && d_conv >= 2);
+    GGML_ASSERT(ragged ? n_seqs_x == 1 : n_seqs_x == n_seqs);
+    GGML_ASSERT(K >= 1 && head_dim >= 1 && n_norm >= 0 && n_norm * head_dim <= C);
+    GGML_ASSERT(hist->ne[0] == (K + d_conv - 1) * C && hist->ne[2] == 1 && hist->ne[3] == 1);
+    // a ragged row ends with {tok_off, n_tok}
+    const int64_t n_idx = rec_idx->ne[0] - (ragged ? 2 : 0);
+    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (n_idx == 3 || n_idx == 3 + 2*K));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, x->ne[1], n_seqs_x);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_norm);
+    ggml_set_op_params_i32(result, 2, (int32_t) head_dim);
+    ggml_set_op_params_f32(result, 3, eps);
+    ggml_set_op_params_i32(result, 4, ragged ? 1 : 0);
+
+    result->op     = GGML_OP_GDN_CONV_DEFERRED;
+    result->src[0] = x;
+    result->src[1] = w;
+    result->src[2] = hist;
+    result->src[3] = rec_idx;
+
+    return result;
+}
 
 struct ggml_tensor * ggml_gdn_conv_deferred(
         struct ggml_context * ctx,
@@ -7696,33 +7779,20 @@ struct ggml_tensor * ggml_gdn_conv_deferred(
         int64_t               n_norm,
         int64_t               head_dim,
         float                 eps) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && hist->type == GGML_TYPE_F32);
-    GGML_ASSERT(rec_idx->type == GGML_TYPE_I32);
-    GGML_ASSERT(x->nb[0] == sizeof(float) && ggml_is_contiguous(w) && ggml_is_contiguous_rows(hist));
+    return ggml_gdn_conv_deferred_impl(ctx, x, w, hist, rec_idx, K, n_norm, head_dim, eps, false);
+}
 
-    const int64_t C      = x->ne[0];
-    const int64_t n_seqs = x->ne[2];
-    const int64_t d_conv = w->ne[0];
-
-    GGML_ASSERT(x->ne[3] == 1 && w->ne[1] == C && d_conv >= 2);
-    GGML_ASSERT(K >= 1 && head_dim >= 1 && n_norm >= 0 && n_norm * head_dim <= C);
-    GGML_ASSERT(hist->ne[0] == (K + d_conv - 1) * C && hist->ne[2] == 1 && hist->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(rec_idx) && (rec_idx->ne[0] == 3 || rec_idx->ne[0] == 3 + 2*K) && ggml_nrows(rec_idx) == n_seqs);
-
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, x->ne[1], n_seqs);
-
-    ggml_set_op_params_i32(result, 0, (int32_t) K);
-    ggml_set_op_params_i32(result, 1, (int32_t) n_norm);
-    ggml_set_op_params_i32(result, 2, (int32_t) head_dim);
-    ggml_set_op_params_f32(result, 3, eps);
-
-    result->op     = GGML_OP_GDN_CONV_DEFERRED;
-    result->src[0] = x;
-    result->src[1] = w;
-    result->src[2] = hist;
-    result->src[3] = rec_idx;
-
-    return result;
+struct ggml_tensor * ggml_gdn_conv_deferred_ragged(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * hist,
+        struct ggml_tensor  * rec_idx,
+        int64_t               K,
+        int64_t               n_norm,
+        int64_t               head_dim,
+        float                 eps) {
+    return ggml_gdn_conv_deferred_impl(ctx, x, w, hist, rec_idx, K, n_norm, head_dim, eps, true);
 }
 
 // ggml_ssm_conv_ragged

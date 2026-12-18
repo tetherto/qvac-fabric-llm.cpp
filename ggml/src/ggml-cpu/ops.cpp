@@ -13189,7 +13189,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
     const int64_t S_v      = nev0;
     const int64_t H        = nev1;
     const int64_t n_tokens = nev2;
-    const int64_t n_seqs   = nev3;
+    const int64_t n_seqs   = nev3; // the sequence axis of the inputs: 1 if ragged
     const int64_t S_k      = nek0;
     const int64_t H_k      = nek1;
     const int64_t G        = neg0;
@@ -13197,13 +13197,14 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
     const bool kda = (G == S_v);
 
     const int64_t K = ggml_get_op_params_i32(dst, 0);
-    const int64_t R = MIN(n_tokens, K);    // rows recorded by this call
 
     // raw gates: g = softplus(g + dt) * a, beta = sigmoid(beta)
     const bool    gates = ggml_get_op_params_i32(dst, 1) != 0;
     const float * dt_d  = gates ? (const float *) dst->src[8]->data : nullptr;
     const float * a_d   = gates ? (const float *) dst->src[9]->data : nullptr;
-    const int64_t t_base = n_tokens - R;   // the new base is the state after t_base tokens
+
+    // ragged: the tokens of a seq are [tok_off, tok_off + n_tok) of the inputs, the last two entries of its rec_idx row
+    const bool ragged = ggml_get_op_params_i32(dst, 2) != 0;
 
     // record offsets (floats) within one record row
     const int64_t rec_v = K * S_k * H_k;
@@ -13220,7 +13221,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
 
     // the tree layout of rec_idx: {pending, read_row, write_row, path[K], parents[K]}
     const int64_t n_idx = src_idx->ne[0];
-    const bool    tree  = n_idx > 3;
+    const bool    tree  = n_idx - (ragged ? 2 : 0) > 3;
 
     std::vector<int64_t> anc; // the ancestors of a tree token
 
@@ -13260,10 +13261,22 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
 
         const int32_t * idx = (const int32_t *) src_idx->data + n_idx * iv3;
 
+        // the input sequence and first token of this seq, and its token count
+        const int64_t i3   = ragged ? 0 : iv3;
+        const int64_t tok0 = ragged ? idx[n_idx - 2] : 0;
+        const int64_t ntok = ragged ? idx[n_idx - 1] : n_tokens;
+
+        // the token ranges of the seqs: in order, disjoint, within the inputs (ggml_gated_delta_net_deferred_ragged)
+        GGML_ASSERT(tok0 >= 0 && ntok >= 1 && tok0 + ntok <= n_tokens);
+        GGML_ASSERT(!ragged || iv3 == 0 || tok0 >= (int64_t) idx[n_idx - 2 - n_idx] + idx[n_idx - 1 - n_idx]);
+
+        const int64_t R      = MIN(ntok, K); // rows recorded by this call
+        const int64_t t_base = ntok - R;     // the new base is the state after t_base tokens
+
         // the recorded row of replay step r, and the token whose state token t continues
         const auto path_row = [&](int64_t r) -> int64_t { return tree ? idx[3 + r] : r; };
         // a block of more than K tokens is a chain: its base is the state at t_base, which only a chain reaches
-        const auto parent   = [&](int64_t t) -> int64_t { return tree && n_tokens <= K ? idx[3 + K + t] : t - 1; };
+        const auto parent   = [&](int64_t t) -> int64_t { return tree && ntok <= K ? idx[3 + K + t] : t - 1; };
 
         // bring the base up to date with the rows of the previous call that were kept
         const float * rec_in  = (const float *) ((const char *) src_rec->data + idx[1] * src_rec->nb[1]);
@@ -13281,14 +13294,15 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
         }
 
         float * base_out = base_out_base + (iv3 * H + iv1) * S_v * S_v;
-        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        float * attn_data = attn_out_base + ((i3 * n_tokens + tok0) * H + iv1) * S_v;
 
         // the k, v, gate and beta of token t, the gates activated for raw ones
         const auto token = [&](int64_t t, const float *& k_d, const float *& v_d, const float *& g_d, float & g_act, float & beta_val) {
-            k_d      = (const float *)((const char *)src_k->data + iv3 * nbk3 + t * nbk2 + ik1 * nbk1);
-            v_d      = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-            beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            g_d      =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            t += tok0;
+            k_d      = (const float *)((const char *)src_k->data + i3 * nbk3 + t * nbk2 + ik1 * nbk1);
+            v_d      = (const float *)((const char *)src_v->data + i3 * nbv3 + t * nbv2 + iv1 * nbv1);
+            beta_val = *(const float *)((const char *)src_beta->data + i3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            g_d      =  (const float *)((const char *)src_g->data    + i3 * nbg3 + t * nbg2 + iv1 * nbg1);
             if (gates) {
                 const float x = g_d[0] + dt_d[iv1];
                 g_act    = ((x > 20.0f) ? x : logf(1.0f + expf(x))) * a_d[iv1];
@@ -13297,7 +13311,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
             }
         };
 
-        for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t t = 0; t < ntok; t++) {
             if (t == t_base) {
                 memcpy(base_out, s, S_v * S_v * sizeof(float));
             }
@@ -13319,7 +13333,7 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
                 }
             }
 
-            const float * q_d = (const float *)((const char *)src_q->data + iv3 * nbq3 + t * nbq2 + iq1 * nbq1);
+            const float * q_d = (const float *)((const char *)src_q->data + i3 * nbq3 + (tok0 + t) * nbq2 + iq1 * nbq1);
             const float * k_d;
             const float * v_d;
             const float * g_d;
@@ -13354,8 +13368,9 @@ static void ggml_compute_forward_gated_delta_net_deferred_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
+    // one task per (seq, head): the seqs are the state's (the inputs have one sequence axis if ragged)
     const ggml_tensor * V = dst->src[2];
-    const int64_t nr = V->ne[1] * V->ne[3];
+    const int64_t nr = V->ne[1] * dst->src[5]->ne[3];
 
     const int nth = params->nth;
     const int ith = params->ith;
@@ -13395,8 +13410,7 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
     const ggml_tensor * src_idx  = dst->src[3];
 
     const int64_t C        = src_x->ne[0];
-    const int64_t n_tokens = src_x->ne[1];
-    const int64_t n_seqs   = src_x->ne[2];
+    const int64_t n_seqs   = ggml_nrows(src_idx);
     const int64_t d_conv   = src_w->ne[0];
     const int64_t n_win    = d_conv - 1;
 
@@ -13405,9 +13419,11 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
     const int64_t head_dim = ggml_get_op_params_i32(dst, 2);
     const float   eps      = ggml_get_op_params_f32(dst, 3);
 
+    // ragged: the tokens of a seq are [tok_off, tok_off + n_tok) of the input, the last two entries of its rec_idx row
+    const bool    ragged   = ggml_get_op_params_i32(dst, 4) != 0;
+
     GGML_ASSERT(C % head_dim == 0);
 
-    const int64_t R = MIN(n_tokens, K);
     const int64_t n_heads = C / head_dim;
 
     // one task per (seq, head of head_dim channels): the conv is per channel and the norm per head
@@ -13424,9 +13440,20 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
         const int64_t c0 = ih * head_dim;
 
         const int64_t   n_idx = src_idx->ne[0];
-        const bool      tree  = n_idx > 3; // {pending, read_row, write_row, path[K], parents[K]}
+        const bool      tree  = n_idx - (ragged ? 2 : 0) > 3; // {pending, read_row, write_row, path[K], parents[K]}
         const int32_t * idx   = (const int32_t *) src_idx->data + n_idx * is;
         const int64_t pending = MAX(0, MIN((int64_t) idx[0], K));
+
+        // the input sequence and first token of this seq, and its token count
+        const int64_t i2       = ragged ? 0 : is;
+        const int64_t tok0     = ragged ? idx[n_idx - 2] : 0;
+        const int64_t n_tokens = ragged ? idx[n_idx - 1] : src_x->ne[1];
+
+        // the token ranges of the seqs: in order, disjoint, within the input (ggml_gdn_conv_deferred_ragged)
+        GGML_ASSERT(tok0 >= 0 && n_tokens >= 1 && tok0 + n_tokens <= src_x->ne[1]);
+        GGML_ASSERT(!ragged || is == 0 || tok0 >= (int64_t) idx[n_idx - 2 - n_idx] + idx[n_idx - 1 - n_idx]);
+
+        const int64_t R = MIN(n_tokens, K);
 
         const float * h_in  = (const float *) ((const char *) src_hist->data + idx[1] * src_hist->nb[1]);
               float * h_out = (float *)       ((char *)       src_hist->data + idx[2] * src_hist->nb[1]);
@@ -13447,7 +13474,7 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
             if (i < n_win) {
                 return h_in[win_col(i) * C + c];
             }
-            return *(const float *) ((const char *) src_x->data + (i - n_win) * src_x->nb[1] + is * src_x->nb[2] + c * sizeof(float));
+            return *(const float *) ((const char *) src_x->data + (tok0 + i - n_win) * src_x->nb[1] + i2 * src_x->nb[2] + c * sizeof(float));
         };
 
         // the column index (as ci) of the input s steps back from token t along its path: a token index while it
@@ -13461,7 +13488,7 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
         };
 
         for (int64_t t = 0; t < n_tokens; ++t) {
-            float * y = (float *) ((char *) dst->data + t * dst->nb[1] + is * dst->nb[2]) + c0;
+            float * y = (float *) ((char *) dst->data + (tok0 + t) * dst->nb[1] + i2 * dst->nb[2]) + c0;
 
             for (int64_t c = 0; c < head_dim; ++c) {
                 float sum = 0.0f;
@@ -15461,6 +15488,14 @@ void ggml_compute_forward_lightning_indexer(
     // row range for this thread
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
+
+    // every entry of k_rows is a row of k, the padding of a list too (as for ggml_get_rows): a row past k is out of
+    // bounds on every backend, so the reference rejects it
+    if (k_rows) {
+        for (int ik = ir0; ik < ir1; ++ik) {
+            GGML_ASSERT(k_rows[ik] >= 0 && k_rows[ik] < k->ne[2]);
+        }
+    }
 
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {

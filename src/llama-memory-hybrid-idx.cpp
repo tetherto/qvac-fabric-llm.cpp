@@ -127,7 +127,12 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                if (unified && get_mem_recr()->rs_ragged) {
+                    // sequences of different lengths share a ubatch (the attention cache takes any ubatch when unified)
+                    ubatch = balloc.split_ragged(n_ubatch, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                } else {
+                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                }
             }
 
             if (ubatch.n_tokens == 0) {
@@ -640,7 +645,12 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
     if (kpool_track()) {
-        mem->kpool_layout_update();
+        // the reserve takes the largest pool count whatever the layout holds, so it only builds a layout when there is none:
+        // a re-plan in the middle of a decode (a new graph shape) would otherwise group the cells of a tree verify, which
+        // apply() keeps out of the layout, and set_input_kpool() would then find more pools than kpool_build_state() counted
+        if (!mem->kpool_layout_ready()) {
+            mem->kpool_layout_update();
+        }
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();

@@ -9218,6 +9218,24 @@ static std::string var_to_str(gdn_cache_state_src src) {
 
 // rec_idx of the deferred gated delta net ops: {pending, read_row, write_row} per seq, with tree the replay path and the
 // parents of the block's tokens after it (random: path rows below K, parents[t] in [-1, t))
+static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree);
+
+// the ragged rec_idx: the row of gdn_deferred_rec_idx followed by {tok_off, n_tok} of each seq
+static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, const std::vector<int64_t> & seq_lens, int64_t K, bool tree) {
+    const int64_t n_seqs = (int64_t) seq_lens.size();
+    const int64_t n_idx  = tree ? 3 + 2*K : 3;
+    const std::vector<int32_t> base = gdn_deferred_rec_idx(rng, n_seqs, K, tree);
+    std::vector<int32_t> idx((n_idx + 2) * n_seqs);
+    int64_t off = 0;
+    for (int64_t s = 0; s < n_seqs; ++s) {
+        std::copy_n(base.data() + n_idx*s, n_idx, idx.data() + (n_idx + 2)*s);
+        idx[(n_idx + 2)*s + n_idx + 0] = (int32_t) off;
+        idx[(n_idx + 2)*s + n_idx + 1] = (int32_t) seq_lens[s];
+        off += seq_lens[s];
+    }
+    return idx;
+}
+
 static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree) {
     const int64_t n_idx = tree ? 3 + 2*K : 3;
     std::vector<int32_t> idx(n_idx * n_seqs);
@@ -9252,6 +9270,7 @@ struct test_gated_delta_net_deferred : public test_case {
     const bool    gates;
     const gdn_cache_state_src state_src; // with fuse_cache: the state may be read from the cache
     const bool    tree; // the tree layout of rec_idx: a replay path and the parents of the block's tokens
+    const std::vector<int64_t> seq_lens; // ragged (ggml_gated_delta_net_deferred_ragged): the token counts of the seqs
 
     ggml_tensor * cpy_node = nullptr;
     ggml_tensor * out_node = nullptr;
@@ -9262,16 +9281,19 @@ struct test_gated_delta_net_deferred : public test_case {
         return VARS_TO_STR9(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, K, fuse_cache) +
             (gates ? ",gates=1" : "") +
             (state_src != GDN_STATE_SEPARATE ? ",state_src=" + var_to_str(state_src) : "") +
-            (tree ? ",tree=1" : "");
+            (tree ? ",tree=1" : "") +
+            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens));
     }
 
     test_gated_delta_net_deferred(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 2, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
             int v_repeat = 1, bool kda = false, int64_t K = 4, bool fuse_cache = false, bool gates = false,
-            gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false)
+            gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {})
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree) {
+          v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree),
+          seq_lens(std::move(seq_lens)) {
         GGML_ASSERT(fuse_cache || state_src == GDN_STATE_SEPARATE);
+        GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
     }
 
     // only the Vulkan match rejects a state that the cache write overlaps in part
@@ -9298,9 +9320,15 @@ struct test_gated_delta_net_deferred : public test_case {
         const int64_t H   = head_count * v_repeat;
         const int64_t G   = kda ? S : 1;
 
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, S, H_k, n_seq_tokens, n_seqs);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, S, H_k, n_seq_tokens, n_seqs);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type, S, H,   n_seq_tokens, n_seqs);
+        // ragged: all the tokens in one sequence axis
+        const bool    ragged = !seq_lens.empty();
+        const int64_t n_seqs_x       = ragged ? 1 : n_seqs;
+        const int64_t n_seq_tokens_x = ragged ? std::accumulate(seq_lens.begin(), seq_lens.end(), (int64_t) 0) : n_seq_tokens;
+        const int64_t n_seq_tokens   = n_seq_tokens_x;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, S, H_k, n_seq_tokens, n_seqs_x);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, S, H_k, n_seq_tokens, n_seqs_x);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type, S, H,   n_seq_tokens, n_seqs_x);
         ggml_set_name(q, "q");
         ggml_set_name(k, "k");
         ggml_set_name(v, "v");
@@ -9308,19 +9336,19 @@ struct test_gated_delta_net_deferred : public test_case {
         ggml_tensor * beta;
         if (gates && !kda) {
             // strided gate views, as when the input projections are one matmul
-            ggml_tensor * proj = ggml_new_tensor_3d(ctx, type, 2 * H + 7, n_seq_tokens, n_seqs);
+            ggml_tensor * proj = ggml_new_tensor_3d(ctx, type, 2 * H + 7, n_seq_tokens, n_seqs_x);
             ggml_set_name(proj, "proj");
             const size_t es = ggml_element_size(proj);
-            beta = ggml_view_4d(ctx, proj, 1, H, n_seq_tokens, n_seqs, es, proj->nb[1], proj->nb[2], 3 * es);
-            g    = ggml_view_4d(ctx, proj, 1, H, n_seq_tokens, n_seqs, es, proj->nb[1], proj->nb[2], (3 + H) * es);
+            beta = ggml_view_4d(ctx, proj, 1, H, n_seq_tokens, n_seqs_x, es, proj->nb[1], proj->nb[2], 3 * es);
+            g    = ggml_view_4d(ctx, proj, 1, H, n_seq_tokens, n_seqs_x, es, proj->nb[1], proj->nb[2], (3 + H) * es);
         } else {
-            g    = ggml_new_tensor_4d(ctx, type, G, H, n_seq_tokens, n_seqs);
-            beta = ggml_new_tensor_4d(ctx, type, 1, H, n_seq_tokens, n_seqs);
+            g    = ggml_new_tensor_4d(ctx, type, G, H, n_seq_tokens, n_seqs_x);
+            beta = ggml_new_tensor_4d(ctx, type, 1, H, n_seq_tokens, n_seqs_x);
             ggml_set_name(g,    "g");
             ggml_set_name(beta, "beta");
         }
         const int64_t D      = S * S * H;
-        const int64_t n_attn = S * H * n_seq_tokens * n_seqs;
+        const int64_t n_attn = S * H * n_seq_tokens * n_seqs_x;
 
         // the cpy writes rows 1..n_seqs; an in-place state is those rows, a shifted one starts at row 0
         ggml_tensor * cache = nullptr;
@@ -9339,7 +9367,7 @@ struct test_gated_delta_net_deferred : public test_case {
 
         // two record rows per seq: read one, write the other
         ggml_tensor * rec = ggml_new_tensor_2d(ctx, type, ggml_gated_delta_net_rec_size(S, H_k, S, H, G, K), 2 * n_seqs);
-        ggml_tensor * idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tree ? 3 + 2 * K : 3, n_seqs);
+        ggml_tensor * idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (tree ? 3 + 2 * K : 3) + (ragged ? 2 : 0), n_seqs);
         ggml_set_name(rec, "rec");
         ggml_set_name(idx, "rec_idx");
 
@@ -9355,7 +9383,9 @@ struct test_gated_delta_net_deferred : public test_case {
             ggml_set_name(a,  "a");
         }
 
-        ggml_tensor * out = ggml_gated_delta_net_deferred(ctx, q, k, v, g, beta, state, rec, idx, dt, a, K);
+        ggml_tensor * out = ragged ?
+            ggml_gated_delta_net_deferred_ragged(ctx, q, k, v, g, beta, state, rec, idx, dt, a, K) :
+            ggml_gated_delta_net_deferred       (ctx, q, k, v, g, beta, state, rec, idx, dt, a, K);
         ggml_set_name(out, "gdn_out");
 
         if (!fuse_cache) {
@@ -9402,7 +9432,8 @@ struct test_gated_delta_net_deferred : public test_case {
             } else if (strcmp(t->name, "rec") == 0) {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             } else if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = gdn_deferred_rec_idx(rng, n_seqs, K, tree);
+                const std::vector<int32_t> idx = seq_lens.empty() ?
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -9420,29 +9451,38 @@ struct test_gdn_conv_deferred : public test_case {
     const int64_t n_seqs;
     const int64_t K;
     const bool    tree; // the tree layout of rec_idx: a window path and the parents of the block's tokens
+    const std::vector<int64_t> seq_lens; // ragged (ggml_gdn_conv_deferred_ragged): the token counts of the seqs
 
     std::string vars() override {
-        return VARS_TO_STR6(C, head_dim, n_norm, n_tokens, n_seqs, K) + (tree ? ",tree=1" : "");
+        return VARS_TO_STR6(C, head_dim, n_norm, n_tokens, n_seqs, K) + (tree ? ",tree=1" : "") +
+            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens));
     }
 
     test_gdn_conv_deferred(int64_t C = 256, int64_t head_dim = 32, int64_t n_norm = 4, int64_t n_tokens = 4, int64_t n_seqs = 1, int64_t K = 4,
-            bool tree = false)
-        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree) {}
+            bool tree = false, std::vector<int64_t> seq_lens = {})
+        : C(C), head_dim(head_dim), n_norm(n_norm), n_tokens(n_tokens), n_seqs(n_seqs), K(K), tree(tree), seq_lens(std::move(seq_lens)) {
+        GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_tokens, n_seqs);
+        const bool    ragged   = !seq_lens.empty();
+        const int64_t n_tok_x  = ragged ? std::accumulate(seq_lens.begin(), seq_lens.end(), (int64_t) 0) : n_tokens;
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_tok_x, ragged ? 1 : n_seqs);
         ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
         ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + 3) * C, 2 * n_seqs);
-        ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tree ? 3 + 2 * K : 3, n_seqs);
+        ggml_tensor * idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (tree ? 3 + 2 * K : 3) + (ragged ? 2 : 0), n_seqs);
         ggml_set_name(idx, "rec_idx");
-        return ggml_gdn_conv_deferred(ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f);
+        return ragged ?
+            ggml_gdn_conv_deferred_ragged(ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f) :
+            ggml_gdn_conv_deferred       (ctx, x, w, hist, idx, K, n_norm, head_dim, 1e-6f);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(7);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rec_idx") == 0) {
-                const std::vector<int32_t> idx = gdn_deferred_rec_idx(rng, n_seqs, K, tree);
+                const std::vector<int32_t> idx = seq_lens.empty() ?
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -24857,6 +24897,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64, 5, 2, 2, true, 4, false, false, GDN_STATE_SEPARATE, true));
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 11, 1, 3, false, 8, false, true, GDN_STATE_SEPARATE, true));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 11, 2, 8, true));
+    // ragged batches (the seqs of different lengths in one sequence axis): verify blocks of uneven drafts, a prompt with
+    // verify blocks, one-token seqs, and the Qwen4-35B-A3B shapes with the base written into the cache
+    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 5, 1, 12 }, { 1, 1 }, { 3, 9, 2, 7 }, { 40, 8, 1, 8 } }) {
+        const int64_t n = (int64_t) lens.size();
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 0, n, 3, false, 9, false, false, GDN_STATE_SEPARATE, false, lens));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64,  0, n, 2, true,  4, false, false, GDN_STATE_SEPARATE, false, lens));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, n, 2, false, 8, true, true, GDN_STATE_IN_PLACE, false, lens));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 0, n, 3, false, 9, true, true, GDN_STATE_SEPARATE, true, lens));
+        test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 0, n, 4, false, lens));
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, n, 8, false, lens));
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, n, 8, true, lens));
+    }
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1, 4));
@@ -25769,6 +25821,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1024, 1, 2));
+    // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
+    // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 1536, 1, 32, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, 1, 8,  GGML_TYPE_F16, 4));
+    // a list per sequence (the verify tokens of a sequence share it): 1 and 4 sequences of 8 tokens
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2560, 8, 1, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 768,  8, 4, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 768,  1, 32, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2560, 4, 2, GGML_TYPE_F16, 4));
+    // row-list decode of concurrent sequences (scattered cells)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 6, 16384, 4096, 1, 8, GGML_TYPE_F16, 0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 16384, 4096, 1, 8, GGML_TYPE_F16, 0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 4096, 1, 4, GGML_TYPE_F16, 0));
+    // the deferred commit (Qwen4-35B-A3B: 16 k heads, 32 v heads of 128, raw gates, K = 8): DFlash2 verify blocks and
+    // prompts, and ragged batches of a prompt with verify blocks or one-token seqs (the seq order of the grid)
+    for (int64_t n : { 8, 64, 256, 512, 1024 }) {
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, 1, 2, false, 8, false, true));
+        test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, n, 1, 8));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 8, 2, false, 8, false, true));
+    for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 256, 8, 8, 8 }, { 256, 1, 1, 1 }, { 64, 1, 1, 1, 1, 1, 1, 1 } }) {
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 8, false, true,
+            GDN_STATE_SEPARATE, false, lens));
+    }
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 0, 4, 8, false, { 256, 8, 8, 8 }));
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256
@@ -26034,6 +26112,26 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
                 }
             }
         }
+    }
+
+    // kv_rows lists take fewer workgroups than 32, and so more simdgroups each: at D = 512 and Q = 4 the threadgroup
+    // memory holds 2 simdgroups, not 4 (a list of 2624 rows, an odd number of 64-row blocks, over 32 threadgroups a
+    // workgroup: 20 workgroups). 3 queries a list keep the vec kernel (4 take the KV split), and no GQA keeps one head a
+    // threadgroup
+    for (int Q : { 2, 4 }) {
+        test_flash_attn_ext_kv_rows tc(512, 8, 1, 4096, 2624, /*nb=*/3, /*n_slices=*/4);
+        if (params_filter != nullptr && !std::regex_search(tc.vars(), params_filter_regex)) { continue; }
+        if (n_run == 0) { printf("Running FA vec slice tests (env LLAMA_TEST_FA_VEC_DISABLE=1 to skip)\n"); }
+
+        set_ov(Q, 4);
+        auto st = tc.eval(backend, backend_cpu, "FLASH_ATTN_EXT", nullptr);
+        clear_ov();
+
+        if (st == test_status_t::FAIL) {
+            printf("  FAIL fa_vec slice: kv_rows dk=512 Q=%d\n", Q);
+            n_fail++;
+        }
+        n_run++;
     }
 
     if (n_run > 0) { printf("  fa_vec (Q,NE) slice: %d cases run, %d failed\n", n_run, n_fail); }

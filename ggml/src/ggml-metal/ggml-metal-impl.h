@@ -183,6 +183,8 @@
 #define FC_GATED_DELTA_NET_DEFERRED    2600
 #define FC_FLASH_ATTN_EXT_BACK_MMA     2700
 #define FC_HC_PRE_MM                   2800
+#define FC_TOP_K_ROWS                  2900
+#define FC_LIGHTNING_INDEXER_ROWS      3000
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1605,7 +1607,8 @@ typedef struct {
     int32_t  rec_b;
     int32_t  fused; // 1 => the new base is written to dst_fuse (the recurrent cache)
     int32_t  gates; // 1 => g and beta are raw: g = softplus(g + dt) * a, beta = sigmoid(beta)
-    int32_t  n_idx; // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify)
+    int32_t  n_idx; // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify), + 2 if ragged
+    int32_t  ragged; // 1 => the row ends with {tok_off, n_tok}: the tokens of the seq in the one sequence axis of the inputs
 } ggml_metal_kargs_gated_delta_net_deferred;
 
 typedef struct {
@@ -1619,7 +1622,9 @@ typedef struct {
     uint64_t nb1;      // dst
     uint64_t nb2;
     uint64_t nb_h1;    // history row stride
-    int32_t  n_idx;    // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify)
+    int32_t  n_idx;    // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify), + 2 if ragged
+    int32_t  ragged;   // 1 => the row ends with {tok_off, n_tok}: the tokens of the seq in the one sequence axis of x
+    int32_t  n_seqs;   // rec_idx rows
 } ggml_metal_kargs_gdn_conv_deferred;
 
 typedef struct {
@@ -1936,6 +1941,35 @@ typedef struct {
     uint64_t nbm1;
     uint64_t nbm3;
 } ggml_metal_kargs_lightning_indexer;
+
+// GGML_OP_TOP_K_ROWS (ggml_top_k_rows): one threadgroup per group of n_group rows, the picks sorted in threadgroup memory
+#define OP_TOP_K_ROWS_N_SORT_MAX 4096
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_group;
+    int32_t  n_res;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  ne1;      // rows of top_k
+    int32_t  n_sort;   // power of 2 >= n_group*n_top
+    int32_t  out_type; // 0 i32 list, 1 f16 mask, 2 f32 mask
+    uint64_t nbt1;     // top_k
+    uint64_t nbt2;
+    uint64_t nbt3;
+    uint64_t nbs1;     // score (f32, contiguous rows)
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb1;     // blocks (i32, contiguous rows)
+    uint64_t nbe1;     // extra (i32, contiguous rows)
+    uint64_t nbe2;
+    uint64_t nbe3;
+    uint64_t nb1;      // dst
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_top_k_rows;
 
 typedef struct {
     int32_t  n_kv;

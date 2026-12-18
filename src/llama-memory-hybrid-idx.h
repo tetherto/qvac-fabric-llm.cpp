@@ -100,6 +100,7 @@ public:
     // pools kpool_build_state builds along its paths), POS_CLEAN for none
     const kpool_layout & kpool_layout_update(const std::array<llama_pos, LLAMA_MAX_SEQ> * pos_end = nullptr);
     const kpool_layout & kpool_layout_get() const;
+    bool kpool_layout_ready() const { return kpool_lay != nullptr; }
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.

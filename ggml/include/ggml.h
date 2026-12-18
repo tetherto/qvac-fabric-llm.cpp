@@ -3056,6 +3056,30 @@ extern "C" {
             struct ggml_tensor  * a,
             int64_t               K);
 
+    // ragged ggml_gated_delta_net_deferred: the sequences of a batch may have different lengths.
+    //   q, k, v, g, beta : [.., n_tokens, 1], all the tokens of the batch, sequence after sequence
+    //   state            : [S_v, S_v, H_v, n_seqs]
+    //   rec_idx          : I32 [n_idx + 2, n_seqs], the row of ggml_gated_delta_net_deferred (n_idx = 3, or 3 + 2*K
+    //                      with the tree layout) followed by {tok_off, n_tok}: the tokens of the seq are
+    //                      [tok_off, tok_off + n_tok) of the inputs. the ranges are in seq order, disjoint and
+    //                      within the n_tokens inputs, each of at least one token: the kernels address the inputs
+    //                      and the attn rows with them unchecked (the CPU reference asserts them)
+    // the record and the new base of a seq follow its own n_tok (R = min(n_tok, K)).
+    // result 1D: attn [S_v, H_v, n_tokens] | new base [S_v, S_v, H_v, n_seqs]
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_deferred_ragged(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * rec,
+            struct ggml_tensor  * rec_idx,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            int64_t               K);
+
     // ragged variants of ggml_ssm_conv and ggml_gated_delta_net: the sequences of a batch may have
     // different lengths. The tokens of seq s are rows [seq_off[s], seq_off[s + 1]) of the inputs.
     //
@@ -3117,6 +3141,20 @@ extern "C" {
             int64_t               head_dim,
             float                 eps);
 
+    // ragged ggml_gdn_conv_deferred: x is [C, n_tokens, 1], all the tokens of the batch sequence after sequence, and
+    // rec_idx is [n_idx + 2, n_seqs] with {tok_off, n_tok} after the row of ggml_gdn_conv_deferred, with the same
+    // rules as for ggml_gated_delta_net_deferred_ragged. result: [C, n_tokens, 1]
+    GGML_API struct ggml_tensor * ggml_gdn_conv_deferred_ragged(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * hist,
+            struct ggml_tensor  * rec_idx,
+            int64_t               K,
+            int64_t               n_norm,
+            int64_t               head_dim,
+            float                 eps);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
@@ -3138,7 +3176,9 @@ extern "C" {
     // ggml_lightning_indexer over the K rows that k_rows lists, instead of a gathered copy of them
     //
     // k:       [n_embd_idx, 1,          n_k,     1   ] rows of a larger storage, read in place
-    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k)
+    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k) for every entry: as for ggml_get_rows, no backend
+    //          checks the bounds (the CPU reference asserts them), so a padded entry names a valid row and the mask
+    //          hides its score
     // mask:    [n_kv,       n_batch,    1,       ne33]
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //

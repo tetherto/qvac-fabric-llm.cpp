@@ -916,11 +916,13 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
-llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
-    if (has_cpl) {
-        // coupled sequences keep the equal split
-        return split_equal(n_ubatch, false, 0);
+llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail) {
+    if (has_cpl || !tree_parent.empty()) {
+        // coupled sequences and trees keep the equal split
+        return split_equal(n_ubatch, false, n_keep_tail);
     }
+
+    GGML_ASSERT(n_keep_tail == 0 || n_ubatch > n_keep_tail);
 
     std::vector<seq_set_t> cur_seq_set;
     std::vector<idx_vec_t> idxs_per_seq;
@@ -944,11 +946,25 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
             continue;
         }
 
+        // the tokens of the set to take: as many as fit, but a remainder for a later ubatch keeps at least the tail
+        uint32_t n_rem = 0;
+        for (const int32_t idx : seq_set_map[seq_set[i]]) {
+            n_rem += used[idx] ? 0 : 1;
+        }
+        uint32_t n_take = std::min(n_rem, n_ubatch - n_added);
+        if (n_keep_tail > 0 && n_take < n_rem && n_rem - n_take < n_keep_tail) {
+            n_take = n_rem > n_keep_tail ? std::min(n_take, n_rem - n_keep_tail) : 0;
+        }
+        if (n_take == 0) {
+            // the set goes whole into a later ubatch, the tokens of the other sets may still fit
+            continue;
+        }
+
         cur_seq_set.push_back(seq_set[i]);
 
         idx_vec_t idxs;
         for (const int32_t idx : seq_set_map[seq_set[i]]) {
-            if (n_added >= n_ubatch) {
+            if (idxs.size() >= n_take) {
                 break;
             }
             if (used[idx]) {

@@ -1221,11 +1221,13 @@ static bool ggml_metal_fusion_check_gdn_deferred_cache(
         return false;
     }
 
+    // the seqs are the state's: a ragged gdn has one sequence axis of inputs (ggml_gated_delta_net_deferred_ragged)
     const int64_t S_v      = gdn->src[2]->ne[0];
     const int64_t H        = gdn->src[2]->ne[1];
     const int64_t n_tokens = gdn->src[2]->ne[2];
-    const int64_t n_seqs   = gdn->src[2]->ne[3];
-    const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+    const int64_t n_seqs_x = gdn->src[2]->ne[3];
+    const int64_t n_seqs   = gdn->src[5]->ne[3];
+    const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs_x);
 
     const int64_t D = S_v * S_v * H;
 

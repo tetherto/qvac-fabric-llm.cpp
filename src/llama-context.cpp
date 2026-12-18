@@ -422,7 +422,9 @@ llama_context::llama_context(
 
     // resolved after flash attention, see resolve_fused_ops()
     {
-        cparams.fused_kv_rows = false;
+        cparams.fused_kv_rows     = false;
+        cparams.fused_kv_rows_grp = false;
+        cparams.qsa_lists_reserve = -1;
 
         // a one-sequence cache has a single stream like a unified one. qwen4exp attends only through the QSA row
         // lists, which read the selected cells instead of the whole cache, so it takes them there too. a dense model
@@ -841,6 +843,19 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+
+        // the lists of 8 tokens run on the Metal vec kernel, which is compute-bound there: shared by 8 queries a list
+        // of 2560 rows takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a
+        // prompt is faster over the dense mask. a device with any Metal layer keeps the lists to decode-size ubatches
+        cparams.fused_kv_rows_grp = cparams.fused_kv_rows;
+        for (int32_t il = 0; cparams.fused_kv_rows_grp && il < (int32_t) model.hparams.n_layer(); ++il) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+                cparams.fused_kv_rows_grp = false;
+                LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
+            }
+        }
     }
 
     if (cparams.auto_flid) {
@@ -1027,6 +1042,10 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // the graphs below are reserved as the kind of the dense mask, which a small n_ubatch would otherwise not reach
+    // (qwen4exp's QSA row lists, see ubatch_lists), but for the other kinds
+    const reserve_lists_scope lists_dense(reserve_lists, 0);
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -1062,6 +1081,9 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
+        // the counts of the graph that a tg ubatch builds: the row lists where they occur
+        const reserve_lists_scope lists_shape(reserve_lists, -1);
+
         auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
@@ -1073,18 +1095,38 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
-    // ragged ubatches build other graphs: size the compute buffers for their worst case too, so that switching the plan
-    // to it (process_ubatch) does not grow them
-    if (memory && memory->get_ragged() && !cparams.training) {
-        std::vector<size_t> sizes_ragged(backend_ptrs.size(), 0);
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
-                model.no_alloc(), model.no_alloc() ? sizes_ragged.data() : nullptr, true);
-        if (!gf) {
-            throw std::runtime_error("failed to allocate compute ragged buffers");
-        }
-        if (model.no_alloc()) {
-            for (size_t i = 0; i < sizes_ragged.size(); ++i) {
-                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_ragged[i]);
+    // the other kinds of graphs (process_ubatch plans the kind of each ubatch): size the compute buffers for the worst
+    // case of each, so that switching the plan to it does not grow them
+    // - ragged ubatches build other graphs (qwen35, qwen35moe, qwen4exp with the deferred gdn commit)
+    // - qwen4exp's decode-size ubatches take the QSA row lists on Metal, the prompt-size ones the dense mask
+    if (!cparams.training) {
+        const bool ragged = memory && memory->get_ragged();
+        const bool lists  = qsa_lists_possible();
+
+        for (const bool kind_ragged : { false, true }) {
+            for (const bool kind_lists : { false, true }) {
+                if ((kind_ragged && !ragged) || (kind_lists && !lists) || (!kind_ragged && !kind_lists)) {
+                    continue; // no such ubatches, or the equal-split dense kind of the pp reserves
+                }
+
+                uint32_t n_tokens_k = 0;
+                uint32_t n_seqs_k   = 0;
+                sched_kind_shape(kind_lists, n_tokens_k, n_seqs_k);
+
+                const reserve_lists_scope lists_kind(reserve_lists, kind_lists ? 1 : 0);
+
+                std::vector<size_t> sizes_k(backend_ptrs.size(), 0);
+                auto * gf = graph_reserve(n_tokens_k, n_seqs_k, std::min(n_tokens_k, cparams.n_outputs_max), mctx.get(),
+                        model.no_alloc(), model.no_alloc() ? sizes_k.data() : nullptr, kind_ragged);
+                if (!gf) {
+                    throw std::runtime_error(format("failed to allocate compute %s%s buffers",
+                            kind_ragged ? "ragged " : "", kind_lists ? "row-list" : "dense"));
+                }
+                if (model.no_alloc()) {
+                    for (size_t i = 0; i < sizes_k.size(); ++i) {
+                        backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_k[i]);
+                    }
+                }
             }
         }
     }
@@ -1141,8 +1183,9 @@ void llama_context::sched_reserve() {
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
 
-    // the last reserve above is an equal-split prompt graph
+    // the last reserve above is an equal-split prompt graph of the dense mask
     sched_ragged = false;
+    sched_lists  = false;
 
     compute_state->sched = sched.get();
     ++compute_state->generation;
@@ -1300,10 +1343,16 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
+        const reserve_lists_scope lists_dense(reserve_lists, 0);
+
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
+
+        // the plan is now the equal-split prompt graph of the dense mask
+        sched_ragged = false;
+        sched_lists  = false;
     }
 
     return true;
@@ -2189,10 +2238,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         res->reset();
 
-        // the graphs of ragged and equal-split ubatches differ. for a graph that differs from the planned one the
-        // scheduler plans that graph alone, and then again for each later graph of its kind that is larger: plan the
-        // worst case of the kind of this ubatch instead
-        if (sched_ub == sched.get() && ubatch.is_ragged() != sched_ragged && !sched_plan_ragged(ubatch.is_ragged())) {
+        // the graphs of ragged and equal-split ubatches differ, and so do those that take the QSA row lists. for a
+        // graph that differs from the planned one the scheduler plans that graph alone, and then again for each later
+        // graph of its kind that is larger (a row-list graph of 4 tokens and no outputs, then one of 1 token and 1
+        // output): plan the worst case of the kind of this ubatch instead
+        const bool lists = ubatch_lists(ubatch.n_tokens, ubatch.n_seqs_unq);
+        if (sched_ub == sched.get() && (ubatch.is_ragged() != sched_ragged || lists != sched_lists) &&
+                !sched_plan_kind(ubatch.is_ragged(), lists)) {
             LLAMA_LOG_ERROR("%s: failed to plan the compute buffers\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -3765,11 +3817,19 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
+    // the kind of graph to reserve whatever the shape (rounded up to a multiple of n_seqs above), where both kinds occur
+    // (graph_params copies cparams)
+    // with fused_kv_rows_grp the plan has one kind, but the graphs still take the lists or the groups by their shape:
+    // the dense-kind reserves then force the groups, the larger graph (a 64-token prompt of one sequence at n_ubatch 64)
+    cparams.qsa_lists_reserve = qsa_lists_graph() && reserve_lists >= 0 ? (int8_t) (reserve_lists != 0) : -1;
+
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    cparams.qsa_lists_reserve = -1;
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd->rot.empty() || !hdmd->inv.empty())) {
@@ -3800,11 +3860,42 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
-bool llama_context::sched_plan_ragged(bool ragged) {
-    // the worst-case prompt graph of the kind, as the last reserve of sched_reserve does. only qwen35 and qwen35moe use
-    // ragged ubatches, and they reserve with n_seqs = n_seq_max
-    const uint32_t n_seqs       = cparams.n_seq_max;
-    const uint32_t n_tokens     = std::min(cparams.n_ctx, cparams.n_ubatch);
+bool llama_context::qsa_lists_graph() const {
+    // as qwen4exp's sel_group: the decode-size ubatches take the QSA row lists
+    return model.arch == LLM_ARCH_QWEN4EXP && cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+}
+
+bool llama_context::qsa_lists_possible() const {
+    // without fused_kv_rows_grp the prompt-size ubatches take the dense mask, a graph that the lists' reserve does not
+    // cover; with it they take the lists in groups of 8 tokens, which the prompt reserves cover
+    return qsa_lists_graph() && !cparams.fused_kv_rows_grp;
+}
+
+bool llama_context::ubatch_lists(uint32_t n_tokens, uint32_t n_seqs_unq) const {
+    return qsa_lists_possible() && llama_qsa_lists_shape(n_tokens, n_seqs_unq);
+}
+
+void llama_context::sched_kind_shape(bool lists, uint32_t & n_tokens, uint32_t & n_seqs) const {
+    // the archs with ragged ubatches (qwen35, qwen35moe, qwen4exp with the deferred gdn commit) reserve with
+    // n_seqs = n_seq_max
+    n_seqs   = cparams.n_seq_max;
+    n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    if (lists) {
+        // a row-list ubatch has at most LLAMA_QSA_LISTS_MAX_TOKENS tokens, and so at most as many sequences. graph_reserve
+        // gives each sequence the same number of tokens and rounds n_tokens up to that (64 tokens of 12 sequences: 72),
+        // and the reserve forces the kind of the lists: the graph covers both 8 sequences of 8 tokens and 12 of 5
+        n_tokens = std::min({ n_tokens, (uint32_t) LLAMA_QSA_LISTS_MAX_TOKENS, LLAMA_QSA_LISTS_SEQ_TOKENS*n_seqs });
+        n_seqs   = std::min(n_seqs, n_tokens);
+    }
+}
+
+bool llama_context::sched_plan_kind(bool ragged, bool lists) {
+    // the worst-case graph of the kind, as the reserves of sched_reserve
+    uint32_t n_tokens = 0;
+    uint32_t n_seqs   = 0;
+    sched_kind_shape(lists, n_tokens, n_seqs);
+
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
     std::vector<size_t> sizes_prev(backend_ptrs.size());
@@ -3812,14 +3903,17 @@ bool llama_context::sched_plan_ragged(bool ragged) {
         sizes_prev[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
     }
 
+    const reserve_lists_scope lists_kind(reserve_lists, lists ? 1 : 0);
+
     const auto mctx = memory->init_full();
     if (!mctx || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, ragged)) {
         return false;
     }
 
     sched_ragged = ragged;
+    sched_lists  = lists;
 
-    // sched_reserve sized the buffers for both kinds; if they grew anyway, the contexts that share them must re-plan
+    // sched_reserve sized the buffers for each kind; if they grew anyway, the contexts that share them must re-plan
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > sizes_prev[i]) {
             ++compute_state->generation;
@@ -5008,8 +5102,9 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     if (cparams.fused_kv_rows) {
         LLAMA_LOG_INFO("%s: disabling kv_rows for training\n", __func__);
     }
-    cparams.fused_kv_rows = false;
-    cparams.auto_fkvr     = false;
+    cparams.fused_kv_rows     = false;
+    cparams.fused_kv_rows_grp = false;
+    cparams.auto_fkvr         = false;
 
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !model->training()) {
         GGML_ABORT("%s: training under SPLIT_MODE_TENSOR needs llama_model_params::training set when the model is loaded", __func__);
