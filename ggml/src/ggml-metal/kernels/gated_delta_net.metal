@@ -306,15 +306,16 @@ kernel void kernel_gated_delta_net_deferred_impl(
             }
         }
 
-        // a tree token whose parent is not the previous token: the base, then its ancestors from the root on
-        const int par = tree && t < (int) K ? idx[3 + K + t] : t - 1;
+        // a tree token whose parent is not the previous token: the base, then its ancestors from the root on. a block of
+        // more than K tokens is a chain: its base is the state at t_base, which only a chain reaches
+        const int par = tree && ntok <= (int) K ? idx[3 + K + t] : t - 1;
         if (par != t - 1) {
             for (short r = 0; r < RPS; ++r) {
                 ls[r] = ls_base[r];
             }
             int anc[GDN_DEFERRED_K_MAX];
             int n_anc = 0;
-            for (int u = par; u >= 0 && n_anc < GDN_DEFERRED_K_MAX; u = u < (int) K ? idx[3 + K + u] : u - 1) {
+            for (int u = par; u >= 0 && n_anc < GDN_DEFERRED_K_MAX; u = idx[3 + K + u]) {
                 anc[n_anc++] = u;
             }
             for (int i = n_anc - 1; i >= 0; --i) {

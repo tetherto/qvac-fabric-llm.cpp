@@ -13222,6 +13222,8 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
     const int64_t n_idx = src_idx->ne[0];
     const bool    tree  = n_idx > 3;
 
+    std::vector<int64_t> anc; // the ancestors of a tree token
+
     const float scale = 1.0f / sqrtf((float) S_v);
 
     // state is stored transposed: s[j*S_v + i] = S[i][j], so row j of s is column j of S
@@ -13260,7 +13262,8 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
 
         // the recorded row of replay step r, and the token whose state token t continues
         const auto path_row = [&](int64_t r) -> int64_t { return tree ? idx[3 + r] : r; };
-        const auto parent   = [&](int64_t t) -> int64_t { return tree && t < K ? idx[3 + K + t] : t - 1; };
+        // a block of more than K tokens is a chain: its base is the state at t_base, which only a chain reaches
+        const auto parent   = [&](int64_t t) -> int64_t { return tree && n_tokens <= K ? idx[3 + K + t] : t - 1; };
 
         // bring the base up to date with the rows of the previous call that were kept
         const float * rec_in  = (const float *) ((const char *) src_rec->data + idx[1] * src_rec->nb[1]);
@@ -13303,14 +13306,15 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
             const int64_t par = parent(t);
             if (par != t - 1) {
                 memcpy(s, s_base, S_v * S_v * sizeof(float));
-                int64_t anc[64];
-                int64_t n_anc = 0;
-                for (int64_t u = par; u >= 0 && n_anc < 64; u = parent(u)) {
-                    anc[n_anc++] = u;
+                // parents come before their children, so the path is at most t tokens long
+                anc.clear();
+                for (int64_t u = par; u >= 0; u = parent(u)) {
+                    GGML_ASSERT(u < t && "tree verify: a parent comes before its child");
+                    anc.push_back(u);
                 }
-                for (int64_t i = n_anc - 1; i >= 0; --i) {
+                for (auto it = anc.rbegin(); it != anc.rend(); ++it) {
                     const float * ka; const float * va; const float * ga; float gx; float ba;
-                    token(anc[i], ka, va, ga, gx, ba);
+                    token(*it, ka, va, ga, gx, ba);
                     update(ka, va, ga, ba);
                 }
             }
@@ -13434,8 +13438,9 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
             return !tree || e < n_win ? e : n_win + idx[3 + (e - n_win)];
         };
 
-        // the token whose input precedes token t's on its path: t - 1 for a chain, parents[t] in a tree
-        const auto parent = [&](int64_t t) -> int64_t { return tree && t < K ? idx[3 + K + t] : t - 1; };
+        // the token whose input precedes token t's on its path: t - 1 for a chain, parents[t] in a tree (a block of
+        // more than K tokens is a chain)
+        const auto parent = [&](int64_t t) -> int64_t { return tree && n_tokens <= K ? idx[3 + K + t] : t - 1; };
 
         // conv input column i of channel c: the window for i < n_win, then the new inputs
         auto ci = [&](int64_t i, int64_t c) -> float {

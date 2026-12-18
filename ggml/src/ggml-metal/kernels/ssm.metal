@@ -897,8 +897,10 @@ kernel void kernel_gdn_conv_deferred_f32(
     for (int j = 0; j < 4; ++j) {
         int e = t;
         if (tree) {
+            // a block of more than K tokens is a chain
+            const bool par = args.n_tokens <= args.K;
             for (int s = 0; s < 3 - j; ++s) {
-                e = e >= 0 ? (e < args.K ? idx[3 + args.K + e] : e - 1) : e - 1;
+                e = e >= 0 && par ? idx[3 + args.K + e] : e - 1;
             }
         } else {
             e = t + j - 3;

@@ -3034,8 +3034,9 @@ extern "C" {
     // the block runs; the last R = min(n_tokens, K) rows are recorded into rec row `write_row` and the
     // new base is the state after the first n_tokens - R tokens. Rows read and rows written must not overlap.
     // with the tree layout the replay applies the recorded rows path[0], .., path[pending - 1] (the accepted
-    // path of a recorded tree; 0, 1, .. for a chain) and token t < K of the block continues the state after
-    // token parents[t] (parents[t] < t, -1 for the base; t - 1 for a chain), as ggml_gated_delta_net_tree.
+    // path of a recorded tree; 0, 1, .. for a chain) and token t of a block of at most K tokens continues the state
+    // after token parents[t] (parents[t] < t, -1 for the base; t - 1 for a chain), as ggml_gated_delta_net_tree.
+    // a block of more than K tokens is a chain: its parents are not read.
     // record layout (floats): k [S_k, H_k, K] | v [S_v, H_v, K] | g [G, H_v, K] | beta [H_v, K], G = g->ne[0];
     // recorded row r belongs to token n_tokens - R + r.
     // dt, a (optional, [H_v], G == 1 only): g and beta are then the raw gate inputs, activated as

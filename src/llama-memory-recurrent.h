@@ -115,11 +115,15 @@ public:
     std::vector<uint8_t>  rec_slot; // per cell: the record slot holding the current rows
     std::vector<uint32_t> rec_rows; // per cell: rows recorded by the last ubatch
 
-    // gdn_tree, per cell: the rows of the last ubatch form a tree, and the accepted path that tree_accept() keeps of it
-    // (rec_plen rows of rec_path, -1 before tree_accept())
+    // gdn_tree only (empty otherwise), per cell: the rows of the last ubatch form a tree, its parents, and the accepted
+    // path that tree_accept() keeps of it (rec_plen rows of rec_path, -1 before tree_accept())
     std::vector<uint8_t>  rec_tree;
     std::vector<int32_t>  rec_plen;
     std::vector<int32_t>  rec_path; // [size * (n_rs_seq + 1)]
+    std::vector<int32_t>  rec_par;  // [size * (n_rs_seq + 1)]
+
+    // the rollback that tree_accept() set up for the accepted tree of a cell: back to its path's last token
+    int32_t gdn_tree_rollback(uint32_t cell_id) const;
 
     // the recorded rows to replay into the base of a cell, in order: the accepted path of a tree, else the first
     // rec_rows - rollback rows
@@ -149,6 +153,10 @@ public:
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
         uint32_t rs_max = 0;
+
+        // after llama_memory_tree_accept(): the only rollback whose snapshot holds the accepted path's state (-1: any
+        // up to rs_max). a deeper one would read the snapshot of the token before it in batch order, maybe a sibling
+        int32_t rs_tree = -1;
 
         std::set<llama_seq_id> seq_id;
 

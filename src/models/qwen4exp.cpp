@@ -1234,9 +1234,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
-    // the deferred commit (LLAMA_GDN_DEFERRED=1) replays the accepted rows of a speculative verify instead of keeping a
-    // state snapshot per row: the gdn op then activates the gates itself, and the conv op reads its window from the cell's
-    // input history and applies the q/k l2 norms (see build_conv_deferred and build_recurrent_attn)
+    // the deferred commit (on by default where every layer runs on Metal, LLAMA_GDN_DEFERRED=0/1 overrides it, see
+    // llama_memory_recurrent) replays the accepted rows of a speculative verify instead of keeping a state snapshot per
+    // row: the gdn op then activates the gates itself, and the conv op reads its window from the cell's input history and
+    // applies the q/k l2 norms (see build_conv_deferred and build_recurrent_attn)
     const bool deferred = inp->rec_idx != nullptr;
 
     ggml_tensor * gate = alpha;
