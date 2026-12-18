@@ -1,8 +1,5 @@
-// CONCAT(state, transpose(x)) -> SSM_CONV -> SILU plus the conv-state store, as the GDN layers build it, run through
-// ggml_backend_sched on the first GPU and compared with the CPU backend. test-backend-ops computes graphs without the
-// scheduler, so graph_optimize never adds its alloc deps there and the CUDA direct conv never runs; this test goes
-// through the scheduler so it does. Cases: token counts below and above the direct conv threshold, a state that is a
-// view of the cache row the store writes (in-place recurrent state), and two GPU splits with a CPU node between them.
+// The CUDA direct GDN convolution needs allocation dependencies set by the scheduler.
+// Compare its output and recurrent state with the CPU graph, including in-place stores and split graphs.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -142,6 +139,7 @@ static run_result run(const test_case & tc, ggml_backend_t gpu, ggml_backend_t c
 }
 
 static double nmse(const std::vector<float> & ref, const std::vector<float> & got) {
+    GGML_ASSERT(!ref.empty() && ref.size() == got.size());
     double err = 0.0;
     double nrm = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
@@ -149,7 +147,9 @@ static double nmse(const std::vector<float> & ref, const std::vector<float> & go
         err += d * d;
         nrm += (double) ref[i] * ref[i];
     }
-    return nrm > 0.0 ? err / nrm : err;
+    // fmax would discard a NaN when combining output and state errors.
+    const double error = nrm > 0.0 ? err / nrm : err;
+    return std::isfinite(error) ? error : INFINITY;
 }
 
 int main() {
