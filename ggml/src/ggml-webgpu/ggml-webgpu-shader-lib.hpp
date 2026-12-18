@@ -1091,8 +1091,7 @@ struct ggml_webgpu_mul_mat_vec_pipeline_key {
     bool operator==(const ggml_webgpu_mul_mat_vec_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
                num_cols == other.num_cols && use_mmvq == other.use_mmvq && src_overlap == other.src_overlap &&
-               wg_size == other.wg_size &&
-               prec_f32 == other.prec_f32;
+               wg_size == other.wg_size && prec_f32 == other.prec_f32;
     }
 };
 
