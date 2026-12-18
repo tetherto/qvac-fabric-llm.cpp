@@ -12,6 +12,7 @@
 # output channels; the runtime runs them concurrently, which uses both Neural Engines of an Ultra.
 import argparse
 import hashlib
+import logging
 import os
 import shutil
 import sys
@@ -68,6 +69,7 @@ def main():
     ap.add_argument("--programs", type=int, default=2, help="programs per projection")
     ap.add_argument("--layers", default="", help="comma-separated layers (default: every layer with the tensor)")
     a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     os.makedirs(a.out, exist_ok=True)
     tensors = {t.name: t for t in GGUFReader(a.gguf).tensors}
@@ -125,7 +127,7 @@ def main():
             shutil.rmtree(pkg)
             entry += [name + ".mlmodelc", str(c0), str(c1)]
         lines.append(" ".join(entry))
-        print(f"{a.tag} layer {il} done", flush=True)
+        logging.info("%s layer %d done", a.tag, il)
 
     with open(manifest, "w") as f:
         f.write(f"rows {a.rows}\n" + "\n".join(lines) + "\n")
