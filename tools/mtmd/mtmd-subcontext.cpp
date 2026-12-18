@@ -256,6 +256,19 @@ void mtmd_subcontext::init_qwen3tts_coreml(const mtmd_subctx_params & params) {
     qwen3tts_coreml_status = MTMD_AUDIO_CODE_PREDICTOR_COREML_FALLBACK;
 }
 
+static void place_predictor_inputs(ggml_backend_sched_t scheduler, ggml_backend_t backend, ggml_cgraph * graph) {
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return;
+    }
+    for (int i = 0; i < ggml_graph_n_leafs(graph); ++i) {
+        auto * input = ggml_graph_leaf(graph, i);
+        if ((input->flags & GGML_TENSOR_FLAG_INPUT) && !input->buffer) {
+            ggml_backend_sched_set_tensor_backend(scheduler, input, backend);
+        }
+    }
+}
+
 void mtmd_subcontext::qwen3tts_predictor_cache::disable() {
     scheduler.reset();
     graph = nullptr;
@@ -935,6 +948,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     auto allocate_graph = [&]() {
         ggml_backend_sched_reset(scheduler);
         gf = mtmd_get_graph_builder(this, imgs, params, cache ? &cache->meta : nullptr)->build();
+        if (cache) {
+            place_predictor_inputs(scheduler, backends.backend, gf);
+        }
         // Capture the embedding before scheduling can reorder the graph outputs (Metal).
         embeddings = (params->out_embd || cache) ? ggml_graph_node(gf, -1) : nullptr;
         return ggml_backend_sched_alloc_graph(scheduler, gf);
