@@ -112,6 +112,18 @@ static void test_packed() {
     assert(c.probs.size() == 7);
 }
 
+static void test_split_draft_warning_once() {
+    using rate = common_spec_draft_rate;
+    bool warned = false;
+    assert(!rate::note_split_draft(warned, 0));
+    assert(!rate::note_split_draft(warned, 1));
+    assert(!warned);
+    assert(rate::note_split_draft(warned, 2));
+    for (int step = 0; step < 5; ++step) {
+        assert(!rate::note_split_draft(warned, 3));
+    }
+}
+
 static void test_packed_step_cost() {
     using rate = common_spec_draft_rate;
     const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
@@ -127,6 +139,7 @@ static void test_packed_step_cost() {
 int main() {
     test_packed();
     test_packed_step_cost();
+    test_split_draft_warning_once();
     test_stream(false, {2, 4, 7}, {4, 4, 7, 7, 4, 7, 7, 7});
     test_stream(true,  {2, 4, 7}, {2, 2, 2, 2, 4, 4, 4, 4});
     test_stream(false, {},        {4, 5, 6, 6, 5, 6, 7, 7});

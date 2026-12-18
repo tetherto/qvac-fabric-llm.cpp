@@ -2134,6 +2134,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    bool                      split_draft_warned = false; // the split-draft warning is logged once per context
 
     // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
     // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
@@ -2548,7 +2549,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         decode_blocks();
-        if (packed_chunks > 1) {
+        if (common_spec_draft_rate::note_split_draft(split_draft_warned, packed_chunks)) {
             LOG_WRN("%s: the drafter batch was split into %d decode calls; each call priced its own packed widths\n", __func__, packed_chunks);
         }
     }

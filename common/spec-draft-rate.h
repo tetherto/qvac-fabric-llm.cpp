@@ -147,6 +147,15 @@ public:
     static constexpr double packed_matrix_rows   = 32.0;
     static constexpr double packed_matrix_save_ms = 1.6;
 
+    // True once per owner: the first draft that priced its packed widths in more than one decode call.
+    static bool note_split_draft(bool & warned, int chunks) {
+        if (chunks <= 1 || warned) {
+            return false;
+        }
+        warned = true;
+        return true;
+    }
+
     static double packed_step_ms(std::size_t n_seqs, double rows) {
         return packed_fixed_ms + packed_per_seq_ms * double(n_seqs) + packed_per_row_ms * rows +
                packed_knee_ms * std::max(0.0, rows - packed_knee_rows) -
