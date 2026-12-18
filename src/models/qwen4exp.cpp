@@ -725,9 +725,7 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
             std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }))) {
         return false;
     }
-    const int64_t rows = llama_coreml_lin_rows(lin);
-    // The 1024-row programs run at full size even on a short tail.
-    if (n_b > rows || (rows == 1024 ? n_tokens < 1792 : n_a != n_b) || !llama_coreml_lin_load(lin)) {
+    if (!llama_coreml_lin_select(lin, n_tokens)) {
         return false;
     }
     for (int il = 0; il < n_layer - 1; ++il) {

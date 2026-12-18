@@ -29,6 +29,34 @@ and reloads programs during inference, which costs more than the ANE saves (160 
 commands above load 60 + 30 + 38 = 128: the shared expert of layer 0 stays on Metal, and the last layer never uses the
 ANE. On the part 21 Metal stack the full 128-program configuration was fastest among the three tested below.
 
+## Adaptive microbatches
+
+For a mix of prompt lengths, use a parent directory with subdirectories named by row count. A manifest directly in the parent selects the original single-export behavior.
+
+```sh
+for rows in 1024 2048 4096; do
+    dir=lin-adaptive/$rows
+    python scripts/coreml-lin-export.py "$G" "$dir" --tag qkvz  --tensor attn_qkv_gate --rows "$rows" --programs 2
+    python scripts/coreml-lin-export.py "$G" "$dir" --tag out   --tensor ssm_out       --rows "$rows" --programs 1
+    python scripts/coreml-lin-export.py "$G" "$dir" --tag shexp --tensor shexp         --rows "$rows" --programs 1 --layers "$(jot -s, 38 1)"
+done
+LLAMA_COREML_LIN_DIR=lin-adaptive llama-server -m "$G" -ngl 99 -fa on -np 1 -c 12288 -b 8192 -ub 8192
+```
+
+The first eligible microbatch selects one export for the lifetime of the context. Only that export is verified and loaded. This keeps the program count within the ANE limit and avoids loading a new set on every size change.
+
+| First eligible microbatch (tokens) | Preferred rows per call | Subsequent microbatches eligible for this set (tokens) |
+| ---: | ---: | ---: |
+| 1792-2048 | 1024 | 1792-8192 |
+| 2049-4096 | 2048 | 2048-8192 |
+| 4097-8192 | 4096 | 4096-8192 |
+
+If a preferred size is absent, the runtime tries the largest smaller export. If none fits, the microbatch runs on Metal. A load failure also sends that microbatch to Metal and disables the failed size for that context.
+
+For each subsequent microbatch, the graph checks the actual token count, including the final prompt tail. Shorter batches than the selected minimum and batches over 8192 tokens stay on Metal. Larger eligible batches reuse the loaded programs in chunks within each half. For example, an 8192-token microbatch with the 1024-row export runs four calls per half for each projection. Odd lengths give the second half one extra token.
+
+For mixed workloads with frequent short prompts, putting only the 1024-row export in `lin-adaptive/1024` allows tiling up to 8192 tokens regardless of which prompt arrives first. For consistently long prompts, the 4096-row export avoids those extra calls. Increase both `-b` and `-ub` to allow large microbatches and account for the additional Metal buffer memory.
+
 ## How it works
 
 A single ANE call costs about 3 ms of fixed latency, and the ANE powers down after 2-3 ms idle. Splitting a projection
@@ -50,13 +78,13 @@ QKVZ has a dedicated serial queue so that output projections and shared experts 
 queue owns its IOSurfaces and completion event. The GPU signals inputs in graph order, but the two queues can finish
 out of order. `finish` waits for the event of the queue that owns the projection.
 
-With the 1024-row programs, single-sequence prompt batches of 1792 to 2048 tokens use the ANE. Shorter tails run on Metal. On M3 Ultra with #685, Metal was faster at 1536 tokens and the ANE was faster at 1792. For odd lengths the second half takes the extra token and continues the first half's conv and recurrent state.
+In single-export mode with 1024-row programs, single-sequence prompt batches of 1792 to 2048 tokens use the ANE. Shorter tails run on Metal. On M3 Ultra with #685, Metal was faster at 1536 tokens and the ANE was faster at 1792. For odd lengths the second half takes the extra token and continues the first half's conv and recurrent state.
 
-Other exports use equal halves of at least 256 tokens that fit the exported rows. LoRA adapters or a missing required projection use the normal graph.
+Other single exports use equal halves of at least 256 tokens that fit the exported rows. LoRA adapters or a missing required projection use the normal graph.
 
 ## DFlash2
 
-Use the same exports with a matching drafter. For example, set `D` to the Inco Qwen4-35B-A3B DFlash2 Q8_0 GGUF and run
+Use either layout with a matching drafter. For adaptive routing, use the parent directory and set both `-b` and `-ub` to 8192. For example, set `D` to the Inco Qwen4-35B-A3B DFlash2 Q8_0 GGUF and run
 
 ```sh
 LLAMA_COREML_LIN_DIR=lin llama-server -m "$G" -md "$D" -ngl 99 -ngld 99 -fa on -np 1 -c 12288 -b 2048 -ub 2048 \
@@ -100,6 +128,6 @@ This comparison does not cover other tasks or quants.
 
 ## Limits
 
-- The default programs target 1792-2048 tokens per microbatch. Decode and shorter tails stay on Metal. CPU layers, private Metal compute buffers and missing required programs disable this path.
+- The default single export targets 1792-2048 tokens per microbatch. Decode and shorter tails stay on Metal. CPU layers, private Metal compute buffers and missing required programs disable this path.
 - Programs belong to one inference context. Prediction failure or an event timeout fails the affected microbatch. Each shared expert runs only once, even when the Metal stack can compute it as a routed slot.
 - The exporter requires Python and coremltools. Export and compilation time are excluded from prefill throughput.

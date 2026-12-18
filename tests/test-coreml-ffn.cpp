@@ -1,4 +1,5 @@
 #include "llama-coreml-ffn.h"
+#include "../src/llama-coreml-lin.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -107,8 +108,23 @@ static void check_context_lifecycle() {
     llama_model_free(model);
 }
 
+static void check_linear_routing() {
+    for (const auto & t : {std::make_pair(1791, 0), {1792, 1024}, {2048, 1024}, {2049, 2048},
+                           {4096, 2048}, {4097, 4096}, {8192, 4096}, {8193, 0}}) {
+        check(llama_coreml_lin_rows(t.first, 0, 0) == t.second, "adaptive program size");
+    }
+    check(llama_coreml_lin_rows(8192, 0, 1024) == 1024, "tile a larger prompt");
+    check(llama_coreml_lin_rows(4097, 0, 2048) == 2048, "tile an odd prompt");
+    check(llama_coreml_lin_rows(2048, 0, 4096) == 0, "skip underfilled programs");
+    check(llama_coreml_lin_rows(1791, 0, 1024) == 0, "skip a short tail");
+    check(llama_coreml_lin_rows(1793, 1024, 0) == 1024, "single export odd tail");
+    check(llama_coreml_lin_rows(2049, 1024, 1024) == 0, "single export capacity");
+    check(llama_coreml_lin_rows(2049, 2048, 0) == 0, "single export equal halves");
+}
+
 int main() {
     try {
+        check_linear_routing();
         const auto params = llama_coreml_ffn_default_params();
         check(!params.cache_dir && params.min_tokens == 256 && ((params.metal_channels == 8192 && params.n_packages == 2) ||
             (params.metal_channels == 11264 && params.n_packages == 1)), "default parameters");

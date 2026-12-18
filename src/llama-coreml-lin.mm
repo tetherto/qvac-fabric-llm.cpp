@@ -197,7 +197,10 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
                 LLAMA_LOG_ERROR("Core ML linear: input wait timed out\n");
                 ep->owner->failed.store(true);
             } else if (!ep->owner->failed.load()) {
-                run(*ep, x, y, T);
+                const size_t rows = ep->owner->rows;
+                for (size_t i = 0; i < T; i += rows) {
+                    run(*ep, x + i*ep->K, y + i*ep->N, std::min(rows, T - i));
+                }
             }
             ep->worker->done.signaledValue = value;
         }
@@ -332,23 +335,37 @@ size_t registered_contexts = 0;
 
 struct llama_coreml_lin {
     const llama_model & model;
-    std::string dir;
+    int fixed_rows;
+    std::map<int, std::string> dirs;
     std::unique_ptr<lin_runtime> runtime;
-    int rows;
 };
 
 llama_coreml_lin * llama_coreml_lin_init(const llama_model & model, ggml_backend_dev_t dev, const char * dir) {
     for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
         if (model.dev_layer(il) != dev) { return nullptr; }
     }
-    std::ifstream manifest(std::string(dir) + "/manifest.txt");
-    std::string word;
-    int rows;
-    if (!(manifest >> word >> rows) || word != "rows" || rows <= 0) {
-        LLAMA_LOG_ERROR("Core ML linear: missing or invalid manifest in %s\n", dir);
-        return nullptr;
+    const std::string root(dir);
+    std::ifstream manifest(root + "/manifest.txt");
+    if (manifest) {
+        std::string word;
+        int rows;
+        if (manifest >> word >> rows && word == "rows" && rows > 0) {
+            return new llama_coreml_lin{model, rows, {{rows, root}}, nullptr};
+        }
+    } else {
+        std::map<int, std::string> dirs;
+        for (int rows : {1024, 2048, 4096}) {
+            const auto path = root + "/" + std::to_string(rows);
+            if (std::ifstream(path + "/manifest.txt")) {
+                dirs.emplace(rows, path);
+            }
+        }
+        if (!dirs.empty()) {
+            return new llama_coreml_lin{model, 0, std::move(dirs), nullptr};
+        }
     }
-    return new llama_coreml_lin{model, dir, nullptr, rows};
+    LLAMA_LOG_ERROR("Core ML linear: missing or invalid manifest in %s\n", dir);
+    return nullptr;
 }
 
 void llama_coreml_lin_free(llama_coreml_lin * lin) {
@@ -375,16 +392,19 @@ bool llama_coreml_lin_check(llama_coreml_lin * lin) {
     return ok;
 }
 
-int llama_coreml_lin_rows(llama_coreml_lin * lin) {
-    return lin->rows;
-}
+bool llama_coreml_lin_select(llama_coreml_lin * lin, int64_t n_tokens) {
+    const int rows = llama_coreml_lin_rows(n_tokens, lin->fixed_rows, lin->runtime ? lin->runtime->rows : 0);
+    if (!rows) { return false; }
 
-bool llama_coreml_lin_load(llama_coreml_lin * lin) {
-    if (!lin->runtime && !lin->dir.empty()) {
+    // Keep one set resident. A second set can exceed the ANE program limit and trigger recompilation.
+    if (!lin->runtime) {
+        auto it = lin->dirs.upper_bound(rows);
+        if (it == lin->dirs.begin()) { return false; }
+        --it;
         try {
             @autoreleasepool {
                 const auto t0 = std::chrono::steady_clock::now();
-                auto rt = load(lin->dir, lin->model, lin->rows);
+                auto rt = load(it->second, lin->model, it->first);
                 LLAMA_LOG_INFO("Core ML linear: %zu projections, %d rows, loaded in %.1f s\n", rt->entries.size(), rt->rows,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 std::lock_guard<std::mutex> lock(registry_mutex);
@@ -394,7 +414,7 @@ bool llama_coreml_lin_load(llama_coreml_lin * lin) {
             }
         } catch (const std::exception & ex) {
             LLAMA_LOG_ERROR("Core ML linear: %s\n", ex.what());
-            lin->dir.clear();
+            lin->dirs.erase(it);
         }
     }
     return lin->runtime != nullptr;
@@ -415,13 +435,12 @@ llama_coreml_lin_pending llama_coreml_lin_start(llama_coreml_lin * lin, ggml_con
         ggml_tensor * input, const char * tag, int il) {
     llama_coreml_lin_pending res;
     auto * e = find(lin, tag, il);
-    if (!e || input->type != GGML_TYPE_F32 || input->ne[0] != e->K || input->ne[1] > e->owner->rows ||
+    if (!e || input->type != GGML_TYPE_F32 || input->ne[0] != e->K ||
             input->ne[2] != 1 || input->ne[3] != 1) {
         return res;
     }
-    // the worker writes the first n_tok rows of the [N, rows] output
     res.xin = ggml_is_contiguous(input) ? input : ggml_cont(ctx, input);
-    res.start = ggml_custom_4d(ctx, GGML_TYPE_F32, e->N, e->owner->rows, 1, 1, &res.xin, 1, lin_op_cpu, 1, &e->start);
+    res.start = ggml_custom_4d(ctx, GGML_TYPE_F32, e->N, input->ne[1], 1, 1, &res.xin, 1, lin_op_cpu, 1, &e->start);
     ggml_build_forward_expand(graph, res.start);
     res.n_out = e->N;
     res.n_tok = input->ne[1];
