@@ -654,6 +654,11 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+bool llm_graph_input_cross_embd::can_reuse(const llm_graph_params & params) {
+    return params.model->arch == LLM_ARCH_COHERE_ASR_V2 && cross && cross == params.cross && !cross->v_embd.empty() &&
+           cross_embd->ne[0] == cross->n_embd && cross_embd->ne[1] == cross->n_enc;
+}
+
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
@@ -1293,6 +1298,13 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     res &= dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
 
     return res;
+}
+
+bool llm_graph_input_attn_cross::can_reuse(const llm_graph_params & params) {
+    const auto * mask = cross_attn_mask.raw;
+    return params.model->arch == LLM_ARCH_COHERE_ASR_V2 && cross && cross == params.cross && !params.ubatch.equal_seqs() &&
+           mask->ne[0] == cross->n_enc && mask->ne[1] == params.ubatch.n_tokens &&
+           mask->type == (params.cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
 }
 
 void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {

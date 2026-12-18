@@ -216,6 +216,7 @@ static void usage(char ** argv) {
     LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
     LOG("  --qsa-lists-plan         Run only the test of the compute buffer plans of the QSA row lists\n");
     LOG("  --shexp-gate-up-repack   Run only the qwen4exp shared expert gate/up test on CPU-repacked weights and -sm tensor\n");
+    LOG("  --cohere-cross-attention-reuse  Compare decoder logits with and without graph reuse\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
@@ -4209,6 +4210,46 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
+static void check_cross_attention_reuse(llm_arch arch) {
+    init_normal_pool(42, 0.1f);
+    auto metadata = get_gguf_ctx(arch, false);
+    auto model = get_model(metadata.get(), nullptr, 42, 0.1f, {});
+
+    const auto n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto decode = [&](bool reuse) {
+        set_env_var("LLAMA_GRAPH_REUSE_DISABLE", reuse ? "0" : "1");
+        auto params = llama_context_default_params();
+        params.n_threads = params.n_threads_batch = 2;
+        params.no_perf = false;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        GGML_ASSERT(ctx);
+
+        std::vector<float> logits;
+        size_t seed = 42;
+        for (const int n : {7, 3, 3}) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            const auto audio = get_tokens(n, n_vocab, seed++);
+            common_batch batch(ctx.get());
+            for (int i = 0; i < n; ++i) {
+                batch.add(audio[i], i, 0, true);
+            }
+            GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+            for (int pos = 0; pos < 4; ++pos) {
+                common_batch step(ctx.get());
+                step.add(pos + 1, pos, 0, true);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, step.get()) == 0);
+                const auto * row = llama_get_logits_ith(ctx.get(), 0);
+                logits.insert(logits.end(), row, row + n_vocab);
+            }
+        }
+        GGML_ASSERT((llama_perf_context(ctx.get()).n_reused > 0) == (reuse && arch == LLM_ARCH_COHERE_ASR_V2));
+        return logits;
+    };
+
+    const auto reference = decode(false);
+    GGML_ASSERT(nmse(reference, decode(true)) < 1e-6);
+}
+
 static int test_hexagon_moe_overlap(const char * device, const char * model_path) {
     ggml_backend_load_all();
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name(device), nullptr};
@@ -4570,6 +4611,11 @@ int main(int argc, char ** argv) {
         printf("MTP shared compute: skipped, it needs llama internals this build does not export\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--cohere-cross-attention-reuse") == 0) {
+        check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);
+        check_cross_attention_reuse(LLM_ARCH_T5);
+        return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--hadamard-contracts") == 0) {
         return test_hadamard_contracts();
