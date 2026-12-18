@@ -74,6 +74,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_SRT,         // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), one sort of the pairs for both passes
 } ggml_metal_fusion_id;
 
+// the most tokens of a GGML_METAL_FUSION_HC_PRE_MM group: on the scalar kernel, and on kernel_hc_pre_mm_mma (4 streams)
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS     8
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA 32
+
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
 
 typedef struct ggml_metal_fusion ggml_metal_fusion;

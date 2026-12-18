@@ -1648,10 +1648,21 @@ static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_fuse);
 
 // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE, see GGML_METAL_FUSION_HC_PRE_MM
-// kernel_hc_pre_mm_mma unless GGML_METAL_HC_PRE_MMA=0
-static bool ggml_metal_op_hc_pre_mma_enabled() {
-    static const bool res = getenv("GGML_METAL_HC_PRE_MMA") == nullptr || atoi(getenv("GGML_METAL_HC_PRE_MMA")) != 0;
-    return res;
+// the tail of a mixer of hc streams of n_embd runs on kernel_hc_pre_mm_mma: 4 streams, a device with simdgroup matrices,
+// unless GGML_METAL_HC_PRE_MMA=0
+static bool ggml_metal_op_hc_pre_mma_ok(const ggml_metal_device_props * props, int64_t hc, int64_t n_embd) {
+    static const bool enabled = getenv("GGML_METAL_HC_PRE_MMA") == nullptr || atoi(getenv("GGML_METAL_HC_PRE_MMA")) != 0;
+    return enabled && props->has_simdgroup_mm && hc == 4 && n_embd % 8 == 0;
+}
+
+// a HC_PRE_MM group of more tokens than the scalar kernel takes runs fused only on kernel_hc_pre_mm_mma: at 16 and 32
+// tokens the scalar kernel is slower than the unfused ops (see ggml_metal_fusion_check_hc_pre_mm)
+static bool ggml_metal_op_hc_pre_mm_fuses(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * sc  = ctx->node(idx);
+    const ggml_tensor * pre = ctx->node(idx + 3);
+
+    return sc->src[0]->ne[1] <= GGML_METAL_HC_PRE_MM_MAX_TOKENS ||
+        ggml_metal_op_hc_pre_mma_ok(ggml_metal_device_get_props(ctx->dev), pre->src[0]->ne[1], pre->ne[0]);
 }
 
 // the tail of the mixer at the SCALE node idx; its input r is read from bid_r, as the sum of nsplit K slices nb_rs bytes
@@ -1694,8 +1705,7 @@ static void ggml_metal_op_hc_pre_mm_encode(ggml_metal_op_t ctx, int idx, ggml_me
     };
 
     // 4 streams on the matrix units (kernel_hc_pre_mm_mma), up to 32 tokens; else the scalar kernel, 8 tokens at a time
-    const bool mma = ggml_metal_op_hc_pre_mma_enabled() && ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm && hc == 4 &&
-        pre->ne[0] % 8 == 0;
+    const bool mma = ggml_metal_op_hc_pre_mma_ok(ggml_metal_device_get_props(ctx->dev), hc, pre->ne[0]);
 
     GGML_ASSERT(mma || nsplit == 1);
 
@@ -1770,7 +1780,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_PRE_MM) {
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_PRE_MM && ggml_metal_op_hc_pre_mm_fuses(ctx, idx)) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_hc_pre_mm(ctx, idx, n);
@@ -2727,10 +2737,12 @@ static int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_fuse) 
 
     // 4 values of a row a thread, up to 8 for rows over 4096: more threads keep more loads in flight (M5 Ultra,
     // Qwen4-35B-A3B, n_embd 2048: 1/8/32-token steps 9.20/15.46/29.00 -> 9.05/9.72 (noisy)/15.42/28.88 ms with 4 values,
-    // 9.14/15.49/28.98 with 8)
-    const int nv  = x->ne[0] > 4096 ? 8 : 4;
-    const int nth = std::min(1024, std::max(32, 32*(int) ((x->ne[0] + nv*32 - 1)/(nv*32))));
-    GGML_ASSERT(8*nth >= x->ne[0]);
+    // 9.14/15.49/28.98 with 8). no more threads than the pipeline takes: the kernel keeps up to 8 values a thread, and the
+    // fusion takes rows up to 8*1024 wide (GGML_METAL_HC_POST_NORM_MAX)
+    const int nv     = x->ne[0] > 4096 ? 8 : 4;
+    const int nth_mx = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) & ~31;
+    const int nth    = std::min(nth_mx, std::max(32, 32*(int) ((x->ne[0] + nv*32 - 1)/(nv*32))));
+    GGML_ASSERT(8*nth >= x->ne[0] && "HC_POST_NORM: the row is wider than 8 values a thread of the pipeline");
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args,  sizeof(args),  0);
@@ -4148,7 +4160,9 @@ static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
     const ggml_tensor * down = ctx->node(idx);
 
     const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
-    if (!props->has_simdgroup_mm || !ggml_metal_op_hc_pre_mma_enabled() || !ggml_metal_op_mul_mat_use_mma(down)) {
+    // the partial sums are reserved for this shape only (ggml_metal_op_mul_mat_extra_splitk_mma)
+    if (!ggml_metal_op_hc_pre_mma_ok(props, ctx->node(idx + 4)->src[0]->ne[1], ctx->node(idx + 4)->ne[0]) ||
+        !props->has_simdgroup_mm || !ggml_metal_op_mul_mat_use_mma(down) || !ggml_metal_op_mul_mat_hc_mix_down(down)) {
         return 0;
     }
 
@@ -4623,17 +4637,30 @@ int ggml_metal_op_mul_mat_splitk(const ggml_tensor * op, bool has_tensor) {
     return (int) ggml_metal_op_mul_mat_splitk_count(tiles, ggml_metal_op_mul_mat_splitk_steps(op));
 }
 
-// sized for the most slices at any column count or batch (one column tile, batch 1), so the allocation of a later
-// graph with fewer tokens never grows past the reserved one
+// the most bytes of partial sums of any column count up to the op's (batch 1: the most slices), so the allocation of a
+// later graph with fewer tokens never grows past the reserved one. the slices shrink as the column tiles grow, and past
+// GGML_METAL_MM_SPLITK_MAX_TILES tiles there are none, so a large ubatch reserves for its largest column count that splits
 size_t ggml_metal_op_mul_mat_extra_splitk(const ggml_tensor * op, bool has_tensor) {
     if (!ggml_metal_op_mul_mat_splitk_allowed(op, has_tensor)) {
         return 0;
     }
 
-    const int64_t tiles  = (op->ne[0] + GGML_METAL_MM_TILE_M - 1)/GGML_METAL_MM_TILE_M;
-    const int64_t nsplit = ggml_metal_op_mul_mat_splitk_count(tiles, ggml_metal_op_mul_mat_splitk_steps(op));
+    const int64_t tiles_m = (op->ne[0] + GGML_METAL_MM_TILE_M - 1)/GGML_METAL_MM_TILE_M;
+    const int64_t tiles_n = (op->ne[1] + GGML_METAL_MM_TILE_N - 1)/GGML_METAL_MM_TILE_N;
+    const int64_t steps   = ggml_metal_op_mul_mat_splitk_steps(op);
 
-    return nsplit > 1 ? nsplit*ggml_nbytes(op) : 0;
+    // bytes of dst per column
+    const size_t col_bytes = ggml_nbytes(op)/op->ne[1];
+
+    size_t res = 0;
+    for (int64_t tn = 1; tn <= tiles_n && tiles_m*tn <= GGML_METAL_MM_SPLITK_MAX_TILES; ++tn) {
+        const int64_t nsplit = ggml_metal_op_mul_mat_splitk_count(tiles_m*tn, steps);
+        if (nsplit > 1) {
+            res = std::max(res, (size_t) nsplit*col_bytes*(size_t) std::min<int64_t>(op->ne[1], tn*GGML_METAL_MM_TILE_N));
+        }
+    }
+
+    return res;
 }
 
 // a split-K mat-mul writes its per-slice partial sums after dst (see get_alloc_size)
@@ -4741,6 +4768,17 @@ static bool ggml_metal_op_mul_mat_use_mpp(const ggml_metal_device_props * props,
 static int ggml_metal_op_mul_mat_mpp(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    // the store adds the residual when the table fuses the ADD after this mat-mul, as the MMA store does
+    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
+    const bool fuse_add = n_fuse > 1;
+
+    const ggml_tensor * dst = op;
+    const ggml_tensor * res = op;
+    if (fuse_add) {
+        dst = ctx->node(idx + n_fuse - 1);
+        res = dst->src[0] == op ? dst->src[1] : dst->src[0];
+    }
+
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -4750,8 +4788,12 @@ static int ggml_metal_op_mul_mat_mpp(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
 
-    // GGML_METAL_DENSE_NCT (token tiles of 16 a threadgroup: 1, 2, 4) and GGML_METAL_DENSE_NSG (simdgroups) override the choice
-    static const int nct_env = getenv("GGML_METAL_DENSE_NCT") ? atoi(getenv("GGML_METAL_DENSE_NCT")) : 0;
+    // GGML_METAL_DENSE_NCT (token tiles of 16 a threadgroup: 1, 2, 4) and GGML_METAL_DENSE_NSG (simdgroups) override the
+    // choice; other values are ignored
+    static const int nct_env = [] {
+        const int v = getenv("GGML_METAL_DENSE_NCT") ? atoi(getenv("GGML_METAL_DENSE_NCT")) : 0;
+        return v == 1 || v == 2 || v == 4 ? v : 0;
+    }();
     static const int nsg_env = getenv("GGML_METAL_DENSE_NSG") ? atoi(getenv("GGML_METAL_DENSE_NSG")) : 0;
 
     // about 1536 simdgroups in flight: a second token tile per threadgroup past 1024 threadgroups, then the fewest simdgroups
@@ -4777,14 +4819,13 @@ static int ggml_metal_op_mul_mat_mpp(ggml_metal_op_t ctx, int idx) {
         nsg = nsg_env;
     }
 
-    char name[128];
-    snprintf(name, sizeof(name), "kernel_mul_mm_mpp_q8_0_f32_nct%d", nct);
+    ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline_mul_mm_mpp(lib, nct, fuse_add);
 
-    ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
-    if (!pipeline.pipeline) {
-        pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-    }
-    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg*32) {
+    // the parts of K of simdgroups 1.. for one token tile (32 rows x 16 tokens) in threadgroup memory
+    const auto smem = [](int n) { return (size_t) (n - 1)*32*16*sizeof(float); };
+
+    const size_t smem_max = ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size;
+    while (nsg > 1 && (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg*32 || smem(nsg) > smem_max)) {
         nsg /= 2;
     }
 
@@ -4816,14 +4857,14 @@ static int ggml_metal_op_mul_mat_mpp(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
 
-    // the parts of K of simdgroups 1.. for one token tile (32 rows x 16 tokens)
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max<size_t>(16, (size_t) (nsg - 1)*32*16*sizeof(float)), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max<size_t>(16, smem(nsg)), 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 31)/32, (ne11 + 16*nct - 1)/(16*nct), 1, 32, nsg, 1);
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {

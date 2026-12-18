@@ -1627,13 +1627,15 @@ kernel void kernel_mul_mm_id_grp(
 
 // dense few-row mat-mul on the matrix units (ggml_metal_op_mul_mat_mpp): a threadgroup computes 32 src0 rows for 16*NCT src1 rows
 // (tokens), its simdgroups splitting K; each K step's weights are decoded once in registers for all NCT token tiles, laid
-// out as kernel_mul_mm_id_grp's tiles. The parts of K meet in threadgroup memory one token tile at a time
-template<typename Q, short NCT>
+// out as kernel_mul_mm_id_grp's tiles. The parts of K meet in threadgroup memory one token tile at a time.
+// ADD: the store adds a residual of dst's shape (GGML_METAL_FUSION_MUL_MAT_ADD), which may be dst itself
+template<typename Q, short NCT, bool ADD>
 kernel void kernel_mul_mm_mpp(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device const char * res,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -1763,7 +1765,8 @@ kernel void kernel_mul_mm_mpp(
                 if (tok >= args.ne11) {
                     continue;
                 }
-                device float * dj = (device float *) dst + (uint64_t) tok*args.ne0 + r0;
+                device       float * dj = (device       float *) dst + (uint64_t) tok*args.ne0 + r0;
+                device const float * rj = (device const float *) res + (uint64_t) tok*args.ne0 + r0;
 
                 FOR_UNROLL (short h = 0; h < 2; ++h) {
                     float4 v;
@@ -1776,13 +1779,17 @@ kernel void kernel_mul_mm_mpp(
                         v[e] = sum;
                     }
 
+                    // a float4 store needs 16-byte aligned rows (ne0 % 4 == 0), e.g. not an LM head of 49155 rows
                     const short r = kb + 16*h;
-                    if (r0 + r + 3 < args.ne01) {
+                    if (args.ne0 % 4 == 0 && r0 + r + 3 < args.ne01) {
+                        if (ADD) {
+                            v += *((device const float4 *) (rj + r));
+                        }
                         *((device float4 *) (dj + r)) = v;
                     } else {
                         FOR_UNROLL (short e = 0; e < 4; ++e) {
                             if (r0 + r + e < args.ne01) {
-                                dj[r + e] = v[e];
+                                dj[r + e] = ADD ? v[e] + rj[r + e] : v[e];
                             }
                         }
                     }
@@ -1792,11 +1799,14 @@ kernel void kernel_mul_mm_mpp(
     }
 }
 
-typedef decltype(kernel_mul_mm_mpp<mmid_mm_q8_0, 1>) mul_mm_mpp_t;
+typedef decltype(kernel_mul_mm_mpp<mmid_mm_q8_0, 1, false>) mul_mm_mpp_t;
 
-template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct1")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 1>;
-template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct2")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 2>;
-template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct4")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 4>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct1")]]     kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 1, false>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct2")]]     kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 2, false>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct4")]]     kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 4, false>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct1_add")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 1, true>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct2_add")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 2, true>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct4_add")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 4, true>;
 
 typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>) mul_mm_id_grp_t;
 

@@ -15485,13 +15485,13 @@ struct test_rms_norm_rope : public test_case {
     }
 
     // the multi-section chains a backend that reports fusion labels must fuse (Metal: rows a multiple of 32 up to 256
-    // wide, n_dims a multiple of 64) or keep unfused; the other modes are not checked
+    // wide, n_dims 64, 128 or 256) or keep unfused; the other modes are not checked
     static constexpr const char * fusion_label = "RMS_NORM+MUL+ROPE";
 
     mutable bool has_fusion_label = false;
 
     bool multi_fusable() const {
-        return ne0 % 32 == 0 && ne0 <= 256 && n_dims % 64 == 0 && !extra_use && !set_rows;
+        return ne0 % 32 == 0 && ne0 <= 256 && (n_dims == 64 || n_dims == 128 || n_dims == 256) && !extra_use && !set_rows;
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -22136,6 +22136,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 32));        // keep
         test_cases.emplace_back(new test_rms_norm_rope(144,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));        // keep
         test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, true));  // keep
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 192));       // keep: no q3 kernel
     }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
@@ -24709,7 +24710,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {16, 32, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2080, n, 1024, {1, 1}, {1, 1}));
+        // rows not a multiple of 4: an LM head of an odd vocab asked for every draft token's logits
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4098, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2050, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        // a residual add after it (Metal: added in the store, GGML_METAL_FUSION_MUL_MAT_ADD), in place, and over its input
+        for (mul_mat_add_mode mode : { MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_B_INPLACE }) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, n, 4096, mode));
+        }
+        test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4098, n, 2048));
     }
 
     // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens

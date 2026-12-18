@@ -1445,9 +1445,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_glu(g
     return pipeline;
 }
 
-// the bytes of the partial sums after dst, for the most slices at any src1 row count (2 rows: the fewest threadgroups)
+bool ggml_metal_op_mul_mat_hc_mix_down(const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+
+    return op->op == GGML_OP_MUL_MAT && op->ne[0] == 256 + 4 && src0 != nullptr &&
+        (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0);
+}
+
+// the bytes of the partial sums after dst, for the most slices at any src1 row count (2 rows: the fewest threadgroups).
+// only GGML_METAL_FUSION_HC_MIX splits a few-row MMA mat-mul, so only its down projection gets them
 size_t ggml_metal_op_mul_mat_extra_splitk_mma(const ggml_tensor * op, int gpu_family) {
-    if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+    if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
+        !ggml_metal_op_mul_mat_hc_mix_down(op)) {
         return 0;
     }
 
@@ -3561,6 +3570,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_
 }
 
 // fused RMS_NORM + MUL + ROPE (+ SET_ROWS into a tdst cache)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mpp(ggml_metal_library_t lib, int nct, bool add) {
+    GGML_ASSERT(nct == 1 || nct == 2 || nct == 4);
+
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_mul_mm_mpp_q8_0_f32_nct%d%s", nct, add ? "_add" : "");
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_metal_library_t lib, int mode, int n_dims, ggml_type tdst) {
     GGML_ASSERT(tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16);
 

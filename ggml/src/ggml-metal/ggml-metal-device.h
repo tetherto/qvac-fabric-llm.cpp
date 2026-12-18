@@ -162,6 +162,14 @@ bool ggml_metal_op_mul_mat_mma_glu_ok(const struct ggml_tensor * op, int gpu_fam
 // K slices of a few-row MMA mat-mul (1: none) and the bytes of their partial sums after dst
 int    ggml_metal_op_mul_mat_mma_nsplit      (const struct ggml_tensor * op, int gpu_family);
 size_t ggml_metal_op_mul_mat_extra_splitk_mma(const struct ggml_tensor * op, int gpu_family);
+
+// whether a MUL_MAT can be the K-split down projection of GGML_METAL_FUSION_HC_MIX, the only user of the partial sums
+// above: the [hc*n_embd -> 256 + 4] projection of a 4-stream hyper-connection mixer (qwen4exp)
+bool ggml_metal_op_mul_mat_hc_mix_down(const struct ggml_tensor * op);
+
+// the q8_0 mat-mul of 16-64 rows on the matrix units (kernel_mul_mm_mpp) with nct token tiles of 16 a threadgroup (1, 2, 4),
+// add: the store adds a residual (GGML_METAL_FUSION_MUL_MAT_ADD)
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mpp(ggml_metal_library_t lib, int nct, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id     (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool sorted, bool glu);

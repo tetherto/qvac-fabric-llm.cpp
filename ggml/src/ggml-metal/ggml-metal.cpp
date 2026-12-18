@@ -320,9 +320,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_GLU:
             {
                 // a sorted MUL_MAT_ID pair fused with its GLU sorts its pairs into the GLU's buffer
-                // (GGML_METAL_FUSION_MUL_MV_GLU, ggml_metal_op_mul_mat_id_srt_glu)
+                // (GGML_METAL_FUSION_MUL_MV_GLU, ggml_metal_op_mul_mat_id_srt_glu). the sizes need the mat-mul's weights
+                // (the number of experts) and ids: an RPC server rebuilds only one level of srcs, so it sees neither
                 const ggml_tensor * mm = tensor->src[0];
-                if (mm && mm->op == GGML_OP_MUL_MAT_ID) {
+                if (mm && mm->op == GGML_OP_MUL_MAT_ID && mm->src[0] && mm->src[2]) {
                     res += ggml_metal_op_mul_mat_id_extra_tpe(mm);
                     res += ggml_metal_op_mul_mat_id_extra_ids(mm);
                 }

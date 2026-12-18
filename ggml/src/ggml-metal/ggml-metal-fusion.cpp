@@ -542,9 +542,9 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
 // (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
 // 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection.
-// 4 streams take kernel_hc_pre_mm_mma, on the matrix units, to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens
-static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS     = 8;
-static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA = 32;
+// 4 streams take kernel_hc_pre_mm_mma, on the matrix units, to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens (see
+// ggml-metal-fusion.h); where the encoder cannot take it (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the
+// groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens unfused
 
 static bool ggml_metal_fusion_check_hc_pre_mm(
         const ggml_metal_fusion      * fusion,
@@ -2157,7 +2157,9 @@ static bool ggml_metal_fusion_check_moe_srt(
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * down = nodes[3];
 
+    // the same ids and the same number of experts: the tile list and the pair map of the sort depend on both
     if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
+        down->src[0]->ne[2] != gate->src[0]->ne[2] ||
         !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
         return false;
     }
@@ -2446,13 +2448,14 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
     }
 
     // NEOX or normal rotation over the full row, or the multi-section modes over the first n_dims (kernel_rms_norm_rope_multi:
-    // rows a multiple of 32 wide, n_dims a multiple of 64 so each rotation pair is in one lane, no offset, no cache write)
+    // rows a multiple of 32 wide, n_dims 64, 128 or 256 (the instantiated q1, q2, q4: each rotation pair in one lane), no
+    // offset, no cache write)
     const int32_t * rp = (const int32_t *) rope->op_params;
     const int rmode  = rp[2];
     const int n_dims = rp[1];
     const bool multi = rmode == GGML_ROPE_TYPE_MROPE || rmode == GGML_ROPE_TYPE_IMROPE;
     if (multi) {
-        if (n_ops != 3 || ne0 % 32 != 0 || n_dims % 64 != 0 || n_dims > ne0 || rp[15] != 0 ||
+        if (n_ops != 3 || ne0 % 32 != 0 || (n_dims != 64 && n_dims != 128 && n_dims != 256) || n_dims > ne0 || rp[15] != 0 ||
             rp[11] + rp[12] + rp[13] + rp[14] <= 0) {
             return false;
         }
@@ -2892,7 +2895,6 @@ static bool ggml_metal_fusion_check_hc_post_norm(
               int                      idx,
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
-    GGML_UNUSED(mode);
 
     const ggml_tensor * sig   = nodes[0];
     const ggml_tensor * scale = nodes[1];
@@ -2931,7 +2933,21 @@ static bool ggml_metal_fusion_check_hc_post_norm(
     const int raw_idxs[5] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3], node_idxs[idx + 4] };
     const int outputs[2]  = { raw_idxs[4], raw_idxs[2] };
 
-    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 5, ops_hc_post_norm.data(), outputs, 2);
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 5, ops_hc_post_norm.data(), outputs, 2)) {
+        return false;
+    }
+
+    // a threadgroup writes its normed rows while the others still read the combine's inputs, the weights and gamma:
+    // the normed rows may not lie over any of them (ggml_metal_fusion_add_alloc_deps keeps the recognised runs apart)
+    if (mode == GGML_METAL_FUSION_FULL) {
+        for (const ggml_tensor * t : { (const ggml_tensor *) post->src[0], (const ggml_tensor *) post->src[1], w, gamma }) {
+            if (ggml_metal_fusion_overlap(mul, t)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
 }
 
 // MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD: a shared expert gated per token and added to the MoE output (qwen4exp,
