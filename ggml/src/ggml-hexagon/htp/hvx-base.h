@@ -146,6 +146,18 @@ static inline HVX_VectorPred hvx_vec_is_nan_f16(HVX_Vector v) {
     return Q6_Q_and_QQ(p_exp, p_frac);
 }
 
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+// Match the v79 register-pair conversion for a duplicated qfloat value.
+// A vector move copies the register bits into the low half. Recomputing
+// both halves or inserting an IEEE round trip changes FP16 rounding near
+// a quantization boundary. Keep the high half in its original register.
+static inline HVX_Vector hvx_dup_qf32_to_f16_v79(HVX_Vector hi) {
+    HVX_Vector lo;
+    __asm__("%0 = %1" : "=&v"(lo) : "v"(hi));
+    return Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo)));
+}
+#endif
+
 static inline HVX_Vector hvx_vec_f32_to_f16_shuff(HVX_Vector v0, HVX_Vector v1) {
 #if __HVX_ARCH__ >= 81
     HVX_Vector q0 = Q6_Vqf32_equals_Vsf(v0);

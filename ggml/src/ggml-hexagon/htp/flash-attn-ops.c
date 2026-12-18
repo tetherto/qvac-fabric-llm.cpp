@@ -1212,6 +1212,16 @@ typedef struct {
     struct fastdiv_values     thread_div;
 } fa_softmax_args_t;
 
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+// Keep the HMX softmax accumulator in qfloat through the five reduction
+// stages. Only the rotated operand passes through IEEE single precision.
+// Rounding the running sum at each step can change the stored half.
+static inline HVX_Vector fa_rowsum_v79(HVX_Vector sum) {
+    sum = Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_reduce_sum_qf32(sum), Q6_V_vzero());
+    return hvx_dup_qf32_to_f16_v79(sum);
+}
+#endif
+
 static inline void fa_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
     const bool has_mask,
@@ -1531,12 +1541,16 @@ static inline void fa_softmax_impl(
                 v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1), Q6_V_hi_W(vp_p1)));
             }
 
-            HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
-            HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
             {
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+                HVX_Vector rv0_v = fa_rowsum_v79(v_p_rowsum0);
+                HVX_Vector rv1_v = fa_rowsum_v79(v_p_rowsum1);
+#else
+                HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
+                HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
                 HVX_Vector rv0_v = hvx_vec_f32_to_f16(rowsum0_sf, rowsum0_sf);
                 HVX_Vector rv1_v = hvx_vec_f32_to_f16(rowsum1_sf, rowsum1_sf);
-
+#endif
                 HVX_VectorPred p_start = Q6_Q_vsetq_R(r_vec_off * 2);
                 HVX_VectorPred p_mid   = Q6_Q_vsetq_R((r_vec_off + 1) * 2);
                 HVX_VectorPred p_end   = Q6_Q_vsetq2_R((r_vec_off + 2) * 2);

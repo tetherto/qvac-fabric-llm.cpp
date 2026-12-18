@@ -562,6 +562,13 @@ int htpdrv_set_dsp_search_path(int domain_id, const std::string & path, const ch
         return AEE_SUCCESS;
     }
 
+#ifdef GGML_HTP_LLVM
+    // The open driver header lacks the newer optional search-path ioctl.
+    // The existing caller falls back to ADSP_LIBRARY_PATH.
+    (void) domain_id;
+    (void) dev_name;
+    return AEE_EUNSUPPORTEDAPI;
+#else
     std::string clean_path = path;
     while (clean_path.size() > 1 && (clean_path.back() == '/' || clean_path.back() == '\\')) {
         clean_path.pop_back();
@@ -587,6 +594,7 @@ int htpdrv_set_dsp_search_path(int domain_id, const std::string & path, const ch
 
     HEX_VERBOSE("ggml-hex: %s FASTRPC_MANAGE_DSP_LIBRARY_PATH failed (0x%x)\n", name, err);
     return err;
+#endif
 }
 
 void htpdrv_set_dsp_env_path(const std::string & path, const char * dev_name) {

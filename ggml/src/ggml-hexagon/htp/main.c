@@ -279,7 +279,7 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
             FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
             htp_munmap(m->base, m->size, m->flags);
             m->size   = 0;
-            m->base   = NULL;
+            m->base   = 0;
             m->fd     = -1;
             m->flags  = 0;
         }
