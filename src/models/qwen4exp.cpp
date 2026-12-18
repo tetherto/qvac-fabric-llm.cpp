@@ -775,7 +775,7 @@ public:
         res &= n_kv              == graph_n_kv(params.cparams, idx, n_group_cur);
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == n_group_cur;
-        res &= dense             == is_dense(params.sched_per_shape, mctx, n_group_cur, n_top_pool);
+        res &= dense             == is_dense(params.cparams, params.sched_per_shape, mctx, n_group_cur, n_top_pool);
 
         return res;
     }
@@ -792,10 +792,13 @@ public:
     // from the visible pools (dense_top_k), once for all QSA layers. Reserve graphs are never dense, see
     // get_n_kpool_seq_max, and only graphs with a scheduler of their own shape are (the graph cache): the main scheduler
     // plans the worst-case graph of each kind, and a dense graph it planned at its own size would be planned again for
-    // the next larger one. LLAMA_QSA_DENSE=0 never
-    static bool is_dense(bool sched_per_shape, const llama_memory_hybrid_idx_context * mctx, uint32_t n_group, uint32_t n_top_pool) {
+    // the next larger one. A context with an eval callback (imatrix, llama-eval-callback) keeps the indexer, whose
+    // query projection and scores it may collect. LLAMA_QSA_DENSE=0 never
+    static bool is_dense(const llama_cparams & cparams, bool sched_per_shape, const llama_memory_hybrid_idx_context * mctx,
+            uint32_t n_group, uint32_t n_top_pool) {
         static const bool enabled = !getenv("LLAMA_QSA_DENSE") || atoi(getenv("LLAMA_QSA_DENSE")) != 0;
-        return enabled && sched_per_shape && n_group == 1 && n_top_pool > 0 && mctx->get_n_kpool_seq_max() <= n_top_pool;
+        return enabled && cparams.cb_eval == nullptr && sched_per_shape && n_group == 1 && n_top_pool > 0 &&
+               mctx->get_n_kpool_seq_max() <= n_top_pool;
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -887,7 +890,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
     inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
     inp->n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
-    inp->dense = llm_graph_input_kpool::is_dense(sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
+    inp->dense = llm_graph_input_kpool::is_dense(cparams, sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
     if (inp->dense) {
         inp->dense_top_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_top_pool, n_tokens);
         ggml_set_input(inp->dense_top_k);
@@ -965,7 +968,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_build_forward_expand(gf, pooled_all);
 
     // a dense step (llm_graph_input_kpool::is_dense): the lists of the visible blocks, the same for every QSA layer.
-    // Splash skips its indexer query below 2052 visible tokens too (#1044)
+    // Splash skips its indexer query below 2052 visible tokens too (incoai/splash#1044,
+    // https://github.com/incoai/splash/pull/1044, Apache 2.0)
     if (inp_kpool->dense) {
         GGML_ASSERT(inp_kpool->n_group == 1);
         GGML_ASSERT(kpool*inp_kpool->n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);

@@ -1091,7 +1091,9 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.draft_vocab != other.cparams.draft_vocab) {
+        // a graph that restricts its head to the draft vocabulary has an input that compares the ranges
+        // (llm_graph_input_draft_vocab), one that cannot restrict it computes the same graph for any vocabulary
+        if (cparams.draft_vocab.empty() != other.cparams.draft_vocab.empty()) {
             return false;
         }
 

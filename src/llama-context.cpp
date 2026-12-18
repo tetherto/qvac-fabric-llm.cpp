@@ -2566,6 +2566,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched_ub);
         ggml_backend_sched_set_eval_callback(sched_ub, cparams.cb_eval, cparams.cb_eval_user_data);
 
+        // a scheduler of its own (a graph cache entry, the embd stream) plans the first graph it computes: under a draft
+        // vocabulary narrower than the reserved one (set_draft_vocab), plan the graph of the reserved vocabulary first,
+        // or the wider graph of the same nodes that follows would plan the buffers again
+        bool * planned = gce ? &gce->planned : stream ? &stream->planned : nullptr;
+        if (planned != nullptr && !*planned && !draft_vocab_reserve.empty() && cparams.draft_vocab != draft_vocab_reserve) {
+            llm_graph_params gparams_plan = gparams;
+            gparams_plan.cparams.draft_vocab = draft_vocab_reserve;
+
+            ggml_cgraph * gf_plan = model.build_graph(gparams_plan);
+            const bool ok = gf_plan != nullptr && ggml_backend_sched_reserve(sched_ub, gf_plan);
+
+            res->reset();
+            ggml_backend_sched_reset(sched_ub);
+
+            if (!ok) {
+                LLAMA_LOG_ERROR("%s: failed to plan the graph of the reserved draft vocabulary\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+        }
+
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
@@ -2582,6 +2603,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (planned != nullptr) {
+            *planned = true;
         }
 
         if (gce) {
@@ -4145,6 +4170,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
         lru->key      = key;
         lru->last_use = graph_cache_tick;
         lru->active   = false;
+        lru->planned  = false;
         lru->res->reset();
         ggml_backend_sched_reset(lru->sched.get());
         return lru;

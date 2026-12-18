@@ -210,6 +210,7 @@ static void usage(char ** argv) {
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
+    LOG("  --qsa-dense-eval-cb      Run only the test that an eval callback keeps the QSA indexer on dense steps\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
     LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
@@ -1676,6 +1677,59 @@ static int test_qsa_one_seq_rows(size_t seed, float stdev) {
     GGML_ASSERT(obs_dense.fattn && !obs_dense.rows);
 
     printf("QSA one-sequence row-list test passed\n");
+    return 0;
+}
+
+// qwen4exp's dense QSA steps (graph cache entries, short sequences) skip the indexer query; a context with an eval
+// callback (imatrix, llama-eval-callback) keeps it, so its single-token steps still compute and show indexer_q
+static int test_qsa_dense_eval_cb(size_t seed, float stdev) {
+    struct observed_indexer {
+        bool q = false; // an indexer_q node was asked for
+    };
+
+    auto observe = [](ggml_tensor * tensor, bool ask, void * data) {
+        auto & obs = *static_cast<observed_indexer *>(data);
+        if (ask && std::strncmp(tensor->name, "indexer_q-", 10) == 0) {
+            obs.q = true;
+        }
+        return false;
+    };
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto gguf_sparse = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_sparse.get(), "qwen4exp.attention.indexer.top_k", 8);
+
+    // the graph cache (on by default with Metal layers), whose schedulers alone take dense steps
+    const char * prev = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+    const std::string prev_value = prev ? prev : "";
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", "64");
+    observed_indexer obs;
+    auto mc = get_model_and_ctx(gguf_sparse.get(), nullptr, seed, stdev, { cpu }, LLAMA_SPLIT_MODE_LAYER,
+            false, nullptr, 0, 1, false, observe, &obs);
+    set_env_var("LLAMA_GRAPH_CACHE_TOKENS", prev ? prev_value.c_str() : nullptr);
+
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(mc.first.get()));
+    const uint32_t n_prompt = 3; // one pool at most: below the indexer's picks, so a step without the callback is dense
+    const uint32_t n_steps  = 2;
+    const std::vector<llama_token> tokens = get_tokens(n_prompt + n_steps, n_vocab, seed);
+    get_logits(mc.first.get(), mc.second.get(), std::vector<llama_token>(tokens.begin(), tokens.begin() + n_prompt));
+
+    for (uint32_t i = 0; i < n_steps; ++i) {
+        obs.q = false;
+        common_batch batch(mc.second.get());
+        batch.add(tokens[n_prompt + i], n_prompt + i, 0, true);
+        if (llama_process(mc.second.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode a single token");
+        }
+        if (!obs.q) {
+            fprintf(stderr, "%s: single-token step %u skipped the indexer query under an eval callback\n", __func__, i);
+            return 1;
+        }
+    }
+
+    printf("QSA dense step eval callback test passed\n");
     return 0;
 }
 
@@ -4571,6 +4625,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
+    bool qsa_dense_eval_cb    = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -4582,6 +4637,8 @@ int main(int argc, char ** argv) {
             qsa_unified_multiseq = true;
         } else if (strcmp(argv[i], "--qsa-one-seq-rows") == 0) {
             qsa_one_seq_rows = true;
+        } else if (strcmp(argv[i], "--qsa-dense-eval-cb") == 0) {
+            qsa_dense_eval_cb = true;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
@@ -4664,6 +4721,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_one_seq_rows) {
             return test_qsa_one_seq_rows(seed, stdev);
+        }
+        if (qsa_dense_eval_cb) {
+            return test_qsa_dense_eval_cb(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);

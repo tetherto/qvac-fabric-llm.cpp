@@ -11,10 +11,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 static constexpr const char * PATH = "test-dflash-loader.gguf";
@@ -328,6 +330,12 @@ static bool run_draft_vocab_decodes(llama_context * ctx) {
         decode_block(ctx, true) && read_last_logits(ctx, restricted) && logits_match_draft_vocab(restricted, full);
 }
 
+// a decode of the shape and vocabulary of the last one reuses its graph (llm_graph_input_draft_vocab::can_reuse)
+static bool reuses_graph(llama_context * ctx) {
+    const int32_t n_reused = llama_perf_context(ctx).n_reused;
+    return decode_block(ctx, true) && llama_perf_context(ctx).n_reused == n_reused + 1;
+}
+
 // the drafter's vocabulary tiers: a narrower vocabulary of as many ranges, then the wider one again, each switch
 // without a reserve of the compute buffers, and each graph restricted to its own vocabulary
 static bool run_draft_vocab_tiers(llama_context * ctx) {
@@ -343,7 +351,29 @@ static bool run_draft_vocab_tiers(llama_context * ctx) {
         logits_match_draft_vocab(narrow, full, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
         llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && !ctx->sched_reserve_pending() &&
         decode_block(ctx, false) && candidates_in_draft_vocab(ctx) &&
-        decode_block(ctx, true) && read_last_logits(ctx, wide) && logits_match_draft_vocab(wide, full);
+        decode_block(ctx, true) && read_last_logits(ctx, wide) && logits_match_draft_vocab(wide, full) &&
+        reuses_graph(ctx);
+}
+
+// the tiers on the graphs of the graph cache, whose entries plan their first graph: entries first built under the
+// narrower vocabulary plan the reserved one, so the wider graphs of the same nodes that follow fit their plans
+static bool run_draft_vocab_tiers_narrow_first(llama_context * ctx) {
+    std::vector<float> full;
+    std::vector<float> wide;
+    const int32_t n_same = llama_perf_context(ctx).n_reallocs_same;
+    const bool ok = decode_block(ctx, true) && read_last_logits(ctx, full) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        llama_set_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        decode_block(ctx, false) && decode_block(ctx, true) &&
+        candidates_in_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && !ctx->sched_reserve_pending() &&
+        decode_block(ctx, false) && decode_block(ctx, true) && read_last_logits(ctx, wide) &&
+        logits_match_draft_vocab(wide, full);
+    const int32_t n_same_new = llama_perf_context(ctx).n_reallocs_same - n_same;
+    if (n_same_new != 0) {
+        fprintf(stderr, "%s: %d same-size graph reallocations\n", __func__, n_same_new);
+    }
+    return ok && n_same_new == 0;
 }
 
 // one-token ranges over the whole vocabulary
@@ -400,6 +430,29 @@ static bool check_draft_vocab_graph() {
 
 static bool check_draft_vocab_tiers() {
     return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers);
+}
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// with the graph cache on (the Metal default), whose entries the contexts read at creation
+static bool check_draft_vocab_tiers_graph_cache() {
+    const char * prev = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+    const std::string prev_value = prev ? prev : "";
+    set_env("LLAMA_GRAPH_CACHE_TOKENS", "64");
+    const bool ok = run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers_narrow_first) &&
+                    run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers);
+    set_env("LLAMA_GRAPH_CACHE_TOKENS", prev ? prev_value.c_str() : nullptr);
+    return ok;
 }
 
 // every range adds graph nodes, so a vocabulary of one-token ranges needs a larger graph
@@ -660,7 +713,13 @@ int main() {
         ++failures;
     }
     if (!check_draft_vocab_tiers()) {
-        fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers: a switch reserved the buffers again, or a graph kept the other vocabulary\n");
+        fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers: a switch reserved the buffers again, a graph kept the other vocabulary, "
+                "or an unchanged graph was built again\n");
+        ++failures;
+    }
+    if (!check_draft_vocab_tiers_graph_cache()) {
+        fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers with the graph cache: a wider graph planned its entry again, "
+                "or a graph kept the other vocabulary\n");
         ++failures;
     }
     if (!check_quantized_head_draft_vocab()) {

@@ -370,7 +370,8 @@ private:
         std::vector<ggml_backend_t>   backend_ptrs; // the stream's GPU backends + the context's ACCEL and CPU backends
         ggml_backend_sched_ptr        sched;
         llm_graph_result_ptr          res;
-        bool                          active = false; // res holds the graph allocated in sched
+        bool                          active  = false; // res holds the graph allocated in sched
+        bool                          planned = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
 
         // the stream and the main scheduler compute on two instances of the GPU backend, which need not share a queue
         // (one CUDA stream each): each side records an event after its graphs, and the other side's next graph waits
@@ -664,6 +665,7 @@ private:
         ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   res;
         bool                   active   = false; // res holds the graph allocated in sched
+        bool                   planned  = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
         uint64_t               last_use = 0;
     };
 

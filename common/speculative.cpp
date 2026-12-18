@@ -2065,10 +2065,41 @@ public:
 // the default DFlash2 draft vocabulary of a 248320-token vocabulary (Qwen3.5 and later): tokens [0, 148288) and the
 // special tokens from 248000, Splash's kQwenDraftVocabulary. Its narrower tier is Splash's kQwenNarrowDraftVocabulary:
 // the tokens below 95744 hold every Latin-script and code token of it, 95744 to 148288 are CJK, so the tier's head has
-// 35% fewer rows. A step drafts from the tier while every drafting sequence's last QWEN_DRAFT_VOCAB_WINDOW tokens lie in it
+// 35% fewer rows. A step drafts from the tier while every drafting sequence's last QWEN_DRAFT_VOCAB_WINDOW tokens lie in
+// it. The window is Splash's (DFlashDraft::kVocabularyWindow, 64, runtime/model/DFlashDraft.hpp of Splash 1.8.0,
+// https://github.com/incoai/splash, Apache 2.0), not tuned here
 static constexpr int32_t QWEN_DRAFT_VOCAB[4]        = { 0, 148288, 248000, 248320 };
 static constexpr int32_t QWEN_DRAFT_VOCAB_NARROW[4] = { 0,  95744, 248000, 248320 };
 static constexpr size_t  QWEN_DRAFT_VOCAB_WINDOW    = 64;
+
+// the ranges above are token ids of the Qwen3.5 tokenizer (pre-tokenizer qwen35, qwen4 for Qwen4), not of any
+// 248320-token vocabulary: its pre-tokenizer and the first chat tokens where that tokenizer has them
+static bool common_qwen_draft_vocab_layout(const llama_model * model) {
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    if (llama_vocab_n_tokens(vocab) != 248320) {
+        return false;
+    }
+    char pre[32] = {};
+    if (llama_model_meta_val_str(model, "tokenizer.ggml.pre", pre, sizeof(pre)) < 0 ||
+            (strcmp(pre, "qwen35") != 0 && strcmp(pre, "qwen4") != 0)) {
+        return false;
+    }
+    const char * eot = llama_vocab_get_text(vocab, 248044);
+    const char * ims = llama_vocab_get_text(vocab, 248045);
+    return eot != nullptr && ims != nullptr && strcmp(eot, "<|endoftext|>") == 0 && strcmp(ims, "<|im_start|>") == 0;
+}
+
+// the drafter runs on Metal, where the narrower tier was measured (and Splash, Metal only, drafts from it)
+static bool common_model_has_metal_device(const llama_model * model) {
+    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+        ggml_backend_dev_t dev = llama_model_get_device(model, i);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
@@ -2109,10 +2140,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
         if (llama_set_draft_vocab(params.ctx_dft, narrow ? QWEN_DRAFT_VOCAB_NARROW : QWEN_DRAFT_VOCAB, 2)) {
             vocab_narrow = narrow;
-        } else {
-            LOG_WRN("%s: the draft context refused the %s draft vocabulary, keeping the default\n", __func__, narrow ? "narrower" : "default");
-            vocab_tiers = false;
+            return;
         }
+        vocab_tiers = false;
+        if (narrow) {
+            LOG_WRN("%s: the draft context refused the narrower draft vocabulary, keeping the default\n", __func__);
+            return;
+        }
+        // never stay on the narrower tier: the whole vocabulary, which every drafter takes
+        const bool full = llama_set_draft_vocab(params.ctx_dft, nullptr, 0);
+        GGML_ASSERT(full);
+        vocab_narrow = false;
+        LOG_WRN("%s: the draft context refused the default draft vocabulary after the narrower one, drafting from the whole vocabulary\n", __func__);
     }
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
@@ -4242,9 +4281,12 @@ static void common_speculative_apply_draft_vocab(common_params_speculative & par
             }
         }
         if (llama_set_draft_vocab(params.draft.ctx_dft, QWEN_DRAFT_VOCAB, 2)) {
-            // the narrower tier: Qwen4-35B-A3B + DFlash2 on an M5 Ultra, see the commit that added it
-            static const char * env = getenv("LLAMA_SPEC_DRAFT_NARROW");
-            params.draft.vocab_tiers = !env || atoi(env) != 0;
+            // the narrower tier: measured with Qwen4-35B-A3B + DFlash2 on an M5 Ultra (see the commit that added it), so
+            // on by default only for a drafter on Metal and the Qwen tokenizer whose ids the tiers name;
+            // LLAMA_SPEC_DRAFT_NARROW=1 elsewhere (still the Qwen tokenizer), 0 never
+            const char * env = getenv("LLAMA_SPEC_DRAFT_NARROW");
+            params.draft.vocab_tiers = common_qwen_draft_vocab_layout(model) &&
+                    (env ? atoi(env) != 0 : common_model_has_metal_device(model));
             LOG_INF("%s: draft vocabulary: tokens [0, 148288) and [248000, 248320)%s (default, --spec-draft-vocab all for every token)\n",
                     __func__, params.draft.vocab_tiers ? ", [0, 95744) while the recent tokens lie in it" : "");
         }
