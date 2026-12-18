@@ -3254,40 +3254,26 @@ inline float moe_i8_nonfinite(float4 x) {
     return any((as_type<uint4>(x) & 0x7f800000u) == 0x7f800000u) ? 1.0f : 0.0f;
 }
 
-// the weight types of kernel_moe_i8: repacked q8_0, q4_K, q5_K and iq4_xs tiles (GGML_METAL_R32_TILE_*). The k-quants
-// go to the matrix units as their int8 values per 32-K block (q4_K/q5_K 0..31, iq4_xs the iq4_nl table), with a float
-// scale and min per row and block (iq4_xs no min); the min term takes the int sums of the activation blocks
+// the weight types of kernel_moe_i8: repacked q8_0, q4_K and q5_K tiles (GGML_METAL_R32_TILE_*). The k-quants go to the
+// matrix units as their int8 values per 32-K block (0..31), with a float scale and min per row and block; the min term
+// takes the int sums of the activation blocks
 #define MOE_I8_Q8_0   0
 #define MOE_I8_Q4_K   1
 #define MOE_I8_Q5_K   2
-#define MOE_I8_IQ4_XS 3
 
-constant char moe_i8_kv_iq4[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
-
-// the 6-bit scale and min of sub-block j of a k-quant head h (half2 d/dmin, then the 12 scale bytes), times d/dmin
-static inline float2 moe_i8_scale_min(uint4 h, short j) {
-    const float2 dd = (float2) as_type<half2>(h.x);
-    uint sc, mn;
+// the 6-bit scale and min of sub-block j of a k-quant head h (d, dmin, then the 12 scale bytes), as mul_mv.metal's
+static inline uint2 vmv_scale_min_h(uint4 h, short j) {
+    const uint s0 = h.y, s1 = h.z, s2 = h.w;
     if (j < 4) {
-        sc = (h.y >> 8*j) & 63;
-        mn = (h.z >> 8*j) & 63;
-    } else {
-        const short i = j - 4;
-        sc = ((h.w >> 8*i) & 0xF) | (((h.y >> 8*i) >> 6 & 3) << 4);
-        mn = ((h.w >> 8*i) >> 4 & 0xF) | (((h.z >> 8*i) >> 6 & 3) << 4);
+        return uint2((s0 >> 8*j) & 63, (s1 >> 8*j) & 63);
     }
-    return float2(dd.x*(float) sc, dd.y*(float) mn);
+    const short i = j - 4;
+    return uint2(((s2 >> 8*i) & 0xF) | (((s0 >> 8*i) >> 6 & 3) << 4), ((s2 >> 8*i) >> 4 & 0xF) | (((s1 >> 8*i) >> 6 & 3) << 4));
 }
 
-// 4 iq4_xs quant bytes as the int8 values of their low and high nibbles
-static inline uint2 moe_i8_iq4(uint b) {
-    uint lo = 0, hi = 0;
-    FOR_UNROLL (short i = 0; i < 4; ++i) {
-        const uint v = (b >> 8*i) & 0xFF;
-        lo |= ((uint) (uchar) moe_i8_kv_iq4[v & 0xF]) << 8*i;
-        hi |= ((uint) (uchar) moe_i8_kv_iq4[v >> 4])  << 8*i;
-    }
-    return uint2(lo, hi);
+// the scale and min of sub-block j of a k-quant head h (half2 d/dmin, then the 12 scale bytes), times d/dmin
+static inline float2 moe_i8_scale_min(uint4 h, short j) {
+    return float2(as_type<half2>(h.x))*float2(vmv_scale_min_h(h, j));
 }
 
 // 8 values a thread, the 4 threads of a 32-value block next to each other; threadgroup (x: 2048 values, y: token)
@@ -3351,17 +3337,15 @@ kernel void kernel_moe_i8(
     constexpr short NP = MOE_I8_NP;
 
     constexpr bool KQ   = WT != MOE_I8_Q8_0;
-    constexpr bool MIN  = WT == MOE_I8_Q4_K || WT == MOE_I8_Q5_K;
     constexpr int  TB   = WT == MOE_I8_Q4_K ? GGML_METAL_R32_TILE_Q4_K : WT == MOE_I8_Q5_K ? GGML_METAL_R32_TILE_Q5_K :
-                          WT == MOE_I8_IQ4_XS ? GGML_METAL_R32_TILE_IQ4_XS : GGML_METAL_R32_TILE_Q8_0;
-    constexpr int  HEAD = WT == MOE_I8_Q5_K ? 5120 : 4096;
-    // activation scales [64] float, then (min types) the activation blocks' int sums [64] float; weight scales [4][32]
+                          GGML_METAL_R32_TILE_Q8_0;
+    constexpr int  HEAD = WT == MOE_I8_Q5_K ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
+    // activation scales [64] float, then (k-quants) the activation blocks' int sums [64] float; weight scales [4][32]
     // half, or (scale, min) float2 for the k-quants
-    constexpr short SA  = MOE_I8_NP*4*(MIN ? 2 : 1);
+    constexpr short SA  = MOE_I8_NP*4*(KQ ? 2 : 1);
     constexpr short SW  = KQ ? 4*32*8 : 4*32*2;
     constexpr short BUF = MOE_I8_ACT + MOE_I8_W + SA + SW;
-    // iq4_xs (no min term) takes less than the k-quant size that the host reserves
-    static_assert(KQ ? BUF <= GGML_METAL_MOE_I8_BUF_KQ && (MIN || WT == MOE_I8_IQ4_XS) : BUF == GGML_METAL_MOE_I8_BUF,
+    static_assert(BUF == (KQ ? GGML_METAL_MOE_I8_BUF_KQ : GGML_METAL_MOE_I8_BUF),
             "the host's threadgroup memory sizes (ggml-metal-impl.h) follow this layout");
 
     device const uint32_t * tpe = (device const uint32_t *) htpe;
@@ -3418,18 +3402,15 @@ kernel void kernel_moe_i8(
             // sub-block rj of super-block kb/8
             device const char * tl = w0 + (uint64_t) (kb/8)*TB;
             rj = kb % 8;
-            if (WT == MOE_I8_IQ4_XS) {
-                rw0 = *((device const uint4 *) (tl + 512*rj + 16*lane));
-                rhd = uint4(*((device const uint2 *) (tl + 4096 + 8*lane)), 0, 0);
-            } else {
-                rw0 = *((device const uint4 *) (tl + 1024*(rj/2) + 32*lane));
-                rw1 = *((device const uint4 *) (tl + 1024*(rj/2) + 32*lane + 16));
-                if (WT == MOE_I8_Q5_K) {
-                    rh0 = *((device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + 32*lane));
-                    rh1 = *((device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + 32*lane + 16));
-                }
-                rhd = *((device const uint4 *) (tl + HEAD + 16*lane));
+            // unit rj/2 (sub-blocks rj & ~1 and rj | 1), 32 bytes a lane; q5_K's high bits; the 16-byte head of row lane
+            device const char * tu = tl + GGML_METAL_R32_KQ_UNIT*(rj/2) + GGML_METAL_R32_KQ_LANE*lane;
+            rw0 = *((device const uint4 *) (tu));
+            rw1 = *((device const uint4 *) (tu + 16));
+            if (WT == MOE_I8_Q5_K) {
+                rh0 = *((device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + GGML_METAL_R32_KQ_LANE*lane));
+                rh1 = *((device const uint4 *) (tl + GGML_METAL_R32_KQ_QH + GGML_METAL_R32_KQ_LANE*lane + 16));
             }
+            rhd = *((device const uint4 *) (tl + HEAD + GGML_METAL_R32_KQ_HEAD_SIZE*lane));
         } else {
             device const char * t = wt + (uint64_t) kb*GGML_METAL_R32_TILE_Q8_0;
             rw0 = *((device const uint4 *) (t));
@@ -3444,7 +3425,7 @@ kernel void kernel_moe_i8(
     // the weights as [32 rows][32] int8
     auto store = [&](threadgroup char * b) {
         *((threadgroup uint4 *) (b + ar*32 + (tid % 2)*16)) = ra;
-        if (MIN) {
+        if (KQ) {
             // the int sum of the activation row's block, its halves in lanes tid and tid ^ 1
             const char4 c0 = as_type<char4>(ra.x), c1 = as_type<char4>(ra.y), c2 = as_type<char4>(ra.z), c3 = as_type<char4>(ra.w);
             int sm = (int) c0.x + c0.y + c0.z + c0.w + c1.x + c1.y + c1.z + c1.w + c2.x + c2.y + c2.z + c2.w + c3.x + c3.y + c3.z + c3.w;
@@ -3453,42 +3434,24 @@ kernel void kernel_moe_i8(
                 ((threadgroup float *) (b + MOE_I8_ACT + MOE_I8_W) + NP)[ar] = (float) sm;
             }
         }
-        if (WT == MOE_I8_IQ4_XS) {
-            // a lane's 4 bytes of each of its rows: values 4 kc .. 4 kc + 3 (low nibbles) and 16 + 4 kc .. (high)
-            threadgroup char * bw = b + MOE_I8_ACT + sg*1024 + 4*kc;
-            const uint2 v0 = moe_i8_iq4(rw0.x), v1 = moe_i8_iq4(rw0.y), v2 = moe_i8_iq4(rw0.z), v3 = moe_i8_iq4(rw0.w);
-            *((threadgroup uint *) (bw + (m0     )*32)) = v0.x; *((threadgroup uint *) (bw + (m0     )*32 + 16)) = v0.y;
-            *((threadgroup uint *) (bw + (m0 +  8)*32)) = v1.x; *((threadgroup uint *) (bw + (m0 +  8)*32 + 16)) = v1.y;
-            *((threadgroup uint *) (bw + (m0 + 16)*32)) = v2.x; *((threadgroup uint *) (bw + (m0 + 16)*32 + 16)) = v2.y;
-            *((threadgroup uint *) (bw + (m0 + 24)*32)) = v3.x; *((threadgroup uint *) (bw + (m0 + 24)*32 + 16)) = v3.y;
-        } else {
-            uint4 q0 = rw0, q1 = rw1;
-            if (KQ) {
-                // the nibbles of sub-block rj (even: low, odd: high), and q5_K's bit rj
-                const uint sh = 4*(rj % 2);
-                q0 = (q0 >> sh) & 0x0F0F0F0F;
-                q1 = (q1 >> sh) & 0x0F0F0F0F;
-                if (WT == MOE_I8_Q5_K) {
-                    q0 |= ((rh0 >> (uint) rj) & 0x01010101) << 4;
-                    q1 |= ((rh1 >> (uint) rj) & 0x01010101) << 4;
-                }
-            }
-            threadgroup char * bw = b + MOE_I8_ACT + sg*1024 + 8*kc;
-            *((threadgroup uint2 *) (bw + (m0     )*32)) = q0.xy;
-            *((threadgroup uint2 *) (bw + (m0 +  8)*32)) = q0.zw;
-            *((threadgroup uint2 *) (bw + (m0 + 16)*32)) = q1.xy;
-            *((threadgroup uint2 *) (bw + (m0 + 24)*32)) = q1.zw;
-        }
+        uint4 q0 = rw0, q1 = rw1;
         if (KQ) {
-            float2 sw;
-            if (WT == MOE_I8_IQ4_XS) {
-                const float d  = (float) as_type<half2>(rhd.x).x;
-                const uint  ls = ((rhd.y >> (8*(rj/2) + 4*(rj%2))) & 0xF) | (((rhd.x >> (16 + 2*rj)) & 3) << 4);
-                sw = float2(d*((float) ls - 32.0f), 0.0f);
-            } else {
-                sw = moe_i8_scale_min(rhd, rj);
+            // the nibbles of sub-block rj (even: low, odd: high), and q5_K's bit rj
+            const uint sh = 4*(rj % 2);
+            q0 = (q0 >> sh) & 0x0F0F0F0F;
+            q1 = (q1 >> sh) & 0x0F0F0F0F;
+            if (WT == MOE_I8_Q5_K) {
+                q0 |= ((rh0 >> (uint) rj) & 0x01010101) << 4;
+                q1 |= ((rh1 >> (uint) rj) & 0x01010101) << 4;
             }
-            ((threadgroup float2 *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = sw;
+        }
+        threadgroup char * bw = b + MOE_I8_ACT + sg*1024 + 8*kc;
+        *((threadgroup uint2 *) (bw + (m0     )*32)) = q0.xy;
+        *((threadgroup uint2 *) (bw + (m0 +  8)*32)) = q0.zw;
+        *((threadgroup uint2 *) (bw + (m0 + 16)*32)) = q1.xy;
+        *((threadgroup uint2 *) (bw + (m0 + 24)*32)) = q1.zw;
+        if (KQ) {
+            ((threadgroup float2 *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = moe_i8_scale_min(rhd, rj);
         } else {
             ((threadgroup half *) (b + MOE_I8_ACT + MOE_I8_W + SA))[sg*32 + lane] = rsw;
         }
@@ -3553,7 +3516,7 @@ kernel void kernel_moe_i8(
                 const float a0 = sa[f*16 + y];
                 const float a1 = sa[f*16 + y + 8];
                 float s0 = 0.0f, s1 = 0.0f;
-                if (MIN) {
+                if (KQ) {
                     s0 = a0*sa[NP + f*16 + y];
                     s1 = a1*sa[NP + f*16 + y + 8];
                 }
@@ -3561,7 +3524,7 @@ kernel void kernel_moe_i8(
                     const short h = i >> 3, c = (i >> 2) & 1, e = i & 3;
                     const float sc = (c ? a1 : a0)*(h ? w1v[e] : w0v[e]);
                     facc[f][i] = fma(float(cI[i]), sc, facc[f][i]);
-                    if (MIN) {
+                    if (KQ) {
                         facc[f][i] = fma(-(c ? s1 : s0), h ? m1v[e] : m0v[e], facc[f][i]);
                     }
                 }
@@ -3800,6 +3763,4 @@ template [[host_name("kernel_moe_i8_gu_q4_K")]]   kernel kernel_moe_i8_t kernel_
 template [[host_name("kernel_moe_i8_dn_q4_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_Q4_K>;
 template [[host_name("kernel_moe_i8_gu_q5_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<true,  MOE_I8_Q5_K>;
 template [[host_name("kernel_moe_i8_dn_q5_K")]]   kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_Q5_K>;
-template [[host_name("kernel_moe_i8_gu_iq4_xs")]] kernel kernel_moe_i8_t kernel_moe_i8<true,  MOE_I8_IQ4_XS>;
-template [[host_name("kernel_moe_i8_dn_iq4_xs")]] kernel kernel_moe_i8_t kernel_moe_i8<false, MOE_I8_IQ4_XS>;
 #endif // GGML_METAL_HAS_TENSOR

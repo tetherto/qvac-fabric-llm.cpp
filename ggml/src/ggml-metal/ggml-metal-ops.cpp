@@ -7205,14 +7205,12 @@ static bool ggml_metal_op_moe_i8_ok(const ggml_metal_device_props * props, const
         return false;
     }
 
-    // repacked q8_0, q4_K, q5_K or iq4_xs tiles (not q6_K: two scales a 32-K block), gate and up of one type;
-    // GGML_METAL_MOE_I8_KQ=0 keeps the k-quants on the half kernels
-    // (a bit mask: 1 q4_K, 2 q5_K, 4 iq4_xs)
-    // iq4_xs is off by default: on Qwen4-35B-A3B UD-Q4_K_M its layers take int8 inputs worse (PPL +0.65% vs +0.12%)
+    // repacked q8_0, q4_K or q5_K tiles, gate and up of one type (not q6_K: two scales a 32-K block; not iq4_xs: on
+    // Qwen4-35B-A3B UD-Q4_K_M its layers take int8 inputs worse, PPL +0.65% vs +0.12%, so it has no int8 kernel);
+    // GGML_METAL_MOE_I8_KQ keeps k-quants on the half kernels (a bit mask of the int8 ones: 1 q4_K, 2 q5_K; default 3)
     static const int kq = getenv("GGML_METAL_MOE_I8_KQ") ? atoi(getenv("GGML_METAL_MOE_I8_KQ")) : 3;
     const auto type_ok = [](ggml_type t) {
-        return t == GGML_TYPE_Q8_0 || (t == GGML_TYPE_Q4_K && (kq & 1)) || (t == GGML_TYPE_Q5_K && (kq & 2)) ||
-               (t == GGML_TYPE_IQ4_XS && (kq & 4));
+        return t == GGML_TYPE_Q8_0 || (t == GGML_TYPE_Q4_K && (kq & 1)) || (t == GGML_TYPE_Q5_K && (kq & 2));
     };
     if (!type_ok(gate->src[0]->type) || up->src[0]->type != gate->src[0]->type || !type_ok(down->src[0]->type)) {
         return false;
