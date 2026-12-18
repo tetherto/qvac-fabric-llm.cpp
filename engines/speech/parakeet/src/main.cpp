@@ -1566,7 +1566,6 @@ static int parakeet_cli_run(int argc, char ** argv) {
                 sopts.chunk_ms = StreamingOptions::automatic_chunk_ms;
             }
             int segment_count = 0;
-            bool all_coreml = true;
             // Where the segments' encoder windows actually ran (the ready
             // sidecar's label is only a readiness query).
             EncoderBackendTally segment_backends;
@@ -1575,7 +1574,6 @@ static int parakeet_cli_run(int argc, char ** argv) {
                 sess = engine.stream_start(sopts,
                     [&](const StreamingSegment & seg) {
                         emit_segment(seg, emit_fmt);
-                        all_coreml = all_coreml && seg.encoder_used_coreml;
                         segment_backends.add(seg.encoder_used_coreml, std::string());
                         ++segment_count;
                     });
@@ -1606,7 +1604,8 @@ static int parakeet_cli_run(int argc, char ** argv) {
             }
             PARAKEET_LOG_INFO("[stream-duplex] encoder_backend=%s decoder_backend=native\n",
                               stream_segments_backend(segment_backends, engine.encoder_backend()).c_str());
-            return extra.require_coreml && !all_coreml ? 31 : 0;
+            // No segment is not a Core ML run: the exit code agrees with the line.
+            return extra.require_coreml && !segment_backends.all_coreml() ? 31 : 0;
         }
 
         auto result = engine.transcribe_samples_stream(

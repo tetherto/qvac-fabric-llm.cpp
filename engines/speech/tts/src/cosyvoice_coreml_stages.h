@@ -37,6 +37,10 @@ constexpr const char * COSYVOICE_COREML_ENV_PREFIX = "COSYVOICE";
 QVAC_COREML_NS::Resolved cosyvoice_resolve_coreml(const tts_cpp::CoremlOptions & options);
 #endif
 
+// The margin a generated stage's memory is charged with when its template
+// declares none.
+constexpr double COSYVOICE_DEFAULT_TEMPLATE_MARGIN = 1.25;
+
 // "frontend", "f0", "hift": the status stage names.
 const char * cosyvoice_stage_name(cosyvoice_stage s);
 // The prebuilt sidecar suffix next to the stage's GGUF: "-frontend" (flow),
@@ -58,7 +62,7 @@ struct cosyvoice_stage_route {
     uint64_t workspace_bytes = 0;     // included in resident_bytes
     uint64_t prepare_peak_bytes = 0;  // generation and compile transient
     uint64_t load_peak_bytes = 0;     // load and warm-up transient for compute_units
-    double margin = 1.25;
+    double margin = COSYVOICE_DEFAULT_TEMPLATE_MARGIN;
     // generate: the free memory a cold Neural Engine load waits for (runtime
     // admission; fit does not charge it). 0 when compute_units has no ANE.
     uint64_t ane_compile_reserve_bytes = 0;

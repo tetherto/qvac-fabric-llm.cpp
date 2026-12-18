@@ -16,20 +16,22 @@ struct moss_coreml_model * moss_coreml_load_function(const char * path_mlmodelc,
                                                      const char * function_name);
 
 // Why a load returned null (moss_coreml_load_function_ex): the framework
-// refused the model (its NSError's domain and code; an interrupted XPC
-// connection or a memory shortage look like this too), the model loaded but
-// its declared inputs, outputs or state cannot be used (a feature type, data
-// type or shape this runner cannot bind: the interface is incompatible),
-// this runtime cannot load a named function, or the model loaded and its
-// interface is usable but the buffers binding it could not be allocated (a
-// resource failure: the NSError's domain and code when Core ML gave one,
-// else NSPOSIXErrorDomain ENOMEM).
+// refused the model (its NSError's domain and code, an empty domain when it
+// gave none; an interrupted XPC connection or a memory shortage look like
+// this too), the model loaded but its declared inputs, outputs or state
+// cannot be used (a feature type, data type or shape this runner cannot bind:
+// the interface is incompatible), this runtime cannot load a named function,
+// the model loaded and its interface is usable but the buffers binding it
+// could not be allocated (a resource failure: the NSError's domain and code
+// when Core ML gave one, else NSPOSIXErrorDomain ENOMEM), or the path is not
+// valid UTF-8. Every null load sets one of them.
 enum {
     MOSS_COREML_LOAD_OK = 0,
     MOSS_COREML_LOAD_FRAMEWORK = 1,
     MOSS_COREML_LOAD_INTERFACE = 2,
     MOSS_COREML_LOAD_UNSUPPORTED = 3,
     MOSS_COREML_LOAD_RESOURCE = 4,
+    MOSS_COREML_LOAD_PATH = 5,
 };
 struct moss_coreml_load_error {
     int kind;

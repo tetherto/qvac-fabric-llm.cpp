@@ -725,8 +725,10 @@ pass separately, and the checker holds that first prediction to the same load
 charge. The M4 Max sets every constant: there the settled footprint
 grew by up to 314 MiB, in most runs more than the fp16 `weight.bin` (229 MiB),
 and on the M2 by at most 63 MiB. Under `all` the M4 Max's compiler grew by up
-to 550 MiB in cold runs, so the schedule checker's cold-run floor (64 MiB)
-applies only to runs with a `cpu_and_ane` stage. The 549.8 MiB, which raised
+to 550 MiB in cold runs, but by as little as 5 MiB in others, so this schedule
+runs the checker with `--cold-floor-ane-only`: its cold-run floor (64 MiB)
+then applies only to runs with a `cpu_and_ane` stage. The other schedules keep
+the floor. The 549.8 MiB, which raised
 the compiler reserve from 536 to 688 MiB, came from one load on the CI M4 Max
 in a run that started dirty: the service already held 203 MiB when the load
 began, so a cold compile on a clean host may grow it further.

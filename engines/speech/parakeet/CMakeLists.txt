@@ -2688,8 +2688,9 @@ if (PARAKEET_BUILD_TESTS)
         parakeet_apply_ccache(test-parakeet-coreml-stream-window-gate)
 
         # fit_params on a generated encoder (test_fit_coreml_generated_encoder.cpp),
-        # registered for the EOU and CTC 0.6B entries below.
-        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_ctc_gguf))
+        # registered for the EOU, TDT 0.6B, CTC 0.6B and Unified entries below.
+        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_tdt_gguf OR _qvp_gen_ctc_gguf OR
+                                 _qvp_gen_unified_gguf))
             add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
             target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
             target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
@@ -2708,7 +2709,9 @@ if (PARAKEET_BUILD_TESTS)
         #     with its reference transcript three times;
         #   - fit: the generated encoder's charge through fit_params, fit-stable
         #     with an empty and a full cache and with fresh and stale hints, and
-        #     the memory-degrade of an Engine near the budget.
+        #     the memory-degrade of an Engine near the budget;
+        #   - refused: a generated bundle that Core ML refuses is quarantined
+        #     and generated again.
         if (PARAKEET_COREML AND _qvp_gen_eou_gguf)
             set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
             set(_qvp_gen_eou_template parakeet-eou-120m-f1301)
@@ -2737,13 +2740,27 @@ if (PARAKEET_BUILD_TESTS)
                         "${_qvp_gen_cache_root}/eou-fit" ${_qvp_gen_eou_template})
             set_tests_properties(test-fit-coreml-generated-eou-encoder PROPERTIES
                 LABELS "fixture;coreml;coreml-generated" TIMEOUT 1800)
+
+            # A generated encoder that Core ML refuses to load is quarantined
+            # and generated again.
+            add_executable(test-coreml-generated-encoder-refused test/test_coreml_generated_encoder_refused.cpp)
+            target_link_libraries(test-coreml-generated-encoder-refused PRIVATE qvac-parakeet)
+            target_include_directories(test-coreml-generated-encoder-refused PRIVATE include
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+            parakeet_apply_ccache(test-coreml-generated-encoder-refused)
+            add_test(NAME test-parakeet-coreml-refused-generated-eou
+                COMMAND test-coreml-generated-encoder-refused "${_qvp_gen_eou_gguf}"
+                        "${_qvp_gen_cache_root}/eou-refused" ${_qvp_gen_eou_template})
+            set_tests_properties(test-parakeet-coreml-refused-generated-eou PROPERTIES
+                LABELS "fixture;coreml;coreml-generated" TIMEOUT 1800)
         endif()
 
         # The TDT 0.6B encoder generated from the GGUF alone (the `tdt` entry
         # of PARAKEET_TEST_GENERATED_ENCODER_GGUFS): the transcript parity gate
         # (batch and streaming tokens equal to ggml) from an empty cache, then
         # the long-form token gate on the encoder that run generated. A skip
-        # fails both: the encoder must have been generated and active.
+        # fails both: the encoder must have been generated and active. Fit:
+        # the generated encoder's charge, as for EOU, in its own cache.
         if (PARAKEET_COREML AND _qvp_gen_tdt_gguf)
             set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
             set(_qvp_gen_tdt_cache "${_qvp_gen_cache_root}/tdt")
@@ -2761,6 +2778,11 @@ if (PARAKEET_BUILD_TESTS)
                 LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
                 DEPENDS test-transcribe-coreml-parity-generated-tdt
                 ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_tdt_cache}")
+            add_test(NAME test-fit-coreml-generated-tdt-encoder
+                COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_tdt_gguf}"
+                        "${_qvp_gen_cache_root}/tdt-fit" parakeet-tdt-600m-f1501-p6)
+            set_tests_properties(test-fit-coreml-generated-tdt-encoder PROPERTIES
+                LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400)
         endif()
 
         # The CTC 0.6B and Unified RNN-T 0.6B encoders generated from the GGUF
@@ -2774,16 +2796,18 @@ if (PARAKEET_BUILD_TESTS)
         # 0.95 as for the published Unified sidecar); the short-input gate then
         # transcribes abcba.wav from 112 to 126 s, where the padded Unified
         # encoder returned an empty transcript, and checks the call ran on
-        # ggml with ggml's tokens and that the CLI's stream lines report ggml;
-        # its other modes check that use = require runs the same span on Core
-        # ML, that the span's mel padded by the caller to 1501 rows runs on
-        # ggml (a full 15 s span on Core ML), and that while the encoder is
-        # still being generated (a cache of its own) the span neither waits
-        # for it nor reports coreml_pending. For CTC, a push stream with the
-        # default options runs every window on Core ML under use = require and
-        # on ggml under automatic. The 60 s gate tiles jfk.wav to 60 s, every
-        # window on Core ML. A skip fails each gate: the encoder must have been
-        # generated and active. On the M2, CTC measures 1.0 at 60 s (floor
+        # ggml with ggml's tokens, that the CLI's stream lines report ggml and
+        # that --require-coreml fails a stream with no segment; its other
+        # modes check that use = require runs the same span on Core ML, that
+        # the span's mel padded by the caller to 1501 rows runs on ggml (a full
+        # 15 s span on Core ML), and that while the encoder is still being
+        # generated (a cache of its own) the span neither waits for it nor
+        # reports coreml_pending. For CTC, a push stream with the default
+        # options runs every window on Core ML under use = require and on ggml
+        # under automatic, where during the generation it does not wait for
+        # the encoder under wait = call. The 60 s gate tiles jfk.wav to 60 s,
+        # every window on Core ML. A skip fails each gate: the encoder must have
+        # been generated and active. On the M2, CTC measures 1.0 at 60 s (floor
         # 0.95); Unified 0.981 at 16 s and 0.937 at 60 s (floor 0.90), as the
         # exporter's bundle does.
         if (PARAKEET_COREML AND (_qvp_gen_ctc_gguf OR _qvp_gen_unified_gguf))
@@ -2842,17 +2866,20 @@ if (PARAKEET_BUILD_TESTS)
                     DEPENDS ${_qvp_gen_first}
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
             endforeach()
-            # fit_params charges the generated CTC encoder's envelope (the
-            # engine's family check and the fit's copy of it agree), the same
+            # fit_params charges each generated encoder's envelope, the same
             # with an empty and a full cache and with fresh and stale hints,
             # and an Engine near the budget memory-degrades. Its own cache.
-            if (_qvp_gen_ctc_gguf)
-                add_test(NAME test-fit-coreml-generated-ctc-encoder
-                    COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_ctc_gguf}"
-                            "${_qvp_gen_cache_root}/ctc-fit" parakeet-ctc-600m-f1501-p6)
-                set_tests_properties(test-fit-coreml-generated-ctc-encoder PROPERTIES
+            foreach (_qvp_gen_family ctc unified)
+                if (NOT _qvp_gen_${_qvp_gen_family}_gguf)
+                    continue()
+                endif()
+                add_test(NAME test-fit-coreml-generated-${_qvp_gen_family}-encoder
+                    COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_${_qvp_gen_family}_gguf}"
+                            "${_qvp_gen_cache_root}/${_qvp_gen_family}-fit"
+                            parakeet-${_qvp_gen_family}-600m-f1501-p6)
+                set_tests_properties(test-fit-coreml-generated-${_qvp_gen_family}-encoder PROPERTIES
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400)
-            endif()
+            endforeach()
         endif()
 
         add_executable(test-diarize-coreml-short-parity

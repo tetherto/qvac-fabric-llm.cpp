@@ -333,8 +333,12 @@ private:
     // with `reason` (default: the error's message).
     void fail_locked(const std::shared_ptr<Job> & j, const Error & e, SlotState st, Graveyard & gy,
                      const std::string & reason = {});
+    // How a requeued job waits: `backoff` (a busy key lock: the job's
+    // back-off, doubling up to cfg.backoff_max) or `now` (an interrupted
+    // generation a subscriber came back to: no wait, the back-off reset).
+    enum class Retry { backoff, now };
     void requeue(const std::shared_ptr<Job> & j);
-    void requeue_locked(const std::shared_ptr<Job> & j, Graveyard & gy);
+    void requeue_locked(const std::shared_ptr<Job> & j, Graveyard & gy, Retry retry = Retry::backoff);
     // Ends load job `j`, whose generated artifact was gone: each live
     // generate-route subscriber returns to preparation (at most `limit` times
     // in a row: kMaxRegenerations for a vanished artifact, 1 after a

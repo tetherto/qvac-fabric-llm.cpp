@@ -186,10 +186,15 @@ public:
     // Another prewarm group (Engine::coreml_prewarm).
     pcm::PrewarmResult prewarm(CoremlOptions::Prewarm scope, bool wait,
                                const std::atomic<bool> * cancel = nullptr);
+    // The same, ended by a cancel counted after the call started: `cancels`
+    // moving past the value read when the wait began.
+    pcm::PrewarmResult prewarm(CoremlOptions::Prewarm scope, bool wait, const std::atomic<uint64_t> & cancels);
 
     // Waits for the construction group (timeout < 0: no limit). True when
     // every slot in it reached ready.
     bool wait_construction(int64_t timeout_ms, const std::atomic<bool> * cancel = nullptr);
+    // The same, ended by a cancel counted after the call started.
+    bool wait_construction(int64_t timeout_ms, const std::atomic<uint64_t> & cancels);
     std::string construction_json() const;
     std::string status_json() const;
 

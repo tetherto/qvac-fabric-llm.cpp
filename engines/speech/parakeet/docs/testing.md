@@ -168,7 +168,12 @@ family, or that names another family. The `eou` entry registers (label
   one byte under the Core ML-inclusive total (or between it and the ggml-only
   total) resolves Core ML off for memory and generates nothing, one at the
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
-  charge nothing.
+  charge nothing, and neither does the GGUF beside an encoder bundle;
+- `test-parakeet-coreml-refused-generated-eou`: the encoder generated into an
+  empty cache loads; with its `coremldata.bin` overwritten by garbage of the
+  same size, the next Engine's load is refused, the bundle moves to the
+  cache's quarantine, and the encoder is generated again and ready on the
+  `generated` route.
 
 The `tdt` entry registers two gates, the `ctc` entry seven and the `unified`
 entry six (label `coreml-generated`; a skip fails them). The first generates
@@ -192,7 +197,8 @@ the encoder from an empty cache; the others run after it on the same cache:
   ggml (these encoders take no `mel_valid_mask`, so under `use = automatic` an
   input shorter than their capacity stays on ggml) with a non-empty token
   stream equal to ggml's, and the CLI's `--stream` and `--stream-duplex`
-  lines must report ggml, where the calls ran;
+  lines must report ggml, where the calls ran. A `--stream-duplex` run on an
+  empty WAV (no segment) must exit 31 under `--require-coreml`;
 - `test-parakeet-coreml-short-input-require-generated-ctc` and `-unified`:
   the same span under `use = require` runs on the generated encoder,
   zero-padded;
@@ -209,16 +215,20 @@ the encoder from an empty cache; the others run after it on the same cache:
 - `test-parakeet-coreml-short-input-push-stream-generated-ctc`: a push
   stream with the default options (`stream_start`, PCM in 4 KiB pieces,
   `finalize`) runs every window on the generated encoder, zero-padded, under
-  `use = require`, and every window on ggml under `use = automatic`;
+  `use = require`, and every window on ggml under `use = automatic`. With a
+  cache of its own, so the encoder is still being generated, the stream
+  under `wait = call` runs on ggml without waiting for the encoder;
 - `test-parakeet-coreml-long-form-generated-ctc` and `-unified`: `jfk.wav`
   tiled to 60 s runs every encoder window on the generated encoder (CTC and
   RNN-T split a longer input into 15 s windows), with a token similarity to
   ggml's single pass of at least 0.95 (CTC) or 0.90 (Unified).
 
-The `ctc` entry also registers `test-fit-coreml-generated-ctc-encoder`, the
-EOU fit test above on the CTC GGUF and its own cache: the charge is the CTC
-template's envelope under its default `cpu_and_ane` units, which catches the
-fit's copy of the engine's encoder-family check drifting from the engine's.
+The `tdt`, `ctc` and `unified` entries also register
+`test-fit-coreml-generated-tdt-encoder`,
+`test-fit-coreml-generated-ctc-encoder` and
+`test-fit-coreml-generated-unified-encoder`, the EOU fit test above on their
+GGUF and in a cache of its own: the charge is the template's envelope under
+its default `cpu_and_ane` units.
 
 Each first gate removes and recreates its family's cache directory under the
 build tree (`coreml-generated-encoder-cache/`) before it runs. The gates that

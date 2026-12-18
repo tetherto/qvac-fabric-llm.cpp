@@ -79,7 +79,10 @@ void set_load_error(moss_coreml_load_error * error, int kind, const char * domai
 MLModel * load_model(const char * path_mlmodelc, const placement & where, const char * function_name = nullptr,
                      moss_coreml_load_error * error = nullptr) {
     NSString * path = [[NSString alloc] initWithUTF8String:path_mlmodelc];
-    if (path == nil) return nil;
+    if (path == nil) {
+        set_load_error(error, MOSS_COREML_LOAD_PATH, "", 0);
+        return nil;
+    }
     MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
     config.computeUnits = where.units;
     if (function_name != nullptr) {

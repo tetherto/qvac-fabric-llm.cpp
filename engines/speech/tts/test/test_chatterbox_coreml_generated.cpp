@@ -57,6 +57,7 @@
 // The device modes report a skip (77) without Core ML, the generator or
 // macOS 15.7.
 
+#include "chatterbox_cli_coreml.h"
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
 #include "coreml_sidecar_path.h"
@@ -815,6 +816,140 @@ void rebound_on_replacement(const std::string & twin) {
     cb::s3gen_sidecars::release_all();
 }
 
+// A load the runner refuses before Core ML sees it (a path that is not
+// UTF-8) says why: a null load never reports kind OK.
+void runner_path_refusal() {
+    const std::string not_utf8 = test_tmpdir() + "/\xff\xfe.mlmodelc";
+    moss_coreml_load_error error{};
+    moss_coreml_model * model = moss_coreml_load_function_ex(not_utf8.c_str(), "cpu_and_ane", nullptr, &error);
+    check(model == nullptr && error.kind != MOSS_COREML_LOAD_OK,
+          "the runner refuses a path that is not UTF-8 with a reason (kind " + std::to_string(error.kind) + ")");
+    if (model) moss_coreml_free(model);
+}
+
+// A copy of `twin` at `out` with tensor `name` retyped to another type of the
+// same element size (f16 to bf16, f32 to i32): a recipe that allows only f32
+// and f16 for it then refuses the GGUF on that tensor alone.
+void write_retyped_twin(const std::string & twin, const std::string & name, const fs::path & out) {
+    std::string bytes;
+    {
+        std::ifstream in(twin, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    // A tensor info: the name (uint64 length, bytes), n_dims (uint32), the
+    // dims (int64 each), the type (uint32), the offset.
+    std::string needle(sizeof(uint64_t), '\0');
+    const uint64_t length = name.size();
+    std::memcpy(&needle[0], &length, sizeof(length));
+    needle += name;
+    const size_t at = bytes.find(needle);
+    require(at != std::string::npos, "the twin holds " + name);
+    size_t pos = at + needle.size();
+    uint32_t n_dims = 0;
+    std::memcpy(&n_dims, bytes.data() + pos, sizeof(n_dims));
+    pos += sizeof(n_dims) + n_dims * sizeof(int64_t);
+    uint32_t type = 0;
+    std::memcpy(&type, bytes.data() + pos, sizeof(type));
+    require(type == GGML_TYPE_F16 || type == GGML_TYPE_F32, name + " is f16 or f32");
+    const uint32_t other = type == GGML_TYPE_F16 ? GGML_TYPE_BF16 : GGML_TYPE_I32;
+    std::memcpy(&bytes[pos], &other, sizeof(other));
+    std::ofstream(out, std::ios::binary | std::ios::trunc) << bytes;
+}
+
+// A Multilingual GGUF that no CFM (or no HiFT) template matches reports the
+// Multilingual template's mismatch, not the Turbo one's refusal on
+// s3gen.meanflow or s3gen.variant (flags that are right for it).
+void mtl_mismatch_reason(const std::vector<std::string> & twins) {
+    if (!pcm::generation::built()) return;
+    // The stage, the twin of its Multilingual template, a tensor to retype.
+    const struct {
+        const char * stage;
+        const char * twin;
+        const char * tensor;
+    } cases[] = {
+        {"cfm", "chatterbox-cfm-b2-twin", "cfm/down_blocks/0/0/block1/block/0/weight"},
+        {"hift", "chatterbox-mtl-hift-w128-twin", "hift/conv_pre/weight"},
+    };
+    for (const auto & c : cases) {
+        std::string mtl;
+        for (const std::string & t : twins) {
+            if (t.find(c.twin) != std::string::npos) mtl = t;
+        }
+        if (mtl.empty()) continue;
+        std::fprintf(stderr, "Multilingual GGUF without a matching %s template: %s\n", c.stage, mtl.c_str());
+        temp_dir scratch(std::string("mtl-reason-") + c.stage);
+        const fs::path gguf = scratch.path / "s3gen.gguf";
+        write_retyped_twin(mtl, c.tensor, gguf);
+        CoremlOptions o;
+        o.cache_dir = (scratch.path / "cache").string();
+        mark_loaded(gguf.string());
+        auto set = cb::s3gen_sidecars::create(gguf.string(), o);
+        require(set != nullptr, "a set reports the refused stages");
+        const Json status = Json::parse(set->status_json());
+        std::string reason;
+        for (const Json & st : status.at("stages")) {
+            if (st.at("stage").get<std::string>() == c.stage) reason = st.value("reason", "");
+        }
+        check(reason.find(std::string("tensor ") + c.tensor) != std::string::npos,
+              std::string("a Multilingual GGUF whose ") + c.stage +
+                  " matches no template gives its own template's reason: " + reason);
+    }
+}
+
+// tts-cli makes a generated set on the S3Gen preload thread, right after the
+// load (cli_coreml_set::bind): a set that cannot be planned there is
+// reported, never thrown, since an exception out of that thread terminates
+// the CLI.
+void cli_bind_never_throws(const std::string & twin) {
+    std::fprintf(stderr, "tts-cli set that cannot be planned after the load: %s\n", twin.c_str());
+    temp_dir scratch("cli-bind");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    o.prewarm = CoremlOptions::Prewarm::none;
+    cb::cli_coreml_set cli;
+    cli.start(path.string(), o);
+    require(cli.waiting_for_weights(), "a generated set waits for the S3Gen weights");
+    mark_loaded(path.string());
+    cb::coreml_test().fail_plan = 1;
+    bool threw = false;
+    try {
+        cli.bind();
+    } catch (...) {
+        threw = true;
+    }
+    cb::coreml_test().fail_plan = 0;
+    check(!threw, "a set that cannot be planned after the S3Gen load is reported, not thrown out of bind()");
+    check(cli.current() != nullptr, "the CLI asks for that set again once it can be planned");
+    cb::s3gen_sidecars::release_all();
+}
+
+// After a failed S3Gen preload, tts-cli's set (bound to the failed load)
+// gives way to the one the first S3Gen call plans when it loads the
+// weights: the CLI then predicts on and reports the set the calls use.
+void cli_set_follows_load(const std::string & twin) {
+    std::fprintf(stderr, "tts-cli set after a failed preload: %s\n", twin.c_str());
+    temp_dir scratch("cli-follow");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    o.prewarm = CoremlOptions::Prewarm::none;
+    cb::cli_coreml_set cli;
+    cli.start(path.string(), o);
+    require(cli.waiting_for_weights(), "a generated set waits for the S3Gen weights");
+    { const auto probe = cb::coreml_s3gen_source_before(path.string()); }  // the preload's load threw
+    cli.bind();
+    const auto failed = cli.current();
+    require(failed != nullptr, "a set after the failed preload");
+    mark_loaded(path.string());  // the first S3Gen call loads the weights
+    const auto planned = cb::s3gen_sidecars::get(path.string(), o);  // and acquires from them
+    check(planned && planned != failed && cli.current() == planned,
+          "after a failed preload, the CLI's set is the one the S3Gen call planned from its own load");
+    cb::s3gen_sidecars::release_all();
+}
+
 // A copy of `twin` at `out` with `key` (a uint32) set to `value`: the same
 // file length.
 void write_u32_twin(const std::string & twin, const std::string & key, uint32_t value, const fs::path & out) {
@@ -1399,6 +1534,8 @@ int hermetic(const std::vector<std::string> & twins) {
     for (const std::string & t : twins) epsilon_match(t);
     for (const std::string & t : twins) refused_match_replanned(t);
     for (const std::string & t : twins) loaded_file_matched(t);
+    mtl_mismatch_reason(twins);
+    runner_path_refusal();
     if (!twins.empty()) {
         status_os_floor(twins.front());
         fit_json_error_unassessed(twins.front());
@@ -1409,6 +1546,8 @@ int hermetic(const std::vector<std::string> & twins) {
         bound_to_load(h);
         unwind_oom_recorded(h);
         rebound_on_replacement(h);
+        cli_bind_never_throws(h);
+        cli_set_follows_load(h);
         plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
         if (const std::string e = encoder_twin_of(twins); !e.empty()) first_demand_adopts(e, h);

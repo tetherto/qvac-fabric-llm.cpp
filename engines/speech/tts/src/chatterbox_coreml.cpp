@@ -208,7 +208,9 @@ int64_t expected_warm_load_ms(s3gen_stage stage, int width, size_t functions, bo
 // resource code never counts against the artifact, and only the same failure
 // in another process makes it deterministic. A loaded model whose binding
 // buffers could not be allocated is transient with a resource code (the
-// runner's NSError, else NSPOSIXErrorDomain ENOMEM): never quarantined.
+// runner's NSError, else NSPOSIXErrorDomain ENOMEM): never quarantined. A
+// path the runner cannot pass to Core ML, and a null load with no kind, are
+// deterministic: retrying cannot change them.
 pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest & req) {
     const std::string what =
         "chatterbox: cannot load Core ML " + req.stage + " " + req.artifact_path + " (" + req.function + ")";
@@ -224,7 +226,12 @@ pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest &
                                          std::to_string(e.code) + ")",
                                      "NSPOSIXErrorDomain", ENOMEM);
     }
-    return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
+    if (e.kind == MOSS_COREML_LOAD_PATH) return pcm::Error::deterministic(what + ": the path is not valid UTF-8");
+    if (e.kind == MOSS_COREML_LOAD_FRAMEWORK) {
+        if (e.domain[0] == '\0') return pcm::Error::transient(what + ": Core ML returned no model and no error");
+        return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
+    }
+    return pcm::Error::deterministic(what + ": the runner returned no model and no reason");
 }
 
 // The runtime's loader for every Chatterbox function (a plain function
@@ -570,13 +577,41 @@ bool coreml_resolves_off(const CoremlOptions & options) {
 #endif
 }
 
-std::vector<std::string> coreml_template_ids(int stage) {
-    switch ((s3gen_stage) stage) {
-    case s3gen_stage::encoder: return {"chatterbox-enc"};
-    case s3gen_stage::cfm: return {"chatterbox-cfm-b1", "chatterbox-cfm-b2"};
-    case s3gen_stage::hift: return {"chatterbox-hift-w128", "chatterbox-mtl-hift-w128"};
+namespace {
+
+// Each stage's templates in probe order, with the S3Gen variant each serves
+// (true: Turbo, s3gen.meanflow; false: Multilingual; unset: both).
+struct stage_template {
+    s3gen_stage stage;
+    const char * id;
+    std::optional<bool> meanflow;
+};
+constexpr stage_template STAGE_TEMPLATES[] = {
+    {s3gen_stage::encoder, "chatterbox-enc", std::nullopt},
+    {s3gen_stage::cfm, "chatterbox-cfm-b1", true},
+    {s3gen_stage::cfm, "chatterbox-cfm-b2", false},
+    {s3gen_stage::hift, "chatterbox-hift-w128", true},
+    {s3gen_stage::hift, "chatterbox-mtl-hift-w128", false},
+};
+
+#ifdef TTS_CPP_USE_COREML
+// Whether template `id` serves a GGUF of this variant (`meanflow`: Turbo).
+bool serves_variant(const std::string & id, bool meanflow) {
+    for (const stage_template & t : STAGE_TEMPLATES) {
+        if (id == t.id) return !t.meanflow || *t.meanflow == meanflow;
     }
-    return {};
+    return false;
+}
+#endif
+
+}  // namespace
+
+std::vector<std::string> coreml_template_ids(int stage) {
+    std::vector<std::string> ids;
+    for (const stage_template & t : STAGE_TEMPLATES) {
+        if ((int) t.stage == stage) ids.emplace_back(t.id);
+    }
+    return ids;
 }
 
 uint64_t coreml_cfm_rollback_bytes(const std::vector<std::string> & functions) {
@@ -1327,6 +1362,17 @@ stage_plan plan_stage(const std::string & gguf, const std::string & source, int 
                 break;
             }
         }
+        // None matches: the stage reports why through the template of the
+        // GGUF's own variant (the other variant's refuses on s3gen.meanflow or
+        // s3gen.variant), else the first one available.
+        if (!out.candidate) {
+            const bool meanflow = s3gen_read_facts(source).meanflow;
+            for (auto & c : found) {
+                if (!out.candidate && c.available && serves_variant(c.template_id, meanflow)) {
+                    out.candidate = std::move(c);
+                }
+            }
+        }
         for (auto & c : found) {
             if (!out.candidate && c.available) out.candidate = std::move(c);  // for its reason
         }
@@ -1364,6 +1410,10 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
                                                       bool memory_degraded) {
     validate_coreml_options(options);
     if (s3gen_gguf.empty()) return nullptr;
+    int injected = 1;
+    if (coreml_test().fail_plan.compare_exchange_strong(injected, 0)) {
+        throw std::runtime_error("chatterbox: planning the Core ML sidecars failed (test hook)");
+    }
     auto p = std::make_unique<impl>();
     p->gguf = s3gen_gguf;
     p->resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
@@ -1549,6 +1599,7 @@ std::vector<int> s3gen_sidecars::buckets(s3gen_stage stage) const { return p_->s
 bool s3gen_sidecars::has(s3gen_stage stage) const { return !p_->stages[(int) stage].slots.empty(); }
 bool s3gen_sidecars::generates() const { return p_->generates; }
 bool s3gen_sidecars::needs_loaded_weights() const { return p_->bound_to_load() && p_->bound == "unloaded"; }
+bool s3gen_sidecars::superseded() const { return p_->bound_to_load() && p_->bound != bound_identity(p_->gguf); }
 
 void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel, bool defer_wait) {
     const auto scope = map_enum<pcm::Prewarm, CoremlOptions::Prewarm>(p_->resolved.prewarm);
@@ -1783,6 +1834,7 @@ std::vector<int> s3gen_sidecars::buckets(s3gen_stage) const { return {}; }
 bool s3gen_sidecars::has(s3gen_stage) const { return false; }
 bool s3gen_sidecars::generates() const { return false; }
 bool s3gen_sidecars::needs_loaded_weights() const { return false; }
+bool s3gen_sidecars::superseded() const { return false; }
 void s3gen_sidecars::start_construction(const std::atomic<bool> *, bool) {}
 void s3gen_sidecars::wait_construction(const std::atomic<bool> *) {}
 bool s3gen_sidecars::waits_at_construction() const { return false; }
@@ -1835,7 +1887,8 @@ std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_
                 pcm::generation::resident_bytes(m) + (copies > 1 ? (copies - 1) * m.runtime_weight_bytes : 0);
             if ((s3gen_stage) s == s3gen_stage::cfm) c.resident_bytes += coreml_cfm_rollback_bytes(sp.candidate->functions);
             c.ane_reserve_bytes = pcm::generation::ane_compile_reserve_bytes(m, units);
-            c.margin = m.margin > 0 ? m.margin : 1.25;
+            // The margin the runtime's envelope applies (its default when unset).
+            c.margin = pcm::generation::margin_of(m);
             c.validated =
                 std::find(m.validated_units.begin(), m.validated_units.end(), units) != m.validated_units.end();
         }

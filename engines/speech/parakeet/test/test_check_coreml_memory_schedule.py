@@ -81,8 +81,8 @@ class CheckerTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def check(self, *reports):
-        args = []
+    def check(self, *reports, options=()):
+        args = list(options)
         for i, t in enumerate(self.templates):
             d = self.dir / f"t{i}"
             d.mkdir(exist_ok=True)
@@ -422,9 +422,7 @@ class CheckerTest(unittest.TestCase):
                 s["ane_compiler_before"] = s["ane_compiler_peak"] - 20 * MIB
         self.assertFails(r, "below the 64.0 MiB of a cold run")
 
-    def test_a_small_compile_under_all_is_not_a_warm_run(self):
-        # Under all Core ML may compile only part of the program for the Neural
-        # Engine: a cold run can grow the compiler by a few MiB.
+    def small_compile_under_all(self):
         self.templates = [template(s, load_peak_bytes={"cpu_and_ane": None, "all": 30 * MIB, "cpu_and_gpu": None,
                                                         "cpu_only": None}) for s in STAGES]
         r = run_report()
@@ -433,12 +431,25 @@ class CheckerTest(unittest.TestCase):
             if s["phase"] == "load":
                 s["ane_compiler_before"] = s["ane_compiler_peak"] - 5 * MIB
         r["status"]["stages"] = [{"stage": s, "compute_units": "all", "state": "ready"} for s in STAGES]
-        rc, out = self.check(r)
+        return r
+
+    def test_a_small_compile_under_all_is_not_a_warm_run_with_the_ane_only_floor(self):
+        # Under all Core ML may compile only part of the program for the Neural
+        # Engine: a cold run can grow the compiler by a few MiB.
+        r = self.small_compile_under_all()
+        rc, out = self.check(r, options=["--cold-floor-ane-only"])
         self.assertEqual(rc, 0, out)
         # The same growth with one stage on cpu_and_ane is a warm run.
         r["status"]["stages"][0]["compute_units"] = "cpu_and_ane"
         self.templates[0] = template(STAGES[0])
-        self.assertFails(r, "below the 64.0 MiB of a cold run")
+        rc, out = self.check(r, options=["--cold-floor-ane-only"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("below the 64.0 MiB of a cold run", out)
+
+    def test_a_small_compile_under_all_is_a_warm_run_by_default(self):
+        # Without the option every run keeps the floor, whatever its units (a
+        # template whose cold runs grow the compiler past it under all).
+        self.assertFails(self.small_compile_under_all(), "below the 64.0 MiB of a cold run")
 
     def test_a_run_without_a_ggml_pass_during_a_prepare_fails(self):
         r = run_report()

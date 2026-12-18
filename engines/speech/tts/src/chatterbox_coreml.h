@@ -60,6 +60,9 @@ constexpr const char * MIXED_STAGE_BACKEND = "mixed";
 constexpr int HIFT_CONTEXT_FRAMES = 15;
 constexpr int HIFT_STFT_PER_FRAME = 120;
 constexpr int HIFT_STFT_BINS = 18;
+// Output PCM samples per mel frame: HiFT's upsampling (8 * 5 * 3) times its
+// STFT hop (4).
+constexpr int S3GEN_SAMPLES_PER_MEL_FRAME = 480;
 
 // At most this many encoder and this many CFM functions are live at once
 // outside prewarm = all (the resident cap). The least recently used one that
@@ -315,6 +318,9 @@ public:
     // Bound to the S3Gen load (above) and made before any load through its
     // path.
     bool needs_loaded_weights() const;
+    // Bound to the S3Gen load (above), and its path was loaded again since:
+    // get() plans a new set for that load.
+    bool superseded() const;
 
     // Issues the construction group for the resolved prewarm scope: nothing
     // (none), the minimal set (minimal, predicted: HiFT plus the encoder and
@@ -487,6 +493,8 @@ struct coreml_test_hooks {
     // 1: the next sidecar function load fails as the framework reports an
     // interrupted XPC connection (a resource failure), once.
     std::atomic<int64_t> fail_load_xpc{0};
+    // 1: the next sidecar set planned (s3gen_sidecars::create) throws, once.
+    std::atomic<int> fail_plan{0};
     // While true, every sidecar function load returns a placeholder model
     // without Core ML and its warm-up does nothing (tests that need a ready
     // slot on a hermetic artifact; never predict with it).

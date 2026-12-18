@@ -14,7 +14,8 @@
 //                coreml_pending, and both return the same non-empty tokens. A
 //                third child runs the parakeet CLI on the span with --stream
 //                and with --stream-duplex: each line reports where the call
-//                ran (ggml), not that the encoder is ready.
+//                ran (ggml), not that the encoder is ready. On an empty WAV
+//                (no segment) --stream-duplex --require-coreml exits 31.
 //   require      use = require keeps the span on the generated encoder,
 //                zero-padded: the call ran on Core ML (no token check).
 //   padded-mel   the span's mel, zero-padded by the caller to the encoder's
@@ -31,6 +32,10 @@
 //                finalize) with the default options and the encoder ready:
 //                under use = require every segment ran on Core ML (its
 //                windows padded); under automatic every segment ran on ggml.
+//                With an empty cache of its own and wait = call, an automatic
+//                stream does not wait for the encoder, which none of its
+//                windows would use: it is still not ready after the stream,
+//                and every segment ran on ggml.
 //
 // The children re-execute this binary (spawn_child.h) rather than continue
 // after fork(), which cannot compile Metal pipelines. Every check of a mode
@@ -279,6 +284,46 @@ Payload child_push_stream(const std::string & gguf, const std::string & wav, dou
     return p;
 }
 
+// An automatic push stream with wait = call while the encoder is generated
+// into an empty cache of the child's own.
+Payload child_push_pending(const std::string & gguf, const std::string & wav, double start_s, double span_s) {
+    int rate = 0;
+    const std::vector<float> samples = must_load_span(wav, start_s, span_s, rate);
+    const std::string root = make_temp_dir("parakeet-push-pending");
+    parakeet::EngineOptions opts = engine_options(gguf, true);
+    opts.coreml = parakeet::CoremlOptions{};
+    opts.coreml.wait = parakeet::CoremlOptions::Wait::call;
+    opts.coreml.generate = parakeet::CoremlOptions::Generate::background;
+    opts.coreml.cache_dir = root + "/cache";
+    Payload p;
+    {
+        parakeet::Engine engine(opts);
+        p["state_before"] = encoder_state(engine.coreml_status_json());
+        int coreml_segments = 0;
+        int ggml_segments = 0;
+        parakeet::StreamingOptions stream;
+        stream.sample_rate = rate;
+        const auto started = std::chrono::steady_clock::now();
+        std::unique_ptr<parakeet::StreamSession> session =
+            engine.stream_start(stream, [&](const parakeet::StreamingSegment & seg) {
+                ++(seg.encoder_used_coreml ? coreml_segments : ggml_segments);
+            });
+        const size_t piece = 4096 / sizeof(float);
+        for (size_t i = 0; i < samples.size(); i += piece) {
+            session->feed_pcm_f32(samples.data() + i, static_cast<int>(std::min(piece, samples.size() - i)));
+        }
+        session->finalize();
+        p["seconds"] =
+            std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        p["state_after"] = encoder_state(engine.coreml_status_json());
+        p["coreml_segments"] = std::to_string(coreml_segments);
+        p["ggml_segments"] = std::to_string(ggml_segments);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    return p;
+}
+
 // The parakeet CLI's backend lines for the span, with the encoder ready.
 std::mutex g_log_mutex;
 std::string g_log;
@@ -352,6 +397,27 @@ Payload child_cli(const std::string & gguf, const std::string & wav, double star
         p[key + "line"] = log_line(g_log, duplex ? "[stream-duplex] encoder_backend=" : "[stream] encoder_backend=");
         p[key + "state"] = encoder_state(status);
     }
+    // No samples, so no segment: --require-coreml must not pass.
+    const std::string empty_wav = dir + "/empty.wav";
+    write_wav(empty_wav, {}, rate);
+    {
+        std::vector<std::string> args = {"parakeet", "--model", gguf, "--wav", empty_wav, "--n-gpu-layers", "999",
+                                         "--stream", "--stream-duplex", "--coreml-wait", "construct",
+                                         "--require-coreml", "--bench"};
+        std::vector<char *> argv;
+        argv.reserve(args.size());
+        for (std::string & a : args) argv.push_back(a.data());
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            g_log.clear();
+        }
+        parakeet_log_set(&capture_log, nullptr);
+        const int rc = parakeet_cli_main(static_cast<int>(argv.size()), argv.data());
+        parakeet_log_set(nullptr, nullptr);
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        p["empty_rc"] = std::to_string(rc);
+        p["empty_line"] = log_line(g_log, "[stream-duplex] encoder_backend=");
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     return p;
@@ -385,6 +451,7 @@ Payload run_child_kind(const std::string & kind, const std::string & gguf, const
     if (kind == "pending") return child_pending(gguf, wav, start_s, span_s);
     if (kind == "push-automatic") return child_push_stream(gguf, wav, start_s, span_s, Use::automatic);
     if (kind == "push-require") return child_push_stream(gguf, wav, start_s, span_s, Use::require);
+    if (kind == "push-pending") return child_push_pending(gguf, wav, start_s, span_s);
     if (kind == "cli") return child_cli(gguf, wav, start_s, span_s);
     throw std::runtime_error("unknown child kind " + kind);
 }
@@ -486,6 +553,11 @@ int mode_automatic(Gate & g) {
                  "--stream reports ggml for a call that ran on ggml");
         g.expect(get(cli, "duplex_line").rfind("[stream-duplex] encoder_backend=ggml ", 0) == 0,
                  "--stream-duplex reports ggml for segments that ran on ggml");
+        std::printf("%s CLI --stream-duplex --require-coreml, empty WAV: %s (rc %s)\n", kTag,
+                    get(cli, "empty_line").c_str(), get(cli, "empty_rc").c_str());
+        g.expect(get(cli, "empty_rc") == "31" &&
+                     get(cli, "empty_line").rfind("[stream-duplex] encoder_backend=ggml ", 0) == 0,
+                 "--require-coreml exits 31 when the stream emitted no segment, which the line reports as ggml");
     }
     return g.verdict("automatic");
 }
@@ -570,6 +642,20 @@ int mode_push_stream(Gate & g) {
                     get(automatic, "text").c_str());
         g.expect(std::atoi(get(automatic, "ggml_segments").c_str()) > 0 && get(automatic, "coreml_segments") == "0",
                  "automatic: every push-stream segment ran on ggml, as before");
+    }
+    const Payload pending = g.child("push-pending", ok);
+    if (g.expect(ok, "the push-stream child with the encoder being generated ran")) {
+        std::printf("%s wait = call, encoder being generated: %s before the stream, %s after; the stream took "
+                    "%.1f s, %s segments on Core ML, %s on ggml\n",
+                    kTag, get(pending, "state_before").c_str(), get(pending, "state_after").c_str(),
+                    std::atof(get(pending, "seconds").c_str()), get(pending, "coreml_segments").c_str(),
+                    get(pending, "ggml_segments").c_str());
+        g.expect(!get(pending, "state_before").empty() && get(pending, "state_before") != "ready",
+                 "wait = call: the encoder was being generated when the stream started");
+        g.expect(get(pending, "state_after") != "ready",
+                 "wait = call: the stream did not wait for the encoder (it was still not ready after the stream)");
+        g.expect(std::atoi(get(pending, "ggml_segments").c_str()) > 0 && get(pending, "coreml_segments") == "0",
+                 "wait = call: every segment ran on ggml");
     }
     return g.verdict("push-stream");
 }

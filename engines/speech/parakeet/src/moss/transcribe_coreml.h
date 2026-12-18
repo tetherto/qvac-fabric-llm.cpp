@@ -52,14 +52,20 @@ public:
     EncoderRoute acquire();
     // The sidecar is loaded and ready now (never requests, waits or throws).
     bool ready() const;
+    // The sidecar has a route and has not reached ready or a terminal state
+    // yet (never requests, waits or throws).
+    bool pending() const;
 
     std::string status_json() const;
     std::string construction_json() const;
-    bool wait(int64_t timeout_ms);
+    // The waits end early only for a cancel counted after they started
+    // (`cancels`, the engine's count of cancel() calls), never for one
+    // that is still set from an earlier transcription.
+    bool wait(int64_t timeout_ms, const std::atomic<uint64_t> & cancels);
     // Issues a prewarm group for `scope` (the encoder is the minimal set and
     // the whole set) and, with `wait`, blocks until it finished. Returns the
     // group result as JSON.
-    std::string prewarm(CoremlOptions::Prewarm scope, bool wait);
+    std::string prewarm(CoremlOptions::Prewarm scope, bool wait, const std::atomic<uint64_t> & cancels);
 
 private:
     struct Impl;

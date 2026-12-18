@@ -2306,18 +2306,6 @@ static SidecarRequest encoder_sidecar_request(const char * stage, const std::str
     return request;
 }
 
-// The model types whose encoder this library has a generation template
-// for: EOU, at its streaming window, and the offline 0.6B encoders at 15 s:
-// TDT (v3), CTC (the English model) and Unified RNN-T. Another GGUF of these
-// types (TDT 1.1B, IndicConformer, ...) matches no template and reports
-// no_template. Every other model's encoder slot stays prebuilt-only, as
-// before generation, and its GGUF is never probed. TranscribePsy EU never
-// gets here (maybe_init_coreml_encoder returns first).
-static bool encoder_template_family(const ParakeetCtcModel & model) {
-    return model.model_type == ParakeetModelType::EOU || model.model_type == ParakeetModelType::TDT ||
-           model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT;
-}
-
 // Registers the encoder sidecar slots. Presence-driven and additive, as
 // before, but the load is a background job: the model is usable
 // on ggml at once, and a missing, disabled or failed sidecar leaves ggml.
@@ -2382,7 +2370,8 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
     // lacks, so it never generates.
     const std::string & function = model.impl->coreml_function;
     std::vector<pcm::generation::Candidate> probed;
-    if (encoder_template_family(model) && is_default_function(function) && !path_is_directory(path)) {
+    if (coreml_encoder_template_family(model.model_type, model.model_variant) && is_default_function(function) &&
+        !path_is_directory(path)) {
         probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
     }
     pcm::SourceStat loaded = model.impl->source;
@@ -3702,6 +3691,21 @@ EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float *
 #else
     (void) mel;
     (void) n_mel_frames;
+#endif
+    return acquire_encoder_route(m, cancel);
+}
+
+EncoderRoute acquire_stream_window_route(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
+#ifdef PARAKEET_USE_COREML
+    // Off use = require no window to a generated CTC or Unified RNN-T encoder
+    // runs on it (model_stream_window_pads), so under wait = call a window
+    // does not wait for it. It still requests the encoder.
+    if (m.impl && m.impl->coreml && m.impl->encoder_slot && m.impl->ctx_coreml == nullptr &&
+        stream_window_skips_encoder_wait(m.impl->encoder_generated_mel_frames, unmasked_generated_family(m),
+                                         m.impl->coreml->resolved().strict())) {
+        m.impl->encoder_slot->request(pcm::Priority::now);
+        return EncoderRoute::ggml(/*pending=*/false);
+    }
 #endif
     return acquire_encoder_route(m, cancel);
 }
@@ -6193,14 +6197,7 @@ static int run_encoder_ggml(ParakeetCtcModel & model, const float * mel, int n_m
                             int mel_valid, bool all_valid);
 
 int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels) {
-    // Scan from the end for the last non-zero mel frame: the mel
-    // pre-processor zeros out trailing pad frames (per-feature CMVN
-    // sets them to 0), and `compute_log_mel` always produces at least
-    // one valid frame. Reverse-scan with early-exit replaces the
-    // worst-case O(n_mel_frames * n_mels) full sweep with the typical
-    // case "the last frame is valid -> 1 inner iteration only" path
-    // -- the fast path for non-streaming `Engine::transcribe()` calls
-    // and the tail of any chunk in Mode 2 / Mode 3 streaming.
+    // The rows before the trailing all-zero ones; every row when all are zero.
     int mel_valid = 0;
     for (int t = n_mel_frames - 1; t >= 0; --t) {
         const float * row = mel + (size_t) t * n_mels;
