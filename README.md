@@ -49,9 +49,9 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release \
       -DFABRIC_BUILD_SPEECH=ON -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON
 cmake --build build --config Release -j
 
-# One engine without the LLM engine, here speech and audio
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DBUILD_LLAMA=OFF
-cmake --build build --config Release -j
+# One engine without the LLM engine, here speech and audio, in its own build directory
+cmake -B build-speech -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DBUILD_LLAMA=OFF
+cmake --build build-speech --config Release -j
 ```
 
 The engine flags from the table combine in one configure. These options go with them:
@@ -151,7 +151,7 @@ curl -L -o models/flux2-vae.safetensors \
 
 Add `--offload-to-cpu` when GPU memory is short. The [FLUX.2 guide](engines/diffusion/docs/flux2.md) covers the larger klein 9B and FLUX.2-dev models and image editing with `-r`. `sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
 
-The engine comes from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`). To build it on its own against an installed ggml, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`; that ggml must use the same `GGML_MAX_NAME` (160, the default in this repository). With `-DSD_BUILD_TESTS=ON`, `ctest --test-dir build/engines/diffusion -C Release` runs the model-free tests.
+To build the engine on its own against an installed ggml, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`; that ggml must use the same `GGML_MAX_NAME` (160, the default in this repository). With `-DSD_BUILD_TESTS=ON`, `ctest --test-dir build/engines/diffusion -C Release` runs the model-free tests.
 
 ---
 
@@ -195,7 +195,7 @@ Model and backend coverage differ between engines; each engine's guide lists wha
 
 **Apple Neural Engine (Core ML sidecars).** An opt-in sidecar runs part of a model on the Neural Engine while Metal runs the rest.
 
-- LLM (`-DLLAMA_COREML=ON`, macOS 15 / iOS 18 or later): `--coreml-ffn` runs part of the Qwen3.8-27B prefill there, which took a 4372-token prompt from 341.7 to 470.5 tok/s on an M3 Ultra, and `--coreml-model DIR` accelerates EmbeddingGemma 2 embeddings. If a model, build or context is unsupported, the model runs on Metal as usual. See [docs/coreml-ffn.md](docs/coreml-ffn.md) and [examples/embedding-coreml](examples/embedding-coreml/README.md).
+- LLM (`-DLLAMA_COREML=ON`, macOS 15 / iOS 18 or later): `--coreml-ffn` runs part of the Qwen3.5 (0.8B to 9B) and Qwen3.8-27B prefill there. On an M3 Ultra, Qwen3.8-27B prefill of a 4372-token prompt went from 341.7 to 470.5 tok/s. `--coreml-model DIR` accelerates EmbeddingGemma 2 embeddings. If a model, build or context is unsupported, the model runs on Metal as usual. See [docs/coreml-ffn.md](docs/coreml-ffn.md) and [examples/embedding-coreml](examples/embedding-coreml/README.md).
 - Speech and audio: encoders, vocoders and other stages of selected models. See [Apple Core ML sidecars](engines/speech/README.md#apple-core-ml-sidecars).
 - Diffusion: the diffusion model and the tiny decoder of selected models. See the [Core ML guide](engines/diffusion/docs/coreml.md).
 
