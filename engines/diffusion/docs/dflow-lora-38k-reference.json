@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "status": "native_implementation_cuda_metal_vulkan_validated_draft",
+  "name": "DFlow v0.7 38k four-step guidance-off reference",
+  "selected_on": "2026-12-17",
+  "base": {
+    "repository": "data-archetype/dflow_2b",
+    "version": "0.7",
+    "revision": "df87cbeabc1a1e16980614ab74746e4ab1b0e024",
+    "filename": "model.safetensors",
+    "sha256": "40fe7304c2f64bc6bf9512d2fb63409b9fc9c781e0d163fcc3f2f7b0c0f5ab4f",
+    "precision": "BF16"
+  },
+  "vae": {
+    "revision": "8f80cbfff730a12f3ad6d7fb47db565225aabe43",
+    "sha256": "1b9144694c96167f0aa741fabe0f19eb378d04b2b12d0c98612780a7a4b0d569",
+    "compatibility": "matching v0.7 dinac3_96"
+  },
+  "lora": {
+    "checkpoint": "chk00038000",
+    "strength": 1.0,
+    "unmerged": true,
+    "sha256": "19ab6e29287f1b93f17a0a2da66d1ba98a04afb24faf62b8ac61fa6c6f4a5451",
+    "repository": "lvladikov/DFlow2-Distill-4steps-eDMD-LADD-LoRA",
+    "revision": "e25aaaca0d98398a54369d75700950ca18bd41a2",
+    "source": "https://huggingface.co/lvladikov/DFlow2-Distill-4steps-eDMD-LADD-LoRA/resolve/e25aaaca0d98398a54369d75700950ca18bd41a2/_archive/checkpoints/dflow2_4steps_edmd_ladd_rank_64_lora_chk00038000.safetensors",
+    "rank": 64,
+    "alpha": 64,
+    "matched_projections": 120
+  },
+  "settings": {
+    "width": 1024,
+    "height": 1024,
+    "sampling": {
+      "solver": "er_sde",
+      "noise_scale": 1.0,
+      "schedule": {
+        "kind": "beta_1_25",
+        "steps": 4,
+        "beta_mean": 0.5,
+        "beta_concentration": 0.6
+      },
+      "base_log_snr_shift": -0.25,
+      "resolution_shift": true
+    },
+    "guidance": {
+      "pdg": null,
+      "cfg": {
+        "enabled": false,
+        "scale": null,
+        "window": {
+          "start_step": 0,
+          "stop_step": null
+        }
+      },
+      "self_attention_gain": -0.03,
+      "guidance_self_attention_gain": 0.0,
+      "projection": {
+        "mode": "off",
+        "parallel_weight": 1.0,
+        "first_band": 0
+      },
+      "rescale": 0.0,
+      "sparse_middle": {
+        "percent": 0.0,
+        "schedule": "prefix"
+      }
+    },
+    "emphasis": {
+      "mapping": "linear",
+      "strength": 1.0,
+      "encoder": true
+    },
+    "negative_prompt": ""
+  },
+  "reference_execution": {
+    "implementation": "DFlow v0.7 Python/PyTorch",
+    "torch_version": "2.15.0+cu132",
+    "device": "NVIDIA GeForce RTX 5090",
+    "compile": false,
+    "starting_noise_generator": "cpu",
+    "example_seed": 17001
+  },
+  "validation": {
+    "selected_images": 18,
+    "portrait_images": 12,
+    "json_layout_images": 6,
+    "all_finite": true,
+    "native_fabric_tested": true,
+    "q4_k_lora_tested": true,
+    "generation_seconds": {
+      "mean": 0.7198197999354711,
+      "minimum": 0.7065029959776439,
+      "maximum": 0.7410143869929016,
+      "excludes": [
+        "initial_model_loading",
+        "adapter_setup",
+        "PNG_writing"
+      ]
+    },
+    "scope": "historical Python/PyTorch reference; see native_validation for Fabric results"
+  },
+  "native_validation": {
+    "implementation": "qvac-fabric native DFlow",
+    "date": "2026-12-17",
+    "device": "NVIDIA GeForce RTX 5090",
+    "build_scope": "DFlow translation unit recompiled and CUDA CLI/probes relinked against PR #762 build",
+    "base_precisions": [
+      "BF16",
+      "Q4_K"
+    ],
+    "selected_prompts": 18,
+    "total_images": 36,
+    "width": 1024,
+    "height": 1024,
+    "all_dimensions_and_metadata_valid": true,
+    "sampler_cases_passed": 28,
+    "projection_cases_passed": 18,
+    "malformed_adapter_checks_passed": 13,
+    "public_api_checks_passed": 15,
+    "no_lora_50_step_baseline_pixel_identical": true,
+    "visual_observation": "Both precisions follow six broad JSON layouts. BF16 closely follows the Python reference. Original Q4_K also produces an extra-hand regression in the fixed-seed train portrait; see mixed_precision_validation.",
+    "cold_process_seconds": {
+      "scope": "cold process including model loading and PNG writing",
+      "BF16": {
+        "mean": 7.484698778218848,
+        "minimum": 7.4239144009770826,
+        "maximum": 7.576854519022163
+      },
+      "Q4_K": {
+        "mean": 6.883120272282718,
+        "minimum": 6.839050156006124,
+        "maximum": 6.973250256036408
+      }
+    },
+    "not_validated": [
+      "Metal LoRA execution",
+      "Vulkan LoRA execution",
+      "memory peaks",
+      "warm inference timing",
+      "other resolutions",
+      "full CI"
+    ],
+    "scope": "Historical 17 December CUDA validation; see mixed_precision_validation for the 18 December correction."
+  },
+  "mixed_precision_base": {
+    "recipe": "q4_k_q8_0_qkv_v1",
+    "filename": "dflow-v07-Q4_K-Q8_0-QKV.gguf",
+    "sha256": "96067e336ac43ecae1e959c7b2439760684f6ca5e0f9757f5b09a6a0bd9078ac",
+    "bytes": 1760621280,
+    "q4_k_projections": 90,
+    "q8_0_qkv_projections": 30,
+    "adapter_merged": false,
+    "original_q4_k_sha256": "4eb8749c2e434cb8a4d067a34241509107bf732ab4cba6b7eb173d38a0befb6b",
+    "lossless_bf16_gguf_sha256": "c04bd7114201b1e69aa49f95146d63af2b3e4f6049c552cd6fecf101cb94ab69",
+    "converter": "../scripts/prepare_dflow_v07_lora_gguf.py"
+  },
+  "mixed_precision_validation": {
+    "date": "2026-12-18",
+    "cuda_prompts": 18,
+    "cross_backend_example_seed": 17001,
+    "repeats_per_backend": 3,
+    "backends": [
+      "CUDA",
+      "Metal",
+      "Vulkan"
+    ],
+    "repeats_pixel_identical_within_backend": true,
+    "quantized_projection_cases": 16,
+    "cuda_projection_max_relative_rmse": 0.00087648,
+    "original_bf16_and_q4_cuda_outputs_pixel_identical": true,
+    "visual_observation": "The reported extra-hand artifact is absent with the same prompt and seed on all three backends. The CUDA 18-prompt comparison retains broad layout placement, props and title. General anatomical accuracy and exact BF16 image identity are not established.",
+    "timing_scope": "Median of three API requests including stage weight loading, text encoding, denoising and decoding; excluding context initialization and image writing.",
+    "memory_scope": "Sampled graphics allocation and OS process RSS high-water mark; overlapping unified-memory measurements must not be summed.",
+    "measurements": [
+      {
+        "peak_graphics_GiB": 3.158203125,
+        "peak_process_RSS_GiB": 0.7996063232421875,
+        "median_image_seconds": 6.390833,
+        "median_denoising_seconds": 2.1019429564476013,
+        "first_image_seconds": 6.536651342,
+        "system": "RTX 5090 / CUDA"
+      },
+      {
+        "peak_graphics_GiB": 2.39447021484375,
+        "peak_process_RSS_GiB": 2.407196044921875,
+        "median_image_seconds": 21.659394958,
+        "median_denoising_seconds": 8.82866096496582,
+        "first_image_seconds": 45.029132125,
+        "system": "M3 Ultra / Metal"
+      },
+      {
+        "peak_graphics_GiB": 2.621917724609375,
+        "peak_process_RSS_GiB": 0.387237548828125,
+        "median_image_seconds": 18.336004493,
+        "median_denoising_seconds": 11.236471891403198,
+        "first_image_seconds": 19.209525408,
+        "system": "Strix Halo / Vulkan"
+      }
+    ]
+  }
+}

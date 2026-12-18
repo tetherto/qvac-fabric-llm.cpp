@@ -9,6 +9,7 @@
 #include "model/vae/dinac3.hpp"
 #include "pipeline/diffusion_engine.h"
 #include "pipeline/request.h"
+#include "runtime/dflow_sampling.h"
 
 namespace DFlowNative {
     static std::string text(const char* value) {
@@ -56,17 +57,6 @@ namespace DFlowNative {
                 result[n * 96 + c] = planar[c * tokens + n];
         return result;
     }
-    static std::vector<float> schedule(int steps, int width, int height) {
-        const float shift = float(std::min(0., -.25 - std::log(double(width) * height / 65536.)));
-        std::vector<float> result(steps + 1);
-        result[0] = 1.f;
-        for (int i = 1; i < steps; ++i) {
-            const float t     = float(steps - i) / float(steps);
-            const float logit = std::log(t / (1.f - t));
-            result[i]         = 1.f / (1.f + std::exp(-(logit - .5f * shift)));
-        }
-        return result;
-    }
     static float query_scale(int width, int height) {
         const double area = double(width) * height;
         double gain       = -.03;
@@ -81,23 +71,36 @@ namespace DFlowNative {
                     p.width <= 8192 && p.height <= 8192 && int64_t(p.width / 16) * (p.height / 16) <= 8192,
                 "image dimensions must be multiples of 16 with at most 8192 latent tokens");
         require(p.batch_count == 1 && !p.init_image.data && !p.mask_image.data && p.ref_images_count == 0 &&
-                    !p.control_image.data && !p.ip_adapter_image.data && p.lora_count == 0 &&
+                    !p.control_image.data && !p.ip_adapter_image.data &&
                     p.pm_params.id_images_count == 0 && text(p.pm_params.id_embed_path).empty() &&
                     text(p.pulid_params.id_embedding_path).empty() && !p.hires.enabled && !p.circular_x && !p.circular_y,
-                "DFlow currently supports one text-to-image result without image inputs, LoRAs or hires");
+                "DFlow currently supports one text-to-image result without image inputs or hires");
         require(text(p.negative_prompt).empty(), "DFlow uses positive-text path-drop guidance; negative prompts are not supported");
         require(p.cache.mode == SD_CACHE_DISABLED, "DFlow caching is not supported");
         require(s.sample_steps > 0 && s.sample_steps <= 1000, "steps must be in 1..1000");
-        const auto method = s.sample_method == SAMPLE_METHOD_COUNT ? EULER_A_SAMPLE_METHOD : s.sample_method;
-        require(method == EULER_A_SAMPLE_METHOD || method == EULER_SAMPLE_METHOD, "DFlow supports euler_a and euler");
-        require(s.scheduler == SCHEDULER_COUNT || s.scheduler == DISCRETE_SCHEDULER, "DFlow supports the discrete linear schedule");
+        const auto method    = s.sample_method == SAMPLE_METHOD_COUNT ? EULER_A_SAMPLE_METHOD : s.sample_method;
+        const bool er_sde    = method == ER_SDE_SAMPLE_METHOD;
+        const auto scheduler = s.scheduler == SCHEDULER_COUNT ? DISCRETE_SCHEDULER : s.scheduler;
+        require(method == EULER_A_SAMPLE_METHOD || method == EULER_SAMPLE_METHOD || er_sde, "DFlow supports euler_a, euler and er_sde");
+        require(scheduler == DISCRETE_SCHEDULER || scheduler == BETA_SCHEDULER, "DFlow supports discrete (linear) and beta (1.25, 1.25) schedules");
         require(s.custom_sigmas_count == 0 && !s.custom_sigmas && s.flow_shift == INFINITY && s.shifted_timestep == 0 &&
                     text(s.extra_sample_args).empty() && s.guidance.slg.scale == 0,
                 "custom schedules, flow-shift, extra-sample-args and SLG are not supported for DFlow");
         const float scale = s.guidance.txt_cfg;
         require(std::isfinite(scale) && scale >= 0, "cfg-scale must be finite and nonnegative (DFlow PDG, recommended 2.5)");
         const float eta = method == EULER_SAMPLE_METHOD ? 0.f : (s.eta == INFINITY ? 1.f : s.eta);
-        require(std::isfinite(eta) && eta >= 0.f && eta <= 1.f, "Euler ancestral eta must be in [0,1]");
+        require(std::isfinite(eta) && eta >= 0.f && eta <= 1.f, "DFlow noise scale (eta) must be in [0,1]");
+        require(p.lora_count <= 1 && (p.lora_count == 0 || p.loras), "DFlow supports at most one LoRA adapter");
+        std::unique_ptr<LoRA> lora;
+        if (p.lora_count) {
+            require(!p.loras[0].is_high_noise, "DFlow has no high-noise LoRA stage");
+            const auto apply_mode = engine.config_->params.lora_apply_mode;
+            require(apply_mode == LORA_APPLY_AUTO || apply_mode == LORA_APPLY_AT_RUNTIME, "DFlow LoRAs must remain unmerged; use auto or at_runtime mode");
+            lora = std::make_unique<LoRA>(text(p.loras[0].path), p.loras[0].multiplier);
+            LOG_INFO("DFlow: unmerged LoRA (%zu projections, strength %.3f)", lora->size(), p.loras[0].multiplier);
+        }
+        const auto times   = schedule(s.sample_steps, p.width, p.height, scheduler == BETA_SCHEDULER, er_sde);
+        auto solver        = er_sde ? std::make_unique<ERSDE>(times) : nullptr;
         const int64_t seed = sd::pipeline::resolve_seed(p.seed);
         const int width = p.width / 16, height = p.height / 16;
         const size_t tokens = size_t(width) * height;
@@ -118,14 +121,13 @@ namespace DFlowNative {
         auto stochastic = engine.sampler_rng->clone();
         initial->manual_seed(seed);
         stochastic->manual_seed(seed);
-        auto latent      = noise(*initial, tokens);
-        const auto times = schedule(s.sample_steps, p.width, p.height);
+        auto latent = noise(*initial, tokens);
         {
             LOG_INFO("DFlow: native denoising (%d steps, PDG %.3f)", s.sample_steps, scale);
             auto backend = engine.backend_for(SDBackendModule::DIFFUSION);
             require(backend, "diffusion backend unavailable");
             sd_backend_cpu_set_n_threads(backend, engine.n_threads > 0 ? engine.n_threads : sd_get_num_physical_cores());
-            Denoiser denoiser(backend, model_path_);
+            Denoiser denoiser(backend, model_path_, lora.get());
             conditioning         = denoiser.prepare(conditioning);
             const int length     = conditioning.size() / 2304;
             const auto rotations = position_matrices(width, height, length);
@@ -149,6 +151,12 @@ namespace DFlowNative {
                         velocity[i] = reference[i] + scale * (velocity[i] - reference[i]);
                 }
                 const double t = times[step], next = times[step + 1];
+                if (er_sde) {
+                    const auto random = next != 0. && eta != 0.f ? noise(*stochastic, tokens) : std::vector<float>();
+                    solver->step(latent, velocity, step, eta, random);
+                    pretty_progress(step + 1, s.sample_steps, float(ggml_time_us() - start) / 1e6f);
+                    continue;
+                }
                 double fresh = 0., kept = next;
                 if (next != 0. && eta != 0.f) {
                     const double ratio = ((1. - t) * next) / ((1. - next) * t);
@@ -186,12 +194,19 @@ namespace DFlowNative {
             auto resolved                             = p;
             resolved.seed                             = seed;
             resolved.sample_params.sample_method      = method;
-            resolved.sample_params.scheduler          = DISCRETE_SCHEDULER;
+            resolved.sample_params.scheduler          = scheduler;
             resolved.sample_params.eta                = eta;
             auto info                                 = sd::generation_info(resolved);
             info["model"]                             = "DFlow-2B-v0.7";
             info["sample_params"]["guidance"]["mode"] = "path_drop";
             info["rng"]                               = sd_rng_type_name(engine.config_->params.rng_type);
+            info["dflow"]                             = {{"schedule", scheduler == BETA_SCHEDULER ? "beta_1_25" : "linear"},
+                                                         {"base_log_snr_shift", -.25f},
+                                                         {"resolution_shift", true},
+                                                         {"timesteps", times},
+                                                         {"self_attention_gain", std::log(query_scale(p.width, p.height))},
+                                                         {"lora_unmerged", bool(lora)},
+                                                         {"lora_projections", lora ? lora->size() : 0}};
             info["models"]                            = {{"diffusion_model", std::filesystem::path(model_path_).filename().string()},
                                                          {"llm", std::filesystem::path(encoder_path_).filename().string()},
                                                          {"vae", std::filesystem::path(vae_path_).filename().string()}};
