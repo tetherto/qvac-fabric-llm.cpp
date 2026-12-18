@@ -5222,14 +5222,16 @@ ggml_tensor * llm_graph_context::build_spec_accept(
         ggml_tensor                * a,
         ggml_tensor                * b,
         ggml_tensor                * c,
-        ggml_tensor                * d) const {
+        ggml_tensor                * d,
+        int32_t                      n_cells) const {
     const auto & sh = spec_accept->shape;
 
     GGML_ASSERT(argmax_src->ne[0] >= sh.n_rows);
 
     ggml_tensor * argmax = ggml_view_1d(ctx0, argmax_src, sh.n_rows, 0);
 
-    ggml_tensor * cur = ggml_spec_accept(ctx0, argmax, inp->tree, inp->seqs, a, b, c, d, mode, sh.k1, sh.nb, sh.mask_token);
+    ggml_tensor * cur = ggml_spec_accept(ctx0, argmax, inp->tree, inp->seqs, a, b, c, d, mode, sh.k1, sh.nb, sh.mask_token,
+            n_cells);
     static const char * names[] = { "spec_accept_path", "spec_accept_tokens", "spec_accept_pos", "spec_accept_cells", "spec_accept_mask", "spec_accept_result" };
     cb(cur, names[mode], -1);
 
@@ -5267,9 +5269,9 @@ ggml_tensor * llm_graph_context::build_spec_accept_draft(
     ggml_tensor * pos = inp_pos ? build_spec_accept(inp, GGML_SPEC_ACCEPT_POS, inp_pos) : nullptr;
 
     // the cell lists: the k1 cells of the inject, then the nb cells of this batch; row i takes cell len + i, and sees the
-    // cells up to it
+    // cells up to it. Without a unified cache a sequence has a stream of n_cells cells, and a slice of the mask
     auto set_cache = [&](ggml_tensor * k_idxs, ggml_tensor * v_idxs, const llm_attn_mask & mask, ggml_tensor * inj,
-            ggml_tensor *& k_dev, ggml_tensor *& v_dev, ggml_tensor *& mask_dev) {
+            int32_t n_cells, ggml_tensor *& k_dev, ggml_tensor *& v_dev, ggml_tensor *& mask_dev) {
         if (k_idxs == nullptr) {
             return;
         }
@@ -5281,19 +5283,19 @@ ggml_tensor * llm_graph_context::build_spec_accept_draft(
             v_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_CELLS, v_idxs, inj);
         }
         if (mask.raw != nullptr) {
-            mask_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_MASK, mask.raw, inj, k_idxs, mask.rows);
+            mask_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_MASK, mask.raw, inj, k_idxs, mask.rows, n_cells);
         }
     };
 
     if (inp_attn) {
         set_cache(inp_attn->self_k_idxs, inp_attn->self_v_idxs, inp_attn->self_attn_mask, inp->inj_cells,
-                inp_attn->k_idxs_dev, inp_attn->v_idxs_dev, inp_attn->kq_mask_dev);
+                (int32_t) inp_attn->mctx->get_size(), inp_attn->k_idxs_dev, inp_attn->v_idxs_dev, inp_attn->kq_mask_dev);
     }
     if (inp_attn_iswa) {
         set_cache(inp_attn_iswa->self_k_idxs, inp_attn_iswa->self_v_idxs, inp_attn_iswa->self_attn_mask, inp->inj_cells,
-                inp_attn_iswa->k_idxs_dev, inp_attn_iswa->v_idxs_dev, inp_attn_iswa->kq_mask_dev);
+                (int32_t) inp_attn_iswa->mctx->get_base()->get_size(), inp_attn_iswa->k_idxs_dev, inp_attn_iswa->v_idxs_dev, inp_attn_iswa->kq_mask_dev);
         set_cache(inp_attn_iswa->self_k_idxs_swa, inp_attn_iswa->self_v_idxs_swa, inp_attn_iswa->self_attn_mask_swa, inp->inj_cells_swa,
-                inp_attn_iswa->k_idxs_swa_dev, inp_attn_iswa->v_idxs_swa_dev, inp_attn_iswa->kq_mask_swa_dev);
+                (int32_t) inp_attn_iswa->mctx->get_swa()->get_size(), inp_attn_iswa->k_idxs_swa_dev, inp_attn_iswa->v_idxs_swa_dev, inp_attn_iswa->kq_mask_swa_dev);
     }
 
     return pos;

@@ -321,6 +321,10 @@ llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min
 llama_test(test-llama-archs NAME test-layer-inp-mix ARGS --layer-inp-mix)
 llama_test(test-llama-archs NAME test-shexp-gate-up-repack ARGS --shexp-gate-up-repack)
 llama_test(test-llama-archs NAME test-tree-verify-support ARGS --tree-verify-support)
+llama_test(test-llama-archs NAME test-tree-verify-streams ARGS --tree-verify-streams)
+# the decode of two sequences after a tree verify re-plans at the tree graph's node count, which
+# GGML_SCHED_NO_REALLOC builds take for an unexpected reallocation; the test checks the trees
+set_tests_properties(test-tree-verify-streams PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=0)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)

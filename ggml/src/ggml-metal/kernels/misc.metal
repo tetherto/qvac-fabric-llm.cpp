@@ -2121,20 +2121,22 @@ kernel void kernel_spec_accept(
                 }
                 // this sequence's rows of the column (the last one also the mask's rows past the batch)
                 {
-                    const int64_t slice = args.has_d ? s : 0;
-                    const int64_t r0    = args.has_d ? 0 : (int64_t) s*nb;
-                    const int64_t r1    = args.has_d ? nb : (s == args.n_seq - 1 ? args.n_rows_a : (int64_t) (s + 1)*nb);
+                    const int64_t slice = args.sliced ? s : 0;
+                    const int64_t r0    = args.sliced ? 0 : (int64_t) s*nb;
+                    const int64_t r1    = args.sliced ? args.n_rows_a : (s == args.n_seq - 1 ? args.n_rows_a : (int64_t) (s + 1)*nb);
                     for (int64_t r = r0; r < r1; ++r) {
                         const uint64_t off = col*args.nba0 + r*args.nba1 + slice*args.nba3;
                         *(device half *) (dst + off) = *(device const half *) (a + off);
                     }
                 }
-                const int64_t cell = args.has_d ? (int64_t) *(device const int32_t *) (d + col*args.nbd0 + s*args.nbd1) : col;
+                device const int32_t * inj = (device const int32_t *) b;
+                device const int64_t * ub  = (device const int64_t *) c;
+                // the first cell of the sequence's stream
+                const int64_t base = args.n_cells > 0 ? ub[s*nb]/args.n_cells*args.n_cells : 0;
+                const int64_t cell = args.has_d ? (int64_t) *(device const int32_t *) (d + col*args.nbd0 + s*args.nbd1) : base + col;
                 if (cell < 0) {
                     return;
                 }
-                device const int32_t * inj = (device const int32_t *) b;
-                device const int64_t * ub  = (device const int64_t *) c;
                 int32_t j = -1;
                 for (int32_t q = 0; q < k1 && j < 0; ++q) {
                     if (inj[s*k1 + q] == cell) {
@@ -2150,8 +2152,8 @@ kernel void kernel_spec_accept(
                     return;
                 }
                 for (int32_t i = 0; i < nb; ++i) {
-                    const int64_t row   = args.has_d ? i : (int64_t) s*nb + i;
-                    const int64_t slice = args.has_d ? s : 0;
+                    const int64_t row   = args.sliced ? i : (int64_t) s*nb + i;
+                    const int64_t slice = args.sliced ? s : 0;
                     device half * m = (device half *) (dst + col*args.nba0 + row*args.nba1 + slice*args.nba3);
                     *m = j <= len + i ? 0.0h : -INFINITY;
                 }

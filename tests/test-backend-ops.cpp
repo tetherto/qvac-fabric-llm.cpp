@@ -9488,17 +9488,26 @@ struct test_spec_accept : public test_case {
     const std::vector<int32_t> n_rows; // rows of each sequence's tree: its root, then its nodes
     const int32_t              k1;
     const int32_t              nb;
-    const bool                 lists;  // MASK: over cell lists (kv_rows) instead of the cells
+    const bool                 lists;   // MASK: over cell lists (kv_rows) instead of the cells
+    const bool                 streams; // MASK: a KV stream of n_kv cells a sequence (no unified cache), a mask slice each
 
     static constexpr int64_t n_kv = 96;
 
     std::string vars() override {
+        if (streams) {
+            return VARS_TO_STR6(mode, n_rows, k1, nb, lists, streams);
+        }
         return VARS_TO_STR5(mode, n_rows, k1, nb, lists);
     }
 
     test_spec_accept(int mode = GGML_SPEC_ACCEPT_PATH, std::vector<int32_t> n_rows = {5, 1, 8}, int32_t k1 = 8, int32_t nb = 4,
-            bool lists = true)
-        : mode(mode), n_rows(std::move(n_rows)), k1(k1), nb(nb), lists(lists) {}
+            bool lists = true, bool streams = false)
+        : mode(mode), n_rows(std::move(n_rows)), k1(k1), nb(nb), lists(lists), streams(streams) {}
+
+    // the stream of sequence s (streams): not its index, and not 0
+    int64_t stream_of(int64_t s) const {
+        return (int64_t) n_rows.size() - s;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_seq = n_rows.size();
@@ -9531,8 +9540,10 @@ struct test_spec_accept : public test_case {
                 ggml_set_name(b, "inj");
                 break;
             case GGML_SPEC_ACCEPT_MASK:
-                a = lists ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb, 1, n_seq)
-                          : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb*n_seq, 1, 1);
+                // a stream's slice has a padding row
+                a = lists   ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb, 1, n_seq)
+                  : streams ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb + 1, 1, n_seq)
+                            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb*n_seq, 1, 1);
                 b = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k1, n_seq);
                 c = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nb*n_seq);
                 ggml_set_name(a, "mask");
@@ -9547,7 +9558,8 @@ struct test_spec_accept : public test_case {
                 break;
         }
 
-        ggml_tensor * out = ggml_spec_accept(ctx, argmax, tree, seqs, a, b, c, d, (enum ggml_spec_accept_mode) mode, k1, nb, 7);
+        ggml_tensor * out = ggml_spec_accept(ctx, argmax, tree, seqs, a, b, c, d, (enum ggml_spec_accept_mode) mode, k1, nb, 7,
+                streams ? (int32_t) n_kv : 0);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9575,19 +9587,25 @@ struct test_spec_accept : public test_case {
             v = (int32_t) (rng() % 3);
         }
 
-        // distinct cells: k1 inject cells and nb ubatch cells a sequence
+        // distinct cells: k1 inject cells and nb ubatch cells a sequence; with streams, distinct within the sequence's
+        // stream and numbered stream*n_kv + cell
         std::vector<int32_t> cells(n_kv);
         std::iota(cells.begin(), cells.end(), 0);
         std::shuffle(cells.begin(), cells.end(), rng);
-        GGML_ASSERT((k1 + nb)*n_seq <= n_kv);
+        GGML_ASSERT((k1 + nb)*(streams ? 1 : n_seq) <= n_kv);
         std::vector<int32_t> inj(k1*n_seq);
         std::vector<int64_t> ub(nb*n_seq);
         for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t c0   = streams ? 0 : s*(k1 + nb);
+            const int64_t offs = streams ? stream_of(s)*n_kv : 0;
+            if (streams) {
+                std::shuffle(cells.begin(), cells.end(), rng);
+            }
             for (int32_t q = 0; q < k1; ++q) {
-                inj[s*k1 + q] = cells[s*(k1 + nb) + q];
+                inj[s*k1 + q] = (int32_t) (offs + cells[c0 + q]);
             }
             for (int32_t q = 0; q < nb; ++q) {
-                ub[s*nb + q] = cells[s*(k1 + nb) + k1 + q];
+                ub[s*nb + q] = offs + cells[c0 + k1 + q];
             }
         }
 
@@ -26188,6 +26206,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {5, 1, 8}, 8, 4, false));
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {8, 8, 3, 2}, 8, 8, false));
+    test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {5, 1, 8}, 8, 4, false, true));
+    test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {8, 8, 3, 2}, 8, 8, false, true));
+    test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {6}, 8, 4, false, true));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {1, 1, 1, 2}, false));
     test_cases.emplace_back(new test_ssm_conv_ragged(384, 4, {40, 1, 2, 33, 1, 64}, true, true));

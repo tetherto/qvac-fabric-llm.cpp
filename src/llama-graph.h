@@ -1859,7 +1859,8 @@ struct llm_graph_context {
             ggml_tensor                * a = nullptr,
             ggml_tensor                * b = nullptr,
             ggml_tensor                * c = nullptr,
-            ggml_tensor                * d = nullptr) const;
+            ggml_tensor                * d = nullptr,
+            int32_t                      n_cells = 0) const;
 
     // the draft batch of a deferred acceptance: returns its positions, and sets the cells and masks of the attention
     // inputs it reads (either may be null)
