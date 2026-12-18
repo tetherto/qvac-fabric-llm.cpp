@@ -70,6 +70,15 @@
 // (m0, kb) is 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2
 #define GGML_METAL_R32_TILE_Q8_0 1088
 #define GGML_METAL_R32_ROWS 32
+
+// the int8 prompt kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0): tiles of up to NP tokens or (token, slot) pairs, a
+// double-buffered stage of the tile's int8 activations [NP][32], the 4 simdgroups' int8 weights [4][32][32], the
+// activation scales [NP] float and the weight scales [4][32] half. The gate/up pass parks the gate sums of its NP pairs x
+// 64 columns in the same memory (float)
+#define GGML_METAL_MOE_I8_NP       64
+#define GGML_METAL_MOE_I8_BUF      (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4 + 4*32*2)
+#define GGML_METAL_MOE_I8_SMEM     (2*GGML_METAL_MOE_I8_BUF)
+#define GGML_METAL_MOE_I8_SMEM_GU  (2*GGML_METAL_MOE_I8_BUF > 2*GGML_METAL_MOE_I8_NP*32*4 ? 2*GGML_METAL_MOE_I8_BUF : 2*GGML_METAL_MOE_I8_NP*32*4)
 // simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4

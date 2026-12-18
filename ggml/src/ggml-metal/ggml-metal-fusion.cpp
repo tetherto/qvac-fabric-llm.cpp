@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -552,21 +553,29 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS
 // tokens unfused
 
+// -1 until a device is initialized, then whether all the initialized devices support it
+static std::atomic<int> g_hc_mix_big_supported{-1};
+
+void ggml_metal_fusion_set_hc_mix_big_supported(bool supported) {
+    int cur = g_hc_mix_big_supported.load();
+    while (!g_hc_mix_big_supported.compare_exchange_weak(cur, cur == -1 ? (int) supported : (int) (cur == 1 && supported))) {}
+}
+
 // the prompt-size mixer (ggml_metal_op_hc_mix_big_encode, after GGML_METAL_FUSION_HC_POST_NORM) takes the whole mixer from
 // GGML_METAL_HC_MIX_BIG_MINT tokens (65); GGML_METAL_HC_MIX_BIG=0 keeps HC_MIX to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA
-static int64_t ggml_metal_fusion_hc_mix_big_mint() {
+int64_t ggml_metal_fusion_hc_mix_big_min_tokens(void) {
     static const int64_t v = [] {
         const char * e = getenv("GGML_METAL_HC_MIX_BIG");
         if (e != nullptr && atoi(e) == 0) {
             return INT64_MAX;
         }
         const char * m = getenv("GGML_METAL_HC_MIX_BIG_MINT");
-        return (int64_t) std::max(65, m != nullptr ? atoi(m) : 65);
+        return (int64_t) std::max<int64_t>(GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA + 1, m != nullptr ? atoi(m) : 65);
     }();
-    return v;
+    return g_hc_mix_big_supported.load() == 1 ? v : INT64_MAX;
 }
 
-// big: the tail of the prompt-size mixer (GGML_METAL_FUSION_HC_MIX), any token count from ggml_metal_fusion_hc_mix_big_mint
+// big: the tail of the prompt-size mixer (GGML_METAL_FUSION_HC_MIX), any token count from ggml_metal_fusion_hc_mix_big_min_tokens
 static bool ggml_metal_fusion_check_hc_pre_mm_nt(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
@@ -683,7 +692,7 @@ static bool ggml_metal_fusion_check_hc_mix(
     }
 
     const bool big = xd->ne[1] > GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA;
-    if (big && xd->ne[1] < ggml_metal_fusion_hc_mix_big_mint()) {
+    if (big && xd->ne[1] < ggml_metal_fusion_hc_mix_big_min_tokens()) {
         return false;
     }
 

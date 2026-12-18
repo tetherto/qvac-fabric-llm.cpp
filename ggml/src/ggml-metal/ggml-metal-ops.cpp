@@ -2890,6 +2890,7 @@ struct ggml_metal_sk_mix {
     bool tail    = false;
     bool xh_only = false; // with the tail, xn has no other reader: the norm writes only the half rows, the tail gates them
     bool big     = false; // more than 64 tokens: the half rows in xn's own buffer, see ggml_metal_op_hc_mix_big_encode
+    int  big_nf  = 0;     // big: fragments of 16 tokens a simdgroup of the tail (kernel_hc_pre_mm_big)
 };
 
 static bool ggml_metal_op_mul_mat_sk_shape(const ggml_tensor * op);
@@ -2936,15 +2937,26 @@ static int ggml_metal_op_sk_xn_readers(const ggml_cgraph * gf, const ggml_tensor
     return uses;
 }
 
+// the tail of the prompt-size mixer, GGML_METAL_HC_MIX_BIG_TAIL_F fragments of 16 tokens a simdgroup (1, 2 or 4). M5 Ultra,
+// Qwen4-35B-A3B Q8_0, the whole mixer a call in 2048-token graphs (per-op profiler): 481/625/657 us with 1/2/4, 524 with
+// the skinny tail kernel over every 64 tokens: more fragments hold more destination tiles in registers. The most fragments
+// up to that whose pipeline takes the kernel's 256 threads, 0 if none does
+static int ggml_metal_op_hc_mix_big_tail_nf(ggml_metal_library_t lib, ggml_type tw) {
+    static const int tf = ggml_metal_sk_env("GGML_METAL_HC_MIX_BIG_TAIL_F", 1);
+    for (int nf = tf >= 4 ? 4 : tf >= 2 ? 2 : 1; nf >= 1; nf /= 2) {
+        auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm_big(lib, tw, nf);
+        if (pipeline.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256) {
+            return nf;
+        }
+    }
+    return 0;
+}
+
 static ggml_metal_sk_mix ggml_metal_op_sk_mix_check(ggml_metal_op_t ctx, int idx, const ggml_tensor * mul) {
     static const bool xh_only = getenv("GGML_METAL_SK_XH_ONLY") == nullptr || atoi(getenv("GGML_METAL_SK_XH_ONLY")) != 0;
 
     static const bool enabled = getenv("GGML_METAL_SK_MIX")      == nullptr || atoi(getenv("GGML_METAL_SK_MIX")) != 0;
     static const int  mint    = getenv("GGML_METAL_SK_MIX_MINT") ? atoi(getenv("GGML_METAL_SK_MIX_MINT")) : 1;
-
-    // the prompt-size path from this many tokens (65), GGML_METAL_HC_MIX_BIG=0 turns it off
-    static const bool big_enabled = ggml_metal_sk_env("GGML_METAL_HC_MIX_BIG", 1) != 0;
-    static const int  big_mint    = std::max(65, ggml_metal_sk_env("GGML_METAL_HC_MIX_BIG_MINT", 65));
 
     ggml_metal_sk_mix res;
 
@@ -2971,10 +2983,12 @@ static ggml_metal_sk_mix ggml_metal_op_sk_mix_check(ggml_metal_op_t ctx, int idx
         return res;
     }
 
-    const bool big = T > GGML_METAL_SK_XH_ROWS;
+    const bool big = T > GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA;
 
     if (big) {
-        if (!big_enabled || T < big_mint || !props->has_tensor_mmid) {
+        // the fusion check's predicate (the prompt-size path, from GGML_METAL_HC_MIX_BIG_MINT tokens on devices with
+        // has_tensor_mmid), so the pattern never matches where this path cannot take it
+        if (T < ggml_metal_fusion_hc_mix_big_min_tokens() || !props->has_tensor_mmid) {
             return res;
         }
     } else {
@@ -2999,10 +3013,14 @@ static ggml_metal_sk_mix ggml_metal_op_sk_mix_check(ggml_metal_op_t ctx, int idx
             w->ne[0] == 256 && down->ne[0] >= 256 && (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_Q8_0) && big) {
             // the K slices of the down projection go after its dst (sized for the most slices), the half silu rows in dst
             const int nsplit = std::max(1, ggml_metal_op_mul_mat_splitk(down, true));
-            if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && down->src[0]->ne[2] == 1 && down->src[0]->ne[3] == 1 &&
+            // the tail's 256 threads: GGML_METAL_HC_MIX_BIG_TAIL_F fragments (1, 2 or 4) hold more accumulators, fewer
+            // where the pipeline's register limit is below 256 threads; none fits: the unfused path
+            const int nf = ggml_metal_op_hc_mix_big_tail_nf(ctx->lib, w->type);
+            if (nf > 0 && (mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && down->src[0]->ne[2] == 1 && down->src[0]->ne[3] == 1 &&
                 ggml_metal_op_sk_xn_readers(ctx->graph(), mul, src1, pre->src[0]) == 2 &&
                 ggml_metal_op_mul_mat_extra_splitk(down, true) >= (size_t) nsplit*ggml_nbytes(down)) {
                 res.big     = true;
+                res.big_nf  = nf;
                 res.tail    = true;
                 res.xh_only = true;
                 res.n_down  = n;
@@ -3199,7 +3217,7 @@ static void ggml_metal_op_hc_pre_mm_skh_encode(ggml_metal_op_t ctx, int idx, con
 //   down projection's dst, which GGML_METAL_FUSION_HC_MIX keeps allocated until the tail
 // - kernel_hc_pre_mm_big: the up projection gates xn's half rows and averages the streams
 // so neither the [hc*n_embd, T] gate nor a f32 xn is written or read
-static void ggml_metal_op_hc_mix_big_encode(ggml_metal_op_t ctx, int idx, ggml_metal_buffer_id bid_xh) {
+static void ggml_metal_op_hc_mix_big_encode(ggml_metal_op_t ctx, int idx, ggml_metal_buffer_id bid_xh, int nf) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -3283,12 +3301,7 @@ static void ggml_metal_op_hc_mix_big_encode(ggml_metal_op_t ctx, int idx, ggml_m
 
     const ggml_metal_buffer_id bid_lo = ggml_metal_get_buffer_id(down);
 
-    // the tail, GGML_METAL_HC_MIX_BIG_TAIL_F fragments of 16 tokens a simdgroup (1, 2 or 4). M5 Ultra, Qwen4-35B-A3B Q8_0,
-    // the whole mixer a call in 2048-token graphs (per-op profiler): 481/625/657 us with 1/2/4, 524 with the skinny
-    // tail kernel over every 64 tokens: more fragments hold more destination tiles in registers
-    static const int tf = ggml_metal_sk_env("GGML_METAL_HC_MIX_BIG_TAIL_F", 1);
-    const int nf = tf >= 4 ? 4 : tf >= 2 ? 2 : 1;
-
+    // the tail, nf fragments of 16 tokens a simdgroup (ggml_metal_op_hc_mix_big_tail_nf)
     const ggml_tensor * mm  = ctx->node(idx + 3);
     const ggml_tensor * pre = ctx->node(idx + 4);
     const ggml_tensor * wu  = mm->src[0];
@@ -3422,7 +3435,7 @@ static int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_fuse) 
     ggml_metal_encoder_memory_barrier(enc);
 
     if (mix.big) {
-        ggml_metal_op_hc_mix_big_encode(ctx, idx + n_fuse, bid_xh);
+        ggml_metal_op_hc_mix_big_encode(ctx, idx + n_fuse, bid_xh, mix.big_nf);
 
         if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
             GGML_LOG_DEBUG("%s: fuse: + prompt-size mixer\n", __func__);
@@ -4393,7 +4406,12 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     // deferred kernel
     static const bool dscan_env = getenv("GGML_METAL_GDN_DEFERRED_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_DEFERRED_SCAN")) != 0;
 
-    const bool use_dscan = use_deferred && dscan_env && S_v == 128 && G == 1 && n_norm == 0 && !gdn_tree_q;
+    // it computes every seq as a chain: tree verify blocks (at most K tokens) stay on the verify or the deferred kernel. With
+    // the verify kernel on, it takes the seqs past nt_max (K in a ragged batch of more than K tokens); with it off
+    // (GGML_METAL_GDN_VERIFY=0) only batches whose seqs all hold more than K tokens
+    const bool dscan_chains = use_verify || (!ragged && v->ne[2] > K);
+
+    const bool use_dscan = use_deferred && dscan_env && dscan_chains && S_v == 128 && G == 1 && n_norm == 0 && !gdn_tree_q;
 
     if (use_dscan) {
         args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
@@ -5918,9 +5936,13 @@ size_t ggml_metal_op_mul_mat_extra_f16(const ggml_tensor * op, bool has_tensor) 
 // the half path. The int8 copy of src1 (a byte a value and a float scale per 32) goes where the half copy goes. M5 Ultra,
 // Qwen4-35B-A3B at 2048 tokens (per-op profiler, us a call, half -> int8): [2048 -> 12288] 1280 -> 1050, [4096 -> 2048]
 // 532 -> 388, [2048 -> 8192] 864 -> 700
-static bool ggml_metal_op_mul_mat_use_i8(const ggml_metal_device_props * props, const ggml_tensor * op) {
-    static const bool    on   = getenv("GGML_METAL_MM_I8") == nullptr || atoi(getenv("GGML_METAL_MM_I8")) != 0;
-    static const int64_t nmin = getenv("GGML_METAL_MM_I8_MIN") ? atoi(getenv("GGML_METAL_MM_I8_MIN")) : 256;
+static bool ggml_metal_op_mul_mat_use_i8(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    static const bool    on   = ggml_metal_sk_env("GGML_METAL_MM_I8", 1) != 0;
+    static const int64_t nmin = ggml_metal_sk_env("GGML_METAL_MM_I8_MIN", 256);
+
+    if (op->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
 
     // takes src1 as int8: a src1 precision request (ggml_prec_set_src) below that keeps the other kernels
     if (!ggml_metal_op_src1_prec_allows(op, GGML_PREC_Q8)) {
@@ -5930,15 +5952,26 @@ static bool ggml_metal_op_mul_mat_use_i8(const ggml_metal_device_props * props, 
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
-    if (!on || !props->has_tensor_mmid || src0->type != GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0) || src1->ne[1] < nmin) {
+    if (!on || !props->has_tensor_i8 || src0->type != GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0) || src1->ne[1] < nmin) {
         return false;
     }
 
+    // kernel_moe_i8_in reads the f32 src1 rows in float4 loads: 16-byte aligned rows, also for a view at an offset
     return src0->ne[0] % 64 == 0 && src0->ne[1] % 128 == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src0->nb[1] % 4 == 0 &&
-        (uintptr_t) src0->data % 4 == 0 && src1->ne[2] == 1 && src1->ne[3] == 1 && op->type == GGML_TYPE_F32 &&
-        op->nb[0] == sizeof(float) && op->nb[1] % 16 == 0 &&
-        ggml_metal_op_mul_mat_extra_f16(op, props->has_tensor) >=
-            (size_t) GGML_PAD(src1->ne[0]*src1->ne[1], 16) + (size_t) src1->ne[1]*(src1->ne[0]/32)*sizeof(float);
+        (uintptr_t) src0->data % 4 == 0 && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) &&
+        src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        op->type == GGML_TYPE_F32 && op->nb[0] == sizeof(float) && op->nb[1] % 16 == 0;
+}
+
+// the int8 rows of src1 (a byte a value) and their float scales (one per 32 values), where the half copy goes
+size_t ggml_metal_op_mul_mat_extra_i8(const ggml_tensor * op, const ggml_metal_device_props * props) {
+    if (!ggml_metal_op_mul_mat_use_i8(op, props)) {
+        return 0;
+    }
+
+    const ggml_tensor * src1 = op->src[1];
+
+    return (size_t) GGML_PAD(src1->ne[0]*src1->ne[1], 16) + (size_t) src1->ne[1]*(src1->ne[0]/32)*sizeof(float);
 }
 
 // where it wins on the M5 Ultra (test-backend-ops, us, current kernels -> skinny): K of 4096 or more from 9 tokens ([8192 ->
@@ -6109,9 +6142,9 @@ static int ggml_metal_op_mul_mat_i8(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_qs,   3);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  4);
 
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, 13312, 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_METAL_MOE_I8_SMEM, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01/128, (ne11 + 63)/64, 1, 32, 4, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01/128, (ne11 + GGML_METAL_MOE_I8_NP - 1)/GGML_METAL_MOE_I8_NP, 1, 32, 4, 1);
     }
 
     return 1;
@@ -6158,7 +6191,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (ggml_metal_op_mul_mat_use_i8(props_dev, op)) {
+    if (ggml_metal_op_mul_mat_use_i8(op, props_dev)) {
         return ggml_metal_op_mul_mat_i8(ctx, idx);
     }
 
@@ -6431,8 +6464,10 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_in_half(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
+    // kernel_mul_mm_id_in_half reads the rows in float4 loads: 16-byte aligned rows, also for a view at an offset
     const ggml_tensor * src1 = op->src[1];
-    if (!ggml_metal_tensor_is_r32(op->src[0]) || src1->type != GGML_TYPE_F32 || src1->ne[1] != 1 || src1->ne[0] % 4 != 0) {
+    if (!ggml_metal_tensor_is_r32(op->src[0]) || src1->type != GGML_TYPE_F32 || src1->ne[1] != 1 || src1->ne[0] % 4 != 0 ||
+        src1->nb[0] != sizeof(float) || src1->nb[2] % 16 != 0 || (uintptr_t) src1->data % 16 != 0) {
         return 0;
     }
 
@@ -7099,12 +7134,11 @@ static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_
 
 // GGML_METAL_FUSION_MOE_SRT of a prompt ubatch on the int8 matrix units (kernel_moe_i8): repacked q8_0 gate, up and down,
 // one f32 input row a token, from GGML_METAL_MOE_I8_MIN tokens (256); GGML_METAL_MOE_I8=0 keeps the half kernels. Tiles of
-// up to MOE_I8_NP pairs read each expert's weights once per 64 pairs
-#define GGML_METAL_MOE_I8_NP 64
+// up to GGML_METAL_MOE_I8_NP pairs read each expert's weights once per 64 pairs
 
-static bool ggml_metal_op_moe_i8_ok(const ggml_tensor * glu, const ggml_tensor * down) {
-    static const bool    on      = getenv("GGML_METAL_MOE_I8") == nullptr || atoi(getenv("GGML_METAL_MOE_I8")) != 0;
-    static const int64_t min_tok = getenv("GGML_METAL_MOE_I8_MIN") ? atoi(getenv("GGML_METAL_MOE_I8_MIN")) : 256;
+static bool ggml_metal_op_moe_i8_ok(const ggml_metal_device_props * props, const ggml_tensor * glu, const ggml_tensor * down) {
+    static const bool    on      = ggml_metal_sk_env("GGML_METAL_MOE_I8", 1) != 0;
+    static const int64_t min_tok = ggml_metal_sk_env("GGML_METAL_MOE_I8_MIN", 256);
 
     // takes the activations and the GLU rows as int8: a src1 precision request (ggml_prec_set_src) below that on any of
     // the three keeps the half kernels
@@ -7125,7 +7159,7 @@ static bool ggml_metal_op_moe_i8_ok(const ggml_tensor * glu, const ggml_tensor *
     const int64_t ne20 = ids->ne[0];          // slots
     const int64_t ne21 = ids->ne[1];          // tokens
 
-    if (!on || ne21 < min_tok) {
+    if (!on || !props->has_tensor_i8 || ne21 < min_tok) {
         return false;
     }
 
@@ -7138,8 +7172,9 @@ static bool ggml_metal_op_moe_i8_ok(const ggml_tensor * glu, const ggml_tensor *
         return false;
     }
 
+    // kernel_moe_i8_in reads the f32 rows in float4 loads: 16-byte aligned rows, also for a view at an offset
     if (src1->type != GGML_TYPE_F32 || src1->ne[0] != ne00 || src1->ne[1] != 1 || src1->ne[2] != ne21 || src1->nb[0] != sizeof(float) ||
-        src1->nb[2] % 16 != 0 || ggml_metal_op_mul_mat_id_extra_in_half(gate) == 0) {
+        src1->nb[2] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 || ggml_metal_op_mul_mat_id_extra_in_half(gate) == 0) {
         return false;
     }
 
@@ -7284,7 +7319,7 @@ static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, bid_glus, 8);
 
         // the double-buffered operands; the gate/up pass parks the gate sums of its 64 pairs x 64 columns there
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, gu ? 16384 : 13312, 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, gu ? GGML_METAL_MOE_I8_SMEM_GU : GGML_METAL_MOE_I8_SMEM, 0);
 
         if (ggml_metal_op_mmid_indirect()) {
             ggml_metal_encoder_dispatch_threadgroups_indirect(enc, gu ? bid_grid_gu : bid_grid_dn, 32, 4, 1);
@@ -7303,7 +7338,7 @@ static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse) {
 // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), see GGML_METAL_FUSION_MOE_SRT: the gate/up pass sorts the
 // pairs and leaves the tile list after the GLU output, and the down pass reads it instead of sorting them again
 static int ggml_metal_op_moe_srt(ggml_metal_op_t ctx, int idx, int n_fuse) {
-    if (ggml_metal_op_moe_i8_ok(ctx->node(idx + n_fuse - 2), ctx->node(idx + n_fuse - 1))) {
+    if (ggml_metal_op_moe_i8_ok(ggml_metal_device_get_props(ctx->dev), ctx->node(idx + n_fuse - 2), ctx->node(idx + n_fuse - 1))) {
         return ggml_metal_op_moe_i8(ctx, idx, n_fuse);
     }
 

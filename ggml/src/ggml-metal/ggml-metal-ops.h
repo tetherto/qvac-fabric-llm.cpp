@@ -49,6 +49,8 @@ size_t ggml_metal_op_mul_mat_extra_sk(const struct ggml_tensor * op, bool has_te
 size_t ggml_metal_op_mul_mat_extra(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 // the half copy of an f32 src1 that the tensor-path kernels take, after that scratch (0 = none)
 size_t ggml_metal_op_mul_mat_extra_f16(const struct ggml_tensor * op, bool has_tensor);
+// the int8 copy of src1 of the dense int8 prompt mat-mul (kernel_mul_mm_i8_q8_0), in the same place as the half copy
+size_t ggml_metal_op_mul_mat_extra_i8(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 // the half copy of a sorted MoE gate/up pass's src1 rows after the GLU output's tile list (GGML_METAL_FUSION_MOE_SRT)
 size_t ggml_metal_op_mul_mat_id_extra_in_half(const struct ggml_tensor * op);
 

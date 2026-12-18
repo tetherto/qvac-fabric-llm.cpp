@@ -3111,13 +3111,39 @@ template [[host_name("kernel_hc_pre_mm_big_q8_0_f4")]] kernel hc_pre_mm_big_t ke
 // int8 values, a half scale per row and block. M5 Ultra, Qwen4-35B-A3B (2048 -> 2x512 -> 2048, 9 of 257 experts),
 // 2048 tokens: gate/up 0.83-0.88 ms and down 0.47 ms where the half kernels (activations half, weights dequantized to half
 // in threadgroup memory) take 1.03-1.09 and 0.63-0.66 ms
-#define MOE_I8_NP 64
+#define MOE_I8_NP GGML_METAL_MOE_I8_NP
 
 constant constexpr short MOE_I8_ACT = MOE_I8_NP*32; // activations [64][32] int8
 constant constexpr short MOE_I8_W   = 4*32*32;      // weights [4 simdgroups][32 rows][32] int8
 constant constexpr short MOE_I8_SA  = MOE_I8_NP*4;  // activation scales [64] float
 constant constexpr short MOE_I8_SW  = 4*32*2;       // weight scales [4][32] half
 constant constexpr short MOE_I8_BUF = MOE_I8_ACT + MOE_I8_W + MOE_I8_SA + MOE_I8_SW;
+
+static_assert(MOE_I8_BUF == GGML_METAL_MOE_I8_BUF, "the host's threadgroup memory sizes (ggml-metal-impl.h) follow this layout");
+static_assert(2*MOE_I8_NP*32*4 <= GGML_METAL_MOE_I8_SMEM_GU, "the gate/up pass parks its gate sums in the threadgroup memory");
+
+// the int8 quantization of a 32-value block (kernel_moe_i8_in, the GLU rows of kernel_moe_i8<true>): scale d = amax/127,
+// values rint(x/d) in [-127, 127]. A block of zeros, or one whose amax/127 is below the smallest normal float (amax under
+// ~1.5e-36, flushed to 0), gets zero values: its products are 0. A block with a NaN or an infinity gets d = NaN and zero
+// values: the outputs that read it are NaN (the half path gives inf or NaN there), never a value from a NaN cast to char
+inline float moe_i8_scale(float amax, float nonfinite) {
+    return nonfinite != 0.0f ? NAN : amax/127.0f;
+}
+
+// 1/d, 0 for d = 0 and for a non-finite block (the values are then written as 0)
+inline float moe_i8_inv_scale(float amax, float nonfinite) {
+    const float d = amax/127.0f;
+    return nonfinite == 0.0f && d > 0.0f ? 1.0f/d : 0.0f;
+}
+
+// 1 if x is an infinity or a NaN, by its bits (the library may be built with fast math, which folds isfinite)
+inline float moe_i8_nonfinite(float x) {
+    return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u ? 1.0f : 0.0f;
+}
+
+inline float moe_i8_nonfinite(float4 x) {
+    return any((as_type<uint4>(x) & 0x7f800000u) == 0x7f800000u) ? 1.0f : 0.0f;
+}
 
 // 8 values a thread, the 4 threads of a 32-value block next to each other; threadgroup (x: 2048 values, y: token)
 kernel void kernel_moe_i8_in(
@@ -3141,12 +3167,17 @@ kernel void kernel_moe_i8_in(
     amax = max(amax, simd_shuffle_xor(amax, 1));
     amax = max(amax, simd_shuffle_xor(amax, 2));
 
-    const float d  = amax/127.0f;
-    const float id = d > 0.0f ? 1.0f/d : 0.0f;
+    // max() drops NaNs: flag the non-finite values apart
+    float nonf = max(moe_i8_nonfinite(a), moe_i8_nonfinite(b));
+    nonf = max(nonf, simd_shuffle_xor(nonf, 1));
+    nonf = max(nonf, simd_shuffle_xor(nonf, 2));
+
+    const float d  = moe_i8_scale(amax, nonf);
+    const float id = moe_i8_inv_scale(amax, nonf);
 
     device char * q = dq + (uint64_t) tgpig.y*args.ne10 + i;
-    *((device char4 *) (q))     = char4(rint(a*id));
-    *((device char4 *) (q + 4)) = char4(rint(b*id));
+    *((device char4 *) (q))     = id > 0.0f ? char4(rint(a*id)) : char4(0);
+    *((device char4 *) (q + 4)) = id > 0.0f ? char4(rint(b*id)) : char4(0);
     if (tiitg % 4 == 0) {
         ds[(uint64_t) tgpig.y*(args.ne10/32) + i/32] = d;
     }
@@ -3322,24 +3353,28 @@ kernel void kernel_moe_i8(
                         const int r = f*16 + y + 8*c;
                         float v[8];
                         float amax = 0.0f;
+                        float nonf = 0.0f;
                         FOR_UNROLL (short h = 0; h < 2; ++h) {
                             FOR_UNROLL (short e = 0; e < 4; ++e) {
                                 const float g = gp[((sg & 1)*NP + r)*32 + x + 16*h + e];
                                 const float u = facc[f][8*h + 4*c + e];
                                 v[4*h + e] = g/(1.0f + exp(-g))*u;
                                 amax = max(amax, fabs(v[4*h + e]));
+                                nonf = max(nonf, moe_i8_nonfinite(v[4*h + e]));
                             }
                         }
                         // the 4 lanes of a row
                         amax = max(amax, simd_shuffle_xor(amax, 1));
                         amax = max(amax, simd_shuffle_xor(amax, 8));
-                        const float d  = amax/127.0f;
-                        const float id = d > 0.0f ? 1.0f/d : 0.0f;
+                        nonf = max(nonf, simd_shuffle_xor(nonf, 1));
+                        nonf = max(nonf, simd_shuffle_xor(nonf, 8));
+                        const float d  = moe_i8_scale(amax, nonf);
+                        const float id = moe_i8_inv_scale(amax, nonf);
                         if (r < np) {
                             const int ent = first + r;
                             device char * o = dst + (uint64_t) ent*args.ne0 + tgpig.x*64 + (sg & 1)*32;
-                            *((device char4 *) (o + x))      = char4(rint(float4(v[0], v[1], v[2], v[3])*id));
-                            *((device char4 *) (o + x + 16)) = char4(rint(float4(v[4], v[5], v[6], v[7])*id));
+                            *((device char4 *) (o + x))      = id > 0.0f ? char4(rint(float4(v[0], v[1], v[2], v[3])*id)) : char4(0);
+                            *((device char4 *) (o + x + 16)) = id > 0.0f ? char4(rint(float4(v[4], v[5], v[6], v[7])*id)) : char4(0);
                             if (x == 0) {
                                 dst_s[(uint64_t) ent*(args.ne0/32) + tgpig.x*2 + (sg & 1)] = d;
                             }

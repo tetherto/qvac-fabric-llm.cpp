@@ -1,5 +1,6 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
+#include "ggml-metal-fusion.h"
 
 #include "ggml-metal-impl.h"
 #include "ggml-metal-tuning.h"
@@ -44,6 +45,9 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
     if (devs[device] == nullptr) {
         GGML_LOG_INFO("ggml_metal_device_get: initialising device %d (this triggers a single newLibraryWithSource compile)\n", device);
         devs[device].reset(ggml_metal_device_init(device, n_devices));
+        if (devs[device] != nullptr) {
+            ggml_metal_fusion_set_hc_mix_big_supported(ggml_metal_device_get_props(devs[device].get())->has_tensor_mmid);
+        }
     }
 
     return devs[device].get();

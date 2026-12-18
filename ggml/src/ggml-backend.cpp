@@ -2322,14 +2322,27 @@ static void ggml_backend_sched_sync_backends(void * user_data) {
     }
 }
 
-// before the allocator replaces a compute buffer: wait for the backends that compute on its type. The others reach its
-// tensors only through copies that are done when ggml_backend_sched_compute_splits returns (synchronous ones, and the
+// before the allocator replaces a compute buffer: wait for the backends that may still access it. Those that compute on
+// its type, and those whose device's host buffer type it is: the CPU compute buffer of a scheduler can come from the
+// GPU's pinned host type (llama_context), and a GPU backend copies from it asynchronously (Vulkan's cpy_tensor_async
+// records a copy from pinned memory that runs later), although it cannot compute on it. The others reach its tensors
+// only through copies that are done when ggml_backend_sched_compute_splits returns (synchronous ones, and the
 // asynchronous reads of ggml_backend_sched_prefetch_inputs, which the next split waits for), e.g. a Metal graph in
 // flight never reads the CPU buffer of the host inputs, which a prompt at a growing depth enlarges at each ubatch
+// (Metal has no host buffer type). With several copies of the inputs or weight prefetching, alloc_splits synchronizes
+// all of them before the reservation
+static bool ggml_backend_sched_may_access_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_supports_buft(backend, buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    return dev != NULL && ggml_backend_dev_host_buffer_type(dev) == buft;
+}
+
 static void ggml_backend_sched_sync_buft(ggml_backend_buffer_type_t buft, void * user_data) {
     ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
     for (int i = 0; i < sched->n_backends; i++) {
-        if (!ggml_backend_supports_buft(sched->backends[i], buft)) {
+        if (!ggml_backend_sched_may_access_buft(sched->backends[i], buft)) {
             continue;
         }
         ggml_backend_synchronize(sched->backends[i]);
@@ -2367,7 +2380,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
 
-        if (sched->callback_realloc != NULL) {
+        // the re-plans of ggml_backend_sched_set_replan_shrink are expected: not reported (off under debug_realloc)
+        const bool replan = !backend_ids_changed && ggml_gallocr_last_realloc_replan(sched->galloc);
+
+        if (sched->callback_realloc != NULL && !replan) {
             sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
         }
 

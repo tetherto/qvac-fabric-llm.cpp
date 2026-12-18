@@ -39,6 +39,9 @@ struct dummy_backend_context {
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
 
+    int                        n_sync    = 0;       // ggml_backend_synchronize calls
+    ggml_backend_buffer_type_t host_buft = nullptr; // the device's host buffer type (e.g. a GPU's pinned memory)
+
     size_t allocated_total() const {
         size_t n = 0;
         for (ggml_backend_buffer_t buf : buffers) {
@@ -771,6 +774,160 @@ static bool graph_reuses_allocation(bool add_alloc_dep) {
 static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(graph_reuses_allocation(false));
     GGML_ASSERT(!graph_reuses_allocation(true));
+}
+
+//
+// scheduler: before the allocator replaces a compute buffer, it synchronizes the backends that may still access it
+
+static void sync_count_backend_synchronize(ggml_backend_t backend) {
+    ((dummy_backend_context *) backend->context)->n_sync++;
+}
+
+static ggml_backend_buffer_type_t sync_count_device_get_host_buffer_type(ggml_backend_dev_t dev) {
+    return ((dummy_backend_context *) dev->context)->host_buft;
+}
+
+static bool sync_count_device_supports_no_op(ggml_backend_dev_t /*dev*/, const ggml_tensor * /*x*/) {
+    return false;
+}
+
+// gpu: computes nothing here, but its host buffer type is the one the CPU backend computes on (the pinned host buffer of
+// llama_context's CPU compute buffer), and it may copy from it asynchronously; other: computes nothing and touches no
+// buffer of the CPU backend; cpu: runs the graph
+struct sync_count_backends {
+    dummy_backend gpu   = dummy_backend_init(SIZE_MAX);
+    dummy_backend other = dummy_backend_init(SIZE_MAX);
+    dummy_backend cpu   = dummy_backend_init(SIZE_MAX);
+
+    sync_count_backends() {
+        for (dummy_backend * b : { &gpu, &other, &cpu }) {
+            b->context->backend.iface.synchronize = sync_count_backend_synchronize;
+        }
+        gpu.context->device.iface.supports_op           = sync_count_device_supports_no_op;
+        other.context->device.iface.supports_op         = sync_count_device_supports_no_op;
+        gpu.context->device.iface.get_host_buffer_type  = sync_count_device_get_host_buffer_type;
+        gpu.context->host_buft                          = &cpu.buffer_type;
+    }
+
+    ggml_backend_sched_ptr sched_new() {
+        ggml_backend_t             backends[] = { &gpu.context->backend, &other.context->backend, &cpu.context->backend };
+        ggml_backend_buffer_type_t bufts[]    = { &gpu.buffer_type, &other.buffer_type, &cpu.buffer_type };
+        return ggml_backend_sched_ptr(ggml_backend_sched_new(backends, bufts, 3, 64, false, false));
+    }
+
+    void reset_counts() {
+        gpu.context->n_sync = other.context->n_sync = cpu.context->n_sync = 0;
+    }
+};
+
+// two nodes, so the reallocation after the one-node graph changes the graph size (expected under GGML_SCHED_NO_REALLOC)
+static ggml_tensor * make_scale2_graph(ggml_context * ctx, ggml_cgraph * graph, size_t size_bytes) {
+    ggml_tensor * out = ggml_scale(ctx, ggml_scale(ctx, make_input_with_size(ctx, size_bytes), 2.0f), 2.0f);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+    return out;
+}
+
+static void test_sched_sync_before_buffer_grows() {
+    sync_count_backends b;
+    ggml_backend_sched_ptr sched = b.sched_new();
+
+    auto [ctx_small, graph_small, ctx_small_ptr] = make_context();
+    make_scale_graph(ctx_small, graph_small, 16);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_small));
+    GGML_ASSERT(b.cpu.context->allocated_total() > 0);
+    GGML_ASSERT(b.gpu.context->allocated_total() == 0);
+
+    // a larger graph: the CPU buffer grows while the gpu backend may still copy from it
+    auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
+    make_scale2_graph(ctx_big, graph_big, 4096);
+    ggml_backend_sched_reset(sched.get());
+    b.reset_counts();
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_big));
+
+    GGML_ASSERT(b.cpu.context->n_sync > 0);   // computes on the buffer
+    GGML_ASSERT(b.gpu.context->n_sync > 0);   // the buffer's type is its host buffer type
+    GGML_ASSERT(b.other.context->n_sync == 0); // never reaches the buffer: its work overlaps the reallocation
+
+    // a graph that fits the buffers: no synchronization
+    ggml_backend_sched_reset(sched.get());
+    b.reset_counts();
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_small));
+    GGML_ASSERT(b.cpu.context->n_sync == 0 && b.gpu.context->n_sync == 0 && b.other.context->n_sync == 0);
+}
+
+// a scheduler that leaves the compute buffers it shares (graph cache) frees them with the last reference: the backends
+// that may access them are synchronized first, the gpu backend for the CPU buffer included
+static void test_sched_sync_before_shared_buffers_detach() {
+    sync_count_backends b;
+    ggml_backend_sched_ptr src = b.sched_new();
+
+    auto [ctx_src, graph_src, ctx_src_ptr] = make_context();
+    make_scale_graph(ctx_src, graph_src, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), graph_src));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(src.get(), graph_src));
+
+    ggml_backend_sched_ptr big = b.sched_new();
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(big.get(), src.get()));
+
+    auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
+    make_scale2_graph(ctx_big, graph_big, 4096);
+    b.reset_counts();
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(big.get(), graph_big));
+
+    // every buffer is released on the detach, so each backend that computes on one is synchronized too (other included)
+    GGML_ASSERT(b.cpu.context->n_sync > 0);
+    GGML_ASSERT(b.gpu.context->n_sync > 0);
+}
+
+// ggml_backend_sched_set_replan_shrink: a graph far smaller than the plan is planned anew, and so is the larger graph after
+// it; neither is reported to the realloc callback as a reservation that fell short (same graph size). The policy is off
+// while reallocations are checked (GGML_SCHED_NO_REALLOC): then neither graph reallocates
+struct realloc_counts {
+    int n_same = 0;
+    int n_diff = 0;
+};
+
+static void realloc_count_cb(ggml_backend_sched_t /*sched*/, ggml_cgraph * /*graph*/, bool backend_ids_changed, bool graph_size_changed,
+                             void * user_data) {
+    if (backend_ids_changed) {
+        return;
+    }
+    realloc_counts * c = (realloc_counts *) user_data;
+    (graph_size_changed ? c->n_diff : c->n_same)++;
+}
+
+static void test_sched_replan_shrink_not_reported() {
+    sync_count_backends b;
+    ggml_backend_sched_ptr sched = b.sched_new();
+
+    realloc_counts counts;
+    ggml_backend_sched_set_realloc_callback(sched.get(), realloc_count_cb, &counts);
+    ggml_backend_sched_set_replan_shrink(sched.get(), true);
+
+    // the shrink policy needs a graph at least 64 MiB below the plan (GGML_GALLOCR_REPLAN_SHRINK_MIN); dummy buffers
+    // allocate nothing
+    const size_t big_size   = (size_t) 256*1024*1024;
+    const size_t small_size = (size_t) 1024*1024;
+
+    auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
+    make_scale_graph(ctx_big, graph_big, big_size);
+    auto [ctx_small, graph_small, ctx_small_ptr] = make_context();
+    ggml_tensor * small_out = make_scale_graph(ctx_small, graph_small, small_size);
+
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph_big));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_big));
+    counts = {};
+
+    for (int i = 0; i < 3; ++i) {
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_small));
+        GGML_ASSERT(small_out->data != nullptr);
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_big));
+    }
+    GGML_ASSERT(counts.n_same == 0);
+    GGML_ASSERT(counts.n_diff == 0);
 }
 
 static int device_alloc_deps_calls = 0;
@@ -1863,5 +2020,8 @@ int main() {
     run("test_device_alloc_deps_replayed_for_new_graphs", test_device_alloc_deps_replayed_for_new_graphs);
     run("test_device_alloc_deps_cache_keeps_recent_entries", test_device_alloc_deps_cache_keeps_recent_entries);
     run("test_farthest_point_sample_meta_fallback", test_farthest_point_sample_meta_fallback);
+    run("test_sched_sync_before_buffer_grows", test_sched_sync_before_buffer_grows);
+    run("test_sched_sync_before_shared_buffers_detach", test_sched_sync_before_shared_buffers_detach);
+    run("test_sched_replan_shrink_not_reported", test_sched_replan_shrink_not_reported);
     return 0;
 }

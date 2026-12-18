@@ -126,6 +126,13 @@ extern "C" {
 #endif
     void ggml_gallocr_set_replan_shrink(struct ggml_gallocr * galloc, bool enabled);
 
+    // the last reallocation check asked for a new plan because of the shrink policy: a graph that needs much less than the
+    // plan in effect, or a larger graph after such a plan
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    bool ggml_gallocr_last_realloc_replan(struct ggml_gallocr * galloc);
+
     //
     // Backend (meta)
     //

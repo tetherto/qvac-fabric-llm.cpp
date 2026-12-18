@@ -529,6 +529,9 @@ struct ggml_gallocr {
 
     // plan a graph anew when it needs much less than its plan [ggml_gallocr_set_replan_shrink]
     bool replan_shrink;
+    bool plan_shrunk;         // the plan in effect was made for a graph that shrank below the previous plan
+    bool shrink_pending;      // the last needs_realloc asked for such a plan
+    bool last_realloc_replan; // the last needs_realloc came from the shrink policy [ggml_gallocr_last_realloc_replan]
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -1373,7 +1376,12 @@ void ggml_gallocr_reserve_n_size(
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    const bool ok = ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    if (ok) {
+        galloc->plan_shrunk = galloc->shrink_pending;
+    }
+    galloc->shrink_pending = false;
+    return ok;
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
@@ -1456,7 +1464,7 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
 // the least a graph must need below its plan to be planned anew [ggml_gallocr_set_replan_shrink]
 #define GGML_GALLOCR_REPLAN_SHRINK_MIN ((size_t) 64*1024*1024)
 
-static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+static bool ggml_gallocr_needs_realloc_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool * shrink) {
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1523,10 +1531,24 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: the graph needs %zu of the %zu bytes of its plan\n", __func__, needed, planned);
 #endif
+        *shrink = true;
         return true;
     }
 
     return false;
+}
+
+static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    bool shrink = false;
+    const bool res = ggml_gallocr_needs_realloc_impl(galloc, graph, &shrink);
+    // a shrink re-plan, and the re-plan of a larger graph after one, are the policy's, not a reservation that fell short
+    galloc->shrink_pending      = res && shrink;
+    galloc->last_realloc_replan = res && (shrink || galloc->plan_shrunk);
+    return res;
+}
+
+bool ggml_gallocr_last_realloc_replan(ggml_gallocr_t galloc) {
+    return galloc->last_realloc_replan;
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {

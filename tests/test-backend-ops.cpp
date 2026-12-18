@@ -12559,6 +12559,28 @@ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = fals
     }
 }
 
+// rows of an f32 activation for the edge cases of a quantization per 32 values (the Metal int8 prompt kernels quantize
+// them per block with a float scale, the CPU's q8_0 vec_dot with a half one): rows of zeros, rows of values below 1e-30
+// (zero after either quantization), rows with an outlier of 64 in one block (larger ones overflow the half GLU rows of the
+// half MoE path that unaligned views take) and blocks of zeros among values. t is a contiguous tensor or view
+static void init_mul_mat_edge_rows(ggml_tensor * t) {
+    GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+    const int64_t ne0 = t->ne[0];
+    std::vector<float> v(ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+        float * row = v.data() + r*ne0;
+        switch (r % 6) {
+            case 0: std::fill(row, row + ne0, 0.0f); break;
+            case 1: for (int64_t i = 0; i < ne0; ++i) { row[i] *= 1e-31f; } break;
+            case 2: row[(r*37) % ne0] = (r & 1) ? 64.0f : -64.0f; break;
+            case 3: for (int64_t i = 0; i < ne0; i += 64) { std::fill(row + i, row + std::min(i + 32, ne0), 0.0f); } break;
+            default: break;
+        }
+    }
+    ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+}
+
 static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = false) {
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
         if (t->type != GGML_TYPE_I32) {
@@ -13090,6 +13112,55 @@ static ggml_backend_buffer_type_t test_metal_repack_buffer_type(ggml_backend_t b
     return nullptr;
 }
 
+// a q8_0 x f32 MUL_MAT with b a view b_offs floats into a larger tensor (not 16-byte aligned for 1-3: the Metal int8 prompt
+// kernel reads it in float4 loads and must leave it to the other kernels) and the edge rows of init_mul_mat_edge_rows
+struct test_mul_mat_q8_b_view : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t b_offs;
+    const bool    edge;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(m, n, k, b_offs, edge);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_q8_b_view(int64_t m, int64_t n, int64_t k, int64_t b_offs, bool edge) :
+        m(m), n(n), k(k), b_offs(b_offs), edge(edge) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n + b_offs);
+        ggml_set_name(base, "b_base");
+        ggml_tensor * b = ggml_view_2d(ctx, base, k, n, k*sizeof(float), b_offs*sizeof(float));
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+        if (edge) {
+            init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
+    }
+};
+
 enum class mmid_repack_variant {
     plain,       // MUL_MAT_ID
     glu_stacked, // gate_up MUL_MAT_ID, the gate and up halves as views, SWIGLU (Qwen4-35B-A3B's ffn_gate_up_exps)
@@ -13123,12 +13194,16 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
 struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const mmid_repack_variant variant;
     const bool skew; // glu_split_down: router-like popularity of the experts, the last one always picked (a shared expert)
+    const int64_t b_offs; // b a view this many floats into a larger tensor (an offset not 16-byte aligned for 1-3)
+    const bool edge;      // b rows of zeros, tiny values and outliers (init_mul_mat_edge_rows)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
-                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false) :
-        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew) {}
+                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false,
+                                 int64_t b_offs = 0, bool edge = false) :
+        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
+        b_offs(b_offs), edge(edge) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -13136,7 +13211,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     }
 
     std::string vars() override {
-        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "");
+        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "") +
+            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13220,7 +13296,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             }
         }
 
-        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : ids->ne[0], n);
+        ggml_tensor * b = nullptr;
+        if (b_offs > 0) {
+            const int64_t ne1 = this->b ? 1 : ids->ne[0];
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*ne1*n + b_offs);
+            ggml_set_name(base, "b_base");
+            b = ggml_view_3d(ctx, base, k, ne1, n, k*sizeof(float), k*ne1*sizeof(float), b_offs*sizeof(float));
+        } else {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : ids->ne[0], n);
+        }
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
@@ -13293,6 +13377,10 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
         // valid weights again for the matmul
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+        // b is in the compute context, not the weight one
+        if (edge && ggml_get_tensor(ctx, "b") != nullptr) {
+            init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
 
         // the extra slot is the last expert
         if (ggml_tensor * extra = ggml_get_tensor(ctx, "extra_ids")) {
@@ -23433,6 +23521,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300,   96, {1, 1}, {1, 1}));
+    // the int8 inputs: rows of zeros, tiny values and outliers, b views at aligned and unaligned offsets (the latter keep
+    // the other kernels), dense and MoE
+    for (int64_t b_offs : { 0, 1, 4 }) {
+        test_cases.emplace_back(new test_mul_mat_q8_b_view(384, 300, 2048, b_offs, true));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, 300, 2048, mmid_repack_variant::glu_split_down,
+            false, false, b_offs, true));
+    }
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
