@@ -3940,7 +3940,9 @@ static inline void moe_sp_tile(
     const short ac = (tiisg%LPR)*(8*NV);
     const bool  av = ar < na;
     const int   arow = !av ? 0 : GU && gat ? ents[first + ar]/args.ne20 : ar;
-    typedef typename metal::conditional<CH, device coherent(device) const uint4 *, device const uint4 *>::type act_t;
+    // coherent only for the down pass's GLU rows, written by other threadgroups of the dispatch (the gate/up pass's
+    // input rows come from an earlier dispatch)
+    typedef typename metal::conditional<CH && !GU, device coherent(device) const uint4 *, device const uint4 *>::type act_t;
     act_t pav = (act_t) (pa + (uint64_t) arow*args.ne00 + ac);
 
     float cs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -4203,7 +4205,7 @@ typedef decltype(kernel_moe_sp<true, MOE_I8_Q4_K, 8, 2>) kernel_moe_sp_t;
 // The GLU rows pass through coherent(device) stores and loads between device-scope fences
 #define MOE_SP_CH_READY   1u
 #define MOE_SP_CH_GIVENUP 2u
-#define MOE_SP_CH_MAX_DN  64
+#define MOE_SP_CH_MAX_DN  GGML_METAL_MOE_SP_CH_MAX_DN
 
 template<short WG, short WD, short R, short KP>
 kernel void kernel_moe_sp_ch(
@@ -4237,6 +4239,8 @@ kernel void kernel_moe_sp_ch(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+
+    static_assert(MOE_SP_CH_MAX_DN <= 32*2*KP, "a thread for each down column tile's mark");
 
     threadgroup uint flag[1];
     threadgroup uint marks[MOE_SP_CH_MAX_DN];

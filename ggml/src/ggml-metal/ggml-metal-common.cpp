@@ -424,15 +424,23 @@ bool ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate) {
     return ggml_metal_op_moe_sp_rows_fit_n(gate, gate->src[2]->ne[1]);
 }
 
+int64_t ggml_metal_op_mmid_map_gpu_min(void) {
+    static const int64_t mn = getenv("GGML_METAL_MMID_MAP_GPU_MIN") ? atoi(getenv("GGML_METAL_MMID_MAP_GPU_MIN")) : 256;
+    return mn;
+}
+
 // kernel_moe_sp_ch (the two passes of kernel_moe_sp in one dispatch): steps of up to GGML_METAL_MOE_SP_CHAIN_MAX
-// tokens (64) and at most MOE_SP_CH_MAX_DN (64) down column tiles of 64 rows
+// tokens (64) and below the whole-GPU map's minimum (its grid is written by the one-threadgroup map), and at most
+// GGML_METAL_MOE_SP_CH_MAX_DN (64) down column tiles of 64 rows
 static int64_t ggml_metal_moe_sp_chain_max(void) {
     static const int64_t mx = getenv("GGML_METAL_MOE_SP_CHAIN_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_CHAIN_MAX")) : 64;
     return mx;
 }
 
 bool ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down) {
-    return gate->src[2]->ne[1] <= ggml_metal_moe_sp_chain_max() && down->src[0]->ne[1] <= 64*64;
+    const int64_t ne21 = gate->src[2]->ne[1];
+    return ne21 <= ggml_metal_moe_sp_chain_max() && ne21 < ggml_metal_op_mmid_map_gpu_min() &&
+        down->src[0]->ne[1] <= 64*GGML_METAL_MOE_SP_CH_MAX_DN;
 }
 
 size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
@@ -457,7 +465,7 @@ size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
 
     // then kernel_moe_sp_ch's counters: 1 + hidden/64 words a tile, at most a tile a sorted entry, sized for the largest
     // chained step up to this one so that they do not shrink either
-    const int64_t ne21c = std::min<int64_t>(ne21, ggml_metal_moe_sp_chain_max());
+    const int64_t ne21c = std::min<int64_t>(ne21, std::min<int64_t>(ggml_metal_moe_sp_chain_max(), ggml_metal_op_mmid_map_gpu_min() - 1));
     const size_t  cnt   = sizeof(uint32_t)*(ne20*ne21c + ne02)*(1 + ne00/64);
 
     // after the half input rows, 16-byte aligned

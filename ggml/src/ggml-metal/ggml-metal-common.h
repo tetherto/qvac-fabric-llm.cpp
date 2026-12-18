@@ -93,6 +93,9 @@ bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
 bool   ggml_metal_op_moe_sp_chain_ok(const struct ggml_tensor * gate, const struct ggml_tensor * down);
+// tokens from which kernel_mul_mm_id_map's whole-GPU map runs instead of the one-threadgroup map0
+// (GGML_METAL_MMID_MAP_GPU_MIN, 256)
+int64_t ggml_metal_op_mmid_map_gpu_min(void);
 size_t ggml_metal_op_moe_sp_extra  (const struct ggml_tensor * gate);
 // the sorted GLU rows of kernel_moe_sp fit in the GLU node's own output (none after it)
 bool   ggml_metal_op_moe_sp_rows_in_glu(const struct ggml_tensor * gate);

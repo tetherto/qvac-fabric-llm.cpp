@@ -1066,6 +1066,10 @@ typedef struct {
     uint64_t nb02;
 } ggml_metal_kargs_moe_sp;
 
+// kernel_moe_sp_ch: at most this many down column tiles of 64 rows (the kernel's per-tile marks[], one a thread of its
+// 128-thread threadgroup), so a down weight of at most 64*64 outputs
+#define GGML_METAL_MOE_SP_CH_MAX_DN 64
+
 // kernel_moe_sp_ch: the gate/up and down passes of kernel_moe_sp in one dispatch (Splash 1.8.1's chained passes):
 // threadgroup i < ngu*tiles runs gate/up column tile i % ngu of tile i / ngu, the rest down column tile j % ndn of tile
 // j / ndn (j = i - ngu*tiles); cnt is the u32 index of the tiles' counters (1 + ndn words a tile) in the tile list's

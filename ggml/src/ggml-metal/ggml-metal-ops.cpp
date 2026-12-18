@@ -7029,9 +7029,7 @@ static void ggml_metal_op_mul_mat_id_map(ggml_metal_op_t ctx, const ggml_tensor 
     const int32_t  ne21 = (int32_t) op->src[2]->ne[1]; // n_tokens
     const uint64_t nb21 = op->src[2]->nb[1];
 
-    static const int64_t map_gpu_min = getenv("GGML_METAL_MMID_MAP_GPU_MIN") ? atoi(getenv("GGML_METAL_MMID_MAP_GPU_MIN")) : 256;
-
-    if (ne21 >= map_gpu_min) {
+    if (ne21 >= ggml_metal_op_mmid_map_gpu_min()) {
         GGML_ASSERT(ig_ch == 0 && "kernel_moe_sp_ch takes the one-threadgroup map");
         ggml_metal_kargs_mul_mm_id_map args = {
             /*.ne02   =*/ ne02,
@@ -7722,8 +7720,9 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
     // GGML_METAL_MOE_SP_CHAIN=0 runs them apart, _POLLS sets the down threadgroups' loads of their tile's word (4096)
     static const bool chain_on = getenv("GGML_METAL_MOE_SP_CHAIN") == nullptr || atoi(getenv("GGML_METAL_MOE_SP_CHAIN")) != 0;
     static const int  polls    = getenv("GGML_METAL_MOE_SP_CHAIN_POLLS") ? atoi(getenv("GGML_METAL_MOE_SP_CHAIN_POLLS")) : 4096;
-    const bool chain = chain_on && ggml_metal_op_moe_sp_chain_ok(gate, down) &&
-        clamp_kp(kp_gu) == clamp_kp(kp_dn) && clamp_kp(kp_gu) == 2;
+    // the kernel is built for 2 K parts (2*2 simdgroups, a thread for each of the GGML_METAL_MOE_SP_CH_MAX_DN marks)
+    const int  kp_ch = clamp_kp(kp_gu);
+    const bool chain = chain_on && ggml_metal_op_moe_sp_chain_ok(gate, down) && kp_ch == clamp_kp(kp_dn) && kp_ch == 2;
 
     // the chained passes' counters, 16-byte aligned after the half input rows and the GLU rows (if they are not in the
     // GLU output), as u32 index from the tile list (ggml_metal_op_moe_sp_extra)
@@ -7776,9 +7775,9 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
 
+            // beside the chained kernel: this writes the rows of the -1 slots only, the chained kernel those of the
+            // valid pairs (as in the unchained path beside the down pass)
             ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
-
-            ggml_metal_op_concurrency_reset(ctx);
         }
 
         const ggml_tensor * wg = gate->src[0];
@@ -7794,7 +7793,7 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         };
 
         char name[64];
-        snprintf(name, sizeof(name), "kernel_moe_sp_ch_%s_%s_%d_2", ggml_type_name(wg->type), ggml_type_name(wd->type), rr);
+        snprintf(name, sizeof(name), "kernel_moe_sp_ch_%s_%s_%d_%d", ggml_type_name(wg->type), ggml_type_name(wd->type), rr, kp_ch);
 
         auto pipeline = ggml_metal_library_get_pipeline(lib, name);
         if (!pipeline.pipeline) {
@@ -7812,14 +7811,14 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, bid_sg,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst, 8);
 
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_moe_sp_smem(rr, 2), 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_moe_sp_smem(rr, kp_ch), 0);
 
         if (ggml_metal_op_mmid_indirect()) {
             ggml_metal_buffer_id bid_grid_ch = bid_grid_dn;
             bid_grid_ch.offs += 3*sizeof(uint32_t);
-            ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_grid_ch, 32, 4, 1);
+            ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_grid_ch, 32, 2*kp_ch, 1);
         } else {
-            ggml_metal_encoder_dispatch_threadgroups(enc, (nf/32 + nh/64)*max_tiles, 1, 1, 32, 4, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (nf/32 + nh/64)*max_tiles, 1, 1, 32, 2*kp_ch, 1);
         }
 
         if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
