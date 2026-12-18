@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly STORE="${FAKE_CRONTAB:?}"
+readonly REFUSED_EXIT_CODE=1
+
+if [ "${FAKE_CRONTAB_REFUSES:-0}" = 1 ]; then exit "$REFUSED_EXIT_CODE"; fi
+replace_store() {
+  local lines
+  lines="$(cat)"
+  printf '%s\n' "$lines" > "$STORE"
+}
+
+case "${1:-}" in
+  -l) [ -f "$STORE" ] || exit "$REFUSED_EXIT_CODE"; cat "$STORE" ;;
+  -) replace_store ;;
+  *) echo "fake crontab: unsupported $*" >&2; exit 2 ;;
+esac

@@ -27,6 +27,11 @@ readonly SIGN_IDENTITY="TEAMIDENTITY"
 readonly TAR_FAILURE_EXIT_CODE=2
 readonly TRUNCATED_ARCHIVE_BYTES=64
 readonly SECONDS_IN_A_MINUTE=60
+readonly TRIGGER_HOUR=11
+readonly MOVED_TRIGGER_HOUR=10
+readonly TRIGGER_CRON_TAG="# speech-bench-mobile-weekly"
+readonly FILE_WAIT_ATTEMPTS=100
+readonly FILE_WAIT_SECONDS=0.1
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
@@ -533,6 +538,95 @@ check_trigger_retry_replaces_the_run() {
   ok "a retry with the same label replaces the run directory, so a phone that returns nothing inherits no device or source data"
 }
 
+with_fake_crontab() { PATH="$SUPPORT:$PATH" FAKE_CRONTAB="$TMP/crontab" "$@"; }
+
+trigger_cron_line() { echo "0 $1 * * 0 MOBILE_HOME=$2 /bin/bash $2/tools/trigger.sh >> $2/cron.log 2>&1 $TRIGGER_CRON_TAG"; }
+
+check_trigger_installs_like_a_desktop_machine() {
+  local home="$TMP/trigger-home" desktop_home="$TMP/desktop-home" desktop_line tool
+  with_fake_crontab bash "$DESKTOP/install.sh" --bench-home "$desktop_home" --hour "$TRIGGER_HOUR" > /dev/null || fail "the desktop install.sh failed"
+  desktop_line="$(cat "$TMP/crontab")"
+  with_fake_crontab bash "$HERE/install-trigger.sh" --bench-home "$home" --hour "$TRIGGER_HOUR" > "$TMP/install-trigger.log" 2>&1 ||
+    fail "install-trigger.sh failed: $(cat "$TMP/install-trigger.log")"
+  [ "$(cat "$TMP/crontab")" = "$desktop_line"$'\n'"$(trigger_cron_line "$TRIGGER_HOUR" "$home")" ] ||
+    fail "the crontab after the trigger install: $(cat "$TMP/crontab")"
+  for tool in trigger.sh install-trigger.sh weekly.sh scheduler.sh; do
+    [ -x "$home/tools/$tool" ] || fail "install-trigger.sh did not install $tool"
+  done
+  [ "$(ls -l "$home/config.env" | cut -c5-10)" = "------" ] || fail "the trigger's config.env is not private"
+  with_fake_crontab bash "$home/tools/install-trigger.sh" --bench-home "$home" --hour "$MOVED_TRIGGER_HOUR" > "$TMP/reinstall-trigger.log" 2>&1 ||
+    fail "install-trigger.sh from the installed tools failed: $(cat "$TMP/reinstall-trigger.log")"
+  [ "$(cat "$TMP/crontab")" = "$desktop_line"$'\n'"$(trigger_cron_line "$MOVED_TRIGGER_HOUR" "$home")" ] ||
+    fail "the crontab after moving the trigger's hour: $(cat "$TMP/crontab")"
+  BENCH_HOME="$desktop_home" MOBILE_HOME="$TMP/trigger-env-home" bash "$HERE/install-trigger.sh" --no-cron > /dev/null || fail "install-trigger.sh --no-cron"
+  [ -x "$TMP/trigger-env-home/tools/trigger.sh" ] && [ ! -e "$desktop_home/tools/trigger.sh" ] ||
+    fail "install-trigger.sh did not install into MOBILE_HOME, or wrote into the desktop bench home"
+  if bash "$HERE/install-trigger.sh" --bench-home "$home" --no-cron --hour 99 > /dev/null 2>&1; then fail "install-trigger.sh accepted hour 99"; fi
+  ok "the trigger installs like a desktop machine: tools, private config and its own crontab line next to the desktop one"
+}
+
+installed_trigger_for_test_phone() {
+  MOBILE_HOME="$TMP/trigger-home" CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$1" FAKE_GH_RESULTS="$TMP/gh-results" \
+    RUN_LOOKUP_SECONDS=0 bash "$TMP/trigger-home/tools/trigger.sh" --families tool-family --label ci --no-mail
+}
+
+check_installed_trigger_saves_reports() {
+  local home="$TMP/trigger-home" run
+  run="$home/test-phone/runs/$(date +%F)-ci"
+  installed_trigger_for_test_phone "$TMP/gh-installed.log" > "$TMP/installed-trigger.log" 2>&1 ||
+    fail "the installed trigger.sh failed: $(cat "$TMP/installed-trigger.log")"
+  [ -f "$run/DONE" ] && [ -f "$run/report.md" ] || fail "the installed trigger saved no report under $run: $(cat "$TMP/installed-trigger.log")"
+  [ ! -e "$home/run.lock" ] || fail "the trigger left its run lock behind"
+  ok "the installed copy of the trigger runs from the bench home's tools and saves the report there"
+}
+
+check_trigger_refuses_a_second_run() {
+  local home="$TMP/trigger-home"
+  mkdir "$home/run.lock"
+  echo "$$ 2026-01-01T00:00:00Z" > "$home/run.lock/owner"
+  : > "$TMP/gh-locked.log"
+  if installed_trigger_for_test_phone "$TMP/gh-locked.log" > "$TMP/locked-trigger.log" 2>&1; then fail "a second trigger ran next to a live one"; fi
+  grep -q "another trigger.sh run holds $home/run.lock ($$ " "$TMP/locked-trigger.log" || fail "the refusal does not name the holder: $(cat "$TMP/locked-trigger.log")"
+  [ ! -s "$TMP/gh-locked.log" ] || fail "the refused trigger still reached GitHub: $(cat "$TMP/gh-locked.log")"
+  [ -d "$home/run.lock" ] || fail "the refused trigger removed the lock of the live one"
+  rm -rf "$home/run.lock"
+  ok "a second trigger for the same home stops before it starts a workflow"
+}
+
+wait_for_file() {
+  local attempt
+  for (( attempt = 0; attempt < FILE_WAIT_ATTEMPTS; attempt++ )); do
+    if [ -e "$1" ]; then return 0; fi
+    sleep "$FILE_WAIT_SECONDS"
+  done
+  return 1
+}
+
+stop_scheduler_of() {
+  local pid children
+  pid="$(cat "$1/scheduler.pid")"
+  children="$(pgrep -P "$pid" || true)"
+  kill "$pid" $children 2> /dev/null || true
+}
+
+replace_installed_trigger_with_recorder() {
+  printf '#!/bin/bash\necho "$MOBILE_HOME" > "%s"\n' "$2" > "$1/tools/trigger.sh"
+}
+
+check_scheduler_runs_the_trigger_without_cron() {
+  local home="$TMP/trigger-home" ran="$TMP/trigger-ran"
+  replace_installed_trigger_with_recorder "$home" "$ran"
+  FAKE_CRONTAB_REFUSES=1 CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh-scheduled.log" with_fake_crontab \
+    bash "$home/tools/install-trigger.sh" --bench-home "$home" --weekday "$(date +%w)" --hour "$(date +%-H)" --minute 0 \
+    > "$TMP/install-fallback.log" 2>&1 || fail "install-trigger.sh with a refused crontab: $(cat "$TMP/install-fallback.log")"
+  grep -q "scheduler.sh (pid $(cat "$home/scheduler.pid")) runs trigger.sh" "$TMP/install-fallback.log" ||
+    fail "install-trigger.sh did not fall back to the scheduler: $(cat "$TMP/install-fallback.log")"
+  wait_for_file "$ran" || { stop_scheduler_of "$home"; fail "the scheduler did not run the trigger at its time"; }
+  stop_scheduler_of "$home"
+  [ "$(cat "$ran")" = "$home" ] || fail "the scheduled trigger got MOBILE_HOME '$(cat "$ran")'"
+  ok "without cron the scheduler runs the trigger at its time, in the home it was installed for"
+}
+
 make_fake_ios_app() {
   local app="$TMP/ios-build/SpeechBenchHost.app"
   make_fake_tool
@@ -913,6 +1007,10 @@ main() {
   check_collect_survives_unreadable_archive
   check_trigger_saves_reports
   check_trigger_retry_replaces_the_run
+  check_trigger_installs_like_a_desktop_machine
+  check_installed_trigger_saves_reports
+  check_trigger_refuses_a_second_run
+  check_scheduler_runs_the_trigger_without_cron
   check_ios_wrapper_mirrors_paths
   check_ios_wrapper_accepts_darwin_time_flag
   check_ios_wrapper_resolves_linked_output_directory

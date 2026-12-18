@@ -95,7 +95,7 @@ trigger.sh  -- gh workflow run -->  plan    shards per phone
                                                                                cells on the phone
                                     collect merge shards       <-- artifacts --
 trigger.sh  <-- gh run download --  results artifact
-saves <phone>/runs/<date>, writes summary.json and report.md, mails when configured
+saves <phone>/runs/<date>, writes summary.json and report.md
 ```
 
 - `plan-shards.sh` turns the requested phones and families into shards. A shard holds consecutive families whose
@@ -177,23 +177,24 @@ fleet does not have fails when the run is scheduled.
 
 ### On the lab machine that triggers it
 
+The machine is set up the way a desktop machine is, with `install-trigger.sh` in place of `install.sh` and the
+same options:
+
 ```sh
-mkdir -p ~/speech-bench-mobile
-cp ../desktop-weekly/config.example.env ~/speech-bench-mobile/config.env   # mail and narrative settings only
-chmod 600 ~/speech-bench-mobile/config.env
-trigger.sh --quick --no-mail          # smoke run
-trigger.sh                            # every phone, every family
-trigger.sh --ref my-branch            # benchmark another branch or tag
+install-trigger.sh --hour 11                               # --hour 10 on a UTC machine: Sunday 11:00 CET, as on the desktop machines
+~/speech-bench-mobile/tools/trigger.sh --quick --no-mail   # smoke run
+~/speech-bench-mobile/tools/trigger.sh                     # every phone, every family
+~/speech-bench-mobile/tools/trigger.sh --ref my-branch     # benchmark another branch or tag
 ```
 
-`gh` must be signed in with permission to run workflows. For the weekly schedule add a cron line next to the
-desktop one, at the same time:
+`install-trigger.sh` copies the tools to `~/speech-bench-mobile/tools` (`MOBILE_HOME` or `--bench-home` name
+another place), seeds `~/speech-bench-mobile/config.env` with mode 0600 and installs its own crontab line, which
+logs to `~/speech-bench-mobile/cron.log`. A desktop benchmark's line on the same machine is kept. A host without
+cron gets `scheduler.sh` instead, which does not survive a reboot. Run it again after a source update to refresh
+the installed tools. `gh` must be signed in with permission to run workflows.
 
-```
-0 11 * * 0 /bin/bash <checkout>/engines/speech/scripts/benchmarks/mobile-weekly/trigger.sh >> ~/speech-bench-mobile/cron.log 2>&1
-```
-
-Mail uses the same `MAIL_TO` and SMTP settings as the desktop report, one message per phone.
+One trigger runs at a time for a home: a second one stops before it starts a workflow. As on the desktop machines,
+e-mail is off unless `MAIL_TO` and the SMTP settings are in `config.env`.
 
 ## What is verified
 
@@ -225,7 +226,8 @@ Mail uses the same `MAIL_TO` and SMTP settings as the desktop report, one messag
 | `devicefarm/open-appium-session.sh` | opens the Appium session the iPhone app is started through |
 | `collect-results.sh` | shard archives to one result tree per phone |
 | `trigger.sh` | start the workflow from a lab machine and save the results there |
-| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `toybox`, `xcrun`, `security`, `gh`, `pymobiledevice3`, Appium, `aws` and a failing `curl` |
+| `install-trigger.sh` | sets a lab machine up to run `trigger.sh` weekly, through the desktop `install.sh` |
+| `test-mobile-weekly.sh`, `test-support/` | tests, with stand-ins for `adb`, `toybox`, `xcrun`, `security`, `gh`, `crontab`, `pymobiledevice3`, Appium, `aws` and a failing `curl` |
 
 ## Tests
 

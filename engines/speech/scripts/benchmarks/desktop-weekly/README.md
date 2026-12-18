@@ -172,7 +172,9 @@ by `fetch-models.sh` into `registry-client/` under the bench home from npm. Per-
 `CUDA_ARCH`, `CUDA_HOME`, `MEMORY_SAMPLER=meminfo` for unified-memory NVIDIA hosts, `SKIP_FAMILIES` for the 16 GB
 Mac mini, where a `family:backend` entry skips one cell that does not fit on one lane, as on the 8 GB Jetson) are
 listed in `config.example.env` and in the skill. A host without cron (the Strix Halo) gets
-`scheduler.sh` from `install.sh` instead of a crontab line; it does not survive a reboot. A macOS host whose
+`scheduler.sh` from `install.sh` instead of a crontab line; it does not survive a reboot. The machine that
+triggers the phone benchmark is set up by `../mobile-weekly/install-trigger.sh`, which runs this same installer
+for `trigger.sh` and its own bench home. A macOS host whose
 `/bin/date` lacks `%N` (macOS 15) gets `run-family.sh` routed through the `nsdate` shim after every source update.
 
 The MLX families need, on the Mac Studio only, a Python virtual environment at `~/speech-bench/mlx/venv` with `mlx`,
