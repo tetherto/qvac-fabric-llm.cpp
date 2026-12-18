@@ -50,13 +50,12 @@ namespace DFlowNative {
             auto pe = graph.input({2, 2, 64, length}, rotations.data());
             return graph.compute(weights_.backend, model_->prepare_text(graph.c, x, pe));
         }
-        std::vector<float> forward(const std::vector<float>& latent, const std::vector<float>& text, const std::vector<float>& rotations, const std::vector<float>& base_mask, float time, bool drop, float query_scale) {
+        std::vector<float> forward(const std::vector<float>& latent, const std::vector<float>& text, const std::vector<float>& rotations, const std::vector<ggml_fp16_t>& register_bias, float time, bool drop, float query_scale) {
             require(latent.size() % 96 == 0 && text.size() % 2304 == 0, "invalid denoiser input dimensions");
             const int64_t image = latent.size() / 96, length = text.size() / 2304;
             require(image > 0 && image <= 8192 && length > 3 && length < 8191 && std::isfinite(time) && std::isfinite(query_scale), "invalid denoiser input");
             require(rotations.size() == size_t(image + length) * 64 * 4, "invalid denoiser rotary matrices");
-            const int64_t padded = (image + length + 31) / 32 * 32;
-            require(base_mask.empty() || base_mask.size() == size_t(image + length) * padded, "invalid register mask");
+            require(register_bias.empty() || register_bias.size() == size_t(image + length), "invalid register bias");
             std::array<float, 256> features;
             for (int i = 0; i < 128; ++i) {
                 const float frequency = std::exp(float(-std::log(10000.)) * float(i) / 127.f);
@@ -70,7 +69,12 @@ namespace DFlowNative {
             auto tx   = graph.input({2304, length}, text.data());
             auto t    = graph.input({256, 1}, features.data());
             auto pe   = graph.input({2, 2, 64, image + length}, rotations.data());
-            auto mask = base_mask.empty() ? nullptr : ggml_cast(c, graph.input({image + length, padded}, base_mask.data()), GGML_TYPE_F16);
+            ggml_tensor* mask = nullptr;
+            if (!register_bias.empty()) {
+                const int64_t padded = (image + length + 31) / 32 * 32;
+                auto row = graph.input({image + length}, register_bias.data(), GGML_TYPE_F16);
+                mask = ggml_repeat_4d(c, row, image + length, padded, 1, 1);
+            }
             auto out  = model_->forward(c, x, tx, t, pe, drop ? DFlow::Path::Drop : DFlow::Path::Full, query_scale, nullptr, mask);
             return graph.compute(weights_.backend, out);
         }

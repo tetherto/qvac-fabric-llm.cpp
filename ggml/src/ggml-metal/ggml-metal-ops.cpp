@@ -7270,7 +7270,14 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
+        // Pack adjacent channels into one threadgroup for small single-image convolutions.
+        const int nc = 16;
+        if (is_2D && N == 1 && IC % nc == 0 && (KW == 2 || KW == 3) && KH == KW &&
+                nc*KH*KW <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+            ggml_metal_encoder_dispatch_threadgroups(enc, IC/nc, OH, OW, KW, KH, nc);
+        } else {
+            ggml_metal_encoder_dispatch_threadgroups(enc, IC, OH, OW, ntptg0, KH, KW);
+        }
     } else {
         const uint64_t n_threads = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), N);
         const int64_t  quotient  = N / n_threads + (N % n_threads > 0 ? 1 : 0);

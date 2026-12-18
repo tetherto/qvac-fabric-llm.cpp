@@ -18,18 +18,18 @@ kernel void kernel_im2col(
         uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-//    const int64_t IC = tgpg[0];
     const int64_t OH = tgpg[1];
     const int64_t OW = tgpg[2];
 
-    const int64_t KH = ntg[1];
-    const int64_t KW = ntg[2];
+    const int64_t KH = args.KH;
+    const int64_t KW = args.KW;
 
-          int64_t in  = tpitg[0];
+    const bool grouped = args.N == 1 && ntg[0] > 1;
+          int64_t in  = grouped ? 0 : tpitg[0];
     const int64_t ikh = tpitg[1];
-    const int64_t ikw = tpitg[2];
+    const int64_t ikw = grouped ? tpitg[0] : tpitg[2];
 
-    const int64_t iic = tgpig[0];
+    const int64_t iic = grouped ? tgpig[0]*ntg[2] + tpitg[2] : tgpig[0];
     const int64_t ioh = tgpig[1];
     const int64_t iow = tgpig[2];
 

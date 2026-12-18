@@ -15,7 +15,19 @@ cmake -S . -B build-dflow -DBUILD_LLAMA=OFF \
 cmake --build build-dflow --target sd-cli -j
 ```
 
-Use the v0.7 assets already prepared locally; inference does not download assets:
+For Metal, replace the CUDA build options with `-DSD_METAL=ON -DGGML_METAL=ON` and use `--backend metal` when generating images.
+
+Use [dinac3_96 v1.51](https://huggingface.co/data-archetype/dinac3_96/tree/8f80cbfff730a12f3ad6d7fb47db565225aabe43) for the VAE. The retrained v2.0 decoder lacks the expected `decoder.conv_up_head.handoff_upsample.conv.weight` tensor.
+
+To prepare a Q4_K GGUF from the v0.7 `model.safetensors`, quantize the four projections in each of the 30 denoiser blocks and keep the other tensors in their original types.
+
+```sh
+build-dflow/bin/sd-cli -M convert -m model.safetensors \
+  --tensor-type-rules '^denoiser[.](prefix|middle|suffix)_layers[.][0-9]+[.](attn[.](qkv|proj_out)|mlp[.](up|down))[.]weight$=q4_K' \
+  -o dflow-2b-v0.7-Q4_K.gguf
+```
+
+Run with the local v0.7 assets. Inference does not download assets.
 
 ```sh
 build-dflow/bin/sd-cli \
