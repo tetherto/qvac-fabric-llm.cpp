@@ -1535,6 +1535,9 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    for (const ggml_tensor * t : can_prefetch) {
+        llama_prefetch_rows_release(t);
+    }
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -2120,6 +2123,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         load_tensors_hadamard();
         load_fp8_input_scales();
         load_shexp_slots();
+
+        // the gathers of a lazy tensor hint only the pages that are not resident (the split-by-split load finds them on
+        // first use instead)
+        for (const ggml_tensor * t : can_prefetch) {
+            llama_prefetch_rows_init(t);
+        }
     }
     return true;
 }

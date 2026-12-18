@@ -518,12 +518,28 @@ extern "C" {
         GGML_OP_ROPE_FLUX,
         GGML_OP_FARTHEST_POINT_SAMPLE,
 
+        // greedy acceptance of speculative token trees on the device: the inputs of a draft context's next step from
+        // the target's arg-max at each verified row. See ggml_spec_accept
+        GGML_OP_SPEC_ACCEPT,
+
         GGML_OP_COUNT,
     };
 
     // GGML_OP_TDT_STEP loop counters along ne0 of the I32 control row. The
     // result repeats this layout in its first GGML_TDT_STEP_N_INS slots, so a
     // view of the result feeds the next step directly.
+    // GGML_OP_SPEC_ACCEPT: what the op writes. Each sequence's path is its root row, then the child of the last path row
+    // whose token is that row's arg-max, while one is found; its length is len (1 + the accepted tokens), its next token
+    // the arg-max of its last row
+    enum ggml_spec_accept_mode {
+        GGML_SPEC_ACCEPT_PATH   = 0, // I32 [k1, n_seq]: the path's rows, then its last row repeated
+        GGML_SPEC_ACCEPT_TOKENS = 1, // I32 [nb, n_seq]: the next token, then the mask token
+        GGML_SPEC_ACCEPT_POS    = 2, // like a (I32 positions, section-major, base + k1 + i): base + len + i, sections 0-2
+        GGML_SPEC_ACCEPT_CELLS  = 3, // I64 [nb*n_seq]: cell len + i of the sequence's list (b: k1 inject cells, a: nb cells)
+        GGML_SPEC_ACCEPT_MASK   = 4, // a copy of a (F16 mask): list cell j visible to block row i iff j <= len + i
+        GGML_SPEC_ACCEPT_RESULT = 5, // I32 [2, n_seq]: len and the next token
+    };
+
     enum ggml_tdt_step_in {
         GGML_TDT_STEP_IN_T  = 0,  // encoder frame the step reads
         GGML_TDT_STEP_IN_S  = 1,  // symbols already emitted at that frame
@@ -2679,6 +2695,31 @@ extern "C" {
             int                   blank_id,
             int                   max_symbols_per_step,
             int                   rnnt);
+
+    // greedy acceptance of speculative token trees (GGML_OP_SPEC_ACCEPT), for a draft context whose next step's inputs
+    // follow a target batch that has not run yet
+    //   argmax: I32 [n_rows]    the target's arg-max at each verified row
+    //   tree:   I32 [2, n_rows] each row's token and its parent row (-1: the root of a sequence)
+    //   seqs:   I32 [2, n_seq]  each sequence's root row and its number of rows
+    //   a, b, c, d: by mode, see enum ggml_spec_accept_mode
+    //     POS:   a = the ubatch positions (I32, n_pos sections of nb*n_seq)
+    //     CELLS: a = the ubatch cells (I64 [nb*n_seq]), b = the inject cells (I32 [k1, n_seq])
+    //     MASK:  a = the mask (F16 [n_kv, nb, 1, n_seq] over cell lists, or [n_kv, nb*n_seq] over the cells),
+    //            b = the inject cells, c = the ubatch cells, d = the cell lists (I32 [n_kv, n_seq]) or NULL
+    // the draft ubatch holds nb rows a sequence, in the order of seqs
+    GGML_API struct ggml_tensor * ggml_spec_accept(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * argmax,
+            struct ggml_tensor  * tree,
+            struct ggml_tensor  * seqs,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * d,
+            enum ggml_spec_accept_mode mode,
+            int32_t               k1,
+            int32_t               nb,
+            int32_t               mask_token);
 
     // Move tensor elements by an offset given for each dimension. Elements that
     // are shifted beyond the last position are wrapped around to the beginning.

@@ -272,24 +272,38 @@ bool llama_batch_allocr::init(
         }
     }
 
-    // a tree is one sequence, verified in one ubatch (llama_context::decode checks the size): every entry has a parent
-    // (-1 for a root, which follows the last token of the sequence), the entries share one sequence, the roots share a
-    // position and a child is one position after its parent
+    // a tree batch holds only trees, one a sequence, verified in one ubatch (llama_context::decode checks the size):
+    // every entry has a parent of its own sequence (-1 for a root, which follows the last token of its sequence), the
+    // roots of a sequence share a position and a child is one position after its parent
     if (!tree_parent.empty()) {
+        std::vector<std::pair<llama_seq_id, llama_pos>> root_pos; // the position of the first root of each sequence
         for (int32_t i = 0; i < n_tok; ++i) {
             if (batch_inp.tokens[i].tree_parent == -2) {
-                LLAMA_LOG_ERROR("%s: entry %d has no tree parent, but other entries do: a tree batch holds only the tree\n", __func__, i);
+                LLAMA_LOG_ERROR("%s: entry %d has no tree parent, but other entries do: a tree batch holds only trees\n", __func__, i);
                 return false;
             }
-            if (n_seq_id[i] != 1 || seq_id[i][0] != seq_id[0][0]) {
-                LLAMA_LOG_ERROR("%s: entry %d of a tree batch is not of the one sequence %d of the tree\n", __func__, i, seq_id[0][0]);
+            if (n_seq_id[i] != 1) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch has %d sequences, a tree is of one\n", __func__, i, n_seq_id[i]);
                 return false;
             }
-            const int32_t   p    = tree_parent[i];
-            const llama_pos want = p >= 0 ? pos[p] + 1 : pos[0];
+            const int32_t p = tree_parent[i];
+            if (p >= 0 && seq_id[p][0] != seq_id[i][0]) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch is of sequence %d, its parent %d of sequence %d\n", __func__, i,
+                        seq_id[i][0], p, seq_id[p][0]);
+                return false;
+            }
+            llama_pos want = p >= 0 ? pos[p] + 1 : pos[i];
+            if (p < 0) {
+                auto it = std::find_if(root_pos.begin(), root_pos.end(), [&](const auto & r) { return r.first == seq_id[i][0]; });
+                if (it == root_pos.end()) {
+                    root_pos.emplace_back(seq_id[i][0], pos[i]);
+                } else {
+                    want = it->second;
+                }
+            }
             if (pos[i] != want) {
                 LLAMA_LOG_ERROR("%s: entry %d of a tree batch has position %d, expected %d (%s)\n", __func__, i, pos[i], want,
-                        p >= 0 ? "its parent's + 1" : "the roots share the position of entry 0");
+                        p >= 0 ? "its parent's + 1" : "the roots of a sequence share a position");
                 return false;
             }
         }
@@ -917,12 +931,15 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 }
 
 llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail) {
-    if (has_cpl || !tree_parent.empty()) {
-        // coupled sequences and trees keep the equal split
+    if (has_cpl) {
+        // coupled sequences keep the equal split
         return split_equal(n_ubatch, false, n_keep_tail);
     }
 
     GGML_ASSERT(n_keep_tail == 0 || n_ubatch > n_keep_tail);
+
+    // a tree (speculative verify) goes whole into one ubatch: its tokens read their ancestors there
+    const bool whole = !tree_parent.empty();
 
     std::vector<seq_set_t> cur_seq_set;
     std::vector<idx_vec_t> idxs_per_seq;
@@ -952,6 +969,10 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep
             n_rem += used[idx] ? 0 : 1;
         }
         uint32_t n_take = std::min(n_rem, n_ubatch - n_added);
+        if (whole && n_take < n_rem) {
+            GGML_ASSERT(n_rem <= n_ubatch && "a tree verify larger than the ubatch");
+            n_take = 0;
+        }
         if (n_keep_tail > 0 && n_take < n_rem && n_rem - n_take < n_keep_tail) {
             n_take = n_rem > n_keep_tail ? std::min(n_take, n_rem - n_keep_tail) : 0;
         }

@@ -99,6 +99,14 @@ struct server_spec_n_auto {
         return t;
     }
 
+    // timed samples of k on n_gen slots (the first step of a shape is not timed)
+    int32_t n_meas_gk(int32_t n_gen, int32_t k) const {
+        if (n_gen < 1 || n_gen > n_seq || k < 0 || k > n_max) {
+            return 0;
+        }
+        return std::max(0, n_timed_gk[(size_t) (n_gen - 1) * (n_max + 1) + k] - 1);
+    }
+
     // the step time of k on n_gen slots, else the row-count estimate
     double t_est_gk(int32_t n_gen, int32_t k) const {
         const double t = t_meas_gk(n_gen, k);

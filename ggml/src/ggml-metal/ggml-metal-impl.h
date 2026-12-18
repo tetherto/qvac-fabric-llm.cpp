@@ -1654,6 +1654,7 @@ typedef struct {
     uint64_t nbz2;
     uint64_t nbo1;     // the normed output: bytes between heads and between tokens
     uint64_t nbo2;
+    int32_t  tree_q;   // 1 => a tree block from the base takes each token's output from its query carried up its path
 } ggml_metal_kargs_gated_delta_net_deferred;
 
 // the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
@@ -2193,6 +2194,27 @@ typedef struct {
     int64_t npart;
     int64_t ne01;
 } ggml_metal_kargs_argmax;
+
+// GGML_OP_SPEC_ACCEPT
+#define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
+
+typedef struct {
+    int32_t  mode;
+    int32_t  k1;
+    int32_t  nb;
+    int32_t  mask_token;
+    int32_t  n_seq;
+    int32_t  n_sec;   // POS: position sections
+    int32_t  has_d;   // MASK: over cell lists
+    int32_t  n_tree;  // rows of the tree (the walk stays within them)
+    int64_t  n_kv;    // MASK: mask columns
+    int64_t  n_rows_a; // MASK: mask rows (ne[1])
+    uint64_t nba0;    // MASK: mask strides
+    uint64_t nba1;
+    uint64_t nba3;
+    uint64_t nbd0;    // MASK: cell list strides
+    uint64_t nbd1;
+} ggml_metal_kargs_spec_accept;
 
 typedef struct {
     uint32_t points;

@@ -311,6 +311,13 @@ struct server_slot {
     // tree draft: the parent of each token of spec_draft (an index into it, -1: the sampled token), empty for a chain
     std::vector<int32_t> spec_draft_parents;
     std::vector<float>   spec_draft_est; // the estimate that the target accepts each tree token's path
+
+    // tree draft: the whole drafted tree, before the step kept its nodes, by rank (the j-th largest estimate): each node's
+    // token, parent (a rank, -1: the sampled token) and estimate, scored at the verify for spec_tree_cal_*
+    llama_tokens         spec_tree_obs_tok;
+    std::vector<int32_t> spec_tree_obs_par;
+    std::vector<float>   spec_tree_obs_est;
+
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -1150,12 +1157,76 @@ private:
 
     common_speculative_ptr spec;
 
-    // the target verifies trees (llama_tree_verify_supported), set in init()
-    bool spec_tree_tgt = false;
+    // the target verifies trees (llama_tree_verify_supported), and those of several slots in one batch
+    // (llama_tree_verify_multi_seq), set in init()
+    bool spec_tree_tgt       = false;
+    bool spec_tree_multi_tgt = false;
 
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
     int32_t spec_n_auto_rows = 0;
+
+    // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
+    // taken, for the probes; per tree size, the tokens that a tree of that many nodes is expected to verify, a slot's
+    // mean over the steps (decay spec_tree_e_decay a step)
+    std::vector<int32_t> spec_tree_k_last;
+    std::vector<int64_t> spec_tree_steps;
+    std::vector<int32_t> spec_tree_probe_k;    // the size being probed, -1: none
+    std::vector<int32_t> spec_tree_probe_left; // its steps left
+    std::vector<double>  spec_tree_e;
+    static constexpr double spec_tree_e_decay = 0.95;
+
+    // the tree size of n_gen tree slots: the last one picked, else 3 nodes. Not the size of another count of slots: one
+    // request takes 5-7 nodes on an M5 Ultra, two of them 3, and with the step cost flat from 10 to 16 rows the search
+    // stayed on those
+    int32_t spec_tree_plan(int32_t n_gen) {
+        if (spec_tree_k_last.size() < slots.size() + 1) {
+            spec_tree_k_last    .assign(slots.size() + 1, -1);
+            spec_tree_steps     .assign(slots.size() + 1, 0);
+            spec_tree_probe_k   .assign(slots.size() + 1, -1);
+            spec_tree_probe_left.assign(slots.size() + 1, 0);
+        }
+        int32_t & k = spec_tree_k_last[n_gen];
+        if (k < 0) {
+            k = 3;
+        }
+        return k;
+    }
+
+    // the drafter's tree estimates against the target: per rank j (a slot's j-th node by estimate), the sums of the
+    // estimates of the nodes scored at the verifies and of their acceptances, decayed by spec_tree_cal_decay a score.
+    // The estimates run low past the first node: the j-th node is accepted 1-3% more often than estimated for j = 0,
+    // 5-25% for j = 1-6 (Qwen4-35B-A3B + DFlash2, bench essays on an M5 Ultra; 7-18% offline on 3,532 essay steps), so
+    // the sizing undervalued larger trees. With per-step sizes the scale hardly matters (lam takes it), but the planned
+    // size, which sets how deep the drafter goes, follows it. LLAMA_SPEC_TREE_RECAL=0 keeps the drafter's estimates
+    std::vector<double> spec_tree_cal_e;
+    std::vector<double> spec_tree_cal_m;
+    static constexpr double spec_tree_cal_decay = 0.999;
+
+    // the factor on the estimate of a slot's j-th node, j < n: accepted over estimated, shrunk (by 20 nodes of estimate 1)
+    // toward the ratio of all the ranks after the first, itself shrunk (by 10) toward 1, rank 0 toward 1. Easy text runs
+    // far above the estimates (1.5-1.9x in the first 20 steps of a bench warmup, against 1.1-1.3 later), and weaker
+    // priors let such a start push one request to 7 nodes for a second
+    std::vector<double> spec_tree_ratios(size_t n) const {
+        static const bool recal = !getenv("LLAMA_SPEC_TREE_RECAL") || atoi(getenv("LLAMA_SPEC_TREE_RECAL")) != 0;
+        std::vector<double> r(n, 1.0);
+        if (!recal) {
+            return r;
+        }
+        double pe = 0.0;
+        double pm = 0.0;
+        for (size_t j = 1; j < spec_tree_cal_e.size(); ++j) {
+            pe += spec_tree_cal_e[j];
+            pm += spec_tree_cal_m[j];
+        }
+        const double r_pool = (pm + 10.0) / (pe + 10.0);
+        for (size_t j = 0; j < n; ++j) {
+            const double prior = j == 0 ? 1.0 : r_pool;
+            r[j] = j < spec_tree_cal_e.size() ? (spec_tree_cal_m[j] + 20.0*prior) / (spec_tree_cal_e[j] + 20.0) : prior;
+        }
+        return r;
+    }
+
     int32_t spec_n_auto_gen  = 0; // the generating slots of the timed step
 
     bool add_bos_token = true;
@@ -1439,6 +1510,7 @@ private:
                 // a verify batch has an output per draft row, which a greedy slot takes the arg-max of: the backend
                 // computes it beside the logits instead of a CPU pass over the vocabulary per row
                 llama_set_output_argmax(ctx_tgt, true);
+
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1588,6 +1660,14 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            // drafters that grow trees (DFlash2) accept on the device where the target's device can, see
+            // spec_draft_deferred(); LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
+            const char * gpu_accept = getenv("LLAMA_SPEC_GPU_ACCEPT");
+            if ((gpu_accept ? atoi(gpu_accept) != 0 : true) && common_speculative_drafts_trees(spec.get()) &&
+                    llama_set_argmax_dev(ctx_tgt, true)) {
+                SRV_INF("%s", "the drafter accepts its trees on the device\n");
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -1595,7 +1675,8 @@ private:
         }
 
         // tree drafts need a target that verifies them
-        spec_tree_tgt = spec && llama_tree_verify_supported(ctx_tgt);
+        spec_tree_tgt       = spec && llama_tree_verify_supported(ctx_tgt);
+        spec_tree_multi_tgt = spec_tree_tgt && llama_tree_verify_multi_seq(ctx_tgt);
         if (spec && !spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
             SRV_WRN("%s", "LLAMA_SPEC_TREE is ignored: the target model or its memory does not verify trees\n");
         }
@@ -2366,7 +2447,28 @@ private:
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
+        send_result(std::move(res));
+    }
+
+    // the results of post_decode(), sent together when it returns: one lock and one wake-up of the waiting HTTP threads a
+    // step instead of one a token. At 8 streams, each token's notify_all woke all 8 of them, ~24 times a step
+    std::vector<server_task_result_ptr> results_batch;
+    bool results_batching = false;
+
+    void send_result(server_task_result_ptr && res) {
+        if (results_batching) {
+            results_batch.push_back(std::move(res));
+            return;
+        }
         queue_results.send(std::move(res));
+    }
+
+    void send_results_batch() {
+        results_batching = false;
+        if (!results_batch.empty()) {
+            queue_results.send(std::move(results_batch));
+            results_batch.clear();
+        }
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -2409,7 +2511,7 @@ private:
             res->stats = slot.stats;
         }
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_tts_result(server_slot & slot, int32_t sample_rate, const char * data, size_t data_len, bool final) {
@@ -2421,7 +2523,7 @@ private:
         res->audio.assign(data, data_len);
         res->final       = final;
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_final_response(server_slot & slot) {
@@ -2484,7 +2586,7 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -2529,7 +2631,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_decision(const server_slot & slot, const common_batch & batch, int32_t i_batch) {
@@ -2617,7 +2719,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending decision result\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_rerank(const server_slot & slot, const common_batch & batch) {
@@ -2648,7 +2750,7 @@ private:
 
         SLT_DBG(slot, "sending rerank result, res.score = %f\n", res->score);
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     //
@@ -3882,21 +3984,39 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // LLAMA_SPEC_TREE=1: a lone greedy slot drafts a tree (the tree verify graph holds one sequence), where the target
-        // verifies trees
-        server_slot * tree_slot = nullptr;
-        if (spec && spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
-            int32_t n_active = 0;
+        // greedy slots draft trees, all of them or none: a tree verify ubatch holds a tree per seq and nothing else (a prompt
+        // token there would read as the root of a tree). Only where the target verifies trees (spec_tree_tgt):
+        // LLAMA_SPEC_TREE=1 always, 0 never; unset, when the drafter grows trees (DFlash2) and the deferred gdn commit
+        // verifies them (qwen4exp on Metal: on an M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto, 162 -> 170 t/s at one request)
+        // Several slots' trees only where they verify in one ubatch (spec_tree_multi_tgt: the ragged split of a unified
+        // cache), and a node each at least within n_ubatch (the step's sizes are capped below). LLAMA_SPEC_TREE_MULTI=0: a
+        // lone slot only
+        static const bool spec_tree_multi = !getenv("LLAMA_SPEC_TREE_MULTI") || atoi(getenv("LLAMA_SPEC_TREE_MULTI")) != 0;
+        const int  spec_tree_env = common_spec_tree_env_get().mode;
+        const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
+        const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree && common_speculative_drafts_trees(spec.get()) : spec_tree_env != 0;
+        std::vector<server_slot *> tree_slots;
+        if (spec && spec_tree_tgt && spec_tree) {
+            bool all_trees = true;
             for (auto & slot : slots) {
-                if (slot.state != SLOT_STATE_IDLE) {
-                    n_active++;
-                    tree_slot = slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() ? &slot : nullptr;
+                if (slot.state == SLOT_STATE_IDLE) {
+                    continue;
+                }
+                if (slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() && slot.can_speculate() &&
+                        slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                    tree_slots.push_back(&slot);
+                } else {
+                    all_trees = false;
                 }
             }
-            if (n_active != 1) {
-                tree_slot = nullptr;
+            const bool multi_ok = spec_tree_multi && spec_tree_multi_tgt && 2*tree_slots.size() <= (size_t) llama_n_ubatch(ctx_tgt);
+            if (!all_trees || (tree_slots.size() > 1 && !multi_ok)) {
+                tree_slots.clear();
             }
         }
+        const auto is_tree_slot = [&](const server_slot * slot) {
+            return std::find(tree_slots.begin(), tree_slots.end(), slot) != tree_slots.end();
+        };
 
         // --spec-draft-n-auto: one draft length for all generating slots
         int32_t n_draft_cap = -1;
@@ -3916,10 +4036,13 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            if (!seqs.empty() && tree_slot) {
-                // a tree's draft takes the whole block, and the step keeps the nodes worth their time once it is drafted
+            if (!seqs.empty() && !tree_slots.empty()) {
+                // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
+                // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
+                // ~2 ms a step of drafter rows that the 3-node trees never used
+                n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
                 spec_n_auto_timed = timed;
-                spec_n_auto_gen   = 1;
+                spec_n_auto_gen   = (int32_t) tree_slots.size();
             } else if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
@@ -4003,7 +4126,7 @@ private:
                         // greedy only: the tree accept walk below takes the target's argmax at each node
                         slot.spec_draft_parents.clear();
                         slot.spec_draft_est.clear();
-                        if (&slot == tree_slot) {
+                        if (is_tree_slot(&slot)) {
                             common_speculative_get_draft_params(spec.get(), slot.id).result_parents = &slot.spec_draft_parents;
                             common_speculative_get_draft_params(spec.get(), slot.id).result_est     = &slot.spec_draft_est;
                         }
@@ -4024,42 +4147,261 @@ private:
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
         // most its parent's) with the most expected tokens per second, (1 + their estimates) / T(k + 1 rows), from the
         // step times of n-auto. A k not yet timed is tried first, as n-auto does
-        if (tree_slot && params_base.speculative.draft.n_auto && spec_n_auto.ready()) {
-            auto & slot = *tree_slot;
-            const int32_t n = (int32_t) slot.spec_draft_parents.size();
-            if (n > 0 && slot.spec_draft_est.size() == (size_t) n && slot.spec_draft.size() == (size_t) n) {
-                std::vector<int32_t> order(n);
-                for (int32_t i = 0; i < n; ++i) {
-                    order[i] = i;
-                }
-                std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
+        // the trees of the slots verify in one ubatch, a tree per seq (the ragged split keeps each tree whole): every tree
+        // keeps nodes of the largest estimates (a tree, since a node's estimate is at most its parent's), k a tree on
+        // average, best first over the trees, k at most the smallest tree, 0 when a slot drafted nothing this step (the end
+        // of its budget: every slot then verifies its sampled token alone). With --spec-draft-n-auto, k from the expected
+        // tokens and the step times of n-auto, see below
+        if (!tree_slots.empty()) {
+            const int32_t n_gen = (int32_t) tree_slots.size();
 
-                int32_t k_best = -1;
-                for (int32_t k = 0; k <= n && k_best < 0; ++k) {
-                    if (spec_n_auto.allowed(k) && spec_n_auto.t_meas_gk(1, k) <= 0.0) {
+            int32_t n_min = INT32_MAX;
+            int32_t n_max = 0;
+            std::vector<std::vector<int32_t>> order(n_gen);
+            std::vector<char> has_est(n_gen, 1);
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto &        slot = *tree_slots[g];
+                const int32_t n    = (int32_t) slot.spec_draft.size();
+
+                // a draft that came back as a chain is the tree of one path, its prefixes kept first
+                if (slot.spec_draft_parents.size() != (size_t) n || slot.spec_draft_est.size() != (size_t) n) {
+                    slot.spec_draft_parents.resize(n);
+                    slot.spec_draft_est.assign(n, 1.0f);
+                    for (int32_t i = 0; i < n; ++i) {
+                        slot.spec_draft_parents[i] = i - 1;
+                    }
+                    has_est[g] = 0;
+                }
+
+                n_min = std::min(n_min, n);
+                n_max = std::max(n_max, n);
+                order[g].resize(n);
+                for (int32_t i = 0; i < n; ++i) {
+                    order[g][i] = i;
+                }
+                std::stable_sort(order[g].begin(), order[g].end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
+            }
+
+            // the values of the nodes, by rank in each slot's order: the drafter's estimates times what the target accepted
+            // of such nodes (spec_tree_ratios), kept non-increasing along the order so that every prefix stays a tree
+            const std::vector<double> ratio = spec_tree_ratios(n_max);
+            std::vector<std::vector<float>> val(n_gen);
+            for (int32_t g = 0; g < n_gen; ++g) {
+                const auto & est = tree_slots[g]->spec_draft_est;
+                val[g].resize(order[g].size());
+                float v_prev = INFINITY;
+                for (size_t j = 0; j < order[g].size(); ++j) {
+                    const float v = has_est[g] ? (float) (ratio[j] * est[order[g][j]]) : est[order[g][j]];
+                    val[g][j] = std::min(v_prev, v);
+                    v_prev    = val[g][j];
+                }
+            }
+
+            // the nodes of all the trees by estimate, largest first, each slot's in its own order (stable): a step of B
+            // nodes keeps the first B, a prefix of every slot's nodes, so a tree each. Best first over the slots gives
+            // the rows to the trees the drafter is surest of: +1-4% tokens a step over equal trees at 2-8 slots (offline,
+            // the trees drafted one node deeper than their mean size); LLAMA_SPEC_TREE_EVEN=1 keeps equal trees
+            static const bool spec_tree_even = getenv("LLAMA_SPEC_TREE_EVEN") && atoi(getenv("LLAMA_SPEC_TREE_EVEN")) != 0;
+            // every tree keeps its first node: a slot with none would verify its sampled token as a tree of one, which the
+            // memory takes for a tree verify, and the slot, with no draft, would never accept it. So the first nodes come
+            // first, then the others best first
+            std::vector<std::pair<float, int32_t>> all_nodes; // (estimate, slot)
+            std::vector<double>                    all_sum(1, 0.0);
+            if (!spec_tree_even && n_min > 0) {
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    all_nodes.emplace_back(val[g][0], g);
+                }
+                const size_t n_first = all_nodes.size();
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    for (size_t j = 1; j < order[g].size(); ++j) {
+                        all_nodes.emplace_back(val[g][j], g);
+                    }
+                }
+                std::stable_sort(all_nodes.begin() + n_first, all_nodes.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                for (const auto & nd : all_nodes) {
+                    all_sum.push_back(all_sum.back() + nd.first);
+                }
+            }
+
+            int32_t k_best = n_min;
+            const bool auto_k = params_base.speculative.draft.n_auto && spec_n_auto.ready() && n_min > 0;
+            if (auto_k) {
+                // one size for many steps: the drafter's estimates of the kept nodes predict a step's tokens well (M5 Ultra, 3-7
+                // nodes: 2-7% low), but a step's own estimates swing 2-5x, and sizing each step from them lost to a fixed size
+                // at every load (2-7%). So the estimates are averaged over the steps, per slot, and the size moves by a node
+                // at a time from the last size of this many trees, to a neighbor 2% better that has two timed steps. The
+                // neighbors are timed by a probe every probe_every steps, as n-auto does: timing every size first cost 16
+                // steps for each count of trees, up to 64-row steps at 8 slots, and rating a size not timed yet at the time
+                // of a smaller one kept the size climbing
+                spec_tree_plan(n_gen);
+                int32_t & k_prev = spec_tree_k_last[n_gen];
+
+                // this step's expected tokens a slot with k nodes a tree, into the means
+                if (spec_tree_e.size() < (size_t) n_min + 1) {
+                    spec_tree_e.resize(n_min + 1, 0.0);
+                }
+                double e_step = 1.0;
+                std::vector<double> e_now(n_min + 1, 1.0); // this step's
+                for (int32_t k = 0; k <= n_min; ++k) {
+                    if (spec_tree_even) {
+                        if (k > 0) {
+                            double sum = 0.0;
+                            for (int32_t g = 0; g < n_gen; ++g) {
+                                sum += val[g][k - 1];
+                            }
+                            e_step += sum / n_gen;
+                        }
+                    } else {
+                        e_step = 1.0 + all_sum[std::min((size_t) k*n_gen, all_nodes.size())] / n_gen;
+                    }
+                    e_now[k] = e_step;
+                    spec_tree_e[k] = spec_tree_e[k] > 0.0 ? spec_tree_e_decay*spec_tree_e[k] + (1.0 - spec_tree_e_decay)*e_step : e_step;
+                }
+
+                const auto t_of = [&](int32_t k) {
+                    return spec_n_auto.n_meas_gk(n_gen, k) >= 2 ? spec_n_auto.t_meas_gk(n_gen, k) : 0.0;
+                };
+                const auto rate = [&](int32_t k) {
+                    const double t = t_of(k);
+                    return spec_n_auto.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
+                };
+
+                // the best of the sizes with two timed steps, if 2% better than the last one. The step cost runs in steps of
+                // the row tiles, flat over several sizes: moving a node at a time stayed on such flats. A slot at the end
+                // of its budget can make all the trees smaller for a step (n_min): that does not move the size
+                const int32_t k0 = k_prev;
+                k_best = k0;
+                const double r0 = rate(k0);
+                double r_best = r0;
+                for (int32_t k = 0; k <= n_min; ++k) {
+                    const double r = rate(k);
+                    if (k != k0 && r > 0.0 && r > r_best && (r0 <= 0.0 || r0 < server_spec_n_auto::r_keep * r)) {
+                        r_best = r;
                         k_best = k;
                     }
                 }
-                if (k_best < 0) {
-                    double r_best = -1.0;
-                    double e      = 1.0;
-                    for (int32_t k = 0; k <= n; ++k) {
-                        if (k > 0) {
-                            e += slot.spec_draft_est[order[k - 1]];
+                if (k_best != k_prev) {
+                    std::string rs;
+                    for (size_t j = 0; j < ratio.size() && j < 8; ++j) {
+                        rs += string_format(" %.2f", ratio[j]);
+                    }
+                    SRV_INF("tree size for %d tree slots: %d (%.2f tokens per step in %.1f ms; accepted/estimated by rank:%s)\n",
+                            n_gen, k_best, n_gen*spec_tree_e[k_best], 1e3 * t_of(k_best), rs.c_str());
+                }
+                k_prev = k_best;
+                k_best = std::min(k_best, n_min);
+
+                // a probe of a size with fewer than two timed steps lasts three steps (the first of a shape is not timed), and
+                // comes every 8 steps until the probed sizes have them. Each step's own size (below) is one of the timed
+                // sizes, so the probes time two sizes below the plan as well
+                static const bool spec_tree_step = !getenv("LLAMA_SPEC_TREE_STEP") || atoi(getenv("LLAMA_SPEC_TREE_STEP")) != 0;
+                static const std::vector<int32_t> probe_offs = spec_tree_step ? std::vector<int32_t>{ 1, -1, -2 } : std::vector<int32_t>{ 1, -1 };
+
+                int32_t & probe_k    = spec_tree_probe_k[n_gen];
+                int32_t & probe_left = spec_tree_probe_left[n_gen];
+                bool probing = false;
+                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_n_auto.allowed(probe_k)) {
+                    k_best = probe_k;
+                    --probe_left;
+                    probing = true;
+                } else {
+                    probe_left = 0;
+
+                    bool fresh = false;
+                    for (const int32_t o : probe_offs) {
+                        const int32_t k = k_prev + o;
+                        fresh = fresh || (k >= 0 && k <= n_min && spec_n_auto.allowed(k) && spec_n_auto.n_meas_gk(n_gen, k) < 2);
+                    }
+                    const int64_t every = fresh ? 8 : server_spec_n_auto::probe_every;
+
+                    const int64_t i = spec_tree_steps[n_gen]++;
+                    if (i % every == every - 1) {
+                        const int32_t kp = k_prev + probe_offs[(i / every) % probe_offs.size()];
+                        if (kp >= 0 && kp <= n_min && spec_n_auto.allowed(kp)) {
+                            k_best     = kp;
+                            probe_k    = kp;
+                            probe_left = spec_n_auto.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
+                            probing    = true;
                         }
-                        const double t = spec_n_auto.t_est_gk(1, k);
-                        if (spec_n_auto.allowed(k) && t > 0.0 && e / t > r_best) {
-                            r_best = e / t;
+                    }
+                }
+
+                // then each step its own size, of the drafted nodes: the most expected tokens this step less lam times the
+                // step's time, lam the rate of the planned size. A node joins when its value pays for its rows at the going
+                // rate, which over many steps gives the most tokens per second (Dinkelbach); the step's own ratio of tokens
+                // to time would buy too many rows on a poor step and too few on a rich one. One request on an M5 Ultra
+                // (Qwen4-35B-A3B + DFlash2, 16 essays, each run scored against fixed sizes on its own steps): +0.3% over
+                // the best fixed size (5 nodes), where the planned size alone was 0.3-0.5% under it; this rule with the
+                // ideal lam +0.7-1.0%. 2-8 requests: within the noise (1%). LLAMA_SPEC_TREE_STEP=0 keeps the planned size
+                const double lam = rate(k_prev);
+                if (spec_tree_step && !probing && lam > 0.0) {
+                    double v_best = -INFINITY;
+                    for (int32_t k = 0; k <= n_min; ++k) {
+                        const double t = t_of(k);
+                        if (t <= 0.0 || !spec_n_auto.allowed(k)) {
+                            continue;
+                        }
+                        const double v = n_gen*e_now[k] - lam*t;
+                        if (v > v_best) {
+                            v_best = v;
                             k_best = k;
                         }
                     }
                 }
-                k_best = std::max(k_best, 0);
+            }
 
-                if (k_best < n) {
+            // the trees of the step verify in one ubatch: (k_best + 1)*n_gen rows at most
+            k_best = std::min(k_best, (int32_t) llama_n_ubatch(ctx_tgt)/n_gen - 1);
+
+            // the nodes each tree keeps: k_best each, or best first over the trees, k_best*n_gen in all
+            std::vector<int32_t> n_keep(n_gen, 0);
+            if (spec_tree_even || all_nodes.empty()) {
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    n_keep[g] = std::min<int32_t>(k_best, (int32_t) order[g].size());
+                }
+            } else {
+                const size_t n_all = std::min((size_t) k_best*n_gen, all_nodes.size());
+                for (size_t j = 0; j < n_all; ++j) {
+                    n_keep[all_nodes[j].second]++;
+                }
+            }
+
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto &        slot = *tree_slots[g];
+                const int32_t n    = (int32_t) slot.spec_draft.size();
+                const int32_t nk   = std::min(n_keep[g], n);
+
+                // what the verify scores: the whole drafted tree by rank, pruned nodes too. Scoring only the nodes a step
+                // keeps would score the larger ranks on the rich steps, which keep more nodes, and the estimates run lower
+                // there: offline, the 5th node's accepted over estimated was 1.09 over all steps and 1.21 over those
+                slot.spec_tree_obs_tok.clear();
+                slot.spec_tree_obs_par.clear();
+                slot.spec_tree_obs_est.clear();
+                if (has_est[g]) {
+                    std::vector<int32_t> rank(n, -1);
+                    for (int32_t j = 0; j < n; ++j) {
+                        rank[order[g][j]] = j;
+                    }
+                    for (int32_t j = 0; j < n; ++j) {
+                        const int32_t i = order[g][j];
+                        const int32_t p = slot.spec_draft_parents[i];
+                        if (p >= 0 && rank[p] >= j) {
+                            // a parent after its child: not a tree by estimate, so not scored
+                            slot.spec_tree_obs_tok.clear();
+                            slot.spec_tree_obs_par.clear();
+                            slot.spec_tree_obs_est.clear();
+                            break;
+                        }
+                        slot.spec_tree_obs_tok.push_back(slot.spec_draft[i]);
+                        slot.spec_tree_obs_par.push_back(p < 0 ? -1 : rank[p]);
+                        slot.spec_tree_obs_est.push_back(slot.spec_draft_est[i]);
+                    }
+                }
+
+                if (nk < n) {
                     std::vector<char> keep(n, 0);
-                    for (int32_t i = 0; i < k_best; ++i) {
-                        keep[order[i]] = 1;
+                    for (int32_t i = 0; i < nk; ++i) {
+                        keep[order[g][i]] = 1;
                     }
                     std::vector<int32_t> new_idx(n, -1);
                     llama_tokens         draft;
@@ -4080,7 +4422,9 @@ private:
                     slot.spec_draft_parents = std::move(parents);
                     slot.spec_draft_est     = std::move(est);
                 }
-                spec_n_auto_rows = spec_n_auto_timed ? k_best + 1 : 0;
+            }
+            if (params_base.speculative.draft.n_auto) {
+                spec_n_auto_rows = spec_n_auto_timed && auto_k ? n_gen*(k_best + 1) : 0;
             }
         }
 
@@ -4800,6 +5144,80 @@ private:
         return true;
     }
 
+    // the draft context injected the accepted paths of the last batch and drafted the next blocks on the device
+    // (spec_draft_deferred): the paths are not injected after the accept
+    bool spec_deferred_batch = false;
+
+    // when the batch just submitted is the trees of greedy slots and nothing else, in one ubatch, the drafter takes each
+    // tree's accepted path from the target's arg-max on the device, injects it and drafts the next block behind the
+    // verify (common_speculative_draft_deferred). The step then has no host step between the verify and the drafter: the
+    // accept below runs while the drafter does. M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto trees: -3.2/-1.9/-3.5% a
+    // step at 1/4/8 requests. LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
+    bool spec_draft_deferred(int32_t off) {
+        // 0: off, 2: also count the steps by outcome on stderr
+        static const int mode = getenv("LLAMA_SPEC_GPU_ACCEPT") ? atoi(getenv("LLAMA_SPEC_GPU_ACCEPT")) : 1;
+        if (mode == 0 || !spec) {
+            return false;
+        }
+        static int64_t n_steps[8] = {};
+        const auto count = [&](int why) {
+            n_steps[why]++;
+            if (mode == 2 && (n_steps[0] + n_steps[1] + n_steps[2] + n_steps[3] + n_steps[4] + n_steps[5] + n_steps[6]) % 256 == 0) {
+                fprintf(stderr, "spec_draft_deferred: deferred %lld, not: sub-batch %lld, argmax %lld, rows %lld, seqs %lld, drafter %lld, sampler %lld\n",
+                        (long long) n_steps[0], (long long) n_steps[1], (long long) n_steps[2], (long long) n_steps[3],
+                        (long long) n_steps[4], (long long) n_steps[5], (long long) n_steps[6]);
+            }
+            return why == 0;
+        };
+        if (off != 0 || batch.view.size() != batch.size()) {
+            return count(1);
+        }
+
+        const int32_t n = batch.view.size();
+        if (n <= 0 || llama_argmax_dev_rows(ctx_tgt) != n) {
+            return count(2);
+        }
+
+        std::vector<int32_t> tree(2*n);
+        for (int32_t i = 0; i < n; ++i) {
+            const auto & t = batch.view.tokens[i];
+            if (t.tree_parent == -2) {
+                return count(3); // not a tree's row
+            }
+            tree[2*i + 0] = t.id;
+            tree[2*i + 1] = t.tree_parent;
+        }
+
+        std::vector<common_speculative_deferred_seq> seqs;
+        int32_t n_rows = 0;
+        for (const auto & slot : slots) {
+            if (slot.spec_i_batch.empty()) {
+                continue;
+            }
+            const int32_t root = slot.spec_i_batch[0];
+            if (root < 0 || root >= n || tree[2*root + 1] != -1) {
+                return count(4);
+            }
+            // the device walks the raw arg-max, the host accept samples with the slot's chain: only a chain that returns
+            // the arg-max (no grammar, logit bias, penalties, DRY, ...) takes the same path, or the drafter would keep a
+            // path the target did not accept
+            if (!common_sampler_is_argmax(slot.smpl.get(), llama_model_get_vocab(model_tgt))) {
+                return count(6);
+            }
+            seqs.push_back({ slot.id, root, (int32_t) slot.spec_i_batch.size(), batch.view.tokens[root].pos[0] });
+            n_rows += (int32_t) slot.spec_i_batch.size();
+        }
+        if (seqs.empty() || n_rows != n) {
+            return count(4);
+        }
+
+        // the drafter's depth, as the next step's draft sets it (n_draft_cap)
+        const int32_t n_max   = common_speculative_n_max(spec.get());
+        const int32_t n_draft = params_base.speculative.draft.n_auto ? std::min(n_max, spec_tree_plan((int32_t) seqs.size()) + 1) : n_max;
+
+        return count(common_speculative_draft_deferred(spec.get(), seqs, tree, n_draft) ? 0 : 5);
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4836,8 +5254,14 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        spec_deferred_batch = false;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next
+            // blocks behind the verify, before the host has the target's results
+            if (ret == 0) {
+                spec_deferred_batch = spec_draft_deferred(off);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4883,8 +5307,26 @@ private:
                 }
             }
 
-            // retry with half the batch size to try to find a free slot in the KV cache
+            // retry with half the batch size to try to find a free slot in the KV cache. A tree verify cannot be split
+            // (its entries read their ancestors in the same ubatch, and the memory keeps one ubatch's tree cells): when no
+            // idle slot frees cells, it ends the processing slots as a full context does at n_batch == 1
+            bool view_tree = false;
+            for (int32_t i = 0; i < batch.view.size() && !view_tree; ++i) {
+                view_tree = batch.view.tokens[i].tree_parent != -2;
+            }
             if (!try_clear_idle_slots()) {
+                if (view_tree) {
+                    const std::string err = "Context size has been exceeded.";
+                    SRV_ERR("%s off = %d, n_batch = %d, ret = %d (tree verify)\n", err.c_str(), off, n_batch, ret);
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            send_error(slot, err);
+                            slot.release();
+                            slot.prompt_clear();
+                        }
+                    }
+                    throw std::runtime_error(err);
+                }
                 n_batch /= 2;
             }
 
@@ -5003,6 +5445,13 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // send the results of this sub-batch together when it returns, also on an exception
+        struct results_flush {
+            server_context_impl & ctx;
+            ~results_flush() { ctx.send_results_batch(); }
+        } flush { *this };
+        results_batching = true;
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5228,6 +5677,39 @@ private:
                         }
                     }
 
+                    // score the drafted tree's estimates by rank, pruned nodes too: the target's tokens are known along the
+                    // accepted path and one past it (accepted[d - 1] at depth d), so a node is accepted exactly when its
+                    // parent is and its token is the target's at its depth. Only a node under a pruned one that took the
+                    // last sampled token is unknown (its depth is past the target's tokens): not scored
+                    const size_t n_obs = slot.spec_tree_obs_tok.size();
+                    if (n_obs > 0) {
+                        if (spec_tree_cal_e.size() < n_obs) {
+                            spec_tree_cal_e.resize(n_obs, 0.0);
+                            spec_tree_cal_m.resize(n_obs, 0.0);
+                        }
+                        std::vector<int8_t>  state(n_obs); // 1 accepted, 0 not, -1 unknown
+                        std::vector<int32_t> depth(n_obs);
+                        for (size_t j = 0; j < n_obs; ++j) {
+                            const int32_t p  = slot.spec_tree_obs_par[j];
+                            const int8_t  ps = p < 0 ? 1 : state[p];
+                            depth[j] = p < 0 ? 1 : depth[p] + 1;
+                            if (ps <= 0) {
+                                state[j] = ps;
+                            } else if ((size_t) depth[j] <= accepted.size()) {
+                                state[j] = slot.spec_tree_obs_tok[j] == accepted[depth[j] - 1] ? 1 : 0;
+                            } else {
+                                state[j] = -1;
+                            }
+                            if (state[j] >= 0) {
+                                spec_tree_cal_e[j] = spec_tree_cal_decay*spec_tree_cal_e[j] + slot.spec_tree_obs_est[j];
+                                spec_tree_cal_m[j] = spec_tree_cal_decay*spec_tree_cal_m[j] + state[j];
+                            }
+                        }
+                    }
+                    slot.spec_tree_obs_tok.clear();
+                    slot.spec_tree_obs_par.clear();
+                    slot.spec_tree_obs_est.clear();
+
                     // accepted token k was sampled at the row of path entry k: populate_token_probs() below reads it there
                     std::vector<int32_t> path_rows(path.size());
                     for (size_t k = 0; k < path.size(); ++k) {
@@ -5362,8 +5844,9 @@ private:
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
 
-        // a slot released above starts its next request from a fresh draft context, so its path is dropped
-        if (spec && !tree_paths.empty()) {
+        // a slot released above starts its next request from a fresh draft context, so its path is dropped. A deferred
+        // draft injected the paths already
+        if (spec && !tree_paths.empty() && !spec_deferred_batch) {
             common_batch path_batch(ctx_tgt);
             std::vector<int32_t> rows;
             for (const auto & e : tree_paths) {

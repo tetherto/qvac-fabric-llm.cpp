@@ -12,6 +12,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -28,6 +30,19 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+// iOS, iPadOS, tvOS, watchOS and visionOS (not macOS, Mac Catalyst included)
+static bool llama_mobile_apple_target() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
+    return true;
+#else
+    return false;
+#endif
+}
 
 //
 // llama_context
@@ -425,6 +440,7 @@ llama_context::llama_context(
         cparams.fused_kv_rows     = false;
         cparams.fused_kv_rows_grp = false;
         cparams.qsa_lists_reserve = -1;
+        cparams.kv_view_all       = false;
 
         // a one-sequence cache has a single stream like a unified one. qwen4exp attends only through the QSA row
         // lists, which read the selected cells instead of the whole cache, so it takes them there too. a dense model
@@ -456,6 +472,28 @@ llama_context::llama_context(
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
+        }
+
+        const char * LLAMA_GRAPH_CACHE_TOKENS = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+        const char * LLAMA_GRAPH_CACHE_N      = getenv("LLAMA_GRAPH_CACHE_N");
+        if (LLAMA_GRAPH_CACHE_TOKENS) {
+            graph_cache_tokens = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
+        } else {
+            // on by default with Metal layers on macOS, where it was measured: tree drafts and --spec-draft-n-auto change the
+            // verify size from step to step, and each change rebuilt the graph (2.3-2.9 ms for Qwen4-35B-A3B on an M5 Ultra)
+            // not on iOS and the other mobile targets: each entry keeps its own scheduler host arrays, sized by the graph's
+            // node budget, which there can exhaust the memory of the process
+            for (int32_t il = 0; il < (int32_t) model.hparams.n_layer() && !llama_mobile_apple_target(); ++il) {
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+                    graph_cache_tokens = graph_cache_tokens_metal;
+                    break;
+                }
+            }
+        }
+        if (LLAMA_GRAPH_CACHE_N) {
+            graph_cache_n = (uint32_t) std::max(1, atoi(LLAMA_GRAPH_CACHE_N));
         }
     }
 
@@ -848,13 +886,24 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         // of 2560 rows takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a
         // prompt is faster over the dense mask. a device with any Metal layer keeps the lists to decode-size ubatches
         cparams.fused_kv_rows_grp = cparams.fused_kv_rows;
-        for (int32_t il = 0; cparams.fused_kv_rows_grp && il < (int32_t) model.hparams.n_layer(); ++il) {
+        bool has_mtl = false;
+        for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
             ggml_backend_dev_t dev = model.dev_layer(il);
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-                cparams.fused_kv_rows_grp = false;
-                LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
-            }
+            has_mtl = has_mtl || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0);
+        }
+        if (cparams.fused_kv_rows_grp && has_mtl) {
+            cparams.fused_kv_rows_grp = false;
+            LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
+        }
+
+        // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise
+        // rebuilt every cached graph (Qwen4-35B-A3B tree verify on an M5 Ultra: 2.5-4.5 ms each). The reserve already
+        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal only,
+        // where the vec kernel loops over the list. LLAMA_KV_VIEW_ALL=0/1 overrides
+        cparams.kv_view_all = cparams.fused_kv_rows && has_mtl;
+        if (const char * e = getenv("LLAMA_KV_VIEW_ALL")) {
+            cparams.kv_view_all = cparams.fused_kv_rows && atoi(e) != 0;
         }
     }
 
@@ -920,6 +969,9 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    if (!sched) {
+        throw std::runtime_error(format("failed to create the scheduler for %zu graph nodes", params.max_nodes));
+    }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache);
@@ -963,6 +1015,7 @@ void llama_context::sched_reserve() {
     }
     // recreated on first use, with the new graph size
     embd_stream.reset();
+    graph_cache_clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1894,6 +1947,194 @@ void llama_context::layer_inp_dev_alloc() {
     }
 }
 
+bool llama_context::set_argmax_dev(bool value) {
+    synchronize();
+
+    argmax_dev      = nullptr;
+    argmax_dev_rows = 0;
+    buf_argmax_dev.reset();
+    ctx_argmax_dev.reset();
+
+    if (!value) {
+        return true;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+
+    // the draft context's ops that read the buffer run on its device (a host op would read it at submit time)
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_probe(ggml_init(params));
+        ggml_tensor * am   = ggml_new_tensor_1d(ctx_probe.get(), GGML_TYPE_I32, 4);
+        ggml_tensor * tree = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 4);
+        ggml_tensor * seqs = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 1);
+        ggml_tensor * op   = ggml_spec_accept(ctx_probe.get(), am, tree, seqs, nullptr, nullptr, nullptr, nullptr,
+                GGML_SPEC_ACCEPT_PATH, 2, 2, 0);
+        if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_dev_supports_op(dev, op)) {
+            return false;
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_argmax_dev.reset(ggml_init(params));
+
+    argmax_dev = ggml_new_tensor_1d(ctx_argmax_dev.get(), GGML_TYPE_I32, cparams.n_batch);
+    ggml_set_name(argmax_dev, "argmax_dev");
+
+    auto * buft = ggml_backend_dev_buffer_type(dev);
+
+    buf_argmax_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_argmax_dev.get(), buft));
+    if (!buf_argmax_dev) {
+        argmax_dev = nullptr;
+        ctx_argmax_dev.reset();
+        return false;
+    }
+
+    // the token embeddings for the anchors of a draft context: on the device as they are, else a device buffer over
+    // their host memory (a unified-memory device such as Metal maps it without a copy)
+    tok_embd_dev = nullptr;
+    buf_tok_embd_dev.reset();
+    ctx_tok_embd_dev.reset();
+    if (model.tok_embd != nullptr && model.tok_embd->buffer != nullptr) {
+        ggml_backend_buffer_t buf_te = model.tok_embd->buffer;
+        if (dev != nullptr && ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(buf_te))) {
+            tok_embd_dev = model.tok_embd;
+        } else if (dev != nullptr && ggml_backend_buffer_is_host(buf_te)) {
+            const size_t nbytes = ggml_nbytes(model.tok_embd);
+            ggml_backend_buffer_t buf_map = ggml_backend_dev_buffer_from_host_ptr(dev, model.tok_embd->data, nbytes, nbytes);
+            if (buf_map != nullptr) {
+                ggml_init_params tparams = {
+                    /*.mem_size   =*/ ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_tok_embd_dev.reset(ggml_init(tparams));
+                buf_tok_embd_dev.reset(buf_map);
+                tok_embd_dev = ggml_dup_tensor(ctx_tok_embd_dev.get(), model.tok_embd);
+                ggml_set_name(tok_embd_dev, "token_embd_dev");
+                if (ggml_backend_tensor_alloc(buf_map, tok_embd_dev, model.tok_embd->data) != GGML_STATUS_SUCCESS) {
+                    tok_embd_dev = nullptr;
+                    buf_tok_embd_dev.reset();
+                    ctx_tok_embd_dev.reset();
+                }
+            }
+        }
+    }
+    if (tok_embd_dev == nullptr) {
+        LLAMA_LOG_WARN("%s: the token embeddings are not readable on the device: a draft context cannot take its anchors there\n", __func__);
+    }
+
+    // the graphs that compute the arg-max now also write it to the buffer: graph_params() differ, so none is reused
+
+    return true;
+}
+
+bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
+        int32_t k1, int32_t nb, llama_token mask_token) {
+    spec_accept_clear();
+
+    llama_context * tgt = cparams.ctx_other;
+    if (tgt == nullptr || tgt->get_argmax_dev() == nullptr || tgt->get_tok_embd_dev() == nullptr || tgt->get_argmax_dev_rows() < n_rows) {
+        return false;
+    }
+    if (n_seq <= 0 || n_rows <= 0 || k1 < 1 || nb < 1 || k1 > 64) {
+        return false;
+    }
+
+    // the anchors are rows of ctx_other's token embeddings (llama_model_dflash::get_tok_rows reads tok_embd_src): a draft
+    // with a table of its own accepts on the host
+    if (model.tok_embd != nullptr) {
+        return false;
+    }
+
+    // the device cell lists move whole K and V rows (build_spec_accept_draft): a transposed V cache (no flash attention)
+    // has a row a value element, so it accepts on the host
+    {
+        llama_memory_t mem = memory.get();
+        const llama_kv_cache * kv[2] = {};
+        if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+            kv[0] = iswa->get_base();
+            kv[1] = iswa->get_swa();
+        } else {
+            kv[0] = dynamic_cast<const llama_kv_cache *>(mem);
+            if (kv[0] == nullptr) {
+                return false; // spec_accept_capture() takes the cells of a KV cache only
+            }
+        }
+        for (const auto * c : kv) {
+            if (c != nullptr && c->get_v_trans()) {
+                return false;
+            }
+        }
+    }
+
+    auto & st = spec_accept;
+
+    st.seq_ids.resize(n_seq);
+    st.seqs.resize(2*n_seq);
+    for (int32_t s = 0; s < n_seq; ++s) {
+        if (seqs[s].root < 0 || seqs[s].n_rows < 1 || seqs[s].root + seqs[s].n_rows > n_rows) {
+            st = {};
+            return false;
+        }
+        // a tree in the sequence's rows: the root first, every other row's parent a row before it in the same tree
+        const int32_t r0 = seqs[s].root;
+        for (int32_t r = r0; r < r0 + seqs[s].n_rows; ++r) {
+            const int32_t p = tree[2*r + 1];
+            if (r == r0 ? p != -1 : (p < r0 || p >= r)) {
+                st = {};
+                return false;
+            }
+        }
+        st.seq_ids[s]    = seqs[s].seq_id;
+        st.seqs[2*s + 0] = seqs[s].root;
+        st.seqs[2*s + 1] = seqs[s].n_rows;
+    }
+    st.tree.assign(tree, tree + 2*n_rows);
+
+    st.shape = { n_seq, n_rows, k1, nb, mask_token };
+
+    return true;
+}
+
+void llama_context::spec_accept_clear() {
+    spec_accept = {};
+}
+
+void llama_context::spec_accept_capture(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
+    auto & st = spec_accept;
+
+    const int32_t k1    = st.shape.k1;
+    const int32_t n_seq = st.shape.n_seq;
+
+    GGML_ASSERT((int32_t) ubatch.n_tokens == k1*n_seq && "the inject of a deferred acceptance is one ubatch of k1 rows a sequence");
+    for (int32_t s = 0; s < n_seq; ++s) {
+        GGML_ASSERT(ubatch.seq_id[s*k1][0] == st.seq_ids[s]);
+    }
+
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx)) {
+        iswa->get_base()->get_cells(st.inj_cells);
+        iswa->get_swa ()->get_cells(st.inj_cells_swa);
+    } else if (const auto * kv = dynamic_cast<const llama_kv_cache_context *>(mctx)) {
+        kv->get_cells(st.inj_cells);
+    } else {
+        GGML_ABORT("a deferred acceptance needs a KV cache draft context");
+    }
+
+    GGML_ASSERT(st.inj_cells.empty()     || (int32_t) st.inj_cells.size()     == k1*n_seq);
+    GGML_ASSERT(st.inj_cells_swa.empty() || (int32_t) st.inj_cells_swa.size() == k1*n_seq);
+
+    st.injected = true;
+}
+
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
@@ -2205,11 +2446,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     ubatch_on_embd_stream = stream != nullptr;
 
+    // a small ubatch of the main scheduler: the graph of its shape in the graph cache
+    graph_cache_entry * gce = stream ? nullptr : graph_cache_get(ubatch);
+    sched_cache_ub = gce ? gce->sched.get() : nullptr;
+
     ggml_backend_sched_t sched_ub = get_sched_ubatch();
 
     ggml_backend_sched_set_prefetch_weights_active(sched_ub, cparams.prefetch_weights && ubatch.n_tokens >= 32);
 
-    auto * res = stream ? stream->res.get() : get_gf_res_prev();
+    auto * res = gce ? gce->res.get() : stream ? stream->res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2217,7 +2462,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_ub);
 
     // res holds the graph allocated in its scheduler
-    const bool res_active = stream ? stream->active : gf_res_prev_active == res;
+    const bool res_active = gce ? gce->active : stream ? stream->active : gf_res_prev_active == res;
 
     if (!graph_reuse_disable && res_active && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2231,7 +2476,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        if (stream) {
+        if (gce) {
+            gce->active = false;
+        } else if (stream) {
             stream->active = false;
         } else {
             gf_res_prev_active = nullptr;
@@ -2271,7 +2518,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (stream) {
+        if (gce) {
+            gce->active = true;
+        } else if (stream) {
             stream->active = true;
         } else {
             gf_res_prev_active = res;
@@ -2798,10 +3047,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             LLAMA_LOG_ERROR("%s: a tree of %u tokens does not fit in one ubatch (n_ubatch = %u)\n", __func__, n_tokens_all, cparams.n_ubatch);
             return -1;
         }
-        if (cparams.n_rs_seq > 0 && n_tokens_all > cparams.n_rs_seq + 1) {
-            LLAMA_LOG_ERROR("%s: a tree of %u tokens needs %u rollback slots (n_rs_seq = %u)\n", __func__, n_tokens_all,
-                    n_tokens_all - 1, cparams.n_rs_seq);
-            return -1;
+        if (cparams.n_rs_seq > 0) {
+            // one tree a sequence (llama_batch_allocr::init), the rollback slots are per sequence
+            const llama_batch & b = balloc->get_batch();
+            std::vector<std::pair<llama_seq_id, uint32_t>> n_tree;
+            for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                auto it = std::find_if(n_tree.begin(), n_tree.end(), [&](const auto & e) { return e.first == b.seq_id[i][0]; });
+                if (it == n_tree.end()) {
+                    n_tree.emplace_back(b.seq_id[i][0], 1);
+                } else {
+                    ++it->second;
+                }
+            }
+            for (const auto & [seq, n] : n_tree) {
+                if (n > cparams.n_rs_seq + 1) {
+                    LLAMA_LOG_ERROR("%s: the tree of %u tokens of sequence %d needs %u rollback slots (n_rs_seq = %u)\n",
+                            __func__, n, seq, n - 1, cparams.n_rs_seq);
+                    return -1;
+                }
+            }
         }
     }
 
@@ -2913,7 +3177,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         // the rows are read by the backend that computes the inject: the embd stream's when this context has one
         inject_backend = inject_src->ev_layer_inp_written ? embd_row_backend(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
+        if (inject_backend && spec_accept.shape.n_seq > 0) {
+            // the inject of a deferred acceptance follows a short target batch that may still run: order it on the device
+            // (on the shared queue of a Metal device, the command buffers already run in commit order)
+            ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
@@ -2942,6 +3210,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    int32_t n_ubatch_done = 0;
+    bool    argmax_dev_in_order = true;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2963,7 +3234,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // the arg-max rows follow the ubatch: the device buffer is the batch's only when the ubatch keeps the batch order
+        if (argmax_dev != nullptr) {
+            const auto * bd = ubatch.data.get();
+            for (uint32_t i = 0; argmax_dev_in_order && i < ubatch.n_tokens; ++i) {
+                argmax_dev_in_order = bd != nullptr && i < bd->batch_idxs.size() && bd->batch_idxs[i] == (int64_t) i;
+            }
+        }
+
+        // the inject of a deferred acceptance: its cells, which the rows of the draft batch take or see
+        if (spec_accept.shape.n_seq > 0 && ubatch.embd_row && !spec_accept.injected) {
+            spec_accept_capture(ubatch, mctx.get());
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        n_ubatch_done++;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3140,6 +3426,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // the device arg-max holds the batch when it was one ubatch of outputs in batch order (see build_argmax)
+    argmax_dev_rows = argmax_dev && output_argmax_ok && n_ubatch_done == 1 && n_outputs_all == n_tokens_all && argmax_dev_in_order ?
+        (int32_t) n_outputs_all : 0;
+
+    // the draft batch of a deferred acceptance ends it
+    if (spec_accept.shape.n_seq > 0 && spec_accept.injected && !has_embd_row) {
+        spec_accept_clear();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3646,6 +3941,9 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 
         stream->sched.reset(ggml_backend_sched_new(
             stream->backend_ptrs.data(), backend_buft.data(), stream->backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+        if (!stream->sched) {
+            throw std::runtime_error(format("failed to create the stream scheduler for %zu graph nodes", max_nodes));
+        }
         ggml_backend_sched_set_copy_callback(stream->sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(stream->sched.get(), sched_graph_realloc, this);
         ggml_backend_sched_set_prefetch_weights(stream->sched.get(), cparams.prefetch_weights);
@@ -3672,7 +3970,10 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 }
 
 ggml_backend_sched_t llama_context::get_sched_ubatch() const {
-    return ubatch_on_embd_stream && embd_stream ? embd_stream->sched.get() : sched.get();
+    if (ubatch_on_embd_stream && embd_stream) {
+        return embd_stream->sched.get();
+    }
+    return sched_cache_ub ? sched_cache_ub : sched.get();
 }
 
 void llama_context::embd_stream_order(bool on_stream) {
@@ -3727,6 +4028,125 @@ void llama_context::graph_res_prev_reset() {
     if (embd_stream) {
         embd_stream->res->reset();
         embd_stream->active = false;
+    }
+
+    graph_cache_reset();
+}
+
+llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ubatch & ubatch) {
+    if (graph_cache_tokens == 0 || !sched || cparams.pipeline_parallel || cparams.training || graph_reuse_disable) {
+        return nullptr;
+    }
+
+    const auto log_counts = [&](const char * what) {
+        LLAMA_LOG_DEBUG("%s: %s (%u tokens, %u outputs); hits %" PRIu64 ", new %" PRIu64 ", replaced %" PRIu64 ", over %u tokens %" PRIu64 "\n",
+                __func__, what, ubatch.n_tokens, (uint32_t) n_outputs, graph_cache_n_hit, graph_cache_n_miss, graph_cache_n_evict,
+                graph_cache_tokens, graph_cache_n_large);
+    };
+
+    if (ubatch.n_tokens > graph_cache_tokens) {
+        ++graph_cache_n_large;
+        return nullptr;
+    }
+
+    graph_cache_key key;
+    key.n_tokens   = ubatch.n_tokens;
+    key.n_outputs  = (uint32_t) n_outputs;
+    key.n_seqs_unq = ubatch.n_seqs_unq;
+    key.ragged     = ubatch.is_ragged();
+    key.token      = ubatch.token != nullptr;
+    key.embd       = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
+
+    ++graph_cache_tick;
+
+    graph_cache_entry * lru = nullptr;
+    for (auto & e : graph_cache) {
+        if (e.key == key) {
+            e.last_use = graph_cache_tick;
+            ++graph_cache_n_hit;
+            return &e;
+        }
+        if (lru == nullptr || e.last_use < lru->last_use) {
+            lru = &e;
+        }
+    }
+
+    if (graph_cache.size() >= graph_cache_n) {
+        // replace the least recently used entry: its scheduler and graph result are built anew
+        GGML_ASSERT(lru != nullptr);
+        ++graph_cache_n_evict;
+        log_counts("replaced an entry");
+        lru->key      = key;
+        lru->last_use = graph_cache_tick;
+        lru->active   = false;
+        lru->res->reset();
+        ggml_backend_sched_reset(lru->sched.get());
+        return lru;
+    }
+
+    ++graph_cache_n_miss;
+    log_counts("new entry");
+
+    graph_cache_entry e;
+    e.key      = key;
+    e.last_use = graph_cache_tick;
+    e.sched.reset(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+    if (!e.sched) {
+        // each entry has its own scheduler host arrays (sized by the graph's node budget): without the memory for one
+        // more, run with the entries made so far
+        LLAMA_LOG_WARN("%s: no memory for the scheduler of another cached graph, caching at most %zu shapes\n", __func__,
+                graph_cache.size());
+        if (graph_cache.empty()) {
+            graph_cache_tokens = 0;
+            return nullptr;
+        }
+        graph_cache_n = (uint32_t) graph_cache.size();
+        return graph_cache_get(ubatch);
+    }
+    ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_prefetch_weights(e.sched.get(), cparams.prefetch_weights);
+    // the reallocation check of the context, read when the main scheduler was created
+    ggml_backend_sched_copy_debug(e.sched.get(), sched.get());
+
+    if (!ggml_backend_sched_share_compute_buffers(e.sched.get(), sched.get())) {
+        LLAMA_LOG_WARN("%s: the compute buffers cannot be shared, not caching graphs\n", __func__);
+        graph_cache_tokens = 0;
+        return nullptr;
+    }
+
+    e.res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+
+    if (graph_cache.empty()) {
+        // the entries must not move, process_ubatch() holds a pointer to one
+        graph_cache.reserve(graph_cache_n);
+        LLAMA_LOG_INFO("%s: caching the graphs of ubatches of up to %u tokens, %u shapes\n", __func__, graph_cache_tokens, graph_cache_n);
+    }
+
+    graph_cache.push_back(std::move(e));
+
+    return &graph_cache.back();
+}
+
+void llama_context::graph_cache_clear() {
+    if (graph_cache.empty()) {
+        return;
+    }
+
+    // a graph of an entry may still run in the buffers the entries share
+    for (const auto & e : graph_cache) {
+        ggml_backend_sched_synchronize(e.sched.get());
+    }
+
+    graph_cache.clear();
+    sched_cache_ub = nullptr;
+}
+
+void llama_context::graph_cache_reset() {
+    for (auto & e : graph_cache) {
+        e.res->reset();
+        e.active = false;
     }
 }
 
@@ -3789,7 +4209,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool ragged) {
+        bool ragged, bool keep_cache) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for %subatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__,
             ragged ? "ragged " : "", n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
@@ -3801,8 +4221,21 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ggml_backend_sched_reset(sched.get());
 
-    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    graph_res_prev_reset();
+    if (keep_cache) {
+        // the graphs of the main scheduler only: the cache entries and the embd stream plan their own allocations
+        for (auto & res : gf_res_prev) {
+            if (res) {
+                res->reset();
+            }
+        }
+        gf_res_prev_active = nullptr;
+    } else {
+        // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+        graph_res_prev_reset();
+
+        // the reserve may grow the main buffers, which the cache entries would keep alive
+        graph_cache_clear();
+    }
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3905,17 +4338,23 @@ bool llama_context::sched_plan_kind(bool ragged, bool lists) {
 
     const reserve_lists_scope lists_kind(reserve_lists, lists ? 1 : 0);
 
+    // the cached decode graphs survive: with buffers the reserve did not grow, their allocations hold. Dropping them at
+    // each change of kind rebuilt every cached shape after it (Qwen4-35B-A3B at 8 requests on an M5 Ultra: a round's
+    // first prompts change kind 3 times, then every decode shape rebuilt, ~3 ms each)
     const auto mctx = memory->init_full();
-    if (!mctx || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, ragged)) {
+    if (!mctx || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, ragged, /*keep_cache =*/ true)) {
         return false;
     }
 
     sched_ragged = ragged;
     sched_lists  = lists;
 
-    // sched_reserve sized the buffers for each kind; if they grew anyway, the contexts that share them must re-plan
+    // sched_reserve sized the buffers for each kind; if they grew anyway, the cached graphs and the contexts that share
+    // them must re-plan
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > sizes_prev[i]) {
+            graph_res_prev_reset();
+            graph_cache_clear();
             ++compute_state->generation;
             break;
         }
@@ -3950,8 +4389,14 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.argmax_dev    =*/ argmax_dev,
+        /*.argmax_src    =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_argmax_dev() : nullptr,
+        /*.tok_embd_src  =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_tok_embd_dev() : nullptr,
+        /*.spec_accept   =*/ spec_accept.shape.n_seq > 0 ? &spec_accept : nullptr,
+        /*.spec_accept_shape =*/ spec_accept.shape,
         /*.samplers    =*/ sampling.samplers,
         /*.samplers_paused =*/ sampling.paused,
+        /*.samplers_graph  =*/ &sampling.graph,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched_gf ? sched_gf : sched.get()),
         /*.res         =*/ res,
@@ -5104,6 +5549,7 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     }
     cparams.fused_kv_rows     = false;
     cparams.fused_kv_rows_grp = false;
+    cparams.kv_view_all       = false;
     cparams.auto_fkvr         = false;
 
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !model->training()) {
@@ -5890,6 +6336,23 @@ int32_t llama_get_argmax_ith(llama_context * ctx, int32_t i) {
     return ctx->get_argmax_ith(i);
 }
 
+bool llama_set_argmax_dev(llama_context * ctx, bool value) {
+    return ctx->set_argmax_dev(value);
+}
+
+int32_t llama_argmax_dev_rows(llama_context * ctx) {
+    return ctx->get_argmax_dev_rows();
+}
+
+bool llama_spec_accept_set(llama_context * ctx, const llama_spec_accept_seq * seqs, int32_t n_seq,
+        const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token) {
+    return ctx->spec_accept_set(seqs, n_seq, tree, n_rows, k1, nb, mask_token);
+}
+
+void llama_spec_accept_clear(llama_context * ctx) {
+    ctx->spec_accept_clear();
+}
+
 bool llama_set_draft_vocab(llama_context * ctx, const int32_t * ranges, int32_t n_ranges) {
     return ctx->set_draft_vocab(ranges, n_ranges);
 }
@@ -6033,6 +6496,11 @@ bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const boo
 bool llama_tree_verify_supported(const llama_context * ctx) {
     const llama_memory_t mem = ctx->get_memory();
     return llm_arch_supports_tree(ctx->get_model().arch) && mem && mem->can_tree_accept();
+}
+
+bool llama_tree_verify_multi_seq(const llama_context * ctx) {
+    const llama_memory_t mem = ctx->get_memory();
+    return llama_tree_verify_supported(ctx) && mem->get_ragged();
 }
 
 bool llama_memory_seq_rm(

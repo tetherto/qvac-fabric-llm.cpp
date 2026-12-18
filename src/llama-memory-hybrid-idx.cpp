@@ -439,18 +439,19 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    uint32_t n_pool_g    = 64; // the graphs' pool count: n_pool_ub padded, further for decode-size ubatches (kpool_pad)
 
-    // tree verify (llama_ubatch::is_tree, one sequence, order mode): the layout holds the cells before the tree, and the
-    // tree's own pools end at its tokens, pooled along their paths. each is new, its pooled key lives in the row of its
-    // last member, and only the descendants of that member see it
+    // tree verify (llama_ubatch::is_tree, a tree per sequence, order mode): the layout holds the cells before the trees,
+    // and a tree's own pools end at its tokens, pooled along their paths. each is new, its pooled key lives in the row of
+    // its last member, and only the descendants of that member see it
     struct tree_pool {
         int32_t               tok       = 0; // ubatch index of the last member
+        llama_seq_id          seq       = 0;
         std::vector<uint32_t> members;       // stream local cells, oldest first
         llama_pos             pos_first = 0; // position of the first member
         int64_t               row       = 0; // the last member's cell
     };
     bool                   tree = false;
-    llama_seq_id           tree_seq = 0;
     std::vector<tree_pool> tree_pools;
     std::vector<int64_t>   tree_rank;    // per ubatch token, its rank along its path (the cells before the tree, then its depth)
     std::vector<int32_t>   tree_pool_of; // per ubatch token, the tree pool ending at it or -1
@@ -460,8 +461,38 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 namespace {
 
 // The last padded pool is always unused.
-uint32_t kpool_pad(uint32_t n_pool) {
+uint32_t kpool_pad_base(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
+// The pool count of the decode-size graphs. Each change of it rebuilt every cached graph (2.5-4.5 ms each for
+// Qwen4-35B-A3B's tree verify on an M5 Ultra), and the count of a ubatch is the sum over its sequences, which moves
+// every few steps with many of them. So it pads to steps of at least LLAMA_KPOOL_PAD_STEP pools (default 256), growing
+// like the pad of n_kv to the first power of two that reaches 1/16 of the pools (under 1/8 of them padded), and to
+// at least the picks of a token plus one (LLAMA_KPOOL_PAD_MIN, 0 for none), so that the picks and the length of the
+// cell lists stay the same at any cache size below that. The indexer scores the padded pools as -inf, the lists hold
+// -1 for the dead picks and the attention skips their blocks: on an M5 Ultra no change of the verify's GPU time at 1
+// and 8 sequences. Never past the base pad of the pools the cache can hold.
+uint32_t kpool_pad(uint32_t n_pool, uint32_t n_pool_max, uint32_t n_top) {
+    static const uint32_t step_min = [] {
+        const char * e = getenv("LLAMA_KPOOL_PAD_STEP");
+        return e ? std::max(64u, (uint32_t) GGML_PAD(std::max(0, atoi(e)), 64)) : 256u;
+    }();
+    static const int32_t pmin_env = [] {
+        const char * e = getenv("LLAMA_KPOOL_PAD_MIN");
+        return e ? std::max(0, atoi(e)) : -1;
+    }();
+
+    uint32_t step = step_min;
+    while ((step & (step - 1)) == 0 && step < (n_pool + 1)/16) {
+        step *= 2;
+    }
+
+    const uint32_t pmin = pmin_env >= 0 ? (uint32_t) pmin_env : n_top + 1;
+
+    const uint32_t base = kpool_pad_base(n_pool);
+
+    return std::max(base, std::min(std::max((uint32_t) GGML_PAD(pmin, 64), GGML_PAD(n_pool + 1, step)), kpool_pad_base(n_pool_max)));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -657,6 +688,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
+        // the largest graph pool count: a decode-size ubatch pads its count up to this (kpool_pad)
+        st.n_pool_g    = kpool_pad_base(st.n_pool_ub);
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
@@ -801,6 +834,7 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 
     kpool_state st;
     st.n_pool_real = lay.n_pool_real;
+    st.n_pool_g    = kpool_pad_base(st.n_pool_ub);
 
     return st;
 }
@@ -887,31 +921,35 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.tree = ubatch.is_tree();
     st.tree_pools.clear();
     if (st.tree) {
-        GGML_ASSERT(by_order && ubatch.n_seqs_unq == 1 && "tree verify: one sequence, k-pools in order mode");
+        GGML_ASSERT(by_order && "tree verify: k-pools in order mode");
 
-        const llama_seq_id s  = ubatch.seq_id_unq[0];
-        const auto &       sq = lay.seqs[s];
-        const uint32_t     nt = ubatch.n_tokens;
-        const int64_t      r0 = (int64_t) sq.cells.size(); // the cells before the tree, in the layout
+        const uint32_t nt = ubatch.n_tokens;
 
-        st.tree_seq = s;
         st.tree_rank   .assign(nt, 0);
         st.tree_pool_of.assign(nt, -1);
         st.tree_cell   .assign(nt, 0);
 
+        // the rank of a root is the count of its seq's cells before the tree, in the layout
         for (uint32_t i = 0; i < nt; ++i) {
-            GGML_ASSERT(ubatch.seq_id[i][0] == s && ubatch.n_seq_id[i] == 1);
+            GGML_ASSERT(ubatch.n_seq_id[i] == 1);
+            const llama_seq_id s = ubatch.seq_id[i][0];
             st.tree_cell[i] = sinfo->idxs[i / n_tps][i % n_tps];
             const int32_t p = ubatch.tree_parent[i];
-            st.tree_rank[i] = p >= 0 ? st.tree_rank[p] + 1 : r0;
+            GGML_ASSERT(p < 0 || ubatch.seq_id[p][0] == s);
+            st.tree_rank[i] = p >= 0 ? st.tree_rank[p] + 1 : (int64_t) lay.seqs[s].cells.size();
         }
 
         for (uint32_t i = 0; i < nt; ++i) {
             if ((st.tree_rank[i] + 1) % kpool != 0) {
                 continue;
             }
+            const llama_seq_id s  = ubatch.seq_id[i][0];
+            const auto &       sq = lay.seqs[s];
+            const int64_t      r0 = (int64_t) sq.cells.size();
+
             kpool_state::tree_pool tp;
             tp.tok = (int32_t) i;
+            tp.seq = s;
             tp.row = (int64_t) sq.strm*kv_size + st.tree_cell[i];
             tp.members.resize(kpool);
             // walk back kpool members: the path to the root, then the layout's last cells
@@ -967,7 +1005,12 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // a tree ends at most a pool per token, after the pools its accepted predecessor re-pools
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq + (st.tree ? ubatch.n_tokens + ubatch.n_seqs_unq : 0);
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad_base(st.n_pool_real) - 1, n_pool_max})});
+
+    // the decode-size ubatches, whose graphs the context caches, pad the pool count further (kpool_pad); a prompt's
+    // dense selection grows with the picks, and a prompt-size graph is built anew at each ubatch anyway
+    const bool small = ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64;
+    st.n_pool_g = small ? kpool_pad(st.n_pool_ub, n_pool_max, mem->get_kpool_top()) : kpool_pad_base(st.n_pool_ub);
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -977,7 +1020,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    return kpool_cur().n_pool_g;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -986,7 +1029,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -994,7 +1037,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
 
     const uint32_t kpool = mem->get_kpool();
-    const uint32_t n_kv  = get_idx()->get_n_kv();
+    // the sentinel: the n_kv of the graph's lists (the whole cache with kv_view_all)
+    const uint32_t n_kv  = n_kv_graph > 0 ? n_kv_graph : get_idx()->get_n_kv();
+    GGML_ASSERT(n_kv >= get_idx()->get_n_kv());
 
     const auto & st  = kpool_cur();
     const auto & lay = mem->kpool_layout_get();
@@ -1007,7 +1052,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == st.n_pool_g && n_pool >= kpool_pad_base(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
@@ -1039,7 +1084,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // a cell of this ubatch, written before any read, so the padded pools read a finite K row
     int64_t dummy_cell = 0;
     if (st.tree) {
-        dummy_cell = gcell(lay.seqs[st.tree_seq], st.tree_cell[0]);
+        dummy_cell = gcell(lay.seqs[ubatch->seq_id[0][0]], st.tree_cell[0]);
     } else {
         const llama_seq_id s = ubatch->seq_id[0][0];
         const auto & sq = lay.seqs[s];
@@ -1152,7 +1197,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     std::vector<uint32_t> tree_ip(st.tree_pools.size());
     for (size_t k = 0; k < st.tree_pools.size(); ++k) {
         const auto & tp = st.tree_pools[k];
-        const auto & sq = lay.seqs[st.tree_seq];
+        const auto & sq = lay.seqs[tp.seq];
 
         GGML_ASSERT(i_new < n_new);
         for (uint32_t m = 0; m < kpool; ++m) {
@@ -1163,7 +1208,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             is_row[tp.row] = 1;
         }
         if (npos != nullptr) {
-            const auto & e = mem->get_mem_idx()->get_cells(st.tree_seq).ext_get(tp.members[0]);
+            const auto & e = mem->get_mem_idx()->get_cells(tp.seq).ext_get(tp.members[0]);
             npos[0*n_new_g + i_new] = tp.pos_first;
             npos[1*n_new_g + i_new] = e.y;
             npos[2*n_new_g + i_new] = e.x;

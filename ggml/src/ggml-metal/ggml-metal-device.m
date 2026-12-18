@@ -2084,6 +2084,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction;
         case GGML_OP_FARTHEST_POINT_SAMPLE:
             return ggml_fps_supported(op);
+        case GGML_OP_SPEC_ACCEPT:
+            return op->op_params[1] <= GGML_METAL_SPEC_ACCEPT_K1_MAX;
         case GGML_OP_NORM:
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_RMS_NORM:

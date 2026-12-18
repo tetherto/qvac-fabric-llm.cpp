@@ -555,8 +555,15 @@ bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bo
     if (other) {
         return true;
     }
-    if (tree_cells.size() != keep.size()) {
-        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens\n", __func__, keep.size());
+    // the tokens of seq_id in the last ubatch, in order: keep has one entry each
+    std::vector<size_t> own;
+    for (size_t i = 0; i < tree_seqs.size(); ++i) {
+        if (tree_seqs[i] == seq_id) {
+            own.push_back(i);
+        }
+    }
+    if (own.size() != keep.size()) {
+        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, keep.size(), seq_id);
         return false;
     }
     return true;
@@ -572,17 +579,28 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
         return true;
     }
 
-    auto & cells = v_cells[tree_strm];
-    auto & head  = v_heads[tree_strm];
-
-    for (size_t i = 0; i < keep.size(); ++i) {
-        const uint32_t idx = tree_cells[i];
-        if (!keep[i] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
-            head = std::min(head, idx);
+    std::vector<size_t> own;
+    for (size_t i = 0; i < tree_seqs.size(); ++i) {
+        if (tree_seqs[i] == seq_id) {
+            own.push_back(i);
         }
     }
 
-    tree_cells.clear();
+    auto & cells = v_cells[tree_strm];
+    auto & head  = v_heads[tree_strm];
+
+    for (size_t j = 0; j < own.size(); ++j) {
+        const uint32_t idx = tree_cells[own[j]];
+        if (!keep[j] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
+            head = std::min(head, idx);
+        }
+        tree_seqs[own[j]] = -1;
+    }
+
+    if (std::all_of(tree_seqs.begin(), tree_seqs.end(), [](llama_seq_id s) { return s < 0; })) {
+        tree_cells.clear();
+        tree_seqs.clear();
+    }
 
     return true;
 }
@@ -1326,10 +1344,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     tree_cells.clear();
+    tree_seqs .clear();
     if (ubatch.is_tree()) {
         GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens);
         tree_cells = sinfo.idxs[0];
         tree_strm  = sinfo.strm[0];
+        tree_seqs.resize(ubatch.n_tokens);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "tree verify: a token of one sequence");
+            tree_seqs[i] = ubatch.seq_id[i][0];
+        }
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -3403,6 +3427,10 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_size() const {
+    return kv->get_size();
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3417,6 +3445,14 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_all(ggml_context * ctx, int32_t il) const {
+    return kv->get_k(ctx, il, kv->get_size(), sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_all(ggml_context * ctx, int32_t il) const {
+    return kv->get_v(ctx, il, kv->get_size(), sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
@@ -3457,6 +3493,20 @@ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::get_cells(std::vector<int32_t> & cells) const {
+    const auto & sinfo = sinfos[i_cur];
+
+    cells.resize((size_t) sinfo.size()*sinfo.n_stream());
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const int64_t offs = (int64_t) sinfo.strm[s]*kv->get_size();
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            cells[(size_t) s*sinfo.size() + i] = (int32_t) (offs + sinfo.idxs[s][i]);
+        }
+    }
 }
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {

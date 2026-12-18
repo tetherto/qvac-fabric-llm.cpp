@@ -720,6 +720,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
             } break;
+        case GGML_OP_SPEC_ACCEPT:
+            {
+                n_fuse = ggml_metal_op_spec_accept(ctx, idx);
+            } break;
         case GGML_OP_OPT_STEP_ADAMW:
             {
                 n_fuse = ggml_metal_op_opt_step_adamw(ctx, idx);
@@ -3446,8 +3450,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     const bool use_batched = (ne1 > 16);
 
     if (op->src[2]) {
-        // tree windows (ggml_ssm_conv_tree)
-        GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]) && ne02 == 1);
+        // tree windows (ggml_ssm_conv_tree), a tree per sequence
+        GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]) && op->src[2]->ne[2] == ne02);
 
         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu);
 
@@ -3459,7 +3463,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 4);
 
         const int nth = 32;
-        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1) / nth, ne1, 1, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1) / nth, ne1, ne02, nth, 1, 1);
     } else if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
         int BATCH_SIZE;
@@ -3973,6 +3977,11 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_deferred(lib, op, n_norm > 0);
 
+    // GGML_METAL_GDN_TREE_Q=1: tree verify blocks from their queries carried up their paths, see
+    // kernel_gated_delta_net_deferred_impl. Off by default: the kernel is 8% faster (Qwen4-35B-A3B on an M5 Ultra, 1 x 8 rows
+    // 26.9 -> 24.6 us, 8 x 4 61.6 -> 56.4) but client t/s stayed within noise at 1/4/8 requests and greedy texts move
+    static const bool gdn_tree_q = getenv("GGML_METAL_GDN_TREE_Q") != nullptr && atoi(getenv("GGML_METAL_GDN_TREE_Q")) != 0;
+
     ggml_metal_kargs_gated_delta_net_deferred args = {
         /*.ne01  =*/ (int32_t) q->ne[1],
         /*.ne11  =*/ (int32_t) k->ne[1],
@@ -4011,6 +4020,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.nbz2     =*/ nrm_z   ? nrm_z->nb[2]   : 0,
         /*.nbo1     =*/ nrm_out ? nrm_out->nb[1] : 0,
         /*.nbo2     =*/ nrm_out ? nrm_out->nb[2] : 0,
+        /*.tree_q   =*/ gdn_tree_q ? 1 : 0,
     };
 
     int ida = 0;
@@ -7104,6 +7114,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     //    return 0;
     //}
 
+    // except for K/V row lists on the vec kernel (no KV split with lists), which reads the listed rows in place and
+    // dequantizes inline: K/V views of the whole cache (llama's kv_view_all) would reserve every cell here
+    if (op->src[5] != nullptr && ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
     const size_t k_size = ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
@@ -7144,7 +7160,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows) {
+    // the vec kernel reads the listed rows in place (the gather is for the non-vec kernel)
+    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return 0;
     }
 
@@ -7947,13 +7964,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     } else {
         // half4x4 kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
+        // tuned by the KV length the kernel loops over: with K/V row lists that is the list, not the view of the cache,
+        // which a list op may take of the whole cache (llama's kv_view_all: the >16k-cell config for 2304-entry lists)
         auto cfg = use_sparse
                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
                 : ggml_metal_tuning::fa_vec_pick(
                           props_dev->gpu_family,
                           (int) op->src[1]->type,
                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
-                          ne11, ne01);
+                          ne11_attn, ne01);
 
         int nqptg = cfg.Q; // queries per threadgroup
 
@@ -10361,6 +10380,72 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_spec_accept(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * seqs = op->src[2];
+    const ggml_tensor * a    = op->src[3];
+    const ggml_tensor * d    = op->src[6];
+
+    const int32_t mode = op->op_params[0];
+    const int32_t k1   = op->op_params[1];
+    const int32_t nb   = op->op_params[2];
+
+    GGML_ASSERT(k1 <= GGML_METAL_SPEC_ACCEPT_K1_MAX);
+
+    const int32_t n_seq = (int32_t) seqs->ne[1];
+
+    ggml_metal_kargs_spec_accept args = {
+        /*.mode       =*/ mode,
+        /*.k1         =*/ k1,
+        /*.nb         =*/ nb,
+        /*.mask_token =*/ op->op_params[3],
+        /*.n_seq      =*/ n_seq,
+        /*.n_sec      =*/ mode == GGML_SPEC_ACCEPT_POS ? (int32_t) (ggml_nelements(a)/((int64_t) nb*n_seq)) : 0,
+        /*.has_d      =*/ d != nullptr,
+        /*.n_tree     =*/ (int32_t) op->src[1]->ne[1],
+        /*.n_kv       =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[0] : 0,
+        /*.n_rows_a   =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[1] : 0,
+        /*.nba0       =*/ a ? a->nb[0] : 0,
+        /*.nba1       =*/ a ? a->nb[1] : 0,
+        /*.nba3       =*/ a ? a->nb[3] : 0,
+        /*.nbd0       =*/ d ? d->nb[0] : 0,
+        /*.nbd1       =*/ d ? d->nb[1] : 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_spec_accept(lib);
+
+    // unused sources are bound to the destination
+    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+    auto bid_or_dst = [&](const ggml_tensor * t) { return t ? ggml_metal_get_buffer_id(t) : bid_dst; };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[3]), 4);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[4]), 5);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[5]), 6);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[6]), 7);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst, 8);
+
+    if (mode == GGML_SPEC_ACCEPT_MASK) {
+        // a column of the mask a thread
+        const int nth = 256;
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_seq, (int) ((args.n_kv + nth - 1)/nth), 1, nth, 1, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_seq, 1, 1, 1, 1, 1);
+    }
 
     return 1;
 }

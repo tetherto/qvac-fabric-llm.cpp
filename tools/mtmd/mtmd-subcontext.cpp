@@ -112,6 +112,9 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
     sched = create_scheduler(max_nodes);
+    if (!sched) {
+        throw std::runtime_error("failed to create the scheduler (out of host memory)");
+    }
 }
 
 ggml_backend_sched_ptr mtmd_backends::create_scheduler(int max_nodes) {

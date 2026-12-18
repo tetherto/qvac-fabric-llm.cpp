@@ -149,6 +149,9 @@ public:
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override { return true; }
 
+    // the V cache is transposed (no flash attention): a row a value element, not a row a cell
+    bool get_v_trans() const { return v_trans; }
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     uint32_t  seq_token_count(llama_seq_id seq_id) const override;
@@ -345,9 +348,11 @@ private:
     // scratch of seq_rm: the cells of the removed positions
     std::vector<uint32_t> seq_rm_idxs;
 
-    // the cells of the tokens of the last ubatch when it was a tree, see tree_accept()
-    std::vector<uint32_t> tree_cells;
-    uint32_t              tree_strm = 0;
+    // the cells of the tokens of the last ubatch when it was a tree, and their sequences (-1 once accepted), see
+    // tree_accept(): a ubatch can hold the trees of several sequences
+    std::vector<uint32_t>     tree_cells;
+    std::vector<llama_seq_id> tree_seqs;
+    uint32_t                  tree_strm = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
@@ -442,12 +447,20 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // cells a stream
+    uint32_t get_size() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // views of all get_size() cells of the ubatch's streams, for attention that reads its cells through lists: the
+    // shape does not follow n_kv, so the graph stays reusable while the cache grows
+    ggml_tensor * get_k_all(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_all(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -471,6 +484,9 @@ public:
     std::vector<ggml_tensor *> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // the cell of each token of the current ubatch, as set_input_k_idxs writes them
+    void get_cells(std::vector<int32_t> & cells) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;

@@ -287,6 +287,16 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
+        // a deferred acceptance (llama_spec_accept_set): the rows of each sequence's accepted path, k1 a sequence, from
+        // the target's arg-max on the device (the batch's rows are placeholders)
+        if (g.spec_accept != nullptr) {
+            const auto & sh = g.spec_accept->shape;
+            GGML_ASSERT((int64_t) g.n_tokens == (int64_t) sh.k1*sh.n_seq);
+
+            ggml_tensor * rows = g.build_spec_accept(g.build_inp_spec_accept(), GGML_SPEC_ACCEPT_PATH, inp.embd_rows);
+            return ggml_get_rows(g.ctx0, g.layer_inp_src, ggml_reshape_1d(g.ctx0, rows, g.n_tokens));
+        }
+
         return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
     }
 
@@ -326,7 +336,11 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
 // a Hadamard-latent table (also the target's, borrowed) stores rotated rows; restore the primal basis
 ggml_tensor * llama_model_dflash::get_tok_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids) {
     ggml_tensor * tok_embd = get_tok_embd(g, model);
-    ggml_tensor * cur = ggml_get_rows(g.ctx0, tok_embd, ids);
+    // a deferred acceptance computes the ids on the device: read the rows there too (a host table would be read when
+    // the graph is submitted, before the ids exist)
+    ggml_tensor * table = g.spec_accept != nullptr && g.tok_embd_src != nullptr ? g.tok_embd_src : tok_embd;
+    GGML_ASSERT(table->type == tok_embd->type && ggml_are_same_shape(table, tok_embd));
+    ggml_tensor * cur = ggml_get_rows(g.ctx0, table, ids);
     if (g.hdmd) {
         if (const auto it = g.hdmd->inv.find(tok_embd); it != g.hdmd->inv.end()) {
             cur = llama_mul_mat_hadamard(g.ctx0, cur, it->second.rot);

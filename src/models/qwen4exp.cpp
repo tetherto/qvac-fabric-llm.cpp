@@ -752,7 +752,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, n_kv);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -763,18 +763,26 @@ public:
             return false;
         }
 
+        const uint32_t n_group_cur = sel_group(params.cparams, params.ubatch);
+
         bool res = true;
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
-        // the scatter mask shape follows n_kv
-        res &= n_kv              == idx->get_n_kv();
+        // the scatter mask shape follows n_kv, the lists of a whole-cache view do not (graph_n_kv)
+        res &= n_kv              == graph_n_kv(params.cparams, idx, n_group_cur);
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == n_group_cur;
 
         return res;
+    }
+
+    // the n_kv of the selection: the cells of the dense mask, or with per-token lists over a view of the whole cache
+    // (kv_view_all, the decode-size ubatches) the cache size, the sentinel of the padded and absent cells
+    static uint32_t graph_n_kv(const llama_cparams & cparams, const llama_kv_cache_context * idx, uint32_t n_group) {
+        return n_group == 1 && cparams.kv_view_all ? idx->get_size() : idx->get_n_kv();
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -829,6 +837,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
+    // the lists of the indexer cells address the attention cache cell for cell
+    GGML_ASSERT(mctx_idx->get_size() == mctx_hyb->get_attn()->get_size());
+
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
@@ -847,11 +858,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1096,9 +1107,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+    // per-token lists name cells of the whole cache with kv_view_all (llm_graph_input_kpool::graph_n_kv)
+    const bool view_all = sel_rows != nullptr && cparams.kv_view_all && sel->ne[1] == sel_rows->ne[1];
+
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = view_all ? mctx_cur->get_k_all(ctx0, il) : mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = view_all ? mctx_cur->get_v_all(ctx0, il) : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
@@ -1858,20 +1872,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 // hist state columns of each seq, then the new tokens
 //   win  : I32 [kern - 1, n_tokens] the columns of the taps 0 .. kern-2 of each token (ggml_ssm_conv_tree)
 //   tail : I32 [n_tail*n_seqs]     the last n_tail = K + hist - 1 columns of each seq, the source of its rollback windows
+// a ubatch of trees (a tree per seq, speculative verify) reads the taps along each token's path, and the window after
+// each token is the hist columns of its path that end at it, for rollback slot n_tok - 1 - t of its seq:
+//   widx : I32 [hist*n_tokens]     the window columns of each token, oldest first
+//   wdst : I32 [n_tokens]          its row in the conv states from the head cell, slot*size + seq
 class llm_graph_input_qwen4exp_ple_ragged : public llm_graph_input_i {
 public:
-    llm_graph_input_qwen4exp_ple_ragged(int64_t hist, int64_t kern, int64_t dil, int64_t K) : hist(hist), kern(kern), dil(dil), K(K) {}
+    llm_graph_input_qwen4exp_ple_ragged(int64_t hist, int64_t kern, int64_t dil, int64_t K, bool tree, int64_t size) :
+        hist(hist), kern(kern), dil(dil), K(K), tree(tree), size(size) {}
     virtual ~llm_graph_input_qwen4exp_ple_ragged() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        GGML_ASSERT(ubatch->is_ragged());
+        GGML_ASSERT(ubatch->is_ragged() && ubatch->is_tree() == tree);
 
         const int64_t n_seqs   = ubatch->n_seqs;
         const int64_t n_tokens = ubatch->n_tokens;
         const int64_t n_hist   = hist*n_seqs; // the state columns, before the tokens
         const int64_t n_tail   = K + hist - 1;
 
-        GGML_ASSERT(win->ne[1] == n_tokens && tail->ne[0] == n_tail*n_seqs);
+        GGML_ASSERT(win->ne[1] == n_tokens);
+        GGML_ASSERT(tree ? widx->ne[0] == hist*n_tokens && wdst->ne[0] == n_tokens : tail->ne[0] == n_tail*n_seqs);
 
         // the table column of padded column q of seq s (its hist state columns, then its tokens). a column before the
         // state is never read: it only fills the windows of rollbacks that the memory does not allow (k >= n_tok)
@@ -1882,37 +1902,82 @@ public:
             return (int32_t) (n_hist + ubatch->seq_off[s] + (q - hist));
         };
 
+        // one step back from padded column q of seq s, along the path of a tree: a token's parent, past the root the last
+        // state column, then the columns before it
+        auto back = [&](int64_t s, int64_t q) -> int64_t {
+            if (q < hist) {
+                return q - 1;
+            }
+            const int64_t t0 = ubatch->seq_off[s];
+            const int32_t p  = ubatch->tree_parent[t0 + q - hist];
+            GGML_ASSERT(p < 0 || (p >= t0 && p < ubatch->seq_off[s + 1]));
+            return p >= 0 ? hist + (p - t0) : hist - 1;
+        };
+
         std::vector<int32_t> w((kern - 1)*n_tokens);
-        std::vector<int32_t> t(n_tail*n_seqs);
+        std::vector<int32_t> t(tree ? 0 : n_tail*n_seqs);
+        std::vector<int32_t> wi(tree ? hist*n_tokens : 0);
+        std::vector<int32_t> wd(tree ? n_tokens : 0);
         for (int64_t s = 0; s < n_seqs; ++s) {
             const int64_t t0 = ubatch->seq_off[s];
             const int64_t nt = ubatch->seq_off[s + 1] - t0;
             for (int64_t p = 0; p < nt; ++p) {
                 for (int64_t l = 0; l < kern - 1; ++l) {
-                    w[(t0 + p)*(kern - 1) + l] = col(s, hist + p - (kern - 1 - l)*dil);
+                    const int64_t steps = (kern - 1 - l)*dil;
+                    int64_t q = hist + p - steps;
+                    if (tree) {
+                        q = hist + p;
+                        for (int64_t j = 0; j < steps; ++j) {
+                            q = back(s, q);
+                        }
+                    }
+                    w[(t0 + p)*(kern - 1) + l] = col(s, q);
+                }
+                if (tree) {
+                    GGML_ASSERT(nt <= K && "tree verify: a rollback slot per token");
+                    int64_t q = hist + p;
+                    for (int64_t j = hist - 1; j >= 0; --j) {
+                        wi[(t0 + p)*hist + j] = col(s, q);
+                        q = back(s, q);
+                    }
+                    wd[t0 + p] = (int32_t) ((nt - 1 - p)*size + s);
                 }
             }
-            for (int64_t i = 0; i < n_tail; ++i) {
-                t[s*n_tail + i] = col(s, hist + nt - n_tail + i);
+            if (!tree) {
+                for (int64_t i = 0; i < n_tail; ++i) {
+                    t[s*n_tail + i] = col(s, hist + nt - n_tail + i);
+                }
             }
         }
 
-        ggml_backend_tensor_set(win,  w.data(), 0, ggml_nbytes(win));
-        ggml_backend_tensor_set(tail, t.data(), 0, ggml_nbytes(tail));
+        ggml_backend_tensor_set(win, w.data(), 0, ggml_nbytes(win));
+        if (tree) {
+            ggml_backend_tensor_set(widx, wi.data(), 0, ggml_nbytes(widx));
+            ggml_backend_tensor_set(wdst, wd.data(), 0, ggml_nbytes(wdst));
+        } else {
+            ggml_backend_tensor_set(tail, t.data(), 0, ggml_nbytes(tail));
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        return params.ubatch.is_ragged() && win->ne[1] == (int64_t) params.ubatch.n_tokens &&
+        if (!params.ubatch.is_ragged() || params.ubatch.is_tree() != tree || win->ne[1] != (int64_t) params.ubatch.n_tokens) {
+            return false;
+        }
+        return tree ? widx->ne[0] == hist*(int64_t) params.ubatch.n_tokens :
             tail->ne[0] == (K + hist - 1)*(int64_t) params.ubatch.n_seqs;
     }
 
     ggml_tensor * win  = nullptr;
     ggml_tensor * tail = nullptr;
+    ggml_tensor * widx = nullptr;
+    ggml_tensor * wdst = nullptr;
 
     const int64_t hist;
     const int64_t kern;
     const int64_t dil;
     const int64_t K;
+    const bool    tree;
+    const int64_t size; // cells of the conv states
 };
 
 ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
@@ -1928,19 +1993,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
     const int64_t n_seqs   = ubatch.n_seqs;
     const int64_t K        = (int64_t) cparams.n_rs_seq + 1;
     const int64_t n_tail   = K + hist - 1;
+    const bool    tree     = ubatch.is_tree();
+    const int64_t size     = (int64_t) mctx_cur->get_size();
 
-    GGML_ASSERT(cparams.n_rs_seq > 0 && !ubatch.is_tree());
+    GGML_ASSERT(cparams.n_rs_seq > 0);
 
     ggml_tensor * conv_states_all = mctx_cur->get_p_l(il);
     GGML_ASSERT(hist * channels == conv_states_all->ne[0]);
 
     // the tables depend on the ubatch and the hparams only, so the PLE layers share them
     if (ple_ragged == nullptr) {
-        auto * inp_r = new llm_graph_input_qwen4exp_ple_ragged(hist, kern, dil, K);
-        inp_r->win  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kern - 1, n_tokens);
-        inp_r->tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tail*n_seqs);
+        auto * inp_r = new llm_graph_input_qwen4exp_ple_ragged(hist, kern, dil, K, tree, size);
+        inp_r->win = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kern - 1, n_tokens);
         ggml_set_input(inp_r->win);
-        ggml_set_input(inp_r->tail);
+        if (tree) {
+            inp_r->widx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, hist*n_tokens);
+            inp_r->wdst = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(inp_r->widx);
+            ggml_set_input(inp_r->wdst);
+        } else {
+            inp_r->tail = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tail*n_seqs);
+            ggml_set_input(inp_r->tail);
+        }
         res->add_input(llm_graph_input_ptr(inp_r));
         ple_ragged = inp_r;
     }
@@ -1968,6 +2042,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
     }
     ggml_tensor * conv_out = ggml_ssm_conv_tree(ctx0, sx, w2, inp_r->win); // [channels, n_tokens, 1]
 
+    const size_t row_size  = conv_states_all->nb[1];
+    const size_t cell_offs = mctx_cur->get_head()*row_size;
+
+    if (tree) {
+        // the window after each token, gathered from the table, into its row of the conv states: slot*size + seq from the
+        // head cell, a view of the slot-cell rows of hist columns per channel
+        ggml_tensor * idx  = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, inp_r->widx, hist*n_tokens, 1), hist*n_tokens, channels, 1, 1);
+        ggml_tensor * cols = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, sx, 1, sx->ne[0], channels, 1), idx); // [1, hist*n_tokens, channels, 1]
+        cb(cols, "ple_conv_windows", il);
+
+        ggml_tensor * windows = ggml_reshape_3d(ctx0, cols, hist, n_tokens, channels);
+
+        ggml_tensor * rows = ggml_view_3d(ctx0, conv_states_all,
+                hist, (K - 1)*size + n_seqs, channels,
+                row_size, ggml_row_size(conv_states_all->type, hist),
+                cell_offs);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, rows, windows, inp_r->wdst));
+
+        return conv_out;
+    }
+
     // the rollback windows: window w of a seq is the tail columns [w, w + hist), the window after its token
     // n_tok - K + w, rollback slot K - 1 - w (see build_conv_state_store)
     ggml_tensor * idx = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, inp_r->tail, n_tail*n_seqs, 1), n_tail*n_seqs, channels, 1, 1);
@@ -1977,9 +2073,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_conv_ragged(
     const size_t es = ggml_element_size(tail);
     ggml_tensor * windows = ggml_view_4d(ctx0, tail, hist, K, channels, n_seqs,
             es, n_tail*n_seqs*es, n_tail*es, 0);
-
-    const size_t row_size  = conv_states_all->nb[1];
-    const size_t cell_offs = mctx_cur->get_head()*row_size;
 
     ggml_tensor * slots = ggml_view_4d(ctx0, conv_states_all,
             hist, K, channels, n_seqs,

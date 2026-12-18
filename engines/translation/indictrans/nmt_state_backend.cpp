@@ -66,6 +66,10 @@ static bool nmt_sched_graph_init(
 
   sched = ggml_backend_sched_new(
       backends.data(), nullptr, backends.size(), NMT_MAX_NODES, false, true);
+  if (sched == nullptr) {
+    // out of host memory for the scheduler's arrays
+    return false;
+  }
 
   meta.resize(ggml_tensor_overhead() * NMT_MAX_NODES + ggml_graph_overhead());
 

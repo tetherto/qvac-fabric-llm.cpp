@@ -367,7 +367,9 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
-    std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = all)
+    std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = the default:
+                                       // the Qwen subset for a 248320-token vocabulary, else all)
+    bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
 
     common_params_model mparams;
 
@@ -410,8 +412,9 @@ struct common_params_speculative_ngram_cache {
 // LLAMA_SPEC_TREE and LLAMA_SPEC_TREE_N, read once by common_spec_tree_env_get(). Experimental (the tree verify of DFlash2
 // drafts), with no CLI options yet; a value that is not an integer is ignored with a warning
 struct common_spec_tree_env {
-    int32_t mode = -1; // LLAMA_SPEC_TREE: > 0 a lone greedy slot drafts a tree where the target verifies trees
-                       // (llama_tree_verify_supported), 0 never, -1 (unset or negative) never
+    int32_t mode = -1; // LLAMA_SPEC_TREE: > 0 tree drafts where the target verifies trees (llama_tree_verify_supported),
+                       // 0 never, -1 (unset or negative) the server's default: also only where the drafter grows trees
+                       // (DFlash2) and the deferred gdn commit verifies them (llama_memory_gdn_tree)
     int32_t n    = 0;  // LLAMA_SPEC_TREE_N: the nodes of a tree, 0 (unset or negative): as many as the chain's draft
 };
 
@@ -455,9 +458,9 @@ struct common_params_speculative {
             return 0u;
         }
 
-        // a tree draft (LLAMA_SPEC_TREE=1) of LLAMA_SPEC_TREE_N nodes needs a rollback slot per node
+        // a tree draft of LLAMA_SPEC_TREE_N nodes needs a rollback slot per node (trees are off with LLAMA_SPEC_TREE=0)
         const common_spec_tree_env & tree = common_spec_tree_env_get();
-        const int32_t n_tree = tree.mode > 0 ? tree.n : 0;
+        const int32_t n_tree = tree.mode != 0 ? tree.n : 0;
 
         return (uint32_t) std::max<int32_t>(draft.n_max, n_tree);
     }

@@ -37,6 +37,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// true if every drafter of spec can draft a tree for a caller that asks for one (result_parents): DFlash2
+bool common_speculative_drafts_trees(const common_speculative * spec);
+
 // draft-dflash, draft-dflash2 and draft-lilicorr draft n_max_dflash tokens unless n_max is explicit or the draft has a Markov
 // head (DSpark); call once the spec types and the draft model path are final
 void common_speculative_set_default_n_max(common_params_speculative & spec);
@@ -67,6 +70,22 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
 // common_speculative_process for the rows rows[i] of the target's last batch instead of rows 0 .. batch.size() - 1, e.g.
 // the accepted path of a tree verify
 bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows);
+
+// a sequence's tree in the target batch just submitted, see common_speculative_draft_deferred
+struct common_speculative_deferred_seq {
+    llama_seq_id seq_id;
+    int32_t      root;   // target batch row of the token sampled before the tree
+    int32_t      n_rows; // the root and the nodes, consecutive rows
+    llama_pos    pos;    // the root's position
+};
+
+// greedy trees in the target batch just submitted (tree: token and parent row of each target batch row, -1 at a root):
+// the drafter injects each accepted path and drafts the next block (n_draft tokens) from the target's arg-max on the
+// device, queued behind the target batch with no host step between them (llama_spec_accept_set). The next
+// common_speculative_draft() reads those drafts instead of decoding. The caller removes the draft context's cells past
+// each accepted path, and does not inject the paths itself. Returns false when the drafter cannot (nothing submitted)
+bool common_speculative_draft_deferred(common_speculative * spec, const std::vector<common_speculative_deferred_seq> & seqs,
+        const std::vector<int32_t> & tree, int32_t n_draft);
 
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
@@ -119,8 +138,9 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-    // tree drafts (LLAMA_SPEC_TREE=1, DFlash2 greedy): set to receive the parent of each token of result, an index into
-    // result or -1 for the token after id_last. Tokens come by depth (positions pos0 + 1 + depth). Left empty for a chain
+    // tree drafts (DFlash2 greedy, unless LLAMA_SPEC_TREE=0): set to receive the parent of each token of result, an
+    // index into result or -1 for the token after id_last. Tokens come by depth (positions pos0 + 1 + depth). Left empty
+    // for a chain
     std::vector<int32_t> * result_parents = nullptr;
 
     // tree drafts: set to receive the estimate that the target accepts each token's path (see common_speculative_lattice_tree)

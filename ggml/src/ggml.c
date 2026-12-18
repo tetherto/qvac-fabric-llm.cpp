@@ -1233,9 +1233,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "ROPE_FLUX",
     "FARTHEST_POINT_SAMPLE",
+    "SPEC_ACCEPT",
 };
 
-static_assert(GGML_OP_COUNT == 132, "GGML_OP_COUNT != 132");
+static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1384,9 +1385,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "rope_flux(x,pe)",
     "farthest_point_sample(x)",
+    "spec_accept(argmax,tree,seqs)",
 };
 
-static_assert(GGML_OP_COUNT == 132, "GGML_OP_COUNT != 132");
+static_assert(GGML_OP_COUNT == 133, "GGML_OP_COUNT != 133");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6231,6 +6233,86 @@ struct ggml_tensor * ggml_lstm_cell_masked(
     return ggml_lstm_cell_impl(ctx, gates, hc_prev, mask, hc_prev->ne[0]/GGML_LSTM_N_OUTS);
 }
 
+// ggml_spec_accept
+
+struct ggml_tensor * ggml_spec_accept(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * argmax,
+        struct ggml_tensor  * tree,
+        struct ggml_tensor  * seqs,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * d,
+        enum ggml_spec_accept_mode mode,
+        int32_t               k1,
+        int32_t               nb,
+        int32_t               mask_token) {
+    GGML_ASSERT(argmax->type == GGML_TYPE_I32 && ggml_is_contiguous(argmax));
+    GGML_ASSERT(tree->type   == GGML_TYPE_I32 && ggml_is_contiguous(tree) && tree->ne[0] == 2);
+    GGML_ASSERT(seqs->type   == GGML_TYPE_I32 && ggml_is_contiguous(seqs) && seqs->ne[0] == 2);
+    GGML_ASSERT(tree->ne[1] >= 1 && tree->ne[1] <= INT32_MAX && ggml_nelements(argmax) >= tree->ne[1]);
+    GGML_ASSERT(k1 >= 1 && nb >= 1);
+
+    const int64_t n_seq = seqs->ne[1];
+
+    struct ggml_tensor * result = NULL;
+
+    switch (mode) {
+        case GGML_SPEC_ACCEPT_PATH:
+            result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k1, n_seq);
+            break;
+        case GGML_SPEC_ACCEPT_TOKENS:
+            result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nb, n_seq);
+            break;
+        case GGML_SPEC_ACCEPT_POS:
+            GGML_ASSERT(a != NULL && a->type == GGML_TYPE_I32 && ggml_is_contiguous(a));
+            GGML_ASSERT(ggml_nelements(a) % (nb*n_seq) == 0 && ggml_nelements(a)/(nb*n_seq) <= 4);
+            result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(a));
+            break;
+        case GGML_SPEC_ACCEPT_CELLS:
+            GGML_ASSERT(a != NULL && a->type == GGML_TYPE_I64 && ggml_is_contiguous(a) && ggml_nelements(a) == nb*n_seq);
+            GGML_ASSERT(b != NULL && b->type == GGML_TYPE_I32 && ggml_is_contiguous(b) && b->ne[0] == k1 && b->ne[1] == n_seq);
+            result = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nb*n_seq);
+            break;
+        case GGML_SPEC_ACCEPT_MASK:
+            GGML_ASSERT(a != NULL && a->type == GGML_TYPE_F16);
+            GGML_ASSERT(b != NULL && b->type == GGML_TYPE_I32 && ggml_is_contiguous(b) && b->ne[0] == k1 && b->ne[1] == n_seq);
+            GGML_ASSERT(c != NULL && c->type == GGML_TYPE_I64 && ggml_is_contiguous(c) && ggml_nelements(c) == nb*n_seq);
+            if (d != NULL) {
+                // one cell list (slice) a sequence, its nb rows
+                GGML_ASSERT(d->type == GGML_TYPE_I32 && d->ne[0] == a->ne[0] && d->ne[1] == n_seq);
+                GGML_ASSERT(a->ne[1] == nb && a->ne[2] == 1 && a->ne[3] == n_seq);
+            } else {
+                GGML_ASSERT(a->ne[1] >= nb*n_seq && a->ne[2] == 1 && a->ne[3] == 1);
+            }
+            // a copy of the mask with the entries of the sequences' lists set (not in place: a backend may read a copy
+            // of the mask input, made for its split)
+            GGML_ASSERT(ggml_is_contiguous(a));
+            result = ggml_new_tensor(ctx, a->type, GGML_MAX_DIMS, a->ne);
+            break;
+        case GGML_SPEC_ACCEPT_RESULT:
+            result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_seq);
+            break;
+        default:
+            GGML_ABORT("unknown spec accept mode");
+    }
+
+    const int32_t params[] = { (int32_t) mode, k1, nb, mask_token };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_SPEC_ACCEPT;
+    result->src[0] = argmax;
+    result->src[1] = tree;
+    result->src[2] = seqs;
+    result->src[3] = a;
+    result->src[4] = b;
+    result->src[5] = c;
+    result->src[6] = d;
+
+    return result;
+}
+
 // ggml_tdt_step
 
 struct ggml_tensor * ggml_tdt_step(
@@ -6694,17 +6776,17 @@ struct ggml_tensor * ggml_ssm_conv_tree(
     GGML_ASSERT(ggml_is_3d(sx));
     GGML_ASSERT(ggml_is_matrix(c));
     GGML_ASSERT(win->type == GGML_TYPE_I32);
-    GGML_ASSERT(sx->ne[2] == 1);
 
     const int64_t d_conv  = c->ne[0];
     const int64_t d_inner = c->ne[1];
-    const int64_t n_t     = win->ne[1];
+    const int64_t n_t     = win->ne[1]; // tokens per sequence
+    const int64_t n_s     = sx->ne[2];
 
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(sx->ne[0] >= d_conv - 1 + n_t);
-    GGML_ASSERT(win->ne[0] == d_conv - 1 && ggml_is_contiguous(win));
+    GGML_ASSERT(win->ne[0] == d_conv - 1 && win->ne[2] == n_s && win->ne[3] == 1 && ggml_is_contiguous(win));
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, 1);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
 
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;

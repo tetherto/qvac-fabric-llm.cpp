@@ -1638,3 +1638,151 @@ kernel void kernel_shexp_gate_f32(
         dst4[i] = moe4[i] + sh4[i]*g;
     }
 }
+
+// GGML_OP_SPEC_ACCEPT, see ggml_compute_forward_spec_accept
+static inline int32_t spec_accept_walk(
+        device const int32_t * am,
+        device const int32_t * tr,
+        int32_t n_tree,
+        int32_t root,
+        int32_t n_rows,
+        int32_t k1,
+        thread int32_t * path,
+        thread int32_t & next) {
+    root   = clamp(root, 0, n_tree - 1);
+    n_rows = clamp(n_rows, 1, n_tree - root);
+    int32_t len = 1;
+    int32_t cur = root;
+    path[0] = root;
+    while (len < k1) {
+        const int32_t tok = am[cur];
+        int32_t child = -1;
+        for (int32_t r = root + 1; r < root + n_rows; ++r) {
+            if (tr[2*r + 1] == cur && tr[2*r + 0] == tok) {
+                child = r;
+                break;
+            }
+        }
+        if (child < 0) {
+            break;
+        }
+        path[len++] = child;
+        cur = child;
+    }
+    next = am[cur];
+    return len;
+}
+
+kernel void kernel_spec_accept(
+        constant ggml_metal_kargs_spec_accept & args,
+        device const int32_t * am,
+        device const int32_t * tr,
+        device const int32_t * sq,
+        device const char    * a,
+        device const char    * b,
+        device const char    * c,
+        device const char    * d,
+        device       char    * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint   tiitg[[thread_index_in_threadgroup]],
+        uint3    ntg[[threads_per_threadgroup]]) {
+    const int32_t s = tgpig.x;
+
+    int32_t path[GGML_METAL_SPEC_ACCEPT_K1_MAX];
+    int32_t next = 0;
+    const int32_t len = spec_accept_walk(am, tr, args.n_tree, sq[2*s + 0], sq[2*s + 1], args.k1, path, next);
+
+    const int32_t k1 = args.k1;
+    const int32_t nb = args.nb;
+
+    switch (args.mode) {
+        case 0: // PATH
+            {
+                device int32_t * out = (device int32_t *) dst + s*k1;
+                for (int32_t k = 0; k < k1; ++k) {
+                    out[k] = path[min(k, len - 1)];
+                }
+            } break;
+        case 1: // TOKENS
+            {
+                device int32_t * out = (device int32_t *) dst + s*nb;
+                out[0] = next;
+                for (int32_t i = 1; i < nb; ++i) {
+                    out[i] = args.mask_token;
+                }
+            } break;
+        case 2: // POS
+            {
+                const int64_t n_tok = (int64_t) nb*args.n_seq;
+                device const int32_t * src = (device const int32_t *) a;
+                device       int32_t * out = (device int32_t *) dst;
+                for (int32_t sec = 0; sec < args.n_sec; ++sec) {
+                    for (int32_t i = 0; i < nb; ++i) {
+                        const int64_t r = sec*n_tok + (int64_t) s*nb + i;
+                        out[r] = sec < 3 ? src[r] - k1 + len : src[r];
+                    }
+                }
+            } break;
+        case 3: // CELLS
+            {
+                device const int64_t * ub  = (device const int64_t *) a;
+                device const int32_t * inj = (device const int32_t *) b;
+                device       int64_t * out = (device int64_t *) dst;
+                for (int32_t i = 0; i < nb; ++i) {
+                    const int32_t j = len + i;
+                    out[s*nb + i] = j < k1 ? (int64_t) inj[s*k1 + j] : ub[s*nb + j - k1];
+                }
+            } break;
+        case 4: // MASK: a copy of the mask, the entries of the sequence's list cells set
+            {
+                const int64_t col = (int64_t) tgpig.y*ntg.x + tiitg;
+                if (col >= args.n_kv) {
+                    return;
+                }
+                // this sequence's rows of the column (the last one also the mask's rows past the batch)
+                {
+                    const int64_t slice = args.has_d ? s : 0;
+                    const int64_t r0    = args.has_d ? 0 : (int64_t) s*nb;
+                    const int64_t r1    = args.has_d ? nb : (s == args.n_seq - 1 ? args.n_rows_a : (int64_t) (s + 1)*nb);
+                    for (int64_t r = r0; r < r1; ++r) {
+                        const uint64_t off = col*args.nba0 + r*args.nba1 + slice*args.nba3;
+                        *(device half *) (dst + off) = *(device const half *) (a + off);
+                    }
+                }
+                const int64_t cell = args.has_d ? (int64_t) *(device const int32_t *) (d + col*args.nbd0 + s*args.nbd1) : col;
+                if (cell < 0) {
+                    return;
+                }
+                device const int32_t * inj = (device const int32_t *) b;
+                device const int64_t * ub  = (device const int64_t *) c;
+                int32_t j = -1;
+                for (int32_t q = 0; q < k1 && j < 0; ++q) {
+                    if (inj[s*k1 + q] == cell) {
+                        j = q;
+                    }
+                }
+                for (int32_t q = 0; q < nb && j < 0; ++q) {
+                    if (ub[s*nb + q] == cell) {
+                        j = k1 + q;
+                    }
+                }
+                if (j < 0) {
+                    return;
+                }
+                for (int32_t i = 0; i < nb; ++i) {
+                    const int64_t row   = args.has_d ? i : (int64_t) s*nb + i;
+                    const int64_t slice = args.has_d ? s : 0;
+                    device half * m = (device half *) (dst + col*args.nba0 + row*args.nba1 + slice*args.nba3);
+                    *m = j <= len + i ? 0.0h : -INFINITY;
+                }
+            } break;
+        case 5: // RESULT
+            {
+                device int32_t * out = (device int32_t *) dst + 2*s;
+                out[0] = len;
+                out[1] = next;
+            } break;
+        default:
+            break;
+    }
+}

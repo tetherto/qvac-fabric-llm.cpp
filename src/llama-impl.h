@@ -81,8 +81,14 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
     return res;
 }
 
-// Prefetch the host pages needed to gather these rows.
+// Prefetch the host pages needed to gather these rows, the ones not known to be resident.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
+
+// Find which pages of the tensor are resident, once its data is in place (llama_prefetch_rows does it on first use otherwise).
+void llama_prefetch_rows_init(const ggml_tensor * tensor);
+
+// Drop what the gathers of the tensor know of its pages (the model that owns it is freed).
+void llama_prefetch_rows_release(const ggml_tensor * tensor);
 
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);

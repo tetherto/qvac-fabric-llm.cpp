@@ -565,6 +565,11 @@ static bool whisper_sched_graph_init(struct whisper_sched & allocr, std::vector<
     auto & meta  = allocr.meta;
 
     sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), WHISPER_MAX_NODES, false, true);
+    if (sched == nullptr) {
+        // ggml_backend_sched_new returns NULL when its host arrays cannot be allocated
+        WHISPER_LOG_ERROR("%s: failed to create the scheduler\n", __func__);
+        return false;
+    }
 
     meta.resize(ggml_tensor_overhead()*WHISPER_MAX_NODES + ggml_graph_overhead());
 
@@ -598,6 +603,11 @@ static bool whisper_sched_graph_measure(struct whisper_sched & allocr, std::vect
     auto & meta  = allocr.meta;
 
     sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), WHISPER_MAX_NODES, false, true);
+    if (sched == nullptr) {
+        // ggml_backend_sched_new returns NULL when its host arrays cannot be allocated
+        WHISPER_LOG_ERROR("%s: failed to create the scheduler\n", __func__);
+        return false;
+    }
 
     meta.resize(ggml_tensor_overhead()*WHISPER_MAX_NODES + ggml_graph_overhead());
 

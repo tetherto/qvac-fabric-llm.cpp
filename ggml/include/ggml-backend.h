@@ -384,6 +384,7 @@ extern "C" {
     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+    // returns NULL if the host arrays (sized by graph_size) cannot be allocated
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
@@ -392,6 +393,10 @@ extern "C" {
     // Returns false for incompatible or unsupported scheduler layouts, or if dst is already allocated.
     // Buffers with reset callbacks are unsupported because reset can invalidate another graph's tensor extras.
     GGML_API bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_backend_sched_t src);
+
+    // Give dst the debug settings of src (GGML_SCHED_DEBUG, GGML_SCHED_DEBUG_REALLOC), which a scheduler reads from the
+    // environment when it is created, for a scheduler made later to run some of src's graphs
+    GGML_API void ggml_backend_sched_copy_debug(ggml_backend_sched_t dst, ggml_backend_sched_t src);
 
     // Initialize backend buffers from a measure graph
     GGML_API bool                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);

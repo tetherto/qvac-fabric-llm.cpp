@@ -108,6 +108,16 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_argmax_dev()    const { return argmax_dev; }
+    ggml_tensor * get_tok_embd_dev()  const { return tok_embd_dev; }
+    int32_t       get_argmax_dev_rows() const { return argmax_dev_rows; }
+
+    bool set_argmax_dev(bool value);
+
+    // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()
+    bool spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
+            int32_t k1, int32_t nb, llama_token mask_token);
+    void spec_accept_clear();
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
@@ -322,9 +332,11 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size (of the kind reserve_lists asks for)
+    // keep_cache: only the main scheduler's previous graphs are dropped; the graph cache and the embd stream keep theirs,
+    // which stay valid while the shared compute buffers do not grow (the caller checks)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool ragged = false);
+        bool ragged = false, bool keep_cache = false);
 
     // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches, of those that take the QSA
     // row lists (or the others)
@@ -479,6 +491,10 @@ private:
         std::map<llama_seq_id, llama_sampler *> samplers;
         std::set<llama_seq_id>                  paused;
 
+        // the graph built last with the samplers (llm_graph_params::samplers_graph); the const graph_params() hands
+        // out its address
+        mutable const llm_graph_result * graph = nullptr;
+
         // row strides of the buffers below, from the reserve graph: zero before the first reserve
         llm_sampling_row_size row_size;
 
@@ -609,11 +625,85 @@ private:
     bool embd_stream_enabled   = false;
     bool ubatch_on_embd_stream = false;
 
+    // small ubatches of the main scheduler keep the graph of their shape allocated: each entry has its own scheduler,
+    // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
+    // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
+    // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
+    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    // the shape that selects an entry; its graph is reused only if res->can_reuse() agrees
+    struct graph_cache_key {
+        uint32_t n_tokens   = 0;
+        uint32_t n_outputs  = 0;
+        uint32_t n_seqs_unq = 0;
+        bool     ragged     = false;
+        bool     token      = false;
+        bool     embd       = false;
+
+        bool operator==(const graph_cache_key & o) const {
+            return n_tokens == o.n_tokens && n_outputs == o.n_outputs && n_seqs_unq == o.n_seqs_unq &&
+                   ragged == o.ragged && token == o.token && embd == o.embd;
+        }
+    };
+
+    // defaults: with Metal layers, ubatches of up to 64 tokens (verify batches: tree or chain drafts of up to 8 slots at the
+    // sizes n-auto picks there), 16 shapes (the decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near
+    // a round's end)
+    static constexpr uint32_t graph_cache_tokens_metal = 64;
+    static constexpr uint32_t graph_cache_n_default    = 16;
+
+    struct graph_cache_entry {
+        graph_cache_key        key;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        bool                   active   = false; // res holds the graph allocated in sched
+        uint64_t               last_use = 0;
+    };
+
+    std::vector<graph_cache_entry> graph_cache;
+
+    uint32_t graph_cache_tokens = 0;
+    uint32_t graph_cache_n      = graph_cache_n_default;
+    uint64_t graph_cache_tick   = 0;
+
+    // LLAMA_LOG_DEBUG counts of graph_cache_get: a shape found, a new entry, an entry replaced, a ubatch too large
+    uint64_t graph_cache_n_hit   = 0;
+    uint64_t graph_cache_n_miss  = 0;
+    uint64_t graph_cache_n_evict = 0;
+    uint64_t graph_cache_n_large = 0;
+
+    // the scheduler of the cache entry that computed the last ubatch, nullptr for the main scheduler or the embd stream
+    ggml_backend_sched_t sched_cache_ub = nullptr;
+
+    // the entry for the shape of ubatch, nullptr if it does not use the cache
+    graph_cache_entry * graph_cache_get(const llama_ubatch & ubatch);
+
+    // drop the entries (before the main scheduler or its buffers change), or forget their graphs
+    void graph_cache_clear();
+    void graph_cache_reset();
+
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // device buffer with the arg-max of a batch whose rows are all outputs (llama_set_argmax_dev), [n_batch]
+    ggml_context_ptr        ctx_argmax_dev;
+    ggml_backend_buffer_ptr buf_argmax_dev;
+    ggml_tensor *           argmax_dev      = nullptr;
+    int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
+
+    // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
+    // table itself, or a device buffer over the host memory of the table (no copy)
+    ggml_context_ptr        ctx_tok_embd_dev;
+    ggml_backend_buffer_ptr buf_tok_embd_dev;
+    ggml_tensor *           tok_embd_dev = nullptr;
+
+    // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
+    llama_spec_accept_state spec_accept;
+
+    // records the cells of the inject batch of a deferred acceptance
+    void spec_accept_capture(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

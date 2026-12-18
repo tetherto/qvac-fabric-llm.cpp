@@ -559,13 +559,17 @@ static bool llm_graph_rs_moved_match(const llm_graph_input_rs * inp, const llama
 }
 
 int32_t llm_graph_input_tree::col_back(const llama_ubatch & ubatch, int64_t n_hist, int64_t t, int32_t steps) {
-    // a column index e >= n_hist is the token e - n_hist; one step back is its parent, or past the root the last history
-    // column, then the columns before it
-    int64_t e = n_hist + t;
+    // the seq of the token and its first ubatch index: the seqs of a tree ubatch come one after another
+    const int64_t t0 = t - t % (int64_t) ubatch.n_seq_tokens;
+
+    // a column index e >= n_hist is the seq's token e - n_hist; one step back is its parent, or past the root the last
+    // history column, then the columns before it
+    int64_t e = n_hist + (t - t0);
     for (int32_t j = 0; j < steps; ++j) {
         if (e >= n_hist) {
-            const int32_t p = ubatch.tree_parent[e - n_hist];
-            e = p >= 0 ? n_hist + p : n_hist - 1;
+            const int32_t p = ubatch.tree_parent[t0 + e - n_hist];
+            GGML_ASSERT(p < 0 || (p >= t0 && p < t0 + (int64_t) ubatch.n_seq_tokens));
+            e = p >= 0 ? n_hist + (p - t0) : n_hist - 1;
         } else {
             e -= 1;
         }
@@ -589,7 +593,7 @@ void llm_graph_input_tree::set_input(const llama_ubatch * ubatch) {
         if (!c.t->buffer) {
             continue;
         }
-        GGML_ASSERT(c.t->ne[1] == n_tokens);
+        GGML_ASSERT(c.t->ne[1]*c.t->ne[2] == n_tokens && c.t->ne[1] == (int64_t) ubatch->n_seq_tokens);
         const int64_t n_steps = (int64_t) c.steps.size();
         data.resize(n_steps*n_tokens);
         for (int64_t t = 0; t < n_tokens; ++t) {
@@ -619,7 +623,11 @@ ggml_tensor * llm_graph_context::build_inp_slot_rev() const {
 }
 
 bool llm_graph_input_tree::can_reuse(const llm_graph_params & params) {
-    return params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens;
+    bool res = params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens;
+    for (const auto & c : tables) {
+        res = res && c.t->ne[1] == (int64_t) params.ubatch.n_seq_tokens && c.t->ne[2] == (int64_t) params.ubatch.n_seqs;
+    }
+    return res;
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
@@ -1347,7 +1355,13 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    // a mask that no layer reads stays unallocated (qwen4exp: every attention layer attends through its QSA lists),
+    // and its shape, which follows n_kv, would rebuild the graph each 256 cells for nothing
+    const auto & mask = inp_attn->self_attn_mask;
+    const bool mask_unused = mask.raw->buffer == nullptr && (mask.rows == nullptr || mask.rows->buffer == nullptr);
+    if (!mask_unused) {
+        res &= can_reuse_attn_mask(mask, mctx->get_attn(), params.ubatch, params.cparams);
+    }
 
     res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
@@ -1566,6 +1580,12 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+    // a sampler with inputs sets those of the graph built last with it, which may be another graph of the context: an
+    // entry of the graph cache, the reserve or the embd stream
+    if (has_inputs && params.samplers_graph && *params.samplers_graph != params.res) {
+        return false;
+    }
+
     if (samplers.size() != params.samplers.size() || samplers_paused != params.samplers_paused) {
         return false;
     }
@@ -1780,8 +1800,13 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    argmax_dev       (params.argmax_dev),
+    argmax_src       (params.argmax_src),
+    tok_embd_src     (params.tok_embd_src),
+    spec_accept      (params.spec_accept_shape.n_seq > 0 ? params.spec_accept : nullptr),
     samplers         (params.samplers),
     samplers_paused  (params.samplers_paused),
+    samplers_graph   (params.samplers_graph),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -3604,7 +3629,7 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    ggml_tensor * kq_mask = inp->self_attn_mask.raw;
+    ggml_tensor * kq_mask = inp->get_kq_mask();
     const auto & kv_rows  = inp->self_attn_mask.rows;
 
     // trim the mask to the KV length (not needed for the kv_rows path, there the mask follows the row list)
@@ -3981,7 +4006,7 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
+    const auto & kq_mask = is_swa ? inp->get_kq_mask_swa()        : inp->get_kq_mask();
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
 
     return build_attn_iswa_impl(*this, inp, wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, kq_mask, kv_rows, sinks, v_mla, kq_scale, il);
@@ -4439,7 +4464,8 @@ ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vect
         }
     }
 
-    ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, (int64_t) steps.size(), n_tokens);
+    GGML_ASSERT((int64_t) ubatch.n_seq_tokens*ubatch.n_seqs == n_tokens && "tree verify: the equal split");
+    ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_I32, (int64_t) steps.size(), ubatch.n_seq_tokens, ubatch.n_seqs);
     ggml_set_input(t);
     ggml_set_name(t, "tree_cols");
     inp->tables.push_back({ n_hist, steps, t });
@@ -4456,8 +4482,9 @@ ggml_tensor * llm_graph_context::build_tree_cols_rep(int64_t n_hist, const std::
         }
     }
 
-    ggml_tensor * flat = ggml_reshape_3d(ctx0, cols, ggml_nelements(cols), 1, 1);
-    ggml_tensor * rep  = ggml_repeat_4d(ctx0, flat, ggml_nelements(cols), n_rep, 1, 1);
+    // [steps*n_seq_tokens, n_rep, n_seqs]: the GET_ROWS indices of each seq, repeated for its rows
+    ggml_tensor * flat = ggml_reshape_3d(ctx0, cols, cols->ne[0]*cols->ne[1], 1, cols->ne[2]);
+    ggml_tensor * rep  = ggml_repeat_4d(ctx0, flat, flat->ne[0], n_rep, flat->ne[2], 1);
     cb(rep, "tree_cols_rep", -1);
     tree_cols_rep.emplace_back(cols, rep);
 
@@ -4528,9 +4555,10 @@ void llm_graph_context::build_conv_state_store(
     }
 
     if (ubatch.is_tree()) {
-        // the window after token t is the n_cols columns of its path that end at it, in slot n - 1 - t: a GET_ROWS of single
-        // columns (the backends fuse it with the conv, see ggml_ssm_conv_tree)
-        GGML_ASSERT(n_seqs == 1 && n <= (int64_t) cparams.n_rs_seq + 1 && "tree verify: one sequence, a rollback slot per token");
+        // the window after token t is the n_cols columns of its path that end at it, in slot n - 1 - t of its seq's cell: a
+        // GET_ROWS of single columns (the backends fuse it with the conv for one seq, see ggml_ssm_conv_tree). A tree per seq,
+        // the seqs in consecutive cells from the head
+        GGML_ASSERT(n <= (int64_t) cparams.n_rs_seq + 1 && "tree verify: a rollback slot per token");
         GGML_ASSERT(ggml_is_contiguous(conv_x));
 
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
@@ -4545,12 +4573,12 @@ void llm_graph_context::build_conv_state_store(
         }
         ggml_tensor * idx = build_tree_cols_rep(n_cols, steps, channels);
 
-        ggml_tensor * cols    = ggml_reshape_4d(ctx0, conv_x, 1, n_cols + n, channels, 1);
-        ggml_tensor * windows = ggml_get_rows(ctx0, cols, idx);                     // [1, n_cols*n, channels, 1]
-        windows = ggml_reshape_4d(ctx0, windows, n_cols, n, channels, 1);
+        ggml_tensor * cols    = ggml_reshape_4d(ctx0, conv_x, 1, n_cols + n, channels, n_seqs);
+        ggml_tensor * windows = ggml_get_rows(ctx0, cols, idx);                     // [1, n_cols*n, channels, n_seqs]
+        windows = ggml_reshape_4d(ctx0, windows, n_cols, n, channels, n_seqs);
 
         ggml_tensor * slots = ggml_view_4d(ctx0, s,
-                n_cols, K, channels, 1,
+                n_cols, K, channels, n_seqs,
                 (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
                 cell_offs);
 
@@ -4988,6 +5016,159 @@ void llm_graph_context::build_argmax() const {
     res->t_argmax = cur;
 
     ggml_build_forward_expand(gf, cur);
+
+    // a draft context reads the arg-max of a batch whose rows are all outputs on the device (llama_spec_accept_set)
+    if (argmax_dev != nullptr && (int64_t) n_outputs == (int64_t) n_tokens && n_outputs <= argmax_dev->ne[0]) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, ggml_view_1d(ctx0, argmax_dev, n_outputs, 0)));
+    }
+}
+
+void llm_graph_input_spec_accept::set_input(const llama_ubatch * /*ubatch*/) {
+    GGML_ASSERT(st != nullptr);
+
+    auto set = [](ggml_tensor * t, const std::vector<int32_t> & v) {
+        // a table no op reads is not allocated
+        if (t == nullptr || t->buffer == nullptr) {
+            return;
+        }
+        GGML_ASSERT(v.size() == (size_t) ggml_nelements(t));
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    };
+
+    set(tree,          st->tree);
+    set(seqs,          st->seqs);
+    set(inj_cells,     st->inj_cells);
+    set(inj_cells_swa, st->inj_cells_swa);
+}
+
+bool llm_graph_input_spec_accept::can_reuse(const llm_graph_params & params) {
+    const auto & sh = params.spec_accept_shape;
+
+    bool res = params.spec_accept == st && sh.n_seq > 0;
+
+    res &= tree->ne[1] == sh.n_rows;
+    res &= seqs->ne[1] == sh.n_seq;
+    res &= (!inj_cells     || (inj_cells->ne[0]     == sh.k1 && inj_cells->ne[1]     == sh.n_seq));
+    res &= (!inj_cells_swa || (inj_cells_swa->ne[0] == sh.k1 && inj_cells_swa->ne[1] == sh.n_seq));
+
+    return res;
+}
+
+llm_graph_input_spec_accept * llm_graph_context::build_inp_spec_accept() const {
+    GGML_ASSERT(spec_accept != nullptr && argmax_src != nullptr);
+
+    if (inp_spec_accept != nullptr) {
+        return inp_spec_accept;
+    }
+
+    const auto & sh = spec_accept->shape;
+
+    auto inp = std::make_unique<llm_graph_input_spec_accept>(spec_accept);
+
+    inp->tree = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_rows);
+    inp->seqs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, sh.n_seq);
+    ggml_set_input(inp->tree);
+    ggml_set_input(inp->seqs);
+    ggml_set_name(inp->tree, "spec_accept_tree");
+    ggml_set_name(inp->seqs, "spec_accept_seqs");
+
+    if (!spec_accept->inj_cells.empty()) {
+        inp->inj_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, sh.k1, sh.n_seq);
+        ggml_set_input(inp->inj_cells);
+        ggml_set_name(inp->inj_cells, "spec_accept_inj");
+    }
+    if (!spec_accept->inj_cells_swa.empty()) {
+        inp->inj_cells_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, sh.k1, sh.n_seq);
+        ggml_set_input(inp->inj_cells_swa);
+        ggml_set_name(inp->inj_cells_swa, "spec_accept_inj_swa");
+    }
+
+    inp_spec_accept = (llm_graph_input_spec_accept *) res->add_input(std::move(inp));
+
+    return inp_spec_accept;
+}
+
+ggml_tensor * llm_graph_context::build_spec_accept(
+        llm_graph_input_spec_accept * inp,
+        enum ggml_spec_accept_mode   mode,
+        ggml_tensor                * a,
+        ggml_tensor                * b,
+        ggml_tensor                * c,
+        ggml_tensor                * d) const {
+    const auto & sh = spec_accept->shape;
+
+    GGML_ASSERT(argmax_src->ne[0] >= sh.n_rows);
+
+    ggml_tensor * argmax = ggml_view_1d(ctx0, argmax_src, sh.n_rows, 0);
+
+    ggml_tensor * cur = ggml_spec_accept(ctx0, argmax, inp->tree, inp->seqs, a, b, c, d, mode, sh.k1, sh.nb, sh.mask_token);
+    static const char * names[] = { "spec_accept_path", "spec_accept_tokens", "spec_accept_pos", "spec_accept_cells", "spec_accept_mask", "spec_accept_result" };
+    cb(cur, names[mode], -1);
+
+    // on the device that holds the arg-max: a host backend would read it when the graph is submitted, before the target
+    // batch has written it
+    if (sched != nullptr) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(argmax_src->buffer);
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            ggml_backend_dev_t bdev = ggml_backend_get_device(backend);
+            if (bdev != nullptr && ggml_backend_dev_type(bdev) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_supports_buft(backend, buft)) {
+                ggml_backend_sched_set_tensor_backend(sched, cur, backend);
+                break;
+            }
+        }
+    }
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_spec_accept_draft(
+        ggml_tensor                  * inp_pos,
+        llm_graph_input_attn_kv      * inp_attn,
+        llm_graph_input_attn_kv_iswa * inp_attn_iswa) const {
+    const auto & sh = spec_accept->shape;
+
+    // the draft batch is nb rows a sequence, in the order of the state's sequences
+    GGML_ASSERT((int64_t) n_tokens == (int64_t) sh.nb*sh.n_seq);
+    for (int32_t s = 0; s < sh.n_seq; ++s) {
+        GGML_ASSERT(ubatch.seq_id[s*sh.nb][0] == spec_accept->seq_ids[s]);
+    }
+
+    auto * inp = build_inp_spec_accept();
+
+    ggml_tensor * pos = inp_pos ? build_spec_accept(inp, GGML_SPEC_ACCEPT_POS, inp_pos) : nullptr;
+
+    // the cell lists: the k1 cells of the inject, then the nb cells of this batch; row i takes cell len + i, and sees the
+    // cells up to it
+    auto set_cache = [&](ggml_tensor * k_idxs, ggml_tensor * v_idxs, const llm_attn_mask & mask, ggml_tensor * inj,
+            ggml_tensor *& k_dev, ggml_tensor *& v_dev, ggml_tensor *& mask_dev) {
+        if (k_idxs == nullptr) {
+            return;
+        }
+        GGML_ASSERT(inj != nullptr && "the inject of a deferred acceptance did not record its cells");
+        k_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_CELLS, k_idxs, inj);
+        if (v_idxs != nullptr) {
+            // the V rows follow the K rows (flash attention); from v_idxs, the input set_input fills with k_idxs
+            GGML_ASSERT(v_idxs->type == GGML_TYPE_I64 && ggml_nelements(v_idxs) == ggml_nelements(k_idxs));
+            v_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_CELLS, v_idxs, inj);
+        }
+        if (mask.raw != nullptr) {
+            mask_dev = build_spec_accept(inp, GGML_SPEC_ACCEPT_MASK, mask.raw, inj, k_idxs, mask.rows);
+        }
+    };
+
+    if (inp_attn) {
+        set_cache(inp_attn->self_k_idxs, inp_attn->self_v_idxs, inp_attn->self_attn_mask, inp->inj_cells,
+                inp_attn->k_idxs_dev, inp_attn->v_idxs_dev, inp_attn->kq_mask_dev);
+    }
+    if (inp_attn_iswa) {
+        set_cache(inp_attn_iswa->self_k_idxs, inp_attn_iswa->self_v_idxs, inp_attn_iswa->self_attn_mask, inp->inj_cells,
+                inp_attn_iswa->k_idxs_dev, inp_attn_iswa->v_idxs_dev, inp_attn_iswa->kq_mask_dev);
+        set_cache(inp_attn_iswa->self_k_idxs_swa, inp_attn_iswa->self_v_idxs_swa, inp_attn_iswa->self_attn_mask_swa, inp->inj_cells_swa,
+                inp_attn_iswa->k_idxs_swa_dev, inp_attn_iswa->v_idxs_swa_dev, inp_attn_iswa->kq_mask_swa_dev);
+    }
+
+    return pos;
 }
 
 static uint32_t sampling_row_elements(const ggml_tensor * t) {
@@ -5009,6 +5190,9 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, samplers_paused);
+    for (const auto & entry : samplers) {
+        inp_sampling->has_inputs = inp_sampling->has_inputs || llama_sampler_backend_has_inputs(entry.second);
+    }
     res->add_input(std::move(inp_sampling));
 
     // the rows of a paused sampler stay out of its chains, which then work on the first row and are not selected
@@ -5040,6 +5224,11 @@ void llm_graph_context::build_sampling() const {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }
+    }
+
+    // the samplers keep the input tensors of this graph from here on
+    if (samplers_graph) {
+        *samplers_graph = res;
     }
 
     static const std::vector<uint32_t> no_rows;
