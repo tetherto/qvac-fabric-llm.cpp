@@ -730,6 +730,12 @@ if (GGML_VULKAN)
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vulkan-q8-wmma.cmake)
         set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION ${vk_cases_skip_marker})
     endforeach()
+    # the default-on RADV GFX11 routes with every switch at its default: BF16 as an F16 GEMM, the Q6_K small-K expert mat-vec, the GLU
+    # into the mat-vec, the routed MUL_MAT_ID pair and the MoE combine; other devices skip
+    llama_test_cmd(${CMAKE_COMMAND} NAME test-vk-gfx11-routes LABEL vulkan-strix
+        ARGS -DTEST_EXE=$<TARGET_FILE:test-backend-ops> -DDEVICE_EXE=$<TARGET_FILE:test-vulkan-q8-wmma>
+             -DSKIP_MARKER=${vk_cases_skip_marker} -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vk-gfx11-routes.cmake)
+    set_tests_properties(test-vk-gfx11-routes PROPERTIES SKIP_REGULAR_EXPRESSION ${vk_cases_skip_marker} RUN_SERIAL TRUE)
     # graph_optimize keeps fusable nodes together (SIGMOID and its MUL, the HC_PRE gate GEMM); a runner without Vulkan0 skips
     llama_build_and_test(test-vulkan-graph-optimize.cpp LINK ggml)
     target_include_directories(test-vulkan-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

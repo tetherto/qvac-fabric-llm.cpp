@@ -15770,6 +15770,23 @@ struct test_small_k_matvec : test_case {
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID"; }
     std::string vars() override { return "small_k=1," + VARS_TO_STR6(type, m, n, k, used, experts); }
     double max_nmse_err() override { return 5e-4; } // CPU quantizes B to Q8_K.
+    backend_dispatch_counter small_k {"ggml_backend_vk_small_k_matvec_count"};
+
+    // the mat-vec path takes up to 8 tokens; tokens * used * 2 <= experts is the reuse bound of ggml_vk_small_k_id_selected
+    static constexpr int max_mat_vec_tokens = 8;
+    bool selected() const { return n <= max_mat_vec_tokens && (int64_t) n * used * 2 <= experts; }
+    // GGML_TEST_VK_REQUIRE_SMALL_K=1 makes the route mandatory where its bound holds, so a device or build without it turns red
+    static bool route_required() {
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_SMALL_K");
+        return require != nullptr && atoi(require) != 0;
+    }
+    uint64_t fusion_count(ggml_backend_t backend) override { return small_k.read ? small_k.read(backend) : 0; }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        small_k.sample(backend);
+        return fusion_count(backend);
+    }
+    bool expect_fusion() override { return route_required() && selected() && small_k.read; }
+    bool expect_no_fusion() override { return small_k.read && !selected(); }
     uint64_t op_flops(ggml_tensor *) override { return 2ULL * m * n * k * used; }
     bool skip_backend(ggml_backend_t bkend) override {
         auto dev = ggml_backend_get_device(bkend);
