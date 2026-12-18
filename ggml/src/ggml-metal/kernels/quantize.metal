@@ -366,6 +366,52 @@ kernel void kernel_get_rows_q(
     }
 }
 
+// rows of a Q8_0 LM head in r32 tiles (GGML_METAL_R32_TILE_Q8_0 bytes per 32 rows and block, see
+// ggml_metal_r32_tile_offs): row r's block ib is in tile r/32 of block column ib; its scale at 1024 + 2 (4 (r%8) + (r%32)/8),
+// its quant bytes 8 k .. 8 k + 7 at 32 lane + 8 ((r%32)/8), lane = 16 ((r%8)/4) + 8 (k/2) + 2 (r%4) + k%2. A thread writes
+// 16 values (half a block), as kernel_get_rows_q does
+kernel void kernel_get_rows_q8_0_r32(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg  [[threads_per_threadgroup]]) {
+    const int32_t iw0 = tgpig.x/args.ne10;
+    const int32_t i10 = tgpig.x%args.ne10;
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    const int32_t ind = iw0*ntg.x + tiitg;
+    if (ind >= args.ne00t) {
+        return;
+    }
+
+    const int32_t ib = ind/2;
+    const int32_t il = ind%2;
+    const int32_t m0 = r%8;
+    const int32_t h  = (r%32)/8;
+
+    device const char * tile = (device const char *) src0 + (uint64_t) (r/32)*32*args.nb01 + (uint64_t) ib*GGML_METAL_R32_TILE_Q8_0;
+    const float d = (float) *((device const half *) (tile + 1024 + 2*(4*m0 + h)));
+
+    device float4x4 * pdst = (device float4x4 *) ((device char *) dst + i12*args.nb3 + i11*args.nb2 + i10*args.nb1);
+
+    float4x4 temp;
+    for (short c = 0; c < 2; ++c) {
+        const short k    = 2*il + c;
+        const short lane = 16*(m0/4) + 8*(k/2) + 2*(m0%4) + k%2;
+        device const char * q = tile + 32*lane + 8*h;
+        for (short e = 0; e < 8; ++e) {
+            temp[2*c + e/4][e%4] = (float) q[e]*d;
+        }
+    }
+    pdst[ind] = temp;
+}
+
 template<typename T0, typename T>
 kernel void kernel_get_rows_f(
         constant ggml_metal_kargs_get_rows & args,

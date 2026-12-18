@@ -3700,7 +3700,7 @@ static bool ggml_metal_fusion_check_kpool_rope(
     };
 
     // the gathered rows are read only through the kpool slices (directly, or through one RESHAPE that is only sliced),
-    // each intermediate only by the next node
+    // each intermediate only by the next node (the use counts here; the closed-chain check below covers the RESHAPEs)
     const int n_use = ggml_node_get_use_count(gf, idxs[0]);
     if (n_use != 1 && n_use != kpool) {
         return false;
@@ -3760,6 +3760,38 @@ static bool ggml_metal_fusion_check_kpool_rope(
     if (pos->type != GGML_TYPE_I32 || pos->ne[0] != 4*n_pool || !ggml_is_contiguous(pos) ||
             (ff && (ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff)))) {
         return false;
+    }
+
+    // the chain is closed: the fused nodes and the views in between that view one of them (the kpool slices and the
+    // RESHAPEs of the gathered rows, before RMS_NORM and after ROPE) are read only inside the chain and are no graph
+    // outputs, except the SET_ROWS. The use counts above count a RESHAPE as one use whatever reads it
+    {
+        const int raw_start = idxs[0];
+        const int raw_end   = idxs[n_ops - 1];
+        // kpool 8: GET_ROWS, 8 slices, 7 ADDs, 4 more ops and 3 RESHAPEs
+        constexpr int chain_max = 64;
+        if (raw_end - raw_start + 1 > chain_max) {
+            return false;
+        }
+        int chain[chain_max];
+        int n_chain = 0;
+        for (int r = raw_start, j = 0; r <= raw_end; ++r) {
+            const ggml_tensor * t = gf->nodes[r];
+            bool in_chain = j < n_ops && r == idxs[j];
+            if (in_chain) {
+                ++j;
+            } else if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                for (int i = 0; i < n_chain; ++i) {
+                    in_chain |= t->src[0] == gf->nodes[chain[i]];
+                }
+            }
+            if (in_chain) {
+                chain[n_chain++] = r;
+            }
+        }
+        if (!ggml_metal_fusion_span_closed(gf, chain, n_chain)) {
+            return false;
+        }
     }
 
     // the gathered keys and the written pooled slots are different columns of the indexer cache rows (key | pooled,
@@ -4786,11 +4818,12 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
             }
         }
 
-        // a MUL_MAT of an r32 LM head (ggml_metal_mul_mat_r32_head) runs only its own kernel: no fused kernel reads the tiles
+        // a MUL_MAT or GET_ROWS of an r32 LM head (ggml_metal_mul_mat_r32_head) runs only its own kernel: no fused kernel
+        // reads the tiles
         {
             bool r32_mm = false;
             for (int j = 0; j < n_ops; ++j) {
-                r32_mm |= nodes[j]->op == GGML_OP_MUL_MAT && ggml_metal_tensor_is_r32(nodes[j]->src[0]);
+                r32_mm |= (nodes[j]->op == GGML_OP_MUL_MAT || nodes[j]->op == GGML_OP_GET_ROWS) && ggml_metal_tensor_is_r32(nodes[j]->src[0]);
             }
             if (r32_mm) {
                 continue;

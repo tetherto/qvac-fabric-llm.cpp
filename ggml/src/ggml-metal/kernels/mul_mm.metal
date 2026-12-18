@@ -3644,7 +3644,9 @@ kernel void kernel_moe_i8(
 
 // dense q8_0 mat-mul of a prompt on the int8 matrix units (ggml_metal_op_mul_mat_i8): the src1 rows quantized per 32
 // values (kernel_moe_i8_in), the weights staged from the file layout (34-byte blocks, rows 4-byte aligned, an even number
-// of blocks a row); threadgroup (x: 128 rows, simdgroup s rows 32 s; y: 64 tokens), as kernel_moe_i8's down pass
+// of blocks a row), or (R32) from the r32 tiles of an LM head in the REPACK buffer; threadgroup (x: 128 rows, simdgroup s
+// rows 32 s; y: 64 tokens), as kernel_moe_i8's down pass
+template<bool R32>
 kernel void kernel_mul_mm_i8_q8_0(
         constant ggml_metal_kargs_mul_mm_i8 & args,
         device const char  * src0,
@@ -3686,6 +3688,24 @@ kernel void kernel_mul_mm_i8_q8_0(
     auto load = [&](int kb) {
         if (alive) {
             ra = *((device const uint4 *) (pa + kb*32));
+        }
+        if (R32) {
+            // row `lane` of the simdgroup's tile of block kb: the scale at 1024 + 2 (4 (lane%8) + lane/8), quant bytes
+            // 8 k .. 8 k + 7 at 32 (16 (m/4) + 8 (k/2) + 2 (m%4) + k%2) + 8 (lane/8), m = lane%8 (ggml_metal_r32_tile_offs)
+            device const char * tile = src0 + (uint64_t) (r0/32)*32*args.nb01 + (uint64_t) kb*GGML_METAL_R32_TILE_Q8_0;
+            const short m = lane%8;
+            const short h = lane/8;
+            uint2 o[4];
+            FOR_UNROLL (short k = 0; k < 4; ++k) {
+                o[k] = *((device const uint2 *) (tile + 32*(16*(m/4) + 8*(k/2) + 2*(m%4) + k%2) + 8*h));
+            }
+            rsw = *((device const half *) (tile + 1024 + 2*(4*m + h)));
+            rw0 = uint4(o[0].x, o[0].y, o[1].x, o[1].y);
+            rw1 = uint4(o[2].x, o[2].y, o[3].x, o[3].y);
+            if (tid < NP) {
+                rsa = tid < np ? ps[kb] : 0.0f;
+            }
+            return;
         }
         // block kb: the half d, then the 32 values; odd blocks start 2 bytes into a word, even ones on a word
         const uint64_t off = wrow + (uint64_t) kb*34;
@@ -3789,6 +3809,11 @@ kernel void kernel_mul_mm_i8_q8_0(
         }
     }
 }
+
+typedef decltype(kernel_mul_mm_i8_q8_0<false>) kernel_mul_mm_i8_q8_0_t;
+
+template [[host_name("kernel_mul_mm_i8_q8_0")]]     kernel kernel_mul_mm_i8_q8_0_t kernel_mul_mm_i8_q8_0<false>;
+template [[host_name("kernel_mul_mm_i8_q8_0_r32")]] kernel kernel_mul_mm_i8_q8_0_t kernel_mul_mm_i8_q8_0<true>;
 
 typedef decltype(kernel_moe_i8<true, MOE_I8_Q8_0>) kernel_moe_i8_t;
 

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -628,9 +629,12 @@ static llama_context_params block_context_params(int32_t n_ubatch, llama_context
     return cparams;
 }
 
+// the layers offloaded by load_model: 0, except in check_gpu_q8_0_head
+static int32_t g_n_gpu_layers = 0;
+
 static llama_model * load_model(const char * path, bool use_extra_bufts) {
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    mparams.n_gpu_layers = g_n_gpu_layers;
     mparams.use_extra_bufts = use_extra_bufts;
     mparams.no_host = true; // a GPU backend's host buffer would otherwise come before the CPU repack buffer
     return llama_model_load_from_file(path, mparams);
@@ -740,6 +744,32 @@ static bool check_quantized_head(bool use_extra_bufts) {
         return !opened && s.ctx_tgt != nullptr;
     }
     return opened && decode_and_check(s, 1, BLOCK_SIZE, false);
+}
+
+// a Q8_0 head on the GPU: Metal puts it in its REPACK buffer as r32 tiles (main lowers GGML_METAL_R32_HEAD_MIN to this
+// head's 64 rows) and gathers its rows itself, so the draft must start and match the reference; another repacked head
+// must stop the draft context, a plain one work
+static bool check_gpu_q8_0_head() {
+    if (!write_models(N_VOCAB, GGML_TYPE_Q8_0, GGML_TYPE_F32)) {
+        return false;
+    }
+    g_n_gpu_layers = 99;
+    bool ok = false;
+    {
+        dspine_setup s;
+        const bool opened   = open_setup(s, true, true, MAX_BLOCKS * BLOCK_SIZE);
+        const bool repacked = s.target && s.target->has_backend_layout(s.target->output);
+        const std::string buf = s.target && s.target->output->buffer ? ggml_backend_buffer_name(s.target->output->buffer) : "";
+        const bool tiles    = repacked && buf.find("MTL") != std::string::npos && buf.find("REPACK") != std::string::npos;
+        printf("%s: head buffer %s, repacked %d, opened %d\n", __func__, buf.c_str(), repacked, opened);
+        if (repacked && !tiles) {
+            ok = !opened && s.ctx_tgt != nullptr;
+        } else {
+            ok = opened && decode_and_check(s, MAX_BLOCKS, BLOCK_SIZE, false);
+        }
+    }
+    g_n_gpu_layers = 0;
+    return ok;
 }
 
 static bool quantized_draft_lattice(bool draft_extra_bufts, std::vector<float> & lattice, bool & repacked) {
@@ -1039,6 +1069,15 @@ static int expect(bool ok, const char * failure) {
 }
 
 int main() {
+    // the test head of 64 rows counts as a Metal r32 LM head (check_gpu_q8_0_head), read once by the backend
+    if (getenv("GGML_METAL_R32_HEAD_MIN") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("GGML_METAL_R32_HEAD_MIN", "64");
+#else
+        setenv("GGML_METAL_R32_HEAD_MIN", "64", 0);
+#endif
+    }
+
     llama_backend_init();
 
     printf("%s: CPU repacks Q4_0 %d (features: %s)\n", __func__, cpu_repacks_q4_0(), joined(cpu_features()).c_str());
@@ -1056,6 +1095,7 @@ int main() {
     failures += expect(check_quantized_head(false) && check_quantized_head(true),
             "a quantized target head gave wrong scores, or a repacked one did not stop the draft context");
     failures += expect(check_quantized_draft(), "a repacked quantized DSpine bridge gave another lattice than the plain one");
+    failures += expect(check_gpu_q8_0_head(), "a Q8_0 head on the GPU gave wrong scores, or a head the GPU cannot gather did not stop the draft context");
 
     std::remove(DRAFT_PATH);
     std::remove(TARGET_PATH);

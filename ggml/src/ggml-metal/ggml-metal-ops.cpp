@@ -2471,7 +2471,15 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     const bool small = !vec4 && ne00 < 32 &&
         (t0 == GGML_TYPE_F32 || t0 == GGML_TYPE_F16 || t0 == GGML_TYPE_BF16 || t0 == GGML_TYPE_I32);
 
-    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type, vec4, small);
+    // rows of an r32 LM head in the REPACK buffer (its tiles keep the size and the 32-row group offsets of the rows)
+    const bool r32 = ggml_metal_tensor_is_r32(op->src[0]);
+    GGML_ASSERT(!r32 || (t0 == GGML_TYPE_Q8_0 && !vec4 && !small));
+
+    auto pipeline = r32 ? ggml_metal_library_get_pipeline(lib, "kernel_get_rows_q8_0_r32") :
+        ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type, vec4, small);
+    if (r32 && !pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(lib, "kernel_get_rows_q8_0_r32", "kernel_get_rows_q8_0_r32", nullptr);
+    }
 
     ggml_metal_kargs_get_rows args = {
         /*.ne00t =*/ vec4 ? ne00/4 : ggml_is_quantized(op->src[0]->type) ? ne00/16 : ne00,
@@ -6068,6 +6076,14 @@ size_t ggml_metal_op_mul_mat_extra_f16(const ggml_tensor * op, bool has_tensor) 
 // the half path. The int8 copy of src1 (a byte a value and a float scale per 32) goes where the half copy goes. M5 Ultra,
 // Qwen4-35B-A3B at 2048 tokens (per-op profiler, us a call, half -> int8): [2048 -> 12288] 1280 -> 1050, [4096 -> 2048]
 // 532 -> 388, [2048 -> 8192] 864 -> 700
+// the fewest tokens of an r32 LM head's MUL_MAT on kernel_mul_mm_i8_q8_0_r32 (48). M5 Ultra, [2048 -> 248320], us, r32
+// skinny tile -> int8 (the file layout on its own kernels in brackets): 32 tokens 613 -> 617 (744), 48 873 -> 698,
+// 64 1189 -> 816 (1233), 128 2453 -> 1577 (2192), 512 8876 -> 5500 (6463), 2048 34564 -> 18902 (20196)
+static int64_t ggml_metal_r32_i8_min() {
+    static const int64_t v = std::max(1, ggml_metal_sk_env("GGML_METAL_R32_I8_MIN", 48));
+    return v;
+}
+
 static bool ggml_metal_op_mul_mat_use_i8(const ggml_tensor * op, const ggml_metal_device_props * props) {
     static const bool    on   = ggml_metal_sk_env("GGML_METAL_MM_I8", 1) != 0;
     static const int64_t nmin = ggml_metal_sk_env("GGML_METAL_MM_I8_MIN", 256);
@@ -6084,7 +6100,14 @@ static bool ggml_metal_op_mul_mat_use_i8(const ggml_tensor * op, const ggml_meta
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
-    if (!on || !props->has_tensor_i8 || src0->type != GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0) || src1->ne[1] < nmin) {
+    // an r32 LM head (whole, not a row view): kernel_mul_mm_i8_q8_0_r32 from GGML_METAL_R32_I8_MIN tokens (48), below
+    // which the r32 skinny tile wins (see ggml_metal_op_mul_mat_r32); row views keep the skinny tile at any count
+    const bool r32 = ggml_metal_tensor_is_r32(src0);
+    if (r32 && (src0->view_src != nullptr || !ggml_metal_mul_mat_r32_head(src0) || src1->ne[1] < ggml_metal_r32_i8_min())) {
+        return false;
+    }
+
+    if (!on || !props->has_tensor_i8 || src0->type != GGML_TYPE_Q8_0 || (!r32 && src1->ne[1] < nmin)) {
         return false;
     }
 
@@ -6209,7 +6232,9 @@ static int ggml_metal_op_mul_mat_sk(ggml_metal_op_t ctx, int idx) {
 // a Q8_0 LM head in the REPACK buffer (ggml_metal_mul_mat_r32_head): the skinny tile on its r32 tiles, in dispatches of at
 // most GGML_METAL_R32_CHUNK tokens (48; one K slice: 48 tokens run 873 us in one, 1131 in two of 24, 64 1210 in one, 1188
 // in two of 32). M5 Ultra, [2048 -> 248320],
-// us at 1/2/4/16/24/32 tokens: 470/555/563/617/697/746 -> 474/479/487/528/576/602
+// us at 1/2/4/16/24/32 tokens: 470/555/563/617/697/746 -> 474/479/487/528/576/602. Whole heads from GGML_METAL_R32_I8_MIN
+// tokens (48) take kernel_mul_mm_i8_q8_0_r32 instead (ggml_metal_op_mul_mat_use_i8), which reads each tile once per 64
+// tokens; row views (the DFlash2 draft vocabulary, at most a draft step's rows) stay here at any count
 static int ggml_metal_op_mul_mat_r32(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -6233,7 +6258,15 @@ static int ggml_metal_op_mul_mat_r32(ggml_metal_op_t ctx, int idx) {
     const int r32_sh = (int) (row_lo%32);
     const int ntiles = (r32_sh + ne01 + 31)/32;
 
-    static const int chunk = ggml_metal_sk_env("GGML_METAL_R32_CHUNK", 48);
+    // the kernel takes 1 to 4 fragments of 16 tokens (kernel_mul_mm_sk_q8_0_r32_f1 .. f4): GGML_METAL_R32_CHUNK in 1 .. 64
+    static const int chunk = [] {
+        const int v = ggml_metal_sk_env("GGML_METAL_R32_CHUNK", 48);
+        const int c = std::min(64, std::max(1, v));
+        if (c != v) {
+            GGML_LOG_WARN("ggml_metal_op_mul_mat_r32: GGML_METAL_R32_CHUNK = %d out of 1 .. 64 (4 fragments of 16 tokens), using %d\n", v, c);
+        }
+        return c;
+    }();
     const int nchunk = (ne11 + chunk - 1)/chunk;
     const int per    = (ne11 + nchunk - 1)/nchunk;
 
@@ -6350,9 +6383,10 @@ static int ggml_metal_op_mul_mat_i8(ggml_metal_op_t ctx, int idx) {
             /*.nb1  =*/ op->nb[1],
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline(lib, "kernel_mul_mm_i8_q8_0");
+        const char * kname = ggml_metal_tensor_is_r32(src0) ? "kernel_mul_mm_i8_q8_0_r32" : "kernel_mul_mm_i8_q8_0";
+        auto pipeline = ggml_metal_library_get_pipeline(lib, kname);
         if (!pipeline.pipeline) {
-            pipeline = ggml_metal_library_compile_pipeline(lib, "kernel_mul_mm_i8_q8_0", "kernel_mul_mm_i8_q8_0", nullptr);
+            pipeline = ggml_metal_library_compile_pipeline(lib, kname, kname, nullptr);
         }
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -6372,6 +6406,10 @@ static int ggml_metal_op_mul_mat_i8(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     if (ggml_metal_tensor_is_r32(ctx->node(idx)->src[0])) {
+        // large batches (perplexity, embeddings: logits of every token) on the int8 matrix units
+        if (ggml_metal_op_mul_mat_use_i8(ctx->node(idx), ggml_metal_device_get_props(ctx->dev))) {
+            return ggml_metal_op_mul_mat_i8(ctx, idx);
+        }
         return ggml_metal_op_mul_mat_r32(ctx, idx);
     }
 

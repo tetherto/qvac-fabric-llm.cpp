@@ -1471,9 +1471,10 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
         return false;
     }
 
-    // a tensor in the REPACK buffer can only be the repacked weights of a MUL_MAT_ID (the types of ggml_metal_r32_supported):
-    // the tile mat-vec kernels (also fused with the GLU or the routing weights), the grouped and sorted matrix-unit kernels
-    // and, for q8_0 only, mul_mm_id read the tiles, no other kernel does
+    // a tensor in the REPACK buffer can only be the repacked weights of a MUL_MAT_ID (the types of ggml_metal_r32_supported)
+    // or a Q8_0 r32 LM head: the tile mat-vec kernels (also fused with the GLU or the routing weights), the grouped and
+    // sorted matrix-unit kernels and, for q8_0 only, mul_mm_id read the expert tiles, the r32 skinny tile and
+    // kernel_get_rows_q8_0_r32 the head's; no other kernel does
     // (the scheduler asks about the weights themselves too, as NONE ops that run nothing)
     if (op->op == GGML_OP_NONE) {
         return true;
@@ -1489,6 +1490,14 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
                     op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
                     op->src[1]->ne[2] != 1 || op->src[1]->ne[3] != 1 || op->src[1]->nb[0] != sizeof(float) ||
                     op->src[1]->nb[1] % 16 != 0 || op->nb[0] != sizeof(float)) {
+                    return false;
+                }
+                continue;
+            }
+            // rows of a whole r32 LM head as f32 (kernel_get_rows_q8_0_r32: DSpine's lattice, clef's option embeddings)
+            if (op->op == GGML_OP_GET_ROWS && i == 0) {
+                if (op->src[0]->view_src != nullptr || !ggml_metal_mul_mat_r32_head(op->src[0]) ||
+                    op->src[1]->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
                     return false;
                 }
                 continue;

@@ -13162,7 +13162,8 @@ struct test_mul_mat_q8_b_view : public test_case {
 };
 
 // MUL_MAT of a Q8_0 LM head (65536 rows or more) in the Metal REPACK buffer, which the skinny matrix tile reads as r32
-// tiles for any token count, in dispatches of up to 32 tokens
+// tiles in dispatches of up to GGML_METAL_R32_CHUNK tokens (48, see ggml_metal_op_mul_mat_r32), or from
+// GGML_METAL_R32_I8_MIN tokens (48) as int8 tiles (kernel_mul_mm_i8_q8_0_r32)
 struct test_mul_mat_metal_repack : public test_repacked_mul_mat {
     const bool norm; // RMS_NORM and MUL in front, as the output norm (the Metal norm + mat-vec fusions must not read the tiles)
     const int64_t v0; // > 0 or v1 > 0: the mat-muls of row views [v0, v1) and [v1, m - 5) of the weight, concatenated (DFlash2
@@ -13226,6 +13227,53 @@ struct test_mul_mat_metal_repack : public test_repacked_mul_mat {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_REPACK";
+    }
+};
+
+// GET_ROWS of a Q8_0 LM head in the Metal REPACK buffer (kernel_get_rows_q8_0_r32: DSpine's lattice and clef read head
+// rows), then a MUL_MAT of the rows, as the lattice does
+struct test_get_rows_metal_repack : public test_mul_mat_metal_repack {
+    test_get_rows_metal_repack(int64_t m, int64_t n, int64_t k) : test_mul_mat_metal_repack(m, n, k) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                // rows across the head, the first and the last ones and repeats
+                std::vector<int32_t> data(t->ne[0]);
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = i == 0 ? 0 : i == 1 ? (int32_t) (m - 1) : (int32_t) (rand() % m);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * weight = ::ggml_new_tensor_2d(ctx_weights, type, k, m);
+        ggml_set_name(weight, "weight");
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 3);
+        ggml_set_name(input, "input");
+        ggml_tensor * rows = ggml_get_rows(ctx, weight, ids);
+        ggml_tensor * mm = ggml_mul_mat(ctx, rows, input);
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, rows, k*n), ggml_reshape_1d(ctx, mm, 3*n), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_REPACK";
     }
 };
 
@@ -16360,7 +16408,7 @@ struct test_rms_norm_rope : public test_case {
 
 // qwen4exp's pooled indexer keys: the f16 key halves of the indexer cache rows (key | pooled) gathered kpool to a pool,
 // summed, RMS_NORM + MUL + multi-section ROPE, and set into the pooled halves of the pools' rows.
-// Metal fuses the chain (GGML_METAL_FUSION_KPOOL_ROPE); other_use keeps it unfused (the sum is read again)
+// Metal fuses the chain (GGML_METAL_FUSION_KPOOL_ROPE); other_use keeps it unfused (the sum or the gathered rows read again)
 struct test_kpool_rope : public test_case {
     const int64_t ne0;    // key width
     const int64_t kpool;  // members a pool
@@ -16368,7 +16416,7 @@ struct test_kpool_rope : public test_case {
     const int mode;
     const int n_dims;
     const ggml_type type_idx; // of the slots (the members are I32, as GET_ROWS takes)
-    const bool other_use;
+    const int other_use;      // 1: the sum read again, 2: the gathered rows read again (through their RESHAPE)
 
     static constexpr int64_t n_rows = 96;
     static constexpr int     n_ctx  = 4096;
@@ -16416,7 +16464,7 @@ struct test_kpool_rope : public test_case {
     }
 
     test_kpool_rope(int64_t ne0 = 128, int64_t kpool = 4, int64_t n_pool = 8, int mode = GGML_ROPE_TYPE_IMROPE, int n_dims = 64,
-            ggml_type type_idx = GGML_TYPE_I32, bool other_use = false)
+            ggml_type type_idx = GGML_TYPE_I32, int other_use = 0)
         : ne0(ne0), kpool(kpool), n_pool(n_pool), mode(mode), n_dims(n_dims), type_idx(type_idx), other_use(other_use) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -16456,9 +16504,13 @@ struct test_kpool_rope : public test_case {
 
         ggml_tensor * out = ggml_set_rows(ctx, pooled, cur, slots);
 
-        if (other_use) {
+        if (other_use == 1) {
             // the sum read again: the chain must stay unfused
             out = ggml_add(ctx, ggml_cast(ctx, out, GGML_TYPE_F32), ggml_scale(ctx, ggml_cont(ctx, ggml_view_2d(ctx, sum, ne0, 1, sum->nb[1], 0)), 0.0f));
+        }
+        if (other_use == 2) {
+            // the gathered rows read again after the chain (the fused kernel never writes them): keep
+            out = ggml_add(ctx, ggml_cast(ctx, out, GGML_TYPE_F32), ggml_cont(ctx, ggml_view_2d(ctx, rows, ne0, 1, rows->nb[1], rows->nb[1])));
         }
 
         ggml_set_name(out, "out");
@@ -23070,7 +23122,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_kpool_rope(128, 4, 1,  mode, 128, GGML_TYPE_I64));
         test_cases.emplace_back(new test_kpool_rope(256, 4, 20, mode, 64));
-        test_cases.emplace_back(new test_kpool_rope(128, 4, 5,  mode, 64, GGML_TYPE_I32, true)); // other use: keep
+        test_cases.emplace_back(new test_kpool_rope(128, 4, 5,  mode, 64, GGML_TYPE_I32, 1)); // other use: keep
+        test_cases.emplace_back(new test_kpool_rope(128, 4, 5,  mode, 64, GGML_TYPE_I32, 2)); // the rows read again: keep
     }
     // multi-section modes over the first n_dims: qwen4exp's Q (16 heads, read from rows interleaved with the gate), K (2) and
     // indexer q (4 x 128), 64 of the dims rotated; full-width and 128-wide rotations, frequency factors, YaRN, and the
@@ -23747,14 +23800,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_adreno_repack(type_a));
     }
 
-    // Q8_0 LM heads in the Metal REPACK buffer: 1 to 100 tokens (the r32 skinny tile in chunks of up to 32), K of 64 and 256
+    // Q8_0 LM heads in the Metal REPACK buffer: 1 to 100 tokens (the r32 skinny tile in chunks of up to GGML_METAL_R32_CHUNK, 48), K of 64 and 256
     for (int64_t n : {1, 2, 5, 16, 17, 32, 33, 64, 100}) {
         test_cases.emplace_back(new test_mul_mat_metal_repack(65536 + 96, n, 256));
+    }
+    // from GGML_METAL_R32_I8_MIN tokens (48) the int8 matrix-unit kernel on the tiles (rows a multiple of 128)
+    for (int64_t n : {47, 48, 64, 129, 513}) {
+        test_cases.emplace_back(new test_mul_mat_metal_repack(65536 + 128, n, 256));
     }
     test_cases.emplace_back(new test_mul_mat_metal_repack(65536, 3, 64));
     for (int64_t n : {1, 2, 4, 8, 16}) {
         test_cases.emplace_back(new test_mul_mat_metal_repack(65536, n, 2048, true));
     }
+    for (int64_t n : {1, 5, 64}) {
+        test_cases.emplace_back(new test_get_rows_metal_repack(65536 + 96, n, 256));
+    }
+    test_cases.emplace_back(new test_get_rows_metal_repack(65536, 33, 2048));
     for (int64_t n : {1, 7, 40}) {
         test_cases.emplace_back(new test_mul_mat_metal_repack(65536, n, 256, false, 0, 32*1000));
         test_cases.emplace_back(new test_mul_mat_metal_repack(65536, n, 256, false, 13, 32*700 + 17));
@@ -27151,11 +27212,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n, 4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
     }
-    for (int64_t n : {8, 32, 64}) {
+    for (int64_t n : {8, 32, 64, 128, 512, 2048}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 248320, n, 2048, {1, 1}, {1, 1}));
     }
-    // and in the Metal REPACK buffer
-    for (int64_t n : {1, 2, 4, 8, 16, 24, 32, 48, 64}) {
+    // and in the Metal REPACK buffer (to 2048 tokens: perplexity and embeddings take logits of every token)
+    for (int64_t n : {1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 512, 2048}) {
         test_cases.emplace_back(new test_mul_mat_metal_repack(248320, n, 2048));
     }
 
