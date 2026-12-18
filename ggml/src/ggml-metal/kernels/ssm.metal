@@ -75,6 +75,39 @@ kernel void kernel_ssm_conv_f32_f32_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// ggml_ssm_conv_tree: token i2 reads the columns win[0 .. nc-2, i2] of its channel's row of src0 for taps 0 .. nc-2
+// and its own column n_hist + i2 (n_hist = ne00 - ne1) for the last tap. one sequence
+kernel void kernel_ssm_conv_tree_f32(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        device const int32_t * win,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    const int64_t i2 = tgpig.y;
+
+    if (ir >= args.ne01) {
+        return;
+    }
+
+    const int nc = FC_ssm_conv_nc;
+
+    device const float * s = (device const float *) ((device const char *) src0 + ir*args.nb01);
+    device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
+    device const int32_t * w = win + i2*(nc - 1);
+
+    float sumf = 0.0f;
+    for (int l = 0; l < nc - 1; ++l) {
+        sumf += s[w[l]] * c[l];
+    }
+    sumf += s[args.ne00 - args.ne1 + i2] * c[nc - 1];
+
+    dst[(ir*args.nb0 + i2*args.nb1)/sizeof(float)] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+}
+
 // one decode step of a depthwise conv with d_conv = 4 (CONCAT + SSM_CONV + SILU + the conv state CPY): the window is
 // the 3 state columns and the new input x, y = silu(w . window), and the new state is the last 3 window columns. one
 // thread per channel reads its state before it writes it, so the state may be updated in place
@@ -162,6 +195,56 @@ kernel void kernel_ssm_conv_verify_f32(
             const int j = args.off + i + k;
             row[k] = j == 0 ? s0 : j == 1 ? s1 : j == 2 ? s2 : *(device const float *) (x + (j - 3)*args.nb10);
         }
+    }
+}
+
+// kernel_ssm_conv_verify_f32 for a tree verify (one sequence, a slot per token): token t's window is the columns
+// win[0..2][t] of [s|x] and x[t] (its path, ggml_ssm_conv_tree), and slot ids[t] takes the window after it, columns
+// win[1][t], win[2][t] and x[t]. the state is read before any slot is written, so it may be slot 0 of its own cache row
+kernel void kernel_ssm_conv_verify_tree_f32(
+        constant ggml_metal_kargs_ssm_conv_verify & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device const char * src3,
+        device       char * dst,
+        device       char * dst_s,
+        device const int32_t * win,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg;
+
+    if (c >= args.C) {
+        return;
+    }
+
+    device const float * s = (device const float *) (src0 + c*args.nb01);
+    device const char  * x = src1 + c*args.nb11;
+
+    const float s0 = s[0];
+    const float s1 = s[1];
+    const float s2 = s[2];
+
+    const float4 w = ((device const float4 *) src2)[c];
+
+    device char * y  = dst + c*sizeof(float);
+    device char * so = dst_s + c*args.nbs2;
+
+    for (int t = 0; t < args.n_t; ++t) {
+        float v4[3];
+        for (int l = 0; l < 3; ++l) {
+            const int j = win[3*t + l];
+            v4[l] = j == 0 ? s0 : j == 1 ? s1 : j == 2 ? s2 : *(device const float *) (x + (j - 3)*args.nb10);
+        }
+        const float e = *(device const float *) (x + t*args.nb10);
+        const float v = dot(float4(v4[0], v4[1], v4[2], e), w);
+        *(device float *) (y + t*args.nb1) = v/(1.0f + exp(-v));
+
+        device float * row = (device float *) (so + (int64_t) ((device const int32_t *) src3)[t]*args.nbs1);
+        row[0] = v4[1];
+        row[1] = v4[2];
+        row[2] = e;
     }
 }
 

@@ -143,6 +143,11 @@ LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// Also compute the arg-max of every logits row on the backend (a greedy sampler then skips its pass over the vocabulary)
+LLAMA_API void    llama_set_output_argmax(struct llama_context * ctx, bool value);
+// The arg-max of the logits row of output i of the last batch, -1 when the context did not compute it
+LLAMA_API int32_t llama_get_argmax_ith   (struct llama_context * ctx, int32_t i);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0
@@ -156,6 +161,26 @@ enum llama_decision_order {
 };
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+
+// Tree verify: entry idx follows entry parent (a batch index below idx) instead of the entry before it, -1 for an entry
+// that follows the last token before the batch. The entries of a tree share positions (pos = depth): each one attends to
+// its ancestors only, and the models with token convolutions read their windows along the path. Only for a context where
+// llama_tree_verify_supported(), llama_decode rejects the batch otherwise. A tree batch holds only the tree: one sequence,
+// every entry with a parent, the roots at one position and a child one past its parent, at most n_ubatch entries and, with
+// recurrent states, n_rs_seq + 1; llama_decode returns -1 for any other. After the verify, llama_memory_tree_accept()
+// keeps the accepted path
+LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+
+// Whether ctx verifies trees: every op of its model's graph that mixes tokens reads along the tree paths (qwen4exp, the
+// Qwen4-35B-A3B arch), and every part of its memory implements llama_memory_tree_accept() (a KV cache; recurrent states
+// with rollback slots, n_rs_seq > 0, and without the deferred gated delta net commit)
+LLAMA_API bool llama_tree_verify_supported(const struct llama_context * ctx);
+
+// After a tree verify of seq_id: keep[i] (n_tokens entries, in batch order) tells whether entry i is on the accepted
+// path, pos_last is the position of the last accepted entry. Call before llama_memory_seq_rm(mem, seq_id, pos_last + 1, -1).
+// Returns false, with the memory unchanged, if a part of the memory cannot keep the path (no rollback slot for it, or the
+// last ubatch was not a tree of n_tokens)
+LLAMA_API bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

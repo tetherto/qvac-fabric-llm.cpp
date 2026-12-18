@@ -2837,6 +2837,16 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // ggml_ssm_conv of one sequence whose tokens form a tree (tree speculative verify): sx holds n_hist >= d_conv - 1
+    // history columns and then the n_t = win->ne[1] new ones; token t reads the columns win[0 .. d_conv-2, t] of sx
+    // (I32 [d_conv - 1, n_t], indices in [0, n_hist + n_t)) for taps 0 .. d_conv-2 and its own column n_hist + t for the
+    // last tap. with n_hist = d_conv - 1, win[l, t] = t + l is ggml_ssm_conv; a dilated conv picks columns further back
+    GGML_API struct ggml_tensor * ggml_ssm_conv_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * win);
+
     // Backward of ggml_ssm_conv w.r.t. `sx` (conv input).
     GGML_API struct ggml_tensor * ggml_ssm_conv_back_sx(
             struct ggml_context * ctx,
@@ -2984,6 +2994,20 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // ggml_gated_delta_net of one sequence whose tokens form a tree (tree speculative verify): token t continues the
+    // state after token parents[t] (I32 [n_tokens], parents[t] < t) instead of t - 1, -1 for the initial state. every
+    // token keeps its snapshot (n_tokens <= K), slot n_tokens - 1 - t as in ggml_gated_delta_net
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               K,
+            struct ggml_tensor  * parents);
 
     // backward of ggml_gated_delta_net: given the inputs and the gradient `d` of
     // the forward result, returns a packed 1D tensor holding the gradients of

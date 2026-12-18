@@ -739,8 +739,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm(ggml_m
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify(ggml_metal_library_t lib) {
-    const char * name = "kernel_ssm_conv_verify_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify(ggml_metal_library_t lib, bool tree) {
+    const char * name = tree ? "kernel_ssm_conv_verify_tree_f32" : "kernel_ssm_conv_verify_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -789,7 +789,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
         suffix = "_4";
     }
 
-    snprintf(base, 256, "kernel_ssm_conv_%s_%s%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), suffix);
+    if (op->src[2]) {
+        // tree windows, see ggml_ssm_conv_tree
+        snprintf(base, 256, "kernel_ssm_conv_tree_%s", ggml_type_name(op->src[0]->type));
+    } else {
+        snprintf(base, 256, "kernel_ssm_conv_%s_%s%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), suffix);
+    }
     snprintf(name, 256, "%s_nc=%d_silu=%d", base, nc, use_silu ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -980,7 +985,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     // The MLX-style SIMD-group path currently handles scalar-gate prefill
     // with one final-state snapshot. Other layouts and modes use the sequential kernel.
     // The chunked solve requires L2-normalized keys for stable results.
-    const bool use_mlx_c8 = !raw_gates &&
+    const bool tree = op->src[6] != nullptr;
+
+    const bool use_mlx_c8 = !raw_gates && !tree &&
         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_simdgroup_mm &&
         op->src[0]->type == GGML_TYPE_F32 &&
         op->src[1]->type == GGML_TYPE_F32 &&
@@ -1050,7 +1057,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     GGML_ASSERT(!raw_gates || ne30 == 1);
 
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_nt=%d_raw=%d", base, ne20, ne30, K, nt_fc, raw_gates);
+    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_nt=%d_raw=%d_tree=%d", base, ne20, ne30, K, nt_fc, raw_gates, tree);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1061,6 +1068,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         ggml_metal_cv_set_int16(cv, K,     FC_GATED_DELTA_NET + 2);
         ggml_metal_cv_set_int16(cv, nt_fc, FC_GATED_DELTA_NET + 3);
         ggml_metal_cv_set_bool (cv, raw_gates, FC_GATED_DELTA_NET + 4);
+        ggml_metal_cv_set_bool (cv, tree,      FC_GATED_DELTA_NET + 5);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -3515,6 +3523,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake(ggml_metal
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggml_metal_library_t lib) {
+    const char * name = "kernel_dflash2_conv_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
     return res;

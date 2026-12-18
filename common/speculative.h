@@ -56,6 +56,18 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
         const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
         std::vector<std::vector<llama_token_data>> * result_q);
 
+// a tree of n_nodes draft tokens from the same lattice: the nodes most likely to be accepted (the product along their
+// path of a calibrated estimate from softmax(scores), see the definition), parents before children, sorted by depth.
+// parents[i] is an index into result or -1
+// est (optional) receives each node's estimate, the product along its path: any set of the nodes of the largest
+// estimates is a tree, and their sum is the expected number of accepted drafts
+void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
+        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est = nullptr);
+
+// common_speculative_process for the rows rows[i] of the target's last batch instead of rows 0 .. batch.size() - 1, e.g.
+// the accepted path of a tree verify
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -106,6 +118,13 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // tree drafts (LLAMA_SPEC_TREE=1, DFlash2 greedy): set to receive the parent of each token of result, an index into
+    // result or -1 for the token after id_last. Tokens come by depth (positions pos0 + 1 + depth). Left empty for a chain
+    std::vector<int32_t> * result_parents = nullptr;
+
+    // tree drafts: set to receive the estimate that the target accepts each token's path (see common_speculative_lattice_tree)
+    std::vector<float> * result_est = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

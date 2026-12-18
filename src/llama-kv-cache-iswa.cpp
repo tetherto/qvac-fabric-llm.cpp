@@ -119,6 +119,23 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return res;
 }
 
+bool llama_kv_cache_iswa::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+    if (!tree_accept_check(seq_id, keep, pos_last)) {
+        return false;
+    }
+    GGML_ASSERT(kv_base->tree_accept(seq_id, keep, pos_last));
+    GGML_ASSERT(kv_swa ->tree_accept(seq_id, keep, pos_last));
+    return true;
+}
+
+bool llama_kv_cache_iswa::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+    return kv_base->tree_accept_check(seq_id, keep, pos_last) && kv_swa->tree_accept_check(seq_id, keep, pos_last);
+}
+
+bool llama_kv_cache_iswa::can_tree_accept() const {
+    return kv_base->can_tree_accept() && kv_swa->can_tree_accept();
+}
+
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);

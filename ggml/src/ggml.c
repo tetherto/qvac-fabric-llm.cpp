@@ -6686,6 +6686,34 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+struct ggml_tensor * ggml_ssm_conv_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * win) {
+    GGML_ASSERT(ggml_is_3d(sx));
+    GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(win->type == GGML_TYPE_I32);
+    GGML_ASSERT(sx->ne[2] == 1);
+
+    const int64_t d_conv  = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t n_t     = win->ne[1];
+
+    GGML_ASSERT(sx->ne[1] == d_inner);
+    GGML_ASSERT(sx->ne[0] >= d_conv - 1 + n_t);
+    GGML_ASSERT(win->ne[0] == d_conv - 1 && ggml_is_contiguous(win));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, 1);
+
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = sx;
+    result->src[1] = c;
+    result->src[2] = win;
+
+    return result;
+}
+
 // ggml_ssm_conv_back_sx
 
 /*
@@ -7542,6 +7570,27 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[3] = g;
     result->src[4] = beta;
     result->src[5] = state;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_gated_delta_net_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        int64_t               K,
+        struct ggml_tensor  * parents) {
+    struct ggml_tensor * result = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+
+    GGML_ASSERT(v->ne[3] == 1 && v->ne[2] <= K);
+    GGML_ASSERT(parents->type == GGML_TYPE_I32 && parents->ne[0] == v->ne[2] && ggml_nrows(parents) == 1);
+    GGML_ASSERT(ggml_is_contiguous(parents));
+
+    result->src[6] = parents;
 
     return result;
 }

@@ -95,6 +95,9 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // the arg-max of output i's logits row (cparams.output_argmax), -1 if the batch has none
+    int32_t get_argmax_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -152,6 +155,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_output_argmax(bool value);
     bool set_draft_vocab(const int32_t * ranges, int32_t n_ranges);
     void set_causal_attn(bool value);
 
@@ -315,7 +319,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -331,13 +335,52 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // DFlash drafts alternate the target-feature injection (embd batch) with the noise block (token batch).
+    // The embd graphs get their own scheduler, compute buffers and GPU backend, so both graphs stay allocated
+    // for reuse and a noise block does not wait for the injection queued before it to copy its inputs.
+    struct graph_stream {
+        std::vector<ggml_backend_ptr> backends;     // the GPU backends of the stream, owned
+        std::vector<ggml_backend_t>   backend_ptrs; // the stream's GPU backends + the context's ACCEL and CPU backends
+        ggml_backend_sched_ptr        sched;
+        llm_graph_result_ptr          res;
+        bool                          active = false; // res holds the graph allocated in sched
+
+        // the stream and the main scheduler compute on two instances of the GPU backend, which need not share a queue
+        // (one CUDA stream each): each side records an event after its graphs, and the other side's next graph waits
+        // for it on the device (nullptr events: the device has none, wait on the host)
+        ggml_backend_t         gpu      = nullptr; // the stream's GPU backend
+        ggml_backend_t         gpu_main = nullptr; // the context's backend of the same device
+        ggml_backend_event_ptr ev_stream;
+        ggml_backend_event_ptr ev_main;
+        bool                   pending_stream = false; // a stream graph was queued since the main side last waited
+        bool                   pending_main   = false; // a main graph was queued since the stream last waited
+    };
+
+    // nullptr if the context does not use an embd stream
+    graph_stream * get_embd_stream();
+
+    // order a graph of the stream (on_stream) or of the main scheduler after the other side's last graph, and mark it
+    // queued after its compute, see graph_stream
+    void embd_stream_order(bool on_stream);
+    void embd_stream_mark(bool on_stream);
+
+    // the backend that computes an embd-row batch on dev: the stream's when the context has one
+    ggml_backend_t embd_row_backend(ggml_backend_dev_t dev);
+
+    // the scheduler that computed the last ubatch, its outputs are read through it
+    ggml_backend_sched_t get_sched_ubatch() const;
+
+    // the previous graphs are not reused after this
+    void graph_res_prev_reset();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_gf = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched_gf) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -397,6 +440,10 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // the arg-max of each output's logits row (cparams.output_argmax), valid while output_argmax_ok
+    std::vector<int32_t> output_argmax;
+    bool                 output_argmax_ok = false;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -532,6 +579,10 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    std::unique_ptr<graph_stream> embd_stream;
+    bool embd_stream_enabled   = false;
+    bool ubatch_on_embd_stream = false;
 
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here

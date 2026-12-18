@@ -2422,6 +2422,31 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
     return true;
 }
 
+const common_spec_tree_env & common_spec_tree_env_get() {
+    static const common_spec_tree_env env = [] {
+        const auto read = [](const char * name, int32_t & dst) {
+            const char * s = getenv(name);
+            if (s == nullptr) {
+                return;
+            }
+            char * end = nullptr;
+            const long long v = std::strtoll(s, &end, 10);
+            if (end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+                LOG_WRN("%s: %s=\"%s\" is not an integer, ignored\n", "common_spec_tree_env_get", name, s);
+                return;
+            }
+            dst = (int32_t) v;
+        };
+        common_spec_tree_env res;
+        read("LLAMA_SPEC_TREE", res.mode);
+        read("LLAMA_SPEC_TREE_N", res.n);
+        res.mode = res.mode < 0 ? -1 : res.mode > 0 ? 1 : 0;
+        res.n    = std::max(res.n, 0);
+        return res;
+    }();
+    return env;
+}
+
 common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
     const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
     n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
@@ -2556,6 +2581,13 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
+        }
+        if (t.tree_parent != -2) {
+            // a parent before the sub-batch is the token before it
+            const int32_t parent = t.tree_parent >= off ? t.tree_parent - off : -1;
+            if (!llama_batch_ext_set_tree_parent(res, idx, parent)) {
+                GGML_ABORT("%s: failed to set the tree parent %d of the entry at index %d\n", __func__, parent, i);
+            }
         }
     }
 

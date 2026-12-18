@@ -407,6 +407,16 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+// LLAMA_SPEC_TREE and LLAMA_SPEC_TREE_N, read once by common_spec_tree_env_get(). Experimental (the tree verify of DFlash2
+// drafts), with no CLI options yet; a value that is not an integer is ignored with a warning
+struct common_spec_tree_env {
+    int32_t mode = -1; // LLAMA_SPEC_TREE: > 0 a lone greedy slot drafts a tree where the target verifies trees
+                       // (llama_tree_verify_supported), 0 never, -1 (unset or negative) never
+    int32_t n    = 0;  // LLAMA_SPEC_TREE_N: the nodes of a tree, 0 (unset or negative): as many as the chain's draft
+};
+
+const common_spec_tree_env & common_spec_tree_env_get();
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -441,7 +451,15 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+
+        // a tree draft (LLAMA_SPEC_TREE=1) of LLAMA_SPEC_TREE_N nodes needs a rollback slot per node
+        const common_spec_tree_env & tree = common_spec_tree_env_get();
+        const int32_t n_tree = tree.mode > 0 ? tree.n : 0;
+
+        return (uint32_t) std::max<int32_t>(draft.n_max, n_tree);
     }
 };
 
@@ -1183,6 +1201,7 @@ struct common_batch {
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      tree_parent = -2;   // see llama_batch_ext_set_tree_parent(), -2: not a tree entry
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

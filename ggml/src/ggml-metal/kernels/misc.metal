@@ -69,6 +69,96 @@ kernel void kernel_farthest_point_sample(
     }
 }
 
+// GGML_OP_ARGMAX returns the index the CPU's ggml_vec_argmax_f32 returns: equal maxima keep the last index, -0.0 equals
+// +0.0, and a NaN restarts the running maximum. the values compare as order keys (unsigned integers), which do not depend
+// on the fast-math float compares; ARGMAX_KEY_NAN marks a range that holds a NaN, and such a row is scanned in order by one
+// thread (the CPU loop)
+constant uint ARGMAX_KEY_NONE = 0u;          // below the key of every value
+constant uint ARGMAX_KEY_NAN  = 0xFFFFFFFFu; // above the key of every value that is not NaN
+
+static inline bool argmax_is_nan(float v) {
+    return (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static inline uint argmax_key(float v) {
+    uint b = as_type<uint>(v);
+    b = b == 0x80000000u ? 0u : b;
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+
+// the CPU loop over a row
+static int32_t argmax_in_order(device const float * x, int n) {
+    uint    kmax    = ARGMAX_KEY_NONE;
+    int32_t acol    = 0;
+    bool    restart = false;
+    for (int i = 0; i < n; ++i) {
+        const float v = x[i];
+        if (argmax_is_nan(v)) {
+            restart = true;
+        } else if (restart || argmax_key(v) >= kmax) {
+            kmax    = argmax_key(v);
+            acol    = i;
+            restart = false;
+        }
+    }
+    return acol;
+}
+
+// the last maximum of the values i0, i0 + step, .. below i1 (key ARGMAX_KEY_NAN if one is NaN)
+static inline void argmax_scan(device const float * x, int i0, int i1, int step, thread uint & kmax, thread int32_t & larg) {
+    kmax = ARGMAX_KEY_NONE;
+    larg = -1;
+    bool nan = false;
+    for (int i = i0; i < i1; i += step) {
+        const float v = x[i];
+        if (argmax_is_nan(v)) {
+            nan = true;
+        } else if (argmax_key(v) >= kmax) {
+            kmax = argmax_key(v);
+            larg = i;
+        }
+    }
+    if (nan) {
+        kmax = ARGMAX_KEY_NAN;
+    }
+}
+
+// the threadgroup's maximum key and, among the threads that hold it, the largest index; valid in every thread.
+// shmem: N_SIMDWIDTH keys and N_SIMDWIDTH indices
+static inline void argmax_reduce(
+        thread uint & kmax, thread int32_t & larg, threadgroup char * shmem, uint ntg, ushort sgitg, ushort tiisg) {
+    uint    k = simd_max(kmax);
+    int32_t a = simd_max(select(-1, larg, kmax == k));
+
+    if (ntg > N_SIMDWIDTH) {
+        threadgroup uint    * shared_key = (threadgroup uint    *) shmem;
+        threadgroup int32_t * shared_arg = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
+
+        if (sgitg == 0) {
+            shared_key[tiisg] = ARGMAX_KEY_NONE;
+            shared_arg[tiisg] = -1;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiisg == 0) {
+            shared_key[sgitg] = k;
+            shared_arg[sgitg] = a;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint    ks = shared_key[tiisg];
+        const int32_t as = shared_arg[tiisg];
+
+        k = simd_max(ks);
+        a = simd_max(select(-1, as, ks == k));
+    }
+
+    kmax = k;
+    larg = a;
+}
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -81,54 +171,18 @@ kernel void kernel_argmax_f32(
         uint    ntg[[threads_per_threadgroup]]) {
     device const float * x_row = (device const float *) ((device const char *) src0 + tgpig * args.nb01);
 
-    float   lmax = -INFINITY;
-    int32_t larg = -1;
+    uint    kmax;
+    int32_t larg;
+    argmax_scan(x_row, tpitg, args.ne00, ntg, kmax, larg);
+    argmax_reduce(kmax, larg, shmem, ntg, sgitg, tiisg);
 
-    for (int i00 = tpitg; i00 < args.ne00; i00 += ntg) {
-        if (x_row[i00] > lmax) {
-            lmax = x_row[i00];
-            larg = i00;
-        }
+    if (tpitg == 0) {
+        device int32_t * dst_i32 = (device int32_t *) dst;
+        dst_i32[tgpig] = kmax == ARGMAX_KEY_NAN ? argmax_in_order(x_row, args.ne00) : larg;
     }
-
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    device int32_t * dst_i32 = (device int32_t *) dst;
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        dst_i32[tgpig] = arg_val_reduced;
-
-        return;
-    }
-
-    dst_i32[tgpig] = arg_val;
 }
 
+// the key and the index of the last maximum of each part of a row (tmp: npart*ne01 keys, then as many indices)
 kernel void kernel_argmax_part_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -149,61 +203,27 @@ kernel void kernel_argmax_part_f32(
 
     device const float * x_row = (device const float *) ((device const char *) src0 + row * args.nb01);
 
-    float   lmax = -INFINITY;
-    int32_t larg = -1;
-
-    for (int i00 = start + tpitg.x; i00 < end; i00 += ntg.x) {
-        if (x_row[i00] > lmax) {
-            lmax = x_row[i00];
-            larg = i00;
-        }
-    }
-
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg.x > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        max_val = max_val_reduced;
-        arg_val = arg_val_reduced;
-    }
+    uint    kmax;
+    int32_t larg;
+    argmax_scan(x_row, start + tpitg.x, end, ntg.x, kmax, larg);
+    argmax_reduce(kmax, larg, shmem, ntg.x, sgitg, tiisg);
 
     if (tpitg.x == 0) {
-        device float * tmp_max = (device float *) tmp;
+        device uint    * tmp_key = (device uint    *) tmp;
         device int32_t * tmp_arg = (device int32_t *) tmp + npart * (int) args.ne01;
 
-        tmp_max[row*npart + part] = max_val;
-        tmp_arg[row*npart + part] = arg_val;
+        tmp_key[row*npart + part] = kmax;
+        tmp_arg[row*npart + part] = larg;
     }
 }
 
+// the parts of a row: the largest key, the last part on equal keys (its index is the largest); a part with a NaN sends
+// the row to the in-order scan
 kernel void kernel_argmax_final_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * tmp,
         device         char * dst,
+        device   const char * src0,
         threadgroup    char * shmem [[threadgroup(0)]],
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
@@ -213,53 +233,26 @@ kernel void kernel_argmax_final_f32(
     const int row = tgpig.x;
     const int npart = (int) args.npart;
 
-    device const float * tmp_max = (device const float *) tmp;
+    device const uint    * tmp_key = (device const uint    *) tmp;
     device const int32_t * tmp_arg = (device const int32_t *) tmp + npart * (int) args.ne01;
 
-    float   lmax = -INFINITY;
+    uint    kmax = ARGMAX_KEY_NONE;
     int32_t larg = -1;
 
     for (int i = tpitg.x; i < npart; i += ntg.x) {
-        if (tmp_max[row*npart + i] > lmax) {
-            lmax = tmp_max[row*npart + i];
+        // an empty part (key ARGMAX_KEY_NONE, index -1) is below every part that has a value
+        const uint k = tmp_key[row*npart + i];
+        if (k >= kmax) {
+            kmax = k;
             larg = tmp_arg[row*npart + i];
         }
     }
 
-    // find the argmax value in the block
-    float max_val = simd_max(lmax);
-    int32_t arg_val = simd_max(select(-1, larg, lmax == max_val));
-
-    threadgroup   float * shared_maxval = (threadgroup   float *) shmem;
-    threadgroup int32_t * shared_argmax = (threadgroup int32_t *) shmem + N_SIMDWIDTH;
-
-    if (ntg.x > N_SIMDWIDTH) {
-        if (sgitg == 0) {
-            shared_maxval[tiisg] = -INFINITY;
-            shared_argmax[tiisg] = -1;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tiisg == 0) {
-            shared_maxval[sgitg] = max_val;
-            shared_argmax[sgitg] = arg_val;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        max_val = shared_maxval[tiisg];
-        arg_val = shared_argmax[tiisg];
-
-        float max_val_reduced   = simd_max(max_val);
-        int32_t arg_val_reduced = simd_max(select(-1, arg_val, max_val == max_val_reduced));
-
-        max_val = max_val_reduced;
-        arg_val = arg_val_reduced;
-    }
+    argmax_reduce(kmax, larg, shmem, ntg.x, sgitg, tiisg);
 
     if (tpitg.x == 0) {
-        ((device int32_t *) dst)[row] = arg_val;
+        device const float * x_row = (device const float *) (src0 + row * args.nb01);
+        ((device int32_t *) dst)[row] = kmax == ARGMAX_KEY_NAN ? argmax_in_order(x_row, (int) args.ne00) : larg;
     }
 }
 
@@ -579,6 +572,40 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+// DFlash2 drafter dynamic short conv of kernel 2, per block of tokens (build_dflash2_conv): for channel c of token t,
+//   dst = (coef[t][0][c/gs] + base[0][c]) * x[t][c] + (coef[t][1][c/gs] + base[1][c]) * x[t-1][c]
+// where the second term is zero for the first token of a block. one thread per 4 channels of a token
+kernel void kernel_dflash2_conv_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const char * x,
+        device const char * coef,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int t  = tgpig.y;
+    const int c4 = tgpig.x*ntg.x + tpitg.x;
+    if (4*c4 >= args.ne0) {
+        return;
+    }
+
+    const int g = (4*c4)/args.gs;
+
+    device const float * ct = (device const float *) (coef + (uint64_t) t*args.nbc2);
+    const float4 w0 = ct[g] + ((device const float4 *) base)[c4];
+    const float4 x0 = ((device const float4 *) (x + (uint64_t) t*args.nbx1))[c4];
+
+    float4 r = x0*w0;
+    if (t % args.block != 0) {
+        const float4 w1 = ((device const float *) ((device const char *) ct + args.nbc1))[g] + ((device const float4 *) (base + args.nbb1))[c4];
+        const float4 x1 = ((device const float4 *) (x + (uint64_t) (t - 1)*args.nbx1))[c4];
+        r = r + x1*w1;
+    }
+
+    ((device float4 *) (dst + (uint64_t) t*args.nbd1))[c4] = r;
+}
 
 template <typename T>
 kernel void kernel_snake(

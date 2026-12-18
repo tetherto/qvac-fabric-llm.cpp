@@ -248,6 +248,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const bool keep = cparams.n_rs_seq > 0;
 
+    GGML_ASSERT((!ubatch.is_tree() || (keep && !inp->rec_idx)) && "tree verify needs rollback snapshots, not the deferred commit");
+
     if (inp->rec_idx) {
         // deferred commit: replay the kept rows of the previous ubatch, run the block, record its
         // last rows and store the new base state (see ggml_gated_delta_net_deferred)
@@ -307,7 +309,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t K = cparams.n_rs_seq + 1;
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    // a tree (speculative verify) continues each token's state from its parent's, see ggml_gated_delta_net_tree
+    ggml_tensor * gdn_out = ubatch.is_tree() ?
+        ggml_gated_delta_net_tree(ctx0, q, k, v, g, b, s, K, build_tree_parents()) :
+        ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
 

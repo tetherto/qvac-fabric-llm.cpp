@@ -3571,7 +3571,7 @@ struct test_argmax : public test_case {
     }
 };
 
-// GGML_OP_ARGMAX on the rows that decide its tie and NaN rules, which only the CPU and Vulkan backends share
+// GGML_OP_ARGMAX on the rows that decide its tie and NaN rules, which the CPU, Vulkan and Metal backends share
 struct test_argmax_special : public test_case {
     enum row_kind { ROW_TIE, ROW_ALL_NEG_INF, ROW_NAN_RESTART, ROW_ALL_NAN, ROW_KIND_COUNT };
 
@@ -3599,7 +3599,7 @@ struct test_argmax_special : public test_case {
 
     bool skip_backend(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "Vulkan") != 0;
+        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0;
     }
 
     // the CPU keeps the last of equal maxima; a NaN restarts its running maximum, so i_hi after the NaN wins
@@ -6768,6 +6768,75 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
     bool expect_no_fusion() override { return false; }
 };
 
+// the DFlash2 drafter's dynamic short conv as build_dflash2_conv builds it (kernel 2): per token, coefficients of groups
+// of gs channels plus base weights give two taps, applied to the token and to the previous token of its block. Metal fuses
+// it into one kernel (DFLASH2_CONV)
+struct test_dflash2_conv : public test_case {
+    const int64_t H, gs, block, n_blocks;
+    const int     side;
+    mutable bool has_metal_fusion_label = false;
+
+    static constexpr const char * metal_fusion_label = "REPEAT+ADD+MUL+PAD+MUL+ADD";
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DFLASH2_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(H, gs, block, n_blocks, side);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label);
+        has_metal_fusion_label = label_count >= 0;
+        return has_metal_fusion_label ? (uint64_t) label_count : 0;
+    }
+
+    bool expect_fusion() override { return has_metal_fusion_label; }
+
+    test_dflash2_conv(int64_t H, int64_t gs, int64_t block, int64_t n_blocks, int side)
+        : H(H), gs(gs), block(block), n_blocks(n_blocks), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t K        = 2;
+        const int64_t n_groups = H/gs;
+        const int64_t T        = block*n_blocks;
+
+        ggml_tensor * hidden  = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), 1.0f);
+        ggml_tensor * dynamic = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups*K*2, T), 1.0f);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, K, 2);
+        ggml_set_name(hidden, "hidden");
+        ggml_set_name(base, "base");
+
+        ggml_tensor * blocks = ggml_reshape_3d(ctx, hidden, H, block, n_blocks);
+        ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, K, 2, T);
+        ggml_tensor * coeffs_side = ggml_view_4d(ctx, coeffs, 1, n_groups, K, T,
+                coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+        ggml_tensor * coeff_all = ggml_repeat_4d(ctx, coeffs_side, gs, n_groups, K, T);
+        ggml_tensor * base_side = ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, H * K, side * base->nb[2]), gs, n_groups, K, 1);
+        ggml_tensor * weight_all = ggml_add(ctx, coeff_all, base_side);
+
+        ggml_tensor * result = nullptr;
+        for (int64_t tap = 0; tap < std::min(K, block); ++tap) {
+            ggml_tensor * values = blocks;
+            if (tap > 0) {
+                ggml_tensor * previous = ggml_view_3d(ctx, blocks, H, block - tap, n_blocks, blocks->nb[1], blocks->nb[2], 0);
+                values = ggml_pad_ext(ctx, previous, 0, 0, tap, 0, 0, 0, 0, 0);
+            }
+            values = ggml_reshape_4d(ctx, values, gs, n_groups, 1, T);
+            ggml_tensor * weight = ggml_view_4d(ctx, weight_all, gs, n_groups, 1, T,
+                    weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2]);
+            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, values, weight), H, T);
+            result = result ? ggml_add(ctx, result, term) : term;
+        }
+        ggml_set_name(result, "out");
+        return result;
+    }
+};
+
 // BF16-exact buffer weights rewritten by an asynchronous write between two computes, as when an engine swaps weights in:
 // after the write completes, the backend must compute with the new values (Vulkan keeps no BF16 copy of the old ones)
 struct test_loop_ctrl_rewrite : public test_loop_ctrl {
@@ -8704,6 +8773,134 @@ struct test_gated_delta_net : public test_case {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
                 init_tensor_uniform(t, grad ? -1.0f : -0.3f, grad ? 1.0f : 5.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// tree verify: the column of [n_hist history columns, the tokens] that is `steps` tokens before token t along its path
+static int32_t tree_col_back(const std::vector<int32_t> & parents, int64_t n_hist, int64_t t, int32_t steps) {
+    int64_t e = n_hist + t;
+    for (int32_t j = 0; j < steps; ++j) {
+        if (e >= n_hist) {
+            const int32_t p = parents[e - n_hist];
+            e = p >= 0 ? n_hist + p : n_hist - 1;
+        } else {
+            e -= 1;
+        }
+    }
+    GGML_ASSERT(e >= 0);
+    return (int32_t) e;
+}
+
+// GGML_OP_SSM_CONV with tree windows (ggml_ssm_conv_tree): taps d_conv-1 .. 1 reach dil*(d_conv-1) .. dil tokens back
+// along the paths of the tree, so n_hist = dil*(d_conv - 1) history columns
+struct test_ssm_conv_tree : public test_case {
+    const int64_t d_inner;
+    const int64_t d_conv;
+    const int64_t dil;
+    const std::vector<int32_t> parents;
+    const bool silu;
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_inner, d_conv, dil, parents, silu);
+    }
+
+    test_ssm_conv_tree(int64_t d_inner = 256, int64_t d_conv = 4, int64_t dil = 1,
+            std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, bool silu = true)
+        : d_inner(d_inner), d_conv(d_conv), dil(dil), parents(std::move(parents)), silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_t    = parents.size();
+        const int64_t n_hist = dil*(d_conv - 1);
+
+        ggml_tensor * sx  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_hist + n_t, d_inner, 1);
+        ggml_tensor * c   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_tensor * win = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, d_conv - 1, n_t);
+        ggml_set_name(sx, "sx");
+        ggml_set_name(c, "c");
+        ggml_set_name(win, "win");
+
+        ggml_tensor * out = ggml_ssm_conv_tree(ctx, sx, c, win);
+        if (silu) {
+            out = ggml_silu(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int64_t n_hist = dil*(d_conv - 1);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "win") == 0) {
+                std::vector<int32_t> data;
+                for (int64_t i = 0; i < (int64_t) parents.size(); ++i) {
+                    for (int64_t l = 0; l < d_conv - 1; ++l) {
+                        data.push_back(tree_col_back(parents, n_hist, i, (int32_t) (dil*(d_conv - 1 - l))));
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_GATED_DELTA_NET of a tree (ggml_gated_delta_net_tree): every token keeps a snapshot, a token continues its
+// parent's state
+struct test_gated_delta_net_tree : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const std::vector<int32_t> parents;
+    const int64_t K;
+
+    std::string vars() override {
+        return VARS_TO_STR4(head_count, head_size, parents, K);
+    }
+
+    test_gated_delta_net_tree(int64_t head_count = 4, int64_t head_size = 128,
+            std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, int64_t K = 16)
+        : head_count(head_count), head_size(head_size), parents(std::move(parents)), K(K) {}
+
+    double max_maa_err() override { return 2e-2; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_t = parents.size();
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_t, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_t, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_t, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_t, 1);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_t, 1);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, head_count, 1);
+        ggml_tensor * par   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_t);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+        ggml_set_name(par, "parents");
+
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        return ggml_gated_delta_net_tree(ctx, q, k, v, g, beta, state, K, par);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "parents") == 0) {
+                ggml_backend_tensor_set(t, parents.data(), 0, parents.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -19366,6 +19563,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_loop_ctrl_forget_f32());
+    // the Inkling 2 Mini drafter (2304 channels, groups of 16, blocks of 8 tokens), the Qwen4-35B-A3B drafter (2048
+    // channels), one and three or four blocks, and a narrow width
+    for (int side : { 0, 1 }) {
+        test_cases.emplace_back(new test_dflash2_conv(2304, 16, 8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv(2304, 16, 8, 3, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 4, side));
+        test_cases.emplace_back(new test_dflash2_conv(64, 16, 5, 2, side));
+    }
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
@@ -23970,6 +24176,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
     }
+
+    // tree verify: Qwen4-35B-A3B GDN conv (8192 channels, d_conv 4) and PLE conv (d_conv 4 dilated by 3), a chain, a star
+    for (const std::vector<int32_t> & par : std::vector<std::vector<int32_t>>{
+            {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, {-1, 0, 1, 2, 3, 4, 5, 6}, {-1, 0, 0, 0, 0, 0}, {-1, 0, 1, 1, 3, 2, 2, 6, 7, 4, 9, 10, 11, 0, 13, 5}}) {
+        test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 1, par, true));
+        test_cases.emplace_back(new test_ssm_conv_tree(256,  4, 3, par, false));
+        test_cases.emplace_back(new test_gated_delta_net_tree(32, 128, par, 16));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_tree(4, 64, {-1, 0, 0, 1}, 4));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // one token per seq: the CUDA decode kernel (S_v 64 / 128), with k-head broadcast, snapshots, a q shared by the seqs

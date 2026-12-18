@@ -114,7 +114,8 @@ static bool conv_pf_enabled(void) {
 
 bool xdna_conv_prefill_supported(const struct ggml_tensor * node) {
     using namespace conv_pf;
-    if (!conv_pf_enabled() || !node || node->op != GGML_OP_SSM_CONV) {
+    // no trees (ggml_ssm_conv_tree) yet
+    if (!conv_pf_enabled() || !node || node->op != GGML_OP_SSM_CONV || node->src[2] != nullptr) {
         return false;
     }
     // Decode (single-token) SSM_CONV stays on the CPU: a one-token conv tile

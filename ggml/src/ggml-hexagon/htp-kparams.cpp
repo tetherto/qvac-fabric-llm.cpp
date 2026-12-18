@@ -6099,6 +6099,9 @@ bool htp_kparams_solve(
             return htp_kparams_invoke<htp_kparams_solve_rope>(sess, op, kparams);
 
         case HTP_OP_SSM_CONV:
+            if (op->src[2] != nullptr) {
+                return false; // no trees (ggml_ssm_conv_tree) yet
+            }
             return htp_kparams_invoke<htp_kparams_solve_ssm_conv>(sess, op, kparams);
 
         case HTP_OP_SSM_SCAN:
@@ -6108,6 +6111,9 @@ bool htp_kparams_solve(
             return htp_kparams_invoke<htp_kparams_solve_softmax>(sess, op, kparams);
 
         case HTP_OP_GATED_DELTA_NET:
+            if (op->src[6] != nullptr) {
+                return false; // no trees (ggml_gated_delta_net_tree) yet
+            }
             return htp_kparams_invoke<htp_kparams_solve_gated_delta_net>(sess, op, kparams);
 
         case HTP_OP_ARGSORT:

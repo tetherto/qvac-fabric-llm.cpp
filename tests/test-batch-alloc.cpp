@@ -917,6 +917,34 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(1, ub.seq_id[0][0]);
         t.assert_equal(7u, ba.get_n_used());
     });
+
+    t.test("groups_most_common_length", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4);
+        make_batch(bb, {4, 4, 3, 4});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // a verify step with one draft cut short: the three seqs of 4 go together, the seq of 3 follows. expanding all
+        // four to 3 tokens would leave the others 1 < n_keep_tail and emit them one per ubatch
+        llama_ubatch ub = ba.split_equal(32, false, 4);
+        t.assert_equal("the seqs of the most common length", 12u, ub.n_tokens);
+        t.assert_equal(3u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_seq_tokens);
+        if (ub.n_tokens == 12) {
+            t.assert_equal(0, ub.seq_id[0][0]);
+            t.assert_equal(1, ub.seq_id[4][0]);
+            t.assert_equal(3, ub.seq_id[8][0]);
+        }
+
+        ub = ba.split_equal(32, false, 4);
+        t.assert_equal("the shorter seq alone", 3u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+        t.assert_equal(2, ub.seq_id[0][0]);
+
+        t.assert_equal(15u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(32, false, 4).n_tokens);
+    });
 }
 
 static void test_mrope(testing & t) {

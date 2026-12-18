@@ -145,6 +145,10 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
+    bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
+    bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
+    bool can_tree_accept() const override { return true; }
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
     uint32_t  seq_token_count(llama_seq_id seq_id) const override;
@@ -259,6 +263,9 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
+    // tree verify: a token of the tree attends to the cells of its ancestors and its own only, of the tokens in sinfo
+    void set_input_attn_mask_tree(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
 
@@ -334,6 +341,13 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+
+    // scratch of seq_rm: the cells of the removed positions
+    std::vector<uint32_t> seq_rm_idxs;
+
+    // the cells of the tokens of the last ubatch when it was a tree, see tree_accept()
+    std::vector<uint32_t> tree_cells;
+    uint32_t              tree_strm = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

@@ -1254,7 +1254,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    // a tree (speculative verify) reads each token's window along its path, see ggml_ssm_conv_tree
+    ggml_tensor * conv_output_proper = nullptr;
+    if (ubatch.is_tree()) {
+        std::vector<int32_t> steps(conv_kernel_size - 1);
+        for (int64_t l = 0; l < conv_kernel_size - 1; ++l) {
+            steps[l] = (int32_t) (conv_kernel_size - 1 - l);
+        }
+        conv_output_proper = ggml_ssm_conv_tree(ctx0, conv_input, conv_kernel, build_tree_cols(conv_kernel_size - 1, steps));
+    } else {
+        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -1441,6 +1451,33 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
+    // a tree (speculative verify) shares positions between siblings: walk each token's path instead, and past the root
+    // of the tree take the root's predecessors (the cells before the ubatch, which the position lookup gets right)
+    if (ubatch->is_tree() && n_prev > 0) {
+        std::vector<llama_token> tp(n_tokens*n_prev);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            int64_t e    = i;  // the token reached so far, -1 once past the root
+            int64_t root = -1;
+            int64_t k    = 0;  // steps past the root
+            for (int64_t s = 1; s <= n_prev; ++s) {
+                llama_token t;
+                if (e >= 0 && ubatch->tree_parent[e] >= 0) {
+                    e = ubatch->tree_parent[e];
+                    t = tok_of(e);
+                } else {
+                    if (e >= 0) {
+                        root = e;
+                        e    = -1;
+                    }
+                    ++k;
+                    t = prev[root*n_prev + (n_prev - k)];
+                }
+                tp[i*n_prev + (n_prev - s)] = t;
+            }
+        }
+        prev = std::move(tp);
+    }
+
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
@@ -1596,13 +1633,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         w = ggml_cast(ctx0, w, GGML_TYPE_F32);
     }
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * conv_out = nullptr;
+    if (ubatch.is_tree()) {
+        // a tree (speculative verify): tap k reads the column (kern - 1 - k)*dil tokens back along the token's path
+        std::vector<int32_t> steps(kern - 1);
+        for (int64_t k = 0; k < kern - 1; ++k) {
+            steps[k] = (int32_t) ((kern - 1 - k)*dil);
+        }
+        // the conv takes F32 taps; the file may keep them in F16/BF16 for the mul_mat
+        ggml_tensor * w2 = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+        if (w2->type != GGML_TYPE_F32) {
+            w2 = ggml_cast(ctx0, w2, GGML_TYPE_F32);
+        }
+        conv_out = ggml_ssm_conv_tree(ctx0, padded, w2, build_tree_cols(hist, steps));
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
