@@ -16,6 +16,9 @@ static int check_arch_capabilities() {
     for (int arch = 0; arch <= 99; ++arch) {
         CHECK(htp_queue_mode_for(arch, true) == HTP_QUEUE_CALLBACK);
     }
+    CHECK(!htp_has_hmx_kernels(68) && htp_has_hmx_kernels(69));
+    CHECK(!htp_has_hmx_kernels(71) && htp_has_hmx_kernels(73));
+    CHECK(htp_has_hmx_kernels(85) && !htp_has_hmx_kernels(86));
     return 0;
 }
 

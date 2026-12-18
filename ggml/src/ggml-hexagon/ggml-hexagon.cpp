@@ -25,6 +25,7 @@
 #include <deque>
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <initializer_list>
 
 #ifdef _WIN32
@@ -62,6 +63,7 @@
 #include "htp-runtime-info.h"
 #include "htp/conv-taps-ops.h"
 #include "htp/htp-ops.h"
+#include "htp/htp-arch.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
 #include "htp-repack.h"
@@ -2569,7 +2571,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             this->n_threads          = (std::min)(8u, (uint32_t) HTP_OP_MAX_NTHREADS);
             const uint32_t max_n_hvx = (std::min)(this->n_threads - 1, (uint32_t) HTP_OP_MAX_NHVX);
             this->n_hvx              = opt_nhvx > 0 ? (uint32_t) (std::min)(opt_nhvx, (size_t) max_n_hvx) : (std::min)(4u, max_n_hvx);
-            this->n_hmx              = (opt_nhmx != 0) ? 1 : 0;
+            this->n_hmx              = opt_nhmx && htp_has_hmx_kernels(opt_arch) ? 1 : 0;
             this->vtcm_size          = opt_vtcm_size > 0 ? opt_vtcm_size : 8 * 1024 * 1024;
         }
     }
@@ -2647,7 +2649,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
 
     // Start dspqueue/opbatch processing
-    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
+    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, this->n_hmx, opt_vtcm_size, this->max_vmem,
                           (uint32_t) opt_power_mode);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
@@ -4176,6 +4178,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     // Init Arch first since it affects other defaults
     if (!str_arch) {
         int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);
+#ifdef GGML_HTP_LLVM
+        if (err != 0) {
+            GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d)\n", err);
+            return;
+        }
+#else
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
             opt_arch = 73;
@@ -4188,18 +4196,40 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                 opt_arch = 85;
             }
         }
+#endif
     } else {
         if (str_arch[0] == 'v' || str_arch[0] == 'V') {
             str_arch++;
         }
-        opt_arch = strtoul(str_arch, NULL, 0);
+        char * end = nullptr;
+        const unsigned long arch = strtoul(str_arch, &end, 0);
+        if (end == str_arch || *end != '\0' || arch > INT_MAX) {
+            GGML_LOG_ERROR("ggml-hex: invalid GGML_HEXAGON_ARCH value '%s'\n", str_arch);
+            return;
+        }
+        opt_arch = (int) arch;
     }
+#ifdef GGML_HTP_LLVM
+    const std::initializer_list<int> built_archs = { GGML_HTP_LLVM_ARCHS };
+    if (std::find(built_archs.begin(), built_archs.end(), opt_arch) == built_archs.end()) {
+        GGML_LOG_ERROR("ggml-hex: no device-tested LLVM companion for v%d\n", opt_arch);
+        return;
+    }
+#endif
 
     size_t MiB = 1024 * 1024;
 
     // Update vmem default
     opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+#ifdef GGML_HTP_LLVM
+    // The LLVM platform declarations only support regular mappings.
+    opt_dma64 = false;
+#else
     opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+#endif
+    if (str_dma64 && atoi(str_dma64) && !opt_dma64) {
+        GGML_LOG_WARN("ggml-hex: extended mapping unavailable for this v%d build, using regular mappings\n", opt_arch);
+    }
 
     auto RE_ICASE = std::regex_constants::icase;
 
@@ -4231,6 +4261,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
     opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
     opt_ssm_select    = str_ssm_select    ? atoi(str_ssm_select)          : opt_ssm_select;
+#ifdef GGML_HTP_LLVM
+    // The FP16 HMX recurrent kernels fail the state accuracy checks on v69 and v79.
+    opt_gdn_select = (std::min)(opt_gdn_select, 1);
+    opt_ssm_select = (std::min)(opt_ssm_select, 1);
+#endif
     opt_ar_select     = str_ar_select     ? atoi(str_ar_select)           : opt_ar_select;
     opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
 
@@ -4489,6 +4524,9 @@ ggml_backend_reg_t ggml_backend_hexagon_reg(void) {
             }
 
             ggml_hexagon_init(&reg);
+            if (!reg.context) {
+                return NULL;
+            }
         }
 
         initialized = true;

@@ -655,6 +655,7 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
 // Channel c = t * n_head + h of a token tile. Per kv row tile (32 kv) and token tile u (32 tokens):
 //   mm1: S[kv, c] = relu(k . q_c) * |w_c|  (convert scale |w_c|, pos clamp)
 //   mm2: O[kv, t] = sum_c S[kv, c] * G[c, t], G[c, t] = sign(w_c) for c of token t
+// v69 uses identity scaling in mm1 and stores the signed weight in G.
 // O tiles hold f16 (kv pair, token) words; gather one token column, add the mask, store f32.
 //
 // A run preps the Q sets of up to n_qsets (stream, token tile) pairs, then pipelines all their kv rows.
@@ -1241,13 +1242,19 @@ static uint32_t lid_hmx_push_q(const struct htp_lid_hmx_context * hctx, dma_queu
     return n;
 }
 
-// Scales (|w| per channel, f16 in the low half of each word) and G tile (sign(w) at row c, column token(c) % 32)
+// Set the column controls and G tile (row c, column token(c) % 32)
 // of one channel tile. w points at the tile's 32 channels, the first one is (token t, head h).
 static inline void lid_hmx_build_sc_g(uint8_t * restrict sc, __fp16 * restrict gt, const float * restrict w,
                                       uint32_t t, uint32_t h, uint32_t nr, uint32_t nh) {
     const HVX_Vector zero = Q6_V_vzero();
     const HVX_Vector wv   = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(nr * sizeof(float)), *(const HVX_Vector *) w, zero);
 
+#if __HVX_ARCH__ == 69
+    // The first pass computes ReLU(K Q^T). Put the signed channel weight
+    // in the second matrix instead of scaling by |w| before summing signs.
+    hmx_init_identity_scales(sc);
+    const HVX_Vector sv = hvx_vec_f32_to_f16(wv, zero);
+#else
     HVX_Vector * scv = (HVX_Vector *) sc;
     scv[0] = hvx_vec_f32_to_f16_shuff(Q6_V_vand_VV(wv, Q6_V_vsplat_R(0x7FFFFFFF)), zero);
     scv[1] = zero;
@@ -1256,6 +1263,7 @@ static inline void lid_hmx_build_sc_g(uint8_t * restrict sc, __fp16 * restrict g
     const HVX_VectorPred nz  = Q6_Q_vcmp_gt_VuwVuw(Q6_V_vand_VV(wv, Q6_V_vsplat_R(0x7FFFFFFF)), zero);
     const HVX_Vector     sgn = Q6_V_vor_VV(Q6_V_vsplat_R(0x3C00), Q6_Vw_vasr_VwR(Q6_V_vand_VV(wv, Q6_V_vsplat_R(0x80000000)), 16));
     const HVX_Vector     sv  = Q6_Vh_vpacke_VwVw(zero, Q6_V_vmux_QVV(nz, sgn, zero));
+#endif
 
     // token column of each row; -1 for missing rows (only rows 0..31 are used)
     int16_t tcol[64] __attribute__((aligned(128))) = { 0 };
@@ -1420,7 +1428,7 @@ static __attribute__((noinline)) void lid_hmx_q_chunk(const struct htp_lid_hmx_c
     }
 }
 
-// Q rows to weight tiles, per channel scales |w| and G tiles for all sets of the run, then stage -1 (prep block 0).
+// Q rows to weight tiles, column controls and G tiles for all sets of the run, then stage -1 (prep block 0).
 // Q work goes to the first threads (thread 0 starts first), the K rows of block 0 to the others.
 static void lid_hmx_qprep_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_lid_hmx_context *   hctx = (struct htp_lid_hmx_context *) data;
@@ -1564,7 +1572,7 @@ static int lid_hmx_run(struct htp_ops_context * octx, const struct htp_lid_kerne
         hctx.m[i] = VTCM_LAYOUT_PTR(uint8_t, base, L->off_m[i]);
     }
 
-    hmx_init_column_scales(hctx.sc_id, Q6_V_vsplat_R(0x3c00)); // identity 1.0 f16
+    hmx_init_identity_scales(hctx.sc_id);
 
     hmx_queue_t   hmx_q = octx->ctx->hmx_queue;
     lid_hmx_job_t job[2];

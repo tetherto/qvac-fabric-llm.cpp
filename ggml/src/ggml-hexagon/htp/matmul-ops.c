@@ -2824,7 +2824,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_identity_scales(vtcm_scales);
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
     }
@@ -3096,7 +3096,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_identity_scales(vtcm_scales);
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
     }
@@ -3428,7 +3428,7 @@ static int hmx_mm_batched(struct htp_context *ctx, const hmx_mm_batched_params_t
         dma_queue_pop(params->weight_dma);
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_identity_scales(vtcm_scales);
 
     FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
             __func__, params->m, params->k, params->n, group_size, params->ne13,
@@ -3713,7 +3713,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
         return -1;
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+    hmx_init_identity_scales(vtcm_scales);
     if (lut_size) {
         iq2xxs_lut_copy(vtcm_lut);
     }

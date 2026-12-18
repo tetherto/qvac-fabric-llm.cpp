@@ -1,3 +1,14 @@
+set(GGML_HEXAGON_LLVM "" CACHE PATH "LLVM 24 prefix for SDK-independent Android Hexagon")
+if (GGML_HEXAGON_LLVM)
+    if (NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+        message(FATAL_ERROR "Upstream LLVM Hexagon support currently targets arm64 Android")
+    endif()
+    add_library(htp_iface OBJECT llvm/control.c)
+    set_target_properties(htp_iface PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(htp_iface PUBLIC llvm llvm/fastrpc)
+    target_compile_definitions(htp_iface PUBLIC GGML_HTP_LLVM=1)
+    target_link_options(htp_iface PUBLIC -llog -ldl)
+else()
 file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}"   HEXAGON_SDK_ROOT)
 file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
 
@@ -49,6 +60,8 @@ else()
     target_link_options(htp_iface PUBLIC -ldl)
 endif()
 
+endif()
+
 set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
@@ -76,6 +89,10 @@ if (GGML_OPENMP_ENABLED)
     target_link_libraries(${TARGET_NAME} PRIVATE ${GGML_OPENMP_TARGET_CXX})
 endif()
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
+if (GGML_HEXAGON_LLVM)
+    include(llvm/dsp.cmake)
+    return()
+endif()
 target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${HEXAGON_SDK_ROOT}/incs/stddef)
 
 # Build HTP skels

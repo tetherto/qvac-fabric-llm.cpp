@@ -203,8 +203,8 @@ static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t 
     if (size) {
         desc->next       = NULL;
         desc->desc_size  = 0; // 1D mode
-        desc->src_bypass = 1;
-        desc->dst_bypass = 1;
+        desc->src_bypass = __HVX_ARCH__ > 69;
+        desc->dst_bypass = __HVX_ARCH__ > 69;
         desc->order      = 0;
         desc->done       = 0;
 
@@ -236,8 +236,8 @@ static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t 
     desc->next           = NULL;
     desc->reserved1      = 0;
     desc->desc_size      = 1; // 2d mode
-    desc->src_bypass     = 1;
-    desc->dst_bypass     = 1;
+    desc->src_bypass     = __HVX_ARCH__ > 69;
+    desc->dst_bypass     = __HVX_ARCH__ > 69;
     desc->src_comp       = 0;
     desc->dst_comp       = 0;
     desc->order          = 0;

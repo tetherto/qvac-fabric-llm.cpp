@@ -127,6 +127,9 @@ struct hmx_fa_context {
 
     // Op parameters
     __fp16       scale;
+#if __HVX_ARCH__ == 69
+    uint16_t     q_multiplier;
+#endif
     float        max_bias;
     bool         has_softcap;
     __fp16       logit_softcap;
@@ -258,6 +261,18 @@ static uint32_t fa_scan_active_blocks(
         n_active = 1;
     }
     return n_active;
+}
+
+// LLVM 24 on v79 gives incorrect softmax weights when this qfloat
+// polynomial is inlined into the HVX attention loop. Keep the FP16
+// argument and result at a function boundary on that target.
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+static __attribute__((noinline))
+#else
+static inline
+#endif
+HVX_Vector hvx_fa_exp2_f16(HVX_Vector x) {
+    return hvx_vec_exp2_f16(x);
 }
 
 static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -545,7 +560,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
 
                     HVX_Vector diff_f16   = hvx_vec_f32_to_f16(diff_vec, diff_vec);
                     HVX_Vector diff_base2 = hvx_vec_mul_f16_f16(diff_f16, v_log2e);
-                    HVX_Vector ms_f16     = hvx_vec_exp2_f16(diff_base2);
+                    HVX_Vector ms_f16     = hvx_fa_exp2_f16(diff_base2);
                     HVX_Vector ms_vec     = Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16));
 
                     M_vec[g] = M_new_vec;
@@ -554,7 +569,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     HVX_Vector v_s_minus_m = Q6_Vqf16_vsub_VhfVhf(scores_f16, v_m_vec_f16);
                     HVX_Vector v_s_minus_m_base2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_s_minus_m), v_log2e);
 
-                    HVX_Vector P = hvx_vec_exp2_f16(v_s_minus_m_base2);
+                    HVX_Vector P = hvx_fa_exp2_f16(v_s_minus_m_base2);
                     P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
 
                     HVX_VectorPair P_pair = hvx_vec_f16_to_f32(P);
@@ -981,6 +996,19 @@ static void fa_q_load_thread(const htp_thread_t * th, unsigned int n, unsigned i
         }
     }
 
+#if __HVX_ARCH__ == 69
+    // All Q tiles have been packed at the barrier above. Scale them once
+    // per query block, independently of the number of KV blocks.
+    if (factx->q_multiplier != 0x3c00) {
+        HVX_Vector * tiles = (HVX_Vector *) factx->vtcm_q_tiles;
+        const HVX_Vector scale = Q6_Vh_vsplat_R(factx->q_multiplier);
+        const size_t count = factx->q_tile_bytes / sizeof(HVX_Vector);
+        for (size_t j = i; j < count; j += n) {
+            tiles[j] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(tiles[j], scale));
+        }
+    }
+#endif
+
     // Zero out vtcm_o_tiles[0] as it was used as temp_q_vtcm
     {
         const uint32_t g_br = factx->g_br;
@@ -1211,6 +1239,16 @@ typedef struct {
     size_t                    mask_vtcm_row_stride;  // elements (__fp16) per row in VTCM mask buffer
     struct fastdiv_values     thread_div;
 } fa_softmax_args_t;
+
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+// Keep the HMX softmax accumulator in qfloat through the five reduction
+// stages. Only the rotated operand passes through IEEE single precision.
+// Rounding the running sum at each step can change the stored half.
+static inline HVX_Vector fa_rowsum_v79(HVX_Vector sum) {
+    sum = Q6_Vqf32_vadd_Vqf32Vsf(hvx_vec_reduce_sum_qf32(sum), Q6_V_vzero());
+    return hvx_dup_qf32_to_f16_v79(sum);
+}
+#endif
 
 static inline void fa_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
@@ -1531,12 +1569,16 @@ static inline void fa_softmax_impl(
                 v_p_rowsum1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_p_rowsum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_p1), Q6_V_hi_W(vp_p1)));
             }
 
-            HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
-            HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
             {
+#if defined(GGML_HTP_LLVM) && __HVX_ARCH__ == 79
+                HVX_Vector rv0_v = fa_rowsum_v79(v_p_rowsum0);
+                HVX_Vector rv1_v = fa_rowsum_v79(v_p_rowsum1);
+#else
+                HVX_Vector rowsum0_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum0));
+                HVX_Vector rowsum1_sf = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(v_p_rowsum1));
                 HVX_Vector rv0_v = hvx_vec_f32_to_f16(rowsum0_sf, rowsum0_sf);
                 HVX_Vector rv1_v = hvx_vec_f32_to_f16(rowsum1_sf, rowsum1_sf);
-
+#endif
                 HVX_VectorPred p_start = Q6_Q_vsetq_R(r_vec_off * 2);
                 HVX_VectorPred p_mid   = Q6_Q_vsetq_R((r_vec_off + 1) * 2);
                 HVX_VectorPred p_end   = Q6_Q_vsetq2_R((r_vec_off + 2) * 2);
@@ -2204,10 +2246,19 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     // ======== Initialize HMX output scales ========
-    hmx_init_column_scales(factx.vtcm_hmx_scales_id, Q6_V_vsplat_R(0x3c00)); // 1.0
+    hmx_init_identity_scales(factx.vtcm_hmx_scales_id);
     {
         union { __fp16 f; uint16_t u; } sc = { .f = factx.scale };
+#if __HVX_ARCH__ == 69
+        // Factor the attention scale into an HMX exponent and a signed
+        // multiplier for Q. Exact powers of two need no extra vector pass.
+        const int exp = (sc.u >> 10) & 31;
+        const int shift = exp ? exp - 15 + ((sc.u & 1023) != 0) : 0;
+        factx.q_multiplier = (uint16_t) (sc.u - shift * 1024);
+        hmx_init_column_scales(factx.vtcm_hmx_scales_qk, Q6_V_vsplat_R(hmx_scale_exp(shift)));
+#else
         hmx_init_column_scales(factx.vtcm_hmx_scales_qk, Q6_V_vsplat_R(sc.u));
+#endif
     }
 
     // ======== DMA setup ========
