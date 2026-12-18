@@ -4073,6 +4073,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if ((op->op == GGML_OP_SSM_CONV && op->src[2] != nullptr) || (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr)) {
         return false; // trees (ggml_ssm_conv_tree, ggml_gated_delta_net_tree): CPU and Metal only
     }
+    if (op->op == GGML_OP_SPEC_ACCEPT) {
+        return false; // the device-side tree accept (ggml_spec_accept): CPU and Metal only
+    }
     return op->op != GGML_OP_MUL_MAT_CONVROT && op->op != GGML_OP_CONVROT &&
            op->op != GGML_OP_SSM_CONV_RAGGED && op->op != GGML_OP_GATED_DELTA_NET_RAGGED &&
            op->op != GGML_OP_GATED_DELTA_NET_DEFERRED && op->op != GGML_OP_GDN_CONV_DEFERRED &&
