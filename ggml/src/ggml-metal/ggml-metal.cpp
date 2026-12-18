@@ -306,10 +306,12 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
                 const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
-                const size_t extra = std::max({ ggml_metal_op_mul_mat_extra_splitk(tensor, props->has_tensor),
-                        props->has_simdgroup_mm ? ggml_metal_op_mul_mat_extra_splitk_mma(tensor, props->gpu_family) : 0,
-                        ggml_metal_op_mul_mat_extra_sk(tensor, props->has_tensor_mmid) });
-                if (extra > 0) {
+                // the partial sums of the K slices, then the half copy of an f32 src1 (see ggml_metal_op_mul_mat)
+                const size_t extra     = ggml_metal_op_mul_mat_extra(tensor, props);
+                const size_t extra_f16 = ggml_metal_op_mul_mat_extra_f16(tensor, props->has_tensor);
+                if (extra_f16 > 0) {
+                    res = GGML_PAD(res, 256) + GGML_PAD(extra, 256) + extra_f16;
+                } else if (extra > 0) {
                     res = GGML_PAD(res, 256) + extra;
                 }
             } break;
@@ -334,10 +336,18 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_blk(tensor);
-                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor);
+                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor, ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context)->has_tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_kv_f16(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_idx(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_rows(tensor);
+            } break;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+                const size_t extra = ggml_metal_gdn_c8_prep_size(tensor, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+                if (extra > 0) {
+                    res = GGML_PAD(res, 256) + extra;
+                }
             } break;
         case GGML_OP_FLASH_ATTN_EXT_BACK:
             {
@@ -1501,6 +1511,16 @@ static ggml_backend_feature * ggml_backend_metal_get_features(ggml_backend_reg_t
     GGML_UNUSED(reg);
 }
 
+// whether a FLASH_ATTN_EXT op over kv_rows lists takes the matrix-unit kernel on this device, reached via proc_address:
+// llama shares a list between 8 tokens of a prompt only where it does (on the vec kernel a shared list costs as much
+// as 8 lists of their own)
+static bool ggml_backend_metal_fa_rows_tensor(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    return op->op == GGML_OP_FLASH_ATTN_EXT &&
+        ggml_metal_op_flash_attn_ext_use_rows_tensor(op, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+}
+
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
 static void ggml_backend_metal_tuning_set_fa_vec_override(int Q, int NE) {
     ggml_metal_tuning::fa_vec_set_override({ (int8_t) Q, (int8_t) NE });
@@ -1647,6 +1667,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_enable_conv_1d_mm") == 0) {
         return (void *)ggml_backend_metal_enable_conv_1d_mm;
+    }
+    if (strcmp(name, "ggml_backend_metal_fa_rows_tensor") == 0) {
+        return (void *)ggml_backend_metal_fa_rows_tensor;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

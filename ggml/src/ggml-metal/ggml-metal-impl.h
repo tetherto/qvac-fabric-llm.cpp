@@ -136,7 +136,9 @@
 #define GGML_METAL_MMID_SRT_MIN   16
 #define GGML_METAL_MMID_SRT_SHORT_K   512
 #define GGML_METAL_MMID_SRT_MIN_SHORT 6
-#define GGML_METAL_MMID_SRT_MAX   1024
+// up to 8192 tokens: at 2048 the sorted path (repacked q8_0, half src1 rows, gate+up+GLU+down fused) beat mul_mm_id by
+// 4-5% of a prompt (Qwen4-35B-A3B Q8_0, M5 Ultra), with its entry map built by the whole GPU from 256 tokens
+#define GGML_METAL_MMID_SRT_MAX   8192
 // q8_0 experts from GGML_METAL_MMID_SRT_MIN_Q8_0 tokens at every K: below it kernel_mul_mv_q8_0_f32_rows_impl and the
 // fused gate/up mat-vec are faster
 #define GGML_METAL_MMID_SRT_MIN_Q8_0 12
@@ -188,6 +190,7 @@
 #define FC_MUL_MM_SK                   3100
 #define FC_HC_POST_NORM                3200
 #define FC_MUL_MM_ID_GRP               3300
+#define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -730,6 +733,22 @@ typedef struct {
     uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
+// GGML_OP_FLASH_ATTN_EXT with kv_rows on the matrix units (kernel_flash_attn_ext_rows_tensor): a threadgroup takes the
+// GQA query heads of one KV head for every query row of a list slice, the M = ne01*gqa fused rows of one tile, and a
+// strided share of the list's steps of C cells; its partials go to kernel_flash_attn_ext_rows_reduce
+#define OP_FLASH_ATTN_EXT_ROWS_TENSOR_C   32
+#define OP_FLASH_ATTN_EXT_ROWS_TENSOR_NSG 4
+
+typedef struct {
+    int32_t  nrows; // output rows, ne01*ne02*ne03
+    int32_t  ne01;  // query rows of a slice
+    int32_t  ne02;  // query heads
+    int32_t  gqa;   // query heads per KV head
+    // the attention gate, as in ggml_metal_kargs_flash_attn_ext_vec_reduce
+    uint64_t nbg1;
+    uint64_t nbg2;
+} ggml_metal_kargs_flash_attn_ext_rows_reduce;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne02;
@@ -869,6 +888,28 @@ typedef struct {
     int32_t  ig_x0;
     int32_t  ig_x1;
 } ggml_metal_kargs_mul_mm_id_map0;
+
+// the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
+typedef struct {
+    int32_t  ne02; // n_expert: ids outside [0, ne02) are not entries
+    int32_t  ne20; // n_expert_used
+    int32_t  ne21; // n_tokens
+    uint64_t nb21;
+    // the indirect grids of the sorted passes after the tile list, as in ggml_metal_kargs_mul_mm_id_map0
+    int32_t  ig_off;
+    int32_t  ig_x0;
+    int32_t  ig_x1;
+} ggml_metal_kargs_mul_mm_id_map;
+
+// the half copy of a mat-mul's f32 src1 (kernel_mul_mm_cvt_f16)
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_mul_mm_cvt_f16;
 
 // kernel_mul_mm_id_in_half: rows of ne10 f32 values nb_src bytes apart as dense half rows
 typedef struct {
@@ -1501,6 +1542,19 @@ typedef struct {
     uint64_t nbs2;
     uint64_t nbs3;
 } ggml_metal_kargs_ssm_conv_verify;
+
+typedef struct {
+    int32_t  C;     // channels
+    int32_t  T;     // new columns
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb10;  // new input [T, C, n_seqs] strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;   // dst [C, T, n_seqs] strides
+    uint64_t nb2;
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+} ggml_metal_kargs_ssm_conv_state_prefill;
 
 typedef struct {
     int32_t  hd;    // head size (channels per simdgroup), at most 128

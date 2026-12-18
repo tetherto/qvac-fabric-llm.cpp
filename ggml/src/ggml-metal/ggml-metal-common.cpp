@@ -79,6 +79,89 @@ bool ggml_metal_mmid_map0_ok(int64_t ne20) {
     }
 }
 
+bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_GATED_DELTA_NET &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[2]->type == GGML_TYPE_F32 &&
+        op->src[3]->type == GGML_TYPE_F32 &&
+        op->src[4]->type == GGML_TYPE_F32 &&
+        op->src[5]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] == 128 &&
+        op->src[1]->ne[0] == 128 &&
+        op->src[2]->ne[0] == 128 &&
+        op->src[3]->ne[0] == 1 &&
+        op->src[0]->ne[1] == op->src[1]->ne[1] &&
+        op->src[0]->ne[2] == op->src[2]->ne[2] &&
+        op->src[1]->ne[2] == op->src[2]->ne[2] &&
+        op->src[0]->ne[3] == op->src[2]->ne[3] &&
+        op->src[1]->ne[3] == op->src[2]->ne[3] &&
+        op->src[3]->ne[1] == op->src[2]->ne[1] &&
+        op->src[4]->ne[1] == op->src[2]->ne[1] &&
+        op->src[3]->ne[2] == op->src[2]->ne[2] &&
+        op->src[4]->ne[2] == op->src[2]->ne[2] &&
+        op->src[3]->ne[3] == op->src[2]->ne[3] &&
+        op->src[4]->ne[3] == op->src[2]->ne[3] &&
+        op->src[2]->ne[1] * op->src[2]->ne[3] >= 8 &&
+        op->src[2]->ne[2] >= GGML_METAL_GDN_C8_MIN_TOKENS &&
+        ggml_get_op_params_i32(op, 0) == 1 &&
+        ggml_is_contiguous(op->src[0]) &&
+        ggml_is_contiguous(op->src[1]) &&
+        op->src[2]->nb[0] == sizeof(float) &&
+        op->src[2]->nb[1] == 128*sizeof(float) &&
+        op->src[2]->nb[2] >= op->src[2]->ne[1]*op->src[2]->nb[1] &&
+        op->src[2]->nb[3] >= op->src[2]->ne[2]*op->src[2]->nb[2] &&
+        op->src[2]->nb[2] % sizeof(float) == 0 &&
+        op->src[2]->nb[3] % sizeof(float) == 0 &&
+        ggml_is_contiguous(op->src[3]) &&
+        ggml_is_contiguous(op->src[4]) &&
+        ggml_is_contiguous(op->src[5]);
+}
+
+int ggml_metal_gdn_scan_nt(void) {
+    // GGML_METAL_GDN_SCAN=0 keeps the chunked kernel; GGML_METAL_GDN_SCAN_NT: threads of a threadgroup (128, 256, 512),
+    // NT/8 state rows that share its staged keys
+    static const bool use_scan = getenv("GGML_METAL_GDN_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_SCAN")) != 0;
+    static const int  scan_nt  = getenv("GGML_METAL_GDN_SCAN_NT") ? atoi(getenv("GGML_METAL_GDN_SCAN_NT")) : 128;
+
+    return use_scan && (scan_nt == 128 || scan_nt == 256 || scan_nt == 512) ? scan_nt : 0;
+}
+
+// the base of a tensor's buffer is aligned to 32 bytes (the Metal buffer types' alignment), so a view's offset decides
+// whether its first element is 16-byte aligned. unlike the data pointer, view_offs is set when the buffer sizes are
+// planned, so get_alloc_size and the encoder take the same decision
+static bool ggml_metal_view_offs_aligned16(const struct ggml_tensor * t) {
+    return t->view_offs % 16 == 0;
+}
+
+bool ggml_metal_gdn_scan_ok(const struct ggml_tensor * op, bool has_tensor) {
+    // devices with the tensor API (M5): on an M3 Ultra the chunked kernel is faster (Qwen4-35B-A3B Q8_0, llama-bench
+    // pp2048: 2240 with the scan, 2285 without at ub 2048; 1835 and 1868 at ub 512); the M5 numbers are in
+    // kernel_gated_delta_net_scan_impl's commit. The scan reads q, k and v as float4: the c8 conditions plus 16-byte
+    // aligned starts and token/seq strides
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+
+    return has_tensor && ggml_metal_gdn_scan_nt() > 0 && op->src[6] == nullptr && ggml_metal_gdn_c8_ok(op) &&
+        ggml_metal_view_offs_aligned16(q) && ggml_metal_view_offs_aligned16(k) && ggml_metal_view_offs_aligned16(v) &&
+        v->nb[2] % 16 == 0 && v->nb[3] % 16 == 0;
+}
+
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op, bool has_tensor) {
+    // only the chunked kernel reads the prepass scratch: none when the scan takes the op
+    if (op->src[6] != nullptr || !ggml_metal_gdn_c8_ok(op) || ggml_metal_gdn_scan_ok(op, has_tensor)) {
+        return 0;
+    }
+
+    const int64_t Hv = op->src[2]->ne[1];
+    const int64_t T  = op->src[2]->ne[2];
+    const int64_t B  = op->src[2]->ne[3];
+
+    // per chunk: W (8 x 128), T (8 x 8), masked Q K^T (8 x 8)
+    return (size_t) B*Hv*((T + 7)/8)*(128*8 + 8*8 + 8*8)*sizeof(float);
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
@@ -263,13 +346,17 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
     // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
     // 8 tokens it loses 4.6% at 8 and 1.5% at 10
+    // GGML_METAL_MMID_SRT_MAX: the most tokens of the sorted path (8192; with 1024, an M3 Ultra's llama-bench pp2048 at ub 2048
+    // drops from 2240 to 2217 t/s on Qwen4-35B-A3B Q8_0)
+    static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
+
     const int64_t min_tokens =
         src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
         src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
 
     return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
-        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= GGML_METAL_MMID_SRT_MAX &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= srt_max &&
         ids->nb[0] == sizeof(int32_t) &&
         src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];

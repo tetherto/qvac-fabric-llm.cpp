@@ -440,6 +440,7 @@ llama_context::llama_context(
         cparams.fused_kv_rows     = false;
         cparams.fused_kv_rows_grp = false;
         cparams.qsa_lists_reserve = -1;
+        cparams.kv_rows_grp_n     = 8;
         cparams.kv_view_all       = false;
 
         // a one-sequence cache has a single stream like a unified one. qwen4exp attends only through the QSA row
@@ -882,9 +883,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
 
-        // the lists of 8 tokens run on the Metal vec kernel, which is compute-bound there: shared by 8 queries a list
-        // of 2560 rows takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a
-        // prompt is faster over the dense mask. a device with any Metal layer keeps the lists to decode-size ubatches
+        // the lists of 8 tokens on the Metal vec kernel are compute-bound: shared by 8 queries a list of 2560 rows
+        // takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a prompt is faster
+        // over the dense mask. a Metal device keeps the lists to decode-size ubatches unless its backend runs the
+        // probe's row-list attention on the matrix-unit kernel, whose tiles of 1-2 tokens take lists of 2 there: a
+        // tile attends the union of its list's picks, which grows with the tokens that share it (Qwen4-35B-A3B Q8_0,
+        // M5 Ultra, llama-bench pp2048 at 32k, ub 2048: dense mask 3820, lists of 8 4258, of 2 4944 t/s; QSA
+        // attention 112.7 -> 64.1 ms a 2048-token ubatch from 8 to 1). LLAMA_KV_ROWS_GRP=0/1 overrides
         cparams.fused_kv_rows_grp = cparams.fused_kv_rows;
         bool has_mtl = false;
         for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
@@ -893,8 +898,32 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             has_mtl = has_mtl || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0);
         }
         if (cparams.fused_kv_rows_grp && has_mtl) {
-            cparams.fused_kv_rows_grp = false;
-            LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
+            // the probe's graph is still the reserved one
+            bool mtl_rows_tensor = false;
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op != LLM_FUSED_OP_FLASH_ATTN_KV_ROWS || node.tensor->op != GGML_OP_FLASH_ATTN_EXT) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+                ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "MTL") != 0) {
+                    continue;
+                }
+                using fa_rows_tensor_t = bool (*)(ggml_backend_dev_t, const ggml_tensor *);
+                auto * fa_rows_tensor = (fa_rows_tensor_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fa_rows_tensor");
+                mtl_rows_tensor = fa_rows_tensor != nullptr && fa_rows_tensor(dev, node.tensor);
+                if (!mtl_rows_tensor) {
+                    break;
+                }
+            }
+            cparams.fused_kv_rows_grp = mtl_rows_tensor;
+            cparams.kv_rows_grp_n     = 2;
+            LLAMA_LOG_INFO("%s: kv_rows lists %s (Metal)\n", func,
+                    mtl_rows_tensor ? "of 2 tokens for prompt-size ubatches" : "for decode-size ubatches only");
+        }
+        if (const char * e = getenv("LLAMA_KV_ROWS_GRP")) {
+            cparams.fused_kv_rows_grp = cparams.fused_kv_rows && atoi(e) != 0;
         }
 
         // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise

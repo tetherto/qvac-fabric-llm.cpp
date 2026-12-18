@@ -8556,8 +8556,13 @@ struct test_ssm_conv_state : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label &&   n_t == 1 && !extra_reader;  }
-    bool expect_no_fusion() override { return has_fusion_label && !(n_t == 1 && !extra_reader); }
+    // several new columns fuse only in the plain conv step, and only when the state is not updated in place
+    bool fuses() const {
+        return !extra_reader && (n_t == 1 || (n_norm == 0 && !resid && !inplace));
+    }
+
+    bool expect_fusion()    override { return has_fusion_label &&  fuses(); }
+    bool expect_no_fusion() override { return has_fusion_label && !fuses(); }
 
     test_ssm_conv_state(int64_t channels = 64, int64_t n_t = 1, int64_t n_s = 1, bool inplace = false, bool extra_reader = false,
             int64_t n_norm = 0, int64_t hd = 128, bool resid = false, bool res_add = false)
@@ -11831,6 +11836,41 @@ struct test_mul_mat_convrot_view_offset : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_convrot_tensors(ctx);
+    }
+};
+
+// MUL_MAT of prompt size whose f32 activations are a view at a byte offset (Metal: the half copy of src1 reads float4
+// rows, so a start that is not 16-byte aligned keeps the f32 kernels)
+struct test_mul_mat_src1_view_offset : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const size_t  offset_bytes;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, offset_bytes);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_src1_view_offset(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 256, int64_t n = 256, int64_t k = 256, size_t offset_bytes = 4)
+        : type_a(type_a), m(m), n(n), k(k), offset_bytes(offset_bytes) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n + (int64_t) (offset_bytes/sizeof(float)));
+        ggml_set_name(storage, "b_storage");
+        ggml_tensor * b = ggml_view_2d(ctx, storage, k, n, k*sizeof(float), offset_bytes);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -24402,6 +24442,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 4096, 1280, nb, n_slices));
         }
     }
+    // prompt-size mat-muls whose activations start 4 or 16 bytes into their buffer (Metal: the half copy of src1 only
+    // from a 16-byte aligned start)
+    for (size_t offs : {4, 16}) {
+        for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_mul_mat_src1_view_offset(type_a, 256, 256, 256, offs));
+        }
+    }
+    // the GQA tiles of 1-2 query rows over row lists (Metal: kernel_flash_attn_ext_rows_tensor), and a QSA-shaped
+    // list of 2304 cells that pads past the live ones
+    for (int64_t nb : {2, 4, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 3));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 1024, 1024, 256, 1));
@@ -25181,7 +25234,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv_state(130,   1, ns, inplace));
             test_cases.emplace_back(new test_ssm_conv_state(10240, 1, ns, inplace));
         }
-        test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace));       // two new columns: no fusion
+        // a prompt: fused unless the state is updated in place; fewer new columns than the state has, and qwen4exp's 8192
+        test_cases.emplace_back(new test_ssm_conv_state(130,  2,    1, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(130,  7,    2, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(8192, 2048, 1, inplace));
         test_cases.emplace_back(new test_ssm_conv_state(130, 1, 1, inplace, true)); // another concat reader: no fusion
         // with the q/k L2 norms: 16 q + 16 k heads of 128 as in Qwen3.5 27B, and smaller heads
         for (int64_t ns : {1, 2}) {
@@ -25933,6 +25989,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
+        }
+    }
+
+    // the projections of a Qwen4-35B-A3B prompt ubatch of 2048 tokens (qkvz, mixer out, hc down and up), with f32 and
+    // f16 activations
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (auto mk : std::vector<std::pair<int, int>>{{12288, 2048}, {2048, 4096}, {260, 8192}, {8192, 256}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, type_b, mk.first, 2048, mk.second, {1, 1}, {1, 1}));
         }
     }
 
