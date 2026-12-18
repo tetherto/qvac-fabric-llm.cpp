@@ -1,0 +1,63 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// b^T as f16 (k contiguous), one workgroup per column j, scaled by 2^e[j] so that small gradients do not flush to zero
+// e[j] puts the column peak just below 2^15; out_prod_finalize undoes the scaling
+layout (push_constant) uniform parameter
+{
+    uint klen;
+    uint s_k;
+    uint s_j;
+    uint k0;
+} p;
+
+const uint WG_SIZE = 256;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer B {float     data_b[];};
+layout (binding = 1) writeonly buffer Y {float16_t data_y[];};
+layout (binding = 2) writeonly buffer E {int       data_e[];};
+
+shared float red[WG_SIZE];
+
+void main() {
+    const uint j    = gl_WorkGroupID.x;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint base = j * p.s_j + p.k0 * p.s_k;
+
+    float m = 0.0;
+    for (uint k = tid; k < p.klen; k += WG_SIZE) {
+        m = max(m, abs(data_b[base + k * p.s_k]));
+    }
+    
+    red[tid] = m;
+    barrier();
+
+    [[unroll]] for (uint s = WG_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] = max(red[tid], red[tid + s]);
+        }
+        barrier();
+    }
+
+    const float amax = red[0];
+
+    int e = 0;
+    if (amax > 0.0 && !isinf(amax)) {  // also false for NaN
+        int ea;
+        frexp(amax, ea);  // amax < 2^ea
+        e = clamp(15 - ea, -126, 126);
+    }
+    
+    if (tid == 0) {
+        data_e[j] = e;
+    }
+
+    const float scale = ldexp(1.0, e);
+    for (uint k = tid; k < p.klen; k += WG_SIZE) {
+        data_y[j * p.klen + k] = float16_t(data_b[base + k * p.s_k] * scale);
+    }
+}

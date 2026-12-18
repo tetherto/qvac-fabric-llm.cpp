@@ -1243,6 +1243,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_out_prod[GGML_TYPE_COUNT];
     vk_pipeline pipeline_out_prod_tiled[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_out_prod_dequant_t[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_out_prod_prep_y;
+    vk_pipeline pipeline_out_prod_finalize;
     vk_pipeline pipeline_mul_mat_id_back_a_f32;
     vk_pipeline pipeline_mul_mat_id_back_b_f32;
     vk_pipeline pipeline_mul_mat_id_back_b_q8_0;
@@ -1843,6 +1846,10 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_convrot_low_a, prealloc_convrot_low_d, prealloc_convrot_flag;
     size_t prealloc_size_convrot_tile_a = 0, prealloc_size_convrot_tile_d = 0;
     vk_buffer prealloc_convrot_tile_hi, prealloc_convrot_tile_lo, prealloc_convrot_tile_d;
+    // y and its exponents, and the dense temp of chunks and K slabs
+    size_t prealloc_size_out_prod_y = 0, prealloc_size_out_prod_d = 0;
+    vk_buffer prealloc_out_prod_y;
+    vk_buffer prealloc_out_prod_d;
     // memoized capacity decisions for the FA scratch in prealloc_x, see ggml_vk_fa_scratch_fits
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T

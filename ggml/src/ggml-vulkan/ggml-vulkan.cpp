@@ -4743,7 +4743,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #define CREATE_OUT_PROD_QUANT(TYPE, tname) \
     ggml_vk_create_pipeline(device, device->pipeline_out_prod[TYPE],       "out_prod_" #tname,       out_prod_ ## tname ## _len,       out_prod_ ## tname ## _data,       "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1, true); \
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled[TYPE], "out_prod_tiled_" #tname, out_prod_tiled_ ## tname ## _len, out_prod_tiled_ ## tname ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {  1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled[TYPE], "out_prod_tiled_" #tname, out_prod_tiled_ ## tname ## _len, out_prod_tiled_ ## tname ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {  1, 1, 1}, {}, 1, true); \
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_dequant_t[TYPE], "out_prod_dequant_t_" #tname, out_prod_dequant_t_ ## tname ## _len, out_prod_dequant_t_ ## tname ## _data, "main", 2, sizeof(vk_op_out_prod_dequant_t_push_constants), {vk_out_prod_dequant_t_tile, vk_out_prod_dequant_t_tile, 1}, {}, 1);
     CREATE_OUT_PROD_QUANT(GGML_TYPE_Q1_0,  q1_0)
     CREATE_OUT_PROD_QUANT(GGML_TYPE_Q2_0,  q2_0)
     CREATE_OUT_PROD_QUANT(GGML_TYPE_Q4_0,  q4_0)
@@ -4761,6 +4762,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     FOR_EACH_LUT_TYPE(CREATE_OUT_PROD_QUANT)
     FOR_EACH_BONSAI_TYPE(CREATE_OUT_PROD_QUANT)
 #undef CREATE_OUT_PROD_QUANT
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_dequant_t[GGML_TYPE_F16], "out_prod_dequant_t_f16",
+                            out_prod_dequant_t_f16_len, out_prod_dequant_t_f16_data, "main", 2, sizeof(vk_op_out_prod_dequant_t_push_constants), {vk_out_prod_dequant_t_tile, vk_out_prod_dequant_t_tile, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_prep_y,   "out_prod_prep_y",
+                            out_prod_prep_y_len,   out_prod_prep_y_data,   "main", 3, sizeof(vk_op_out_prod_prep_y_push_constants),   {  1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_finalize, "out_prod_finalize",
+                            out_prod_finalize_len, out_prod_finalize_data, "main", 3, sizeof(vk_op_out_prod_finalize_push_constants), {256, 1, 1}, {}, 1);
 
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
@@ -16051,7 +16058,346 @@ void ggml_vk_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
     });
 }
 
+static bool ggml_vk_out_prod_mm_enabled(const vk_device & device) {
+    enum GGML_VK_OUT_PROD_MM_MODE {
+        GGML_VK_OUT_PROD_MM_MODE_OFF,
+        GGML_VK_OUT_PROD_MM_MODE_DEFAULT,
+        GGML_VK_OUT_PROD_MM_MODE_ALL,
+    };
+    static const int mode = [] {
+        const char * e = getenv("GGML_VK_OUT_PROD_MM");
+        return e ? atoi(e) : GGML_VK_OUT_PROD_MM_MODE_DEFAULT;
+    }();
+    switch (mode) {
+        case GGML_VK_OUT_PROD_MM_MODE_OFF:
+            return false;
+        case GGML_VK_OUT_PROD_MM_MODE_ALL:
+            return true;
+        default:
+            break;
+    }
+
+    // llvmpipe's coopmat mul_mm leaves partial tiles unwritten
+    if (device->properties.deviceType == vk::PhysicalDeviceType::eCpu) {
+        return false;
+    }
+
+    switch (device->vendor_id) {
+        case VK_VENDOR_ID_QUALCOMM:
+        case VK_VENDOR_ID_ARM:
+        case VK_VENDOR_ID_SAMSUNG:
+        case VK_VENDOR_ID_IMGTEC:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// the dequant tile, plus 8 KiB for the largest LUT (iq2s_grid)
+static uint32_t ggml_vk_out_prod_mm_dequant_shmem(ggml_type type) {
+    const uint32_t tile = vk_out_prod_dequant_t_tile * (vk_out_prod_dequant_t_tile + 1) * sizeof(float);
+    switch (type) {
+        case GGML_TYPE_IQ1_S:   case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:  case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:   case GGML_TYPE_NVFP4:
+            return tile + 8192;
+        default:
+            return tile;
+    }
+}
+
+// chunks of mc rows or K slabs of ks (not for f32), never both; empty when the route does not take the op
+struct vk_out_prod_mm_plan {
+    uint32_t mc = 0;
+    uint32_t ks = 0;
+    explicit operator bool() const { return mc != 0; }
+};
+
+static vk_out_prod_mm_plan ggml_vk_out_prod_mm_split(const vk_device & device, ggml_type type0, uint64_t M, uint64_t N, uint64_t K) {
+    constexpr uint64_t tile = vk_out_prod_dequant_t_tile;
+    // mul_mm limits: BM >= 16 and split_k <= 8 for every tile config, BN <= 128 for full f32
+    constexpr uint64_t min_bm = 16, max_split_k = 8, max_f32_bn = 128;
+    // every mul_mm k alignment (at most 128) divides it
+    constexpr uint64_t slab_align = 256;
+
+    static const uint64_t budget_env = [] {
+        const char * e  = getenv("GGML_VK_OUT_PROD_MM_CHUNK_MB");
+        const int    mb = e ? atoi(e) : 0;
+        return (uint64_t) (mb > 0 ? mb : 256) << 20;
+    }();
+    const auto &   limits    = device->properties.limits;
+    const auto &   wg_count  = limits.maxComputeWorkGroupCount;
+    const uint64_t max_range = limits.maxStorageBufferRange;
+    const uint64_t max_alloc = std::min(device->max_buffer_size, device->max_memory_allocation_size);
+    const uint64_t max_buf   = std::min(max_range, max_alloc);
+    const uint64_t budget    = std::min(budget_env, max_buf);
+    const bool     f32       = type0 == GGML_TYPE_F32;
+    const uint64_t elem      = f32 ? sizeof(float) : sizeof(ggml_fp16_t);
+
+    if (M == 0 || N == 0 || K == 0) {
+        return {};
+    }
+
+    // the mul_mm grid along m is ceil(rows / BM) * split_k
+    const uint64_t grid_rows = wg_count[0] / max_split_k * min_bm;
+    // y and the exponents share prealloc_out_prod_y; the dequant grid along y is ks / tile
+    const uint64_t align     = limits.minStorageBufferOffsetAlignment;
+    const uint64_t e_bytes   = N * sizeof(int32_t);
+    const uint64_t y_alloc   = max_alloc > e_bytes ? (max_alloc - e_bytes) / align * align : 0;
+    const uint64_t max_k     = std::min(std::min(max_range, y_alloc) / (N * sizeof(ggml_fp16_t)), wg_count[1] * tile);
+
+    const auto make_plan = [&](uint64_t mc, uint64_t ks) -> vk_out_prod_mm_plan {
+        // a^T; the one-tile minimum chunk can exceed the buffer limit
+        if (mc * ks * elem > max_buf) {
+            return {};
+        }
+        // dense temp
+        if ((mc < M || ks < K) && mc * N * sizeof(float) > max_buf) {
+            return {};
+        }
+        if (!f32 && ks > max_k) {
+            return {};
+        }
+        return { (uint32_t) mc, (uint32_t) ks };
+    };
+
+    if (f32) {
+        // mul_mat may stage b^T, with n padded to a whole tile
+        if (ROUNDUP_POW2(N, max_f32_bn) * K * sizeof(float) > max_buf) {
+            return {};
+        }
+    } else {
+        // dequant shared memory, and the prep_y / finalize grids along N
+        if (ggml_vk_out_prod_mm_dequant_shmem(type0) > limits.maxComputeSharedMemorySize || N > std::min(wg_count[0], wg_count[1])) {
+            return {};
+        }
+    }
+
+    const uint64_t rows = std::min(budget / (elem * K), grid_rows);
+    // whole dequant tiles, at least one even over the budget
+    const bool                fits     = M <= rows;
+    const uint64_t            mc       = fits ? M : std::min(M, std::max(tile, rows / tile * tile));
+    const vk_out_prod_mm_plan row_plan = make_plan(mc, K);
+    // f32 has no K slabs, and slabs keep all M rows, so they do not help when M exceeds the grid
+    if ((fits && row_plan) || f32 || M > grid_rows) {
+        return row_plan;
+    }
+
+    // balanced K slabs, used when the row plan does not fit or needs more scratch
+    const uint64_t cols   = std::min(budget / (M * sizeof(ggml_fp16_t)), max_k);
+    const uint64_t gran   = cols >= slab_align ? slab_align : tile;
+    const uint64_t ks_max = cols / gran * gran;
+    if (ks_max > 0) {
+        const uint64_t n_slabs    = CEIL_DIV(K, ks_max);
+        const uint64_t slab       = ROUNDUP_POW2(CEIL_DIV(K, n_slabs), gran);
+        const uint64_t peak_rows  = (mc + N) * K    * sizeof(ggml_fp16_t) + mc * N * sizeof(float);
+        const uint64_t peak_slabs = (M  + N) * slab * sizeof(ggml_fp16_t) + M  * N * sizeof(float);
+        if (!row_plan || peak_slabs < peak_rows) {
+            if (const vk_out_prod_mm_plan plan = make_plan(M, slab)) {
+                return plan;
+            }
+        }
+    }
+    return row_plan;
+}
+
+static vk_out_prod_mm_plan ggml_vk_out_prod_mm_plan(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const auto & limits = device->properties.limits;
+    if (!ggml_vk_out_prod_mm_enabled(device) ||
+        (src0->type != GGML_TYPE_F32 && device->pipeline_out_prod_dequant_t[src0->type] == nullptr) ||
+        !ggml_is_matrix(src0) || !ggml_is_matrix(src1) ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        return {};
+    }
+
+    // the shaders take no misalignment offsets and have no 64-bit indexing variants
+    for (const ggml_tensor * t : { src0, src1, dst }) {
+        if (t->view_offs % limits.minStorageBufferOffsetAlignment != 0 || ggml_nbytes(t) > limits.maxStorageBufferRange) {
+            return {};
+        }
+    }
+
+    // below a reduction of 16 the out_prod shaders are faster
+    if (src0->ne[1] < 16) {
+        return {};
+    }
+
+    if (src0->type == GGML_TYPE_F32) {
+        if (!ggml_vk_device_has_full_f32_matmul(device)) {
+            return {};
+        }
+    } else if (src0->type != GGML_TYPE_F16 && src0->ne[0] % vk_out_prod_dequant_t_tile != 0) {
+        // out_prod_dequant_t reads quantized rows in whole tiles, without bounds checks
+        return {};
+    }
+    return ggml_vk_out_prod_mm_split(device, src0->type, (uint64_t) src0->ne[0], (uint64_t) dst->ne[1], (uint64_t) src0->ne[1]);
+}
+
+// ggml_vk_preallocate_buffers waits for pending work before it replaces a buffer
+static void ggml_vk_out_prod_mm_reserve(ggml_backend_vk_context * ctx, vk_context & subctx, size_t x_size, size_t y_size, size_t d_size) {
+    if (ctx->prealloc_size_x >= x_size &&
+        ctx->prealloc_size_out_prod_y >= y_size &&
+        ctx->prealloc_size_out_prod_d >= d_size) {
+        return;
+    }
+    ctx->prealloc_size_x          = std::max(ctx->prealloc_size_x, x_size);
+    ctx->prealloc_size_out_prod_y = std::max(ctx->prealloc_size_out_prod_y, y_size);
+    ctx->prealloc_size_out_prod_d = std::max(ctx->prealloc_size_out_prod_d, d_size);
+    ggml_vk_preallocate_buffers(ctx, subctx);
+}
+
+static ggml_tensor ggml_vk_out_prod_mm_f16_operand(const ggml_tensor * like, uint32_t klen, uint32_t rows) {
+    ggml_tensor t = *like;
+    t.type  = GGML_TYPE_F16;
+    t.ne[0] = klen;
+    t.ne[1] = rows;
+    t.nb[0] = sizeof(ggml_fp16_t);
+    t.nb[1] = t.nb[0] * klen;
+    t.nb[2] = t.nb[3] = t.nb[1] * rows;
+    return t;
+}
+
+// f32 accumulation: by default f16 operands accumulate in f16, over up to K = vocab terms here
+static ggml_tensor ggml_vk_out_prod_mm_mul_mat_dst(const ggml_tensor * dst, uint32_t rows) {
+    ggml_tensor d = *dst;
+    d.op = GGML_OP_MUL_MAT;
+    memset(d.op_params, 0, sizeof(d.op_params));
+    GGML_ASSERT(ggml_prec_set_acc(&d, GGML_PREC_F32));
+    d.ne[0] = rows;
+    d.nb[1] = d.nb[0] * rows;
+    d.nb[2] = d.nb[3] = d.nb[1] * d.ne[1];
+    return d;
+}
+
+static void ggml_vk_out_prod_mm_f32(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                    const vk_out_prod_mm_plan & plan) {
+    const uint32_t M        = (uint32_t) src0->ne[0];
+    const uint32_t N        = (uint32_t) dst->ne[1];
+    const bool     use_temp = plan.mc < M;
+    if (use_temp) {
+        ggml_vk_out_prod_mm_reserve(ctx, subctx, 0, 0, (size_t) plan.mc * N * sizeof(float));
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_cpy_32, CEIL_DIV(M, plan.mc));
+    }
+
+    // x = a^T, y = b^T
+    ggml_tensor x = *src0;
+    ggml_tensor y = *src1;
+    for (ggml_tensor * t : { &x, &y }) {
+        std::swap(t->ne[0], t->ne[1]);
+        std::swap(t->nb[0], t->nb[1]);
+    }
+
+    // the y staging cache is keyed by tensor pointer; the stack tensor y must never hit a stale entry
+    ctx->prealloc_y_last_tensor_used = nullptr;
+    // x is addressed by data alone (a view's data already includes its view_offs)
+    x.view_src  = nullptr;
+    x.view_offs = 0;
+
+    const vk_subbuffer out = ggml_vk_tensor_subbuffer(ctx, dst);
+    for (uint32_t m0 = 0; m0 < M; m0 += plan.mc) {
+        const uint32_t rows = std::min(plan.mc, M - m0);
+        const uint64_t off  = m0 * sizeof(float);
+        x.ne[1] = rows;
+        x.data  = (char *) src0->data + off;
+
+        ggml_tensor d = ggml_vk_out_prod_mm_mul_mat_dst(dst, rows);
+        GGML_ASSERT(ggml_prec_set_src(&d, GGML_PREC_F32, 1));  // f32 operands, not just an f32 accumulator
+        ggml_vk_mul_mat_q_f16(ctx, subctx, &x, &y, &d, /*disable_split_k=*/false, nullptr, nullptr, use_temp ? ctx->prealloc_out_prod_d : nullptr);
+
+        if (use_temp) {
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_cpy_to_strided(ctx, subctx, ctx->device->pipeline_cpy_32, &d,
+                vk_subbuffer{ ctx->prealloc_out_prod_d, 0, ggml_nbytes(&d) },
+                vk_subbuffer{ out.buffer, out.offset + off, out.size - off }, 1, M, M * N, M * N);
+        }
+    }
+
+    ctx->prealloc_y_last_tensor_used = nullptr;
+}
+
+// per K slab: prep_y, then per chunk: dequant, mul_mm and finalize
+static void ggml_vk_out_prod_mm_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                    const vk_out_prod_mm_plan & plan) {
+    const vk_device & device   = ctx->device;
+    const uint32_t    M        = (uint32_t) src0->ne[0];
+    const uint32_t    K        = (uint32_t) src0->ne[1];
+    const uint32_t    N        = (uint32_t) dst->ne[1];
+    const uint32_t    n_chunks = CEIL_DIV(M, plan.mc);
+    const uint32_t    n_slabs  = CEIL_DIV(K, plan.ks);
+    const bool        use_temp = plan.mc < M || plan.ks < K;
+
+    const uint64_t x_size = (uint64_t) plan.mc * plan.ks * sizeof(ggml_fp16_t);
+    const uint64_t e_off  = ROUNDUP_POW2((uint64_t) N * plan.ks * sizeof(ggml_fp16_t), device->properties.limits.minStorageBufferOffsetAlignment);  // y, then e
+    ggml_vk_out_prod_mm_reserve(ctx, subctx, x_size, e_off + (size_t) N * sizeof(int32_t), use_temp ? (size_t) plan.mc * N * sizeof(float) : 0);
+
+    vk_pipeline & dequant = device->pipeline_out_prod_dequant_t[src0->type];
+    ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_out_prod_prep_y, n_slabs);
+    ggml_pipeline_request_descriptor_sets(ctx, dequant, n_chunks * n_slabs);
+    ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_out_prod_finalize, n_chunks * n_slabs);
+
+    const vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+    const vk_subbuffer src1_buf = ggml_vk_tensor_subbuffer(ctx, src1);
+    const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+    const vk_subbuffer e_buf    = { ctx->prealloc_out_prod_y, e_off, (uint64_t) N * sizeof(int32_t) };
+    const uint32_t     nb01     = (uint32_t) (src0->nb[1] / ggml_type_size(src0->type));  // in blocks
+    const uint32_t     s_j      = (uint32_t) (src1->nb[0] / sizeof(float));               // src1 is [N, K]
+    const uint32_t     s_k      = (uint32_t) (src1->nb[1] / sizeof(float));
+
+    for (uint32_t k0 = 0; k0 < K; k0 += plan.ks) {
+        const uint32_t klen = std::min(plan.ks, K - k0);
+
+        // the previous OUT_PROD or slab can still read the buffer
+        const ggml_tensor y = ggml_vk_out_prod_mm_f16_operand(src1, klen, N);
+        const vk_op_out_prod_prep_y_push_constants pc_y = { klen, s_k, s_j, k0 };
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_out_prod_prep_y,
+            { src1_buf, vk_subbuffer{ ctx->prealloc_out_prod_y, 0, ggml_nbytes(&y) }, e_buf }, pc_y, { N, 1, 1 });
+
+        for (uint32_t m0 = 0; m0 < M; m0 += plan.mc) {
+            const uint32_t rows = std::min(plan.mc, M - m0);
+
+            // no barrier: the one before prep_y or the previous finalize already orders the last reads of prealloc_x
+            const ggml_tensor x = ggml_vk_out_prod_mm_f16_operand(src0, klen, rows);
+            const vk_op_out_prod_dequant_t_push_constants pc_x = { klen, nb01, m0, rows, k0 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, dequant, { src0_buf, vk_subbuffer{ ctx->prealloc_x, 0, ggml_nbytes(&x) } }, pc_x, { rows, klen, 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+
+            ggml_tensor d = ggml_vk_out_prod_mm_mul_mat_dst(dst, rows);
+            ggml_vk_mul_mat_q_f16(ctx, subctx, &x, &y, &d, /*disable_split_k=*/false,
+                                  ctx->prealloc_x, ctx->prealloc_out_prod_y, use_temp ? ctx->prealloc_out_prod_d : nullptr);
+
+            // in place when there are no row chunks or K slabs
+            const vk_subbuffer src = use_temp ? vk_subbuffer{ ctx->prealloc_out_prod_d, 0, ggml_nbytes(&d) } : dst_buf;
+            const vk_op_out_prod_finalize_push_constants pc_d = { rows, M, m0, k0 != 0 };
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_out_prod_finalize, { src, e_buf, dst_buf }, pc_d, { rows, N, 1 });
+        }
+    }
+}
+
+// out_prod(a, b) = mul_mat(a^T, b^T); returns false when the route does not take the op
+static bool ggml_vk_out_prod_mm(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const vk_out_prod_mm_plan plan = ggml_vk_out_prod_mm_plan(ctx->device, dst);
+    if (!plan) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_F32) {
+        ggml_vk_out_prod_mm_f32(ctx, subctx, src0, src1, dst, plan);
+    } else {
+        ggml_vk_out_prod_mm_f16(ctx, subctx, src0, src1, dst, plan);
+    }
+    return true;
+}
+
 void ggml_vk_out_prod(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_vk_out_prod_mm(ctx, subctx, src0, src1, dst)) {
+        return;
+    }
+
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = ggml_type_size(src1->type);
     const uint32_t dst_type_size = ggml_type_size(dst->type);
@@ -20071,6 +20417,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         ctx->prealloc_tile = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_tile);
     }
     ggml_vk_preallocate_convrot_buffers(ctx);
+    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_out_prod_y, ctx->prealloc_size_out_prod_y);
+    ggml_vk_ensure_device_buffer(ctx, ctx->prealloc_out_prod_d, ctx->prealloc_size_out_prod_d);
 }
 
 // whether the RMS_NORM right after the ADD at add_idx takes the sum of squares of its one row from the ADD's partial sums
@@ -21004,6 +21352,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->prealloc_size_convrot_w = ctx->prealloc_size_convrot_a = 0;
     ctx->prealloc_size_convrot_low_a = ctx->prealloc_size_convrot_low_d = 0;
     ctx->prealloc_size_convrot_tile_a = ctx->prealloc_size_convrot_tile_d = 0;
+    ggml_vk_destroy_buffer(ctx->prealloc_out_prod_y);
+    ggml_vk_destroy_buffer(ctx->prealloc_out_prod_d);
+    ctx->prealloc_size_out_prod_y = ctx->prealloc_size_out_prod_d = 0;
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;

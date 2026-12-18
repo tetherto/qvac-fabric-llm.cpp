@@ -703,6 +703,30 @@ struct vk_op_mul_mat_id_back_b_push_constants {
     uint32_t d_nb1;  uint32_t d_nb2;
 };
 
+static constexpr uint32_t vk_out_prod_dequant_t_tile = 64;
+
+struct vk_op_out_prod_dequant_t_push_constants {
+    uint32_t klen;
+    uint32_t nb01;  // in blocks
+    uint32_t m0;
+    uint32_t rows;
+    uint32_t k0;
+};
+
+struct vk_op_out_prod_prep_y_push_constants {
+    uint32_t klen;
+    uint32_t s_k;  // src1 strides, in floats
+    uint32_t s_j;
+    uint32_t k0;
+};
+
+struct vk_op_out_prod_finalize_push_constants {
+    uint32_t rows;
+    uint32_t dst_stride;
+    uint32_t dst_off;
+    uint32_t acc;
+};
+
 struct vk_op_rope_push_constants {
     uint32_t rope_mode;
     uint32_t nrows;

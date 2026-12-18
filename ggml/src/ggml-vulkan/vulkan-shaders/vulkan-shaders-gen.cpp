@@ -751,6 +751,7 @@ void process_shaders() {
             const auto defines = merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
             string_to_spv("out_prod_" + tname,       "out_prod.comp",       defines);
             string_to_spv("out_prod_tiled_" + tname, "out_prod_tiled.comp", defines);
+            string_to_spv("out_prod_dequant_t_" + tname, "out_prod_dequant_t.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
         }
     }
@@ -1054,6 +1055,10 @@ void process_shaders() {
 
     string_to_spv("out_prod_tiled_f32", "out_prod_tiled.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("out_prod_tiled_f16_f32", "out_prod_tiled.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+
+    string_to_spv("out_prod_dequant_t_f16", "out_prod_dequant_t.comp", merge_maps(base_dict, {{"DATA_A_F16", "1"}}));
+    string_to_spv("out_prod_prep_y", "out_prod_prep_y.comp", {});
+    string_to_spv("out_prod_finalize", "out_prod_finalize.comp", {});
 
     string_to_spv("mul_mat_id_back_a_f32", "mul_mat_id_back_a.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("mul_mat_id_back_b_f32", "mul_mat_id_back_b.comp", merge_maps(base_dict, {{"DATA_A_F32", "1"}}));
