@@ -1,6 +1,7 @@
 #include "../ggml/src/ggml-hexagon/htp-runtime-info.h"
 
 #include "../ggml/src/ggml-hexagon/htp/conv-taps-validate.h"
+#include "../ggml/src/ggml-hexagon/htp/htp-arch.h"
 
 #include <atomic>
 #include <cstdio>
@@ -8,6 +9,15 @@
 #include <thread>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+static int check_arch_capabilities() {
+    CHECK(htp_queue_mode_for(69, false) == HTP_QUEUE_TIMED);
+    CHECK(htp_queue_mode_for(79, false) == HTP_QUEUE_POLL);
+    for (int arch = 0; arch <= 99; ++arch) {
+        CHECK(htp_queue_mode_for(arch, true) == HTP_QUEUE_CALLBACK);
+    }
+    return 0;
+}
 
 static int check_arithmetic() {
     htp_memory_count count;
@@ -97,5 +107,5 @@ static int check_conv_descriptors() {
 }
 
 int main() {
-    return check_arithmetic() || check_snapshot_exclusion() || check_conv_descriptors();
+    return check_arch_capabilities() || check_arithmetic() || check_snapshot_exclusion() || check_conv_descriptors();
 }

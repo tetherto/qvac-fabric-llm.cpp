@@ -31,6 +31,7 @@
 #include "htp-ctx.h"
 #include "htp-dcache.h"
 #include "htp-ops.h"
+#include "htp-arch.h"
 #include "htp_iface.h"
 #include "work-queue.h"
 #include "htp-trace.h"
@@ -1447,10 +1448,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
 
-static void process_ops(struct htp_context * ctx) {
+static void process_ops(struct htp_context * ctx, bool use_callbacks) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
+    const enum htp_queue_mode mode = htp_queue_mode_for(__HVX_ARCH__, use_callbacks);
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
     vtcm_acquire(ctx);
@@ -1463,9 +1465,15 @@ static void process_ops(struct htp_context * ctx) {
         uint32_t n_dbufs = 1;
         uint32_t flags   = 0;
 
-        err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
-        if (err == AEE_EWOULDBLOCK) {
-            if (--poll_count) {
+        if (mode == HTP_QUEUE_TIMED) {
+            // Keep the receiver armed between batches but bound the VTCM hold time.
+            err = dspqueue_read(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size,
+                                (uint8_t *) &req, DSPQUEUE_READ_TIMEOUT_USEC);
+        } else {
+            err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
+        }
+        if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
+            if (mode == HTP_QUEUE_POLL && --poll_count) {
                 qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
                 continue;
             }
@@ -1473,7 +1481,7 @@ static void process_ops(struct htp_context * ctx) {
         }
 
         if (err != 0) {
-            FARF(ERROR, "dspqueue_read_noblock failed: 0x%08x", (unsigned) err);
+            FARF(ERROR, "dspqueue read failed: 0x%08x", (unsigned) err);
             break;
         }
 
@@ -1482,7 +1490,6 @@ static void process_ops(struct htp_context * ctx) {
             continue;
         }
 
-        // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
 
         process_opbatch(ctx, &req, &dbuf);
@@ -1496,7 +1503,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     (void) error;
     struct htp_handle * h = (struct htp_handle *) context;
     if (h && h->ctx) {
-        process_ops(h->ctx);
+        process_ops(h->ctx, true);
     }
 }
 
@@ -1512,7 +1519,7 @@ static void htp_main_thread(void * context) {
 
         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
         if (err == 0) {
-            process_ops(ctx);
+            process_ops(ctx, false);
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
             continue;
         } else {
