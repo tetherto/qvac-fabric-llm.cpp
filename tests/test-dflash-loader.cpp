@@ -11,10 +11,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 static constexpr const char * PATH = "test-dflash-loader.gguf";
@@ -29,6 +31,8 @@ static constexpr int32_t SELECTOR_TOP_K = 2;
 // two [begin, end) ranges, so the head views are concatenated
 static constexpr int32_t DRAFT_VOCAB_RANGES[] = { 2, 4, 10, 14 };
 static constexpr int32_t N_DRAFT_VOCAB_RANGES = 2;
+// a narrower vocabulary of as many ranges, which switches without a reserve
+static constexpr int32_t NARROW_DRAFT_VOCAB_RANGES[] = { 2, 4, 10, 12 };
 // one range with fewer ids than the selector top-k
 static constexpr int32_t UNDERSIZED_DRAFT_VOCAB_RANGE[] = { 2, 2 + SELECTOR_TOP_K - 1 };
 static constexpr float REL_TOLERANCE = 1e-3f;
@@ -92,13 +96,17 @@ enum class case_type {
     full_attention_window,
 };
 
-static bool in_draft_vocab(int64_t id) {
-    for (int32_t r = 0; r < N_DRAFT_VOCAB_RANGES; ++r) {
-        if (id >= DRAFT_VOCAB_RANGES[2*r] && id < DRAFT_VOCAB_RANGES[2*r + 1]) {
+static bool in_ranges(int64_t id, const int32_t * ranges, int32_t n_ranges) {
+    for (int32_t r = 0; r < n_ranges; ++r) {
+        if (id >= ranges[2*r] && id < ranges[2*r + 1]) {
             return true;
         }
     }
     return false;
+}
+
+static bool in_draft_vocab(int64_t id) {
+    return in_ranges(id, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES);
 }
 
 // head rows with distinct logits that favor the ids outside the draft vocabulary; Q4_0 stores the constant rows exactly
@@ -279,14 +287,15 @@ static bool read_last_logits(llama_context * ctx, std::vector<float> & logits) {
 }
 
 // every selector candidate after the anchor lies in the draft vocabulary
-static bool candidates_in_draft_vocab(llama_context * ctx) {
+static bool candidates_in_draft_vocab(llama_context * ctx, const int32_t * ranges = DRAFT_VOCAB_RANGES,
+        int32_t n_ranges = N_DRAFT_VOCAB_RANGES) {
     const float * lattice = llama_get_embeddings_nextn(ctx);
     if (!lattice) {
         return false;
     }
     for (int32_t i = 1; i < N_BLOCK; ++i) {
         for (int32_t k = 0; k < SELECTOR_TOP_K; ++k) {
-            if (!in_draft_vocab((int64_t) lattice[i*N_EMBD + k])) {
+            if (!in_ranges((int64_t) lattice[i*N_EMBD + k], ranges, n_ranges)) {
                 return false;
             }
         }
@@ -295,9 +304,10 @@ static bool candidates_in_draft_vocab(llama_context * ctx) {
 }
 
 // the restricted row keeps the full width: -inf outside the draft vocabulary, the full-head logit inside
-static bool logits_match_draft_vocab(const std::vector<float> & restricted, const std::vector<float> & full) {
+static bool logits_match_draft_vocab(const std::vector<float> & restricted, const std::vector<float> & full,
+        const int32_t * ranges = DRAFT_VOCAB_RANGES, int32_t n_ranges = N_DRAFT_VOCAB_RANGES) {
     for (int64_t id = 0; id < N_VOCAB; ++id) {
-        const bool ok = in_draft_vocab(id)
+        const bool ok = in_ranges(id, ranges, n_ranges)
             ? std::fabs(restricted[id] - full[id]) <= REL_TOLERANCE * std::max(1.0f, std::fabs(full[id]))
             : restricted[id] == -INFINITY;
         if (!ok) {
@@ -318,6 +328,52 @@ static bool run_draft_vocab_decodes(llama_context * ctx) {
         llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
         decode_block(ctx, false) && candidates_in_draft_vocab(ctx) &&
         decode_block(ctx, true) && read_last_logits(ctx, restricted) && logits_match_draft_vocab(restricted, full);
+}
+
+// a decode of the shape and vocabulary of the last one reuses its graph (llm_graph_input_draft_vocab::can_reuse)
+static bool reuses_graph(llama_context * ctx) {
+    const int32_t n_reused = llama_perf_context(ctx).n_reused;
+    return decode_block(ctx, true) && llama_perf_context(ctx).n_reused == n_reused + 1;
+}
+
+// the drafter's vocabulary tiers: a narrower vocabulary of as many ranges, then the wider one again, each switch
+// without a reserve of the compute buffers, and each graph restricted to its own vocabulary
+static bool run_draft_vocab_tiers(llama_context * ctx) {
+    std::vector<float> full;
+    std::vector<float> narrow;
+    std::vector<float> wide;
+    return decode_block(ctx, true) && read_last_logits(ctx, full) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && decode_block(ctx, false) &&
+        !ctx->sched_reserve_pending() &&
+        llama_set_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && !ctx->sched_reserve_pending() &&
+        decode_block(ctx, false) && candidates_in_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        decode_block(ctx, true) && read_last_logits(ctx, narrow) &&
+        logits_match_draft_vocab(narrow, full, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && !ctx->sched_reserve_pending() &&
+        decode_block(ctx, false) && candidates_in_draft_vocab(ctx) &&
+        decode_block(ctx, true) && read_last_logits(ctx, wide) && logits_match_draft_vocab(wide, full) &&
+        reuses_graph(ctx);
+}
+
+// the tiers on the graphs of the graph cache, whose entries plan their first graph: entries first built under the
+// narrower vocabulary plan the reserved one, so the wider graphs of the same nodes that follow fit their plans
+static bool run_draft_vocab_tiers_narrow_first(llama_context * ctx) {
+    std::vector<float> full;
+    std::vector<float> wide;
+    const int32_t n_same = llama_perf_context(ctx).n_reallocs_same;
+    const bool ok = decode_block(ctx, true) && read_last_logits(ctx, full) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        llama_set_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        decode_block(ctx, false) && decode_block(ctx, true) &&
+        candidates_in_draft_vocab(ctx, NARROW_DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) &&
+        llama_set_draft_vocab(ctx, DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES) && !ctx->sched_reserve_pending() &&
+        decode_block(ctx, false) && decode_block(ctx, true) && read_last_logits(ctx, wide) &&
+        logits_match_draft_vocab(wide, full);
+    const int32_t n_same_new = llama_perf_context(ctx).n_reallocs_same - n_same;
+    if (n_same_new != 0) {
+        fprintf(stderr, "%s: %d same-size graph reallocations\n", __func__, n_same_new);
+    }
+    return ok && n_same_new == 0;
 }
 
 // one-token ranges over the whole vocabulary
@@ -370,6 +426,33 @@ static bool run_on_dflash2_context(case_type kind, bool (*run)(llama_context *))
 // a DFlash2 drafter with a draft vocabulary proposes only ids in the ranges and still returns full-width logits
 static bool check_draft_vocab_graph() {
     return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_decodes);
+}
+
+static bool check_draft_vocab_tiers() {
+    return run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers);
+}
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// with the graph cache on (the Metal default), whose entries the contexts read at creation
+static bool check_draft_vocab_tiers_graph_cache() {
+    const char * prev = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+    const std::string prev_value = prev ? prev : "";
+    set_env("LLAMA_GRAPH_CACHE_TOKENS", "64");
+    const bool ok = run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers_narrow_first) &&
+                    run_on_dflash2_context(case_type::valid_selector, run_draft_vocab_tiers);
+    set_env("LLAMA_GRAPH_CACHE_TOKENS", prev ? prev_value.c_str() : nullptr);
+    return ok;
 }
 
 // every range adds graph nodes, so a vocabulary of one-token ranges needs a larger graph
@@ -627,6 +710,16 @@ int main() {
     }
     if (!check_draft_vocab_graph()) {
         fprintf(stderr, "FAIL: DFlash2 draft vocabulary: candidate outside the ranges or logits not restricted to them\n");
+        ++failures;
+    }
+    if (!check_draft_vocab_tiers()) {
+        fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers: a switch reserved the buffers again, a graph kept the other vocabulary, "
+                "or an unchanged graph was built again\n");
+        ++failures;
+    }
+    if (!check_draft_vocab_tiers_graph_cache()) {
+        fprintf(stderr, "FAIL: DFlash2 draft vocabulary tiers with the graph cache: a wider graph planned its entry again, "
+                "or a graph kept the other vocabulary\n");
         ++failures;
     }
     if (!check_quantized_head_draft_vocab()) {

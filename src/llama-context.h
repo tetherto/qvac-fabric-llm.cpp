@@ -74,6 +74,9 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    // a reserve of the compute buffers is due before the next graph
+    bool sched_reserve_pending() const;
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -367,7 +370,8 @@ private:
         std::vector<ggml_backend_t>   backend_ptrs; // the stream's GPU backends + the context's ACCEL and CPU backends
         ggml_backend_sched_ptr        sched;
         llm_graph_result_ptr          res;
-        bool                          active = false; // res holds the graph allocated in sched
+        bool                          active  = false; // res holds the graph allocated in sched
+        bool                          planned = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
 
         // the stream and the main scheduler compute on two instances of the GPU backend, which need not share a queue
         // (one CUDA stream each): each side records an event after its graphs, and the other side's next graph waits
@@ -542,6 +546,11 @@ private:
 
     bool sched_need_reserve = true;
 
+    // the draft vocabulary the compute buffers were reserved for. set_draft_vocab switches to one of as many ranges and
+    // no more tokens without a reserve (the DFlash2 drafter's vocabulary tiers, which change per step), and
+    // graph_reserve sizes the buffers for this one, whichever is set
+    std::vector<int32_t> draft_vocab_reserve;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -656,6 +665,7 @@ private:
         ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   res;
         bool                   active   = false; // res holds the graph allocated in sched
+        bool                   planned  = false; // sched has planned a graph (see process_ubatch, draft vocabularies)
         uint64_t               last_use = 0;
     };
 

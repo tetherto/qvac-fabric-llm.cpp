@@ -1787,6 +1787,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
     sched            (params.sched),
+    sched_per_shape  (params.sched_per_shape),
     backend_cpu      (params.backend_cpu),
     cvec             (params.cvec),
     loras            (params.loras),

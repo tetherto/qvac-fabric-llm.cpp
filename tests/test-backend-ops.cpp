@@ -20804,6 +20804,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));
+        // qwen4exp's dense steps: no score, each token's visible pools then n_pick for the empty slots
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 160, 160, 3, false, 8, 1, 93));
         // one list per group of rows
         test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 32, 1, 5, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 8, 1, 0, false, 4));

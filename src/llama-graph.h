@@ -1021,6 +1021,11 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // the graph has a scheduler of its own shape (an entry of the graph cache), not the main scheduler, which plans the
+    // worst-case graph of each kind of ubatch: only such a graph may take a variant that some states of the memory
+    // allow and others not (qwen4exp's dense QSA steps)
+    bool sched_per_shape = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1086,7 +1091,9 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.draft_vocab != other.cparams.draft_vocab) {
+        // a graph that restricts its head to the draft vocabulary has an input that compares the ranges
+        // (llm_graph_input_draft_vocab), one that cannot restrict it computes the same graph for any vocabulary
+        if (cparams.draft_vocab.empty() != other.cparams.draft_vocab.empty()) {
             return false;
         }
 
@@ -1107,6 +1114,7 @@ struct llm_graph_params {
             argmax_src    == other.argmax_src    &&
             tok_embd_src  == other.tok_embd_src  &&
             spec_accept_shape == other.spec_accept_shape &&
+            sched_per_shape   == other.sched_per_shape   &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1278,6 +1286,7 @@ struct llm_graph_context {
     const enum llama_rope_type    rope_type;
 
     ggml_backend_sched_t sched;
+    const bool           sched_per_shape; // see llm_graph_params
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 

@@ -1939,11 +1939,22 @@ bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
     }
 
     if (cparams.draft_vocab != draft_vocab) {
+        // a vocabulary within the reserved one only changes the graph, which can_reuse compares: a step that switches
+        // the tier rebuilds its graph, where a reserve would re-plan every buffer (~100 ms on Qwen4-35B-A3B)
+        const bool fits = !draft_vocab.empty() && draft_vocab.size() == draft_vocab_reserve.size() &&
+                llama_draft_vocab_n_ids(draft_vocab) <= llama_draft_vocab_n_ids(draft_vocab_reserve);
         cparams.draft_vocab = std::move(draft_vocab);
-        sched_need_reserve  = true;
+        if (!fits) {
+            draft_vocab_reserve = cparams.draft_vocab;
+            sched_need_reserve  = true;
+        }
     }
 
     return true;
+}
+
+bool llama_context::sched_reserve_pending() const {
+    return sched_need_reserve;
 }
 
 void llama_context::layer_inp_dev_alloc() {
@@ -2555,6 +2566,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched_ub);
         ggml_backend_sched_set_eval_callback(sched_ub, cparams.cb_eval, cparams.cb_eval_user_data);
 
+        // a scheduler of its own (a graph cache entry, the embd stream) plans the first graph it computes: under a draft
+        // vocabulary narrower than the reserved one (set_draft_vocab), plan the graph of the reserved vocabulary first,
+        // or the wider graph of the same nodes that follows would plan the buffers again
+        bool * planned = gce ? &gce->planned : stream ? &stream->planned : nullptr;
+        if (planned != nullptr && !*planned && !draft_vocab_reserve.empty() && cparams.draft_vocab != draft_vocab_reserve) {
+            llm_graph_params gparams_plan = gparams;
+            gparams_plan.cparams.draft_vocab = draft_vocab_reserve;
+
+            ggml_cgraph * gf_plan = model.build_graph(gparams_plan);
+            const bool ok = gf_plan != nullptr && ggml_backend_sched_reserve(sched_ub, gf_plan);
+
+            res->reset();
+            ggml_backend_sched_reset(sched_ub);
+
+            if (!ok) {
+                LLAMA_LOG_ERROR("%s: failed to plan the graph of the reserved draft vocabulary\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+        }
+
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
@@ -2571,6 +2603,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (planned != nullptr) {
+            *planned = true;
         }
 
         if (gce) {
@@ -4134,6 +4170,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
         lru->key      = key;
         lru->last_use = graph_cache_tick;
         lru->active   = false;
+        lru->planned  = false;
         lru->res->reset();
         ggml_backend_sched_reset(lru->sched.get());
         return lru;
@@ -4313,6 +4350,14 @@ ggml_cgraph * llama_context::graph_reserve(
     // the dense-kind reserves then force the groups, the larger graph (a 64-token prompt of one sequence at n_ubatch 64)
     cparams.qsa_lists_reserve = qsa_lists_graph() && reserve_lists >= 0 ? (int8_t) (reserve_lists != 0) : -1;
 
+    // the buffers fit the reserved draft vocabulary, which every tier set_draft_vocab switches to without a reserve fits in
+    std::vector<int32_t> draft_vocab_cur;
+    const bool draft_vocab_swap = !draft_vocab_reserve.empty() && cparams.draft_vocab != draft_vocab_reserve;
+    if (draft_vocab_swap) {
+        draft_vocab_cur     = cparams.draft_vocab;
+        cparams.draft_vocab = draft_vocab_reserve;
+    }
+
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
@@ -4320,6 +4365,10 @@ ggml_cgraph * llama_context::graph_reserve(
     auto * gf = model.build_graph(gparams);
 
     cparams.qsa_lists_reserve = -1;
+
+    if (draft_vocab_swap) {
+        cparams.draft_vocab = std::move(draft_vocab_cur);
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd->rot.empty() || !hdmd->inv.empty())) {
@@ -4457,6 +4506,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched_gf ? sched_gf : sched.get()),
         /*.res         =*/ res,
+        /*.sched_per_shape =*/ sched_gf != nullptr && sched_gf == sched_cache_ub,
     };
 }
 
