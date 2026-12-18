@@ -97,6 +97,15 @@ static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsig
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
 }
 
+#define SUM_ROWS_UNIT_SCALE 1.0f
+
+static float sum_rows_scale(uint32_t op, uint32_t row_elems) {
+    if (op == HTP_OP_MEAN && row_elems > 0) {
+        return SUM_ROWS_UNIT_SCALE / (float) row_elems;
+    }
+    return SUM_ROWS_UNIT_SCALE;
+}
+
 int op_sum_rows(struct htp_ops_context * octx) {
     sum_rows_preamble;
 
@@ -145,7 +154,7 @@ int op_sum_rows(struct htp_ops_context * octx) {
         .dst_stride      = nb1,
         .rows_per_hvx    = rows_per_hvx,
         .total_rows      = nrows,
-        .scale           = kparams->scale,
+        .scale           = sum_rows_scale(octx->op, ne00),
     };
 
     work_queue_run(octx->ctx->hvx_queue, sum_rows_thread_f32, &smctx, n_hvx);

@@ -30,7 +30,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
         case GGML_OP_SUM:             return HTP_OP_SUM;
         case GGML_OP_SUM_ROWS:        return HTP_OP_SUM_ROWS;
-        case GGML_OP_MEAN:            return HTP_OP_SUM_ROWS;
+        case GGML_OP_MEAN:            return HTP_OP_MEAN;
         case GGML_OP_POOL_2D:         return HTP_OP_POOL_2D;
         case GGML_OP_POOL_1D:         return HTP_OP_POOL_1D;
         case GGML_OP_ARGSORT:         return HTP_OP_ARGSORT;
@@ -2079,15 +2079,6 @@ static bool htp_kparams_solve_rope(
     return true;
 }
 
-static constexpr float HTP_SUM_ROWS_UNIT_SCALE = 1.0f;
-
-static float htp_sum_rows_scale(const struct ggml_tensor * op) {
-    if (op->op == GGML_OP_MEAN && op->src[0]->ne[0] > 0) {
-        return HTP_SUM_ROWS_UNIT_SCALE / (float) op->src[0]->ne[0];
-    }
-    return HTP_SUM_ROWS_UNIT_SCALE;
-}
-
 static bool htp_kparams_solve_sum_rows(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -2115,8 +2106,6 @@ static bool htp_kparams_solve_sum_rows(
     const uint32_t ne00             = src0->ne[0];
     const uint32_t src0_nrows       = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t max_hvx_sess     = htp_session_n_hvx(sess);
-
-    kparams->scale = htp_sum_rows_scale(op);
 
     if (op->op == GGML_OP_SUM) {
         const uint32_t total_elems = (uint32_t) ggml_nelements(src0);
@@ -6172,6 +6161,7 @@ bool htp_kparams_solve(
             return htp_kparams_invoke<htp_kparams_solve_conv3d>(sess, op, kparams);
 
         case HTP_OP_SUM_ROWS:
+        case HTP_OP_MEAN:
         case HTP_OP_SUM:
         case HTP_OP_ARGMAX:
             return htp_kparams_invoke<htp_kparams_solve_sum_rows>(sess, op, kparams);

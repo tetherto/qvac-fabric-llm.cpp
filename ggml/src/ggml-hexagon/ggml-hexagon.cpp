@@ -359,6 +359,7 @@ struct ggml_hexagon_session {
     const char* c_name() const { return name.c_str(); }
 
     void allocate(const ggml_hexagon_device_config & config) noexcept(false);
+    void require_matching_htp_abi() const noexcept(false);
     void release() noexcept(true);
 
     uint8_t *   alloc_fence(uint32_t n_slots = 1);
@@ -2388,6 +2389,17 @@ static size_t ggml_hexagon_measure_max_vmem(ggml_hexagon_session *sess) {
     return vmem - step; // backoff to account for overhead from internal mappings
 }
 
+void ggml_hexagon_session::require_matching_htp_abi() const noexcept(false) {
+    unsigned int htp_abi = 0;
+    const int    err     = htp_iface_abi_version(this->handle, &htp_abi);
+    if (err == AEE_SUCCESS && htp_abi == HTP_OPS_ABI_VERSION) {
+        return;
+    }
+    GGML_LOG_ERROR("ggml-hex: %s libggml-htp does not match this backend : expected op ABI %d, got %u (error 0x%x)\n",
+                   this->c_name(), HTP_OPS_ABI_VERSION, htp_abi, err);
+    throw std::runtime_error("ggml-hex: incompatible libggml-htp library (see log for details)");
+}
+
 void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) noexcept(false) {
     htp_runtime_activity activity;
     int phys_idx = config.physical_idx;
@@ -2541,6 +2553,8 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
 
     this->valid_handle = true;
+
+    require_matching_htp_abi();
 
     // Query HW info and resolve session options
     {

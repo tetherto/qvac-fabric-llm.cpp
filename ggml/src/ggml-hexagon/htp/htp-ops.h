@@ -130,11 +130,14 @@ enum htp_op_code {
     HTP_OP_LIGHTNING_INDEXER,
     HTP_OP_SSM_SCAN,
     HTP_OP_TIMESTEP_EMBEDDING,
-    HTP_OP_ROPE_FLUX,
     HTP_OP_SNAKE,
     HTP_OP_CONV_TAPS_F32,
+    HTP_OP_ROPE_FLUX,
+    HTP_OP_MEAN,
     HTP_OP_INVALID
 };
+
+#define HTP_OPS_ABI_VERSION    1
 
 #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS
