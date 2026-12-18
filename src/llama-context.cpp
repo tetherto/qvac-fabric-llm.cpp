@@ -291,8 +291,10 @@ llama_context::llama_context(
         }
     }
 
+    // With rollback, the Core ML path only runs for layer-input drafts and is disabled on a shared context.
     if (params.ctx_other_share_compute && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr &&
-        &params.ctx_other->get_model() == &model && !params.ctx_other->coreml_ffn && !params.ctx_other->coreml_lin &&
+        &params.ctx_other->get_model() == &model && !params.ctx_other->coreml_ffn &&
+        (!params.ctx_other->coreml_lin || params.ctx_other->cparams.n_rs_seq > 0) &&
         cparams.n_seq_max == 1 && params.ctx_other->n_seq_max() == 1) {
         ctx_compute = params.ctx_other->compute_state;
         params.ctx_other->compute_share_source = true;
@@ -740,7 +742,7 @@ llama_context::llama_context(
         const char * lin_dir = getenv("LLAMA_COREML_LIN_DIR");
         if (lin_dir && *lin_dir && model.arch == LLM_ARCH_QWEN4EXP && !model.no_alloc() &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.op_offload && cparams.offload_kqv &&
-                !cparams.training && !cparams.training_ctx && !cparams.cb_eval && !moe_cache && !cparams.n_rs_seq &&
+                !cparams.training && !cparams.training_ctx && !cparams.cb_eval && !moe_cache &&
                 cparams.n_ubatch >= 512 && !cparams.pipeline_parallel) {
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                 const auto dev = ggml_backend_get_device(backend_ptrs[i]);

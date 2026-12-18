@@ -352,6 +352,7 @@ public:
     ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
     ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
+    ggml_tensor * rec_idx_next      = nullptr; // second half of a split prompt
     bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
 
     // ragged ubatches (llama_ubatch::seq_off), else null

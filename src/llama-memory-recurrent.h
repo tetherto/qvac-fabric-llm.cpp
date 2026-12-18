@@ -132,7 +132,7 @@ public:
     // seq_off: the token offsets of the seqs of a ragged ubatch (llama_ubatch::seq_off), else null: each row then ends with
     // {tok_off, n_tok} (see ggml_gated_delta_net_deferred_ragged)
     void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
-            const int32_t * tree_parent, const int32_t * seq_off = nullptr);
+            const int32_t * tree_parent, const int32_t * seq_off = nullptr, int32_t * next = nullptr);
 
     // computed before each graph build
     uint32_t n = 0;
@@ -282,7 +282,7 @@ public:
     // in place. the full (reserve) context reports every row, so the reserved graph sizes the buffers for all of them
     void get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const;
 
-    void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch) const;
+    void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch, int32_t * next = nullptr) const;
 
     // true when the deferred gdn op updates the base states in place instead of gathering them,
     // which needs every cell to keep its own base state (no copies, no extra cells)

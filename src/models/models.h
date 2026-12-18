@@ -36,6 +36,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     virtual ~llm_build_delta_net_base() = default;
 
+    std::pair<ggml_tensor *, ggml_tensor *> split_delta_net_result(ggml_tensor * result, const ggml_tensor * v);
+
     // returns pair of output and new state
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net(
                 ggml_tensor * q,

@@ -22,7 +22,7 @@ Keep the manifest and programs together. This check assumes a trusted export dir
 
 Then run any tool with `LLAMA_COREML_LIN_DIR=lin` and `-ub 2048`. The context reads the manifest header at startup.
 The first eligible prompt batch triggers weight verification and program loading. Short prompts skip both.
-The programs hold about 1.1 GB of int8 weights for this model. The initial ANE compilation adds to first-use latency.
+The default programs hold about 1.1 GB of int8 weights for this model. The initial ANE compilation adds to first-use latency.
 
 The process can keep about 128 ANE programs loaded. Beyond that, Core ML logs "ANE model load has failed ... re-compile"
 and reloads programs during inference, which costs more than the ANE saves (160 programs: 1582 ms instead of 900). The
@@ -52,7 +52,26 @@ out of order. `finish` waits for the event of the queue that owns the projection
 
 With the 1024-row programs, single-sequence prompt batches of 1792 to 2048 tokens use the ANE. Shorter tails run on Metal. On M3 Ultra with #685, Metal was faster at 1536 tokens and the ANE was faster at 1792. For odd lengths the second half takes the extra token and continues the first half's conv and recurrent state.
 
-Other exports use equal halves of at least 256 tokens that fit the exported rows. LoRA adapters, layer-input embeddings, or a missing required projection use the normal graph.
+Other exports use equal halves of at least 256 tokens that fit the exported rows. LoRA adapters or a missing required projection use the normal graph.
+
+## DFlash2
+
+Use the same exports with a matching drafter. For example, set `D` to the Inco Qwen4-35B-A3B DFlash2 Q8_0 GGUF and run
+
+```sh
+LLAMA_COREML_LIN_DIR=lin llama-server -m "$G" -md "$D" -ngl 99 -ngld 99 -fa on -np 1 -c 12288 -b 2048 -ub 2048 \
+    --spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-n-auto
+```
+
+The server detects DFlash2 from the draft model. The target exports the requested layer inputs in prompt order.
+For stream means it captures the residual before PLE. For mixer inputs it captures the attention input after PLE.
+During deferred GDN prefill, half B replays the pending rows recorded by A and writes its own pending rows back
+to the original slot. The next step can then verify or reject draft tokens on Metal as usual.
+
+The split path needs a single sequence, one active recurrent cell and a final full-attention layer.
+Snapshot-based rollback (`LLAMA_GDN_DEFERRED=0`), ragged batches and tree verification use the normal graph.
+Use `-lv 4` to check for both `Core ML linear executing` and `draft-dflash2` in the server log.
+
 
 ## M3 Ultra results on the Metal stack
 
@@ -81,6 +100,6 @@ This comparison does not cover other tasks or quants.
 
 ## Limits
 
-- The default programs target 1792-2048 tokens per microbatch. Decode and shorter tails stay on Metal. DFlash layer taps, rollback state, CPU layers, private Metal compute buffers and missing required programs disable this path.
+- The default programs target 1792-2048 tokens per microbatch. Decode and shorter tails stay on Metal. CPU layers, private Metal compute buffers and missing required programs disable this path.
 - Programs belong to one inference context. Prediction failure or an event timeout fails the affected microbatch. Each shared expert runs only once, even when the Metal stack can compute it as a routed slot.
 - The exporter requires Python and coremltools. Export and compilation time are excluded from prefill throughput.
