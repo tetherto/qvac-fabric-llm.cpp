@@ -336,6 +336,12 @@ $ ./llama-bench -o jsonl
 
 SQL output is suitable for importing into a SQLite database. The output can be piped into the `sqlite3` command line tool to add the results to a database.
 
+Runs with the default `--moe-cache-mib 0` can be appended to existing databases directly. Apply the one-time migration below before appending results with a nonzero cache size to a database that lacks the `moe_cache_mib` column.
+
+```sql
+ALTER TABLE llama_bench ADD COLUMN moe_cache_mib INTEGER NOT NULL DEFAULT 0;
+```
+
 ```sh
 $ ./llama-bench -o sql
 ```
@@ -361,6 +367,7 @@ CREATE TABLE IF NOT EXISTS llama_bench (
   type_v TEXT,
   n_gpu_layers INTEGER,
   n_cpu_moe INTEGER,
+  moe_cache_mib INTEGER NOT NULL DEFAULT 0,
   split_mode TEXT,
   main_gpu INTEGER,
   no_kv_offload INTEGER,

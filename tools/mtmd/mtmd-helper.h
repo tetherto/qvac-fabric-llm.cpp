@@ -60,6 +60,7 @@ struct mtmd_helper_video_init_params {
     bool no_soundtrack;          // frames only, also for models that hear the soundtrack of a video (LFM3-Omni)
     const struct mtmd_helper_video_decoder * decoder; // NULL means ffmpeg (requires MTMD_VIDEO)
     bool no_pixel_aspect;        // size the frames from the stored size, without the pixel aspect ratio (as torchcodec decodes them)
+    uint64_t max_frame_pixels;     // width * height limit of each frame, checked before decoding; the number of frames is not limited; 0 means no limit, defaulted to 0
     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 };
 
@@ -70,6 +71,10 @@ struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
     // audio: decode at the source rate, then resample with a windowed sinc as torchaudio.functional.resample (default: false, miniaudio linear)
     bool audio_resample_sinc;
+    // decode limits, checked before the decoded output is allocated; 0 means no limit
+    // an input over a limit fails with MTMD_HELPER_BITMAP_AUDIO_TOO_LONG or MTMD_HELPER_BITMAP_IMAGE_TOO_LARGE
+    uint64_t max_audio_frames; // mono samples at the model's audio sample rate (mtmd_get_audio_sample_rate)
+    uint64_t max_image_pixels; // width * height of an image (webp included) or of each video frame; for video, the lower of this and video_params.max_frame_pixels applies
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 
@@ -80,14 +85,22 @@ MTMD_API struct mtmd_helper_init_opt mtmd_helper_init_opt_default(void);
 // Note: this also call mtmd_log_set() internally
 MTMD_API void mtmd_helper_log_set(ggml_log_callback log_callback, void * user_data);
 
+enum mtmd_helper_bitmap_status {
+    MTMD_HELPER_BITMAP_OK = 0,
+    MTMD_HELPER_BITMAP_FAILED,          // unreadable or unsupported input
+    MTMD_HELPER_BITMAP_AUDIO_TOO_LONG,  // over mtmd_helper_init_opt.max_audio_frames
+    MTMD_HELPER_BITMAP_IMAGE_TOO_LARGE, // over mtmd_helper_init_opt.max_image_pixels or video_params.max_frame_pixels
+};
+
 struct mtmd_helper_bitmap_wrapper {
     mtmd_bitmap * bitmap;
     mtmd_helper_video * video_ctx;
+    enum mtmd_helper_bitmap_status status; // why bitmap is NULL
 };
 
 // helper function to construct a mtmd_bitmap from a file
 // it calls mtmd_helper_bitmap_init_from_buf() internally
-// returns nullptr on failure
+// returns nullptr on failure, with the reason in status
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
                     const mtmd_context * ctx,
@@ -104,7 +117,8 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
 //   - for now, video input is only supported via C++ helper functions
 //   - audio files will be auto-detected based on magic bytes
 //   - output bitmap will have SHA-256 hash (hex string) as the ID
-// returns nullptr on failure
+//   - opt.max_audio_frames and opt.max_image_pixels are compared with the length or size the decoder itself reads from the input, before the decoded output is allocated (an MP3 without a Xing frame is decoded once to count its length)
+// returns nullptr on failure, with the reason in status
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(
                     const mtmd_context * ctx,
@@ -337,6 +351,8 @@ struct mtmd_helper_gen_audio_inp {
     int32_t flow_steps;
 
     enum mtmd_helper_gen_audio_outtype out_type;
+    const char * instructions; // optional voice or delivery instructions, can be NULL
+    bool interleave_text; // add pending text tokens one per codec frame (Qwen3-TTS)
 };
 
 MTMD_API struct mtmd_helper_gen_audio_inp mtmd_helper_gen_audio_inp_default(void);
@@ -357,6 +373,15 @@ MTMD_API int32_t mtmd_helper_gen_audio_max_frames(const mtmd_helper_gen_audio * 
 MTMD_API int32_t mtmd_helper_gen_audio_set_input(
                         mtmd_helper_gen_audio * ctx,
                         const struct mtmd_helper_gen_audio_inp * inp);
+
+// Same return values as set_input, plus MTMD_HELPER_GEN_AUDIO_INPUT_CANCELLED.
+#define MTMD_HELPER_GEN_AUDIO_INPUT_CANCELLED 3
+// Qwen3-TTS polls should_abort between input preparation stages and decoder warmup chunks.
+MTMD_API int32_t mtmd_helper_gen_audio_set_input_with_abort(
+                        mtmd_helper_gen_audio * ctx,
+                        const struct mtmd_helper_gen_audio_inp * inp,
+                        ggml_abort_callback should_abort,
+                        void * abort_data);
 
 // processes at most n_batch prompt tokens per call, n_batch must not exceed llama_n_batch() of the context
 // returns: >0 = number of prompt tokens remaining, 0 = done, <0 = error
@@ -442,6 +467,7 @@ struct gen_audio {
         mtmd_helper_gen_audio_inp data = mtmd_helper_gen_audio_inp_default();
         std::string prompt_str;
         std::string lang_str;
+        std::string instructions_str;
         std::string speaker_ref_text_str;
         mtmd::bitmap_ptr speaker_ref_ptr;
 
@@ -453,6 +479,7 @@ struct gen_audio {
 
         void set_prompt     (std::string p)        { prompt_str = std::move(p); }
         void set_lang       (std::string l)        { lang_str   = std::move(l); }
+        void set_instructions(std::string i)       { instructions_str = std::move(i); }
         void set_speaker_ref(mtmd::bitmap_ptr bmp) { speaker_ref_ptr = std::move(bmp); }
         void set_speaker_ref_text(std::string t)   { speaker_ref_text_str = std::move(t); }
 
@@ -461,6 +488,7 @@ struct gen_audio {
             data.prompt      = prompt_str.c_str();
             data.prompt_len  = prompt_str.size();
             data.lang        = lang_str.empty() ? nullptr : lang_str.c_str();
+            data.instructions = instructions_str.empty() ? nullptr : instructions_str.c_str();
             data.speaker_ref = speaker_ref_ptr.get();
             data.speaker_ref_text = speaker_ref_text_str.empty() ? nullptr : speaker_ref_text_str.c_str();
             return &data;
@@ -484,6 +512,10 @@ struct gen_audio {
     }
     int32_t set_input(const struct mtmd_helper_gen_audio_inp * inp) {
         return mtmd_helper_gen_audio_set_input(ctx.get(), inp);
+    }
+    int32_t set_input_with_abort(const struct mtmd_helper_gen_audio_inp * inp,
+                                 ggml_abort_callback should_abort, void * abort_data) {
+        return mtmd_helper_gen_audio_set_input_with_abort(ctx.get(), inp, should_abort, abort_data);
     }
     int32_t step_prompt(int32_t n_batch) {
         return mtmd_helper_gen_audio_step_prompt(ctx.get(), n_batch);

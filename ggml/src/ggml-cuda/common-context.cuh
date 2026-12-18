@@ -93,6 +93,7 @@ struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+    virtual void * try_alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
 };
 
@@ -128,6 +129,13 @@ struct ggml_cuda_pool_alloc {
     T * alloc(ggml_cuda_pool & pool, size_t size) {
         this->pool = &pool;
         return alloc(size);
+    }
+
+    T * try_alloc(size_t size) {
+        GGML_ASSERT(pool != nullptr);
+        GGML_ASSERT(ptr == nullptr);
+        ptr = (T *) pool->try_alloc(size * sizeof(T), &actual_size);
+        return ptr;
     }
 
     T * get() {
@@ -193,6 +201,10 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+    void * h3_flash_workspace = nullptr;
+    size_t h3_flash_workspace_size = 0;
+    uint64_t mlp_fusion_count = 0;
+    uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
@@ -251,10 +263,31 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
-    cublasHandle_t cublas_handle() {
+    cublasHandle_t cublas_handle(bool allow_oom = false) {
+        GGML_UNUSED(allow_oom);
         if (cublas_handles[device][curr_stream_no] == nullptr) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (allow_oom) {
+                cudaStreamCaptureStatus capture_status;
+                CUDA_CHECK(cudaStreamIsCapturing(stream(), &capture_status));
+                if (capture_status != cudaStreamCaptureStatusNone) {
+                    return nullptr;
+                }
+            }
+#endif
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
+            const auto created = cublasCreate(&cublas_handles[device][curr_stream_no]);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (allow_oom && created == CUBLAS_STATUS_ALLOC_FAILED) {
+                const cudaError_t pending = cudaGetLastError();
+                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
+                    CUDA_CHECK(pending);
+                }
+                cublas_handles[device][curr_stream_no] = nullptr;
+                return nullptr;
+            }
+#endif
+            CUBLAS_CHECK(created);
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
@@ -266,7 +299,18 @@ struct ggml_backend_cuda_context {
                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
 #endif
             }
-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+            const auto allocated = cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]);
+            if (allow_oom && allocated == cudaErrorMemoryAllocation) {
+                const cudaError_t pending = cudaGetLastError();
+                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
+                    CUDA_CHECK(pending);
+                }
+                CUBLAS_CHECK(cublasDestroy(cublas_handles[device][curr_stream_no]));
+                cublas_handles[device][curr_stream_no] = nullptr;
+                cublas_workspaces[device][curr_stream_no] = nullptr;
+                return nullptr;
+            }
+            CUDA_CHECK(allocated);
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
         }
@@ -297,5 +341,45 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_pool & pool() {
         return pool(device);
+    }
+
+    struct async_upload {
+        ggml_cuda_pool * pool = nullptr;
+        void * data = nullptr;
+        size_t size = 0;
+        size_t actual_size = 0;
+        const void * tensor = nullptr;
+        size_t next = 0;
+
+        bool begin(ggml_cuda_pool & new_pool, const void * new_tensor, size_t new_size) {
+            if (data != nullptr) {
+                return false;
+            }
+            pool = &new_pool;
+            data = pool->alloc(new_size, &actual_size);
+            size = new_size;
+            tensor = new_tensor;
+            next = 0;
+            return true;
+        }
+
+        void release() {
+            if (data != nullptr) {
+                pool->free(data, actual_size);
+            }
+            pool = nullptr;
+            data = nullptr;
+            size = 0;
+            actual_size = 0;
+            tensor = nullptr;
+            next = 0;
+        }
+    };
+
+    async_upload uploads[GGML_CUDA_MAX_STREAMS];
+
+    async_upload & upload_for_stream() {
+        GGML_ASSERT(curr_stream_no >= 0 && curr_stream_no < GGML_CUDA_MAX_STREAMS);
+        return uploads[curr_stream_no];
     }
 };

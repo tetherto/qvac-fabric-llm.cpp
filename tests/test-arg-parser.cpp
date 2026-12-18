@@ -2,9 +2,13 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <limits>
 #include <string>
 #include <vector>
@@ -250,6 +254,12 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
     }
 
+    // draft vocabulary ranges are B:E pairs of integers (llama_set_draft_vocab checks their order and bounds)
+    for (const char * ranges : {"0:10:20", "7", "a:5", "5:9x", "0:10,"}) {
+        argv = {"binary_name", "--spec-draft-vocab", ranges};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};
@@ -296,6 +306,107 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params dflash_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "draft-dflash"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dflash_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(dflash_params.speculative.draft.n_max == common_params_speculative_draft::n_max_dflash);
+    }
+
+    {
+        common_params dflash_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "draft-dflash", "--spec-draft-n-max", "3"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dflash_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(dflash_params.speculative.draft.n_max == 3);
+    }
+
+    {
+        common_params dflash_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-draft-n-max", "3", "--spec-type", "draft-dflash"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dflash_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(dflash_params.speculative.draft.n_max == 3);
+    }
+
+    {
+        common_params mtp_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "draft-mtp"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(mtp_params.speculative.draft.n_max == common_params_speculative_draft{}.n_max);
+    }
+
+    {
+        common_params dspark_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "draft-dspark"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(dspark_params.speculative.draft.n_max == common_params_speculative_draft{}.n_max);
+    }
+
+    // DFlash2 and LiliCorr drafts ran as draft-dflash before they had their own types
+    for (const char * type : {"draft-dflash2", "draft-lilicorr"}) {
+        common_params lattice_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", type};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lattice_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(lattice_params.speculative.draft.n_max == common_params_speculative_draft::n_max_dflash);
+    }
+
+    {
+        // the server resolves the default after parsing, once it has resolved the models
+        common_params server_params;
+        argv = {"binary_name", "--spec-type", "draft-dflash"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.speculative.draft.n_max == common_params_speculative_draft{}.n_max);
+
+        common_models_handler handler = common_models_handler_init(server_params, LLAMA_EXAMPLE_SERVER);
+        common_models_handler_apply(handler, server_params);
+        assert(server_params.speculative.draft.n_max == common_params_speculative_draft::n_max_dflash);
+    }
+
+    {
+        // an explicit n_max is kept
+        common_params_speculative spec;
+        spec.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+        common_speculative_set_default_n_max(spec);
+        assert(spec.draft.n_max == common_params_speculative_draft::n_max_dflash);
+
+        spec.draft.n_max          = 7;
+        spec.draft.n_max_explicit = true;
+        common_speculative_set_default_n_max(spec);
+        assert(spec.draft.n_max == 7);
+
+        for (auto type : { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR }) {
+            common_params_speculative spec_type;
+            spec_type.types = { type };
+            common_speculative_set_default_n_max(spec_type);
+            assert(spec_type.draft.n_max == common_params_speculative_draft::n_max_dflash);
+        }
+
+        common_params_speculative spec_dspark;
+        spec_dspark.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        common_speculative_set_default_n_max(spec_dspark);
+        assert(spec_dspark.draft.n_max == common_params_speculative_draft{}.n_max);
+    }
+
+    argv = {"binary_name", "--spec-draft-n-short", "7", "--spec-draft-long-cost", "1.4"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert(params.speculative.draft.n_short == 7);
+    assert(params.speculative.draft.long_cost == 1.4f);
+
+    argv = {"binary_name", "--spec-draft-long-cost", "0"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+
+    {
+        common_params short_params;
+        argv = {"binary_name", "--spec-draft-n-min", "8", "--spec-draft-n-short", "7"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), short_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
+        common_params short_params;
+        argv = {"binary_name", "--spec-draft-n-min", "7", "--spec-draft-n-short", "7"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), short_params, LLAMA_EXAMPLE_SERVER));
+        assert(short_params.speculative.draft.n_short == 7);
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
@@ -314,6 +425,69 @@ static void test(void) {
         argv = {"binary_name", "--spec-synth-len", "3.4x"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
+
+    {
+        common_params coreml_params;
+        coreml_params.model.path = "model_file.gguf"; // LLAMA_EXAMPLE_COMMON requires a model
+        argv = {"binary_name", "--coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+        assert(coreml_params.coreml_ffn == true);
+
+        argv = {"binary_name", "--no-coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+        assert(coreml_params.coreml_ffn == false);
+
+        argv = {"binary_name", "--coreml-ffn-vision"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn_vision == true);
+
+        argv = {"binary_name", "--no-coreml-ffn-vision"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn_vision == false);
+
+        // only tools that load a multimodal projector take the vision option
+        argv = {"binary_name", "--coreml-ffn-vision"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+    }
+
+    {
+        // presets read the deprecated LLAMA_COREML key with the variable's rule
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("test-arg-parser-coreml-" + std::to_string(std::random_device{}()) + ".ini");
+        struct remove_on_exit {
+            std::filesystem::path file;
+            ~remove_on_exit() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        {
+            std::ofstream ini(path);
+            ini << "[legacy]\nLLAMA_COREML = 1\n"
+                   "[legacy-off]\nLLAMA_COREML = 0\n"
+                   "[legacy-caps]\nLLAMA_COREML = ON\n"
+                   "[new-env]\nLLAMA_ARG_COREML_FFN = false\nLLAMA_COREML = 1\n"
+                   "[new-arg]\nno-coreml-ffn = true\nLLAMA_COREML = 1\n";
+        }
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        common_preset global;
+        const common_presets presets = ctx.load_from_ini(path, global);
+
+        auto coreml_ffn = [&](const char * name) {
+            common_params preset_params;
+            presets.at(name).apply_to_params(preset_params);
+            return preset_params.coreml_ffn;
+        };
+        const std::vector<std::string> none;
+        assert(coreml_ffn("legacy") == true);
+        assert(presets.at("legacy").to_args("") == std::vector<std::string>{"--coreml-ffn"});
+        assert(coreml_ffn("legacy-off") == false && presets.at("legacy-off").to_args("") == none);
+        assert(coreml_ffn("legacy-caps") == false && presets.at("legacy-caps").to_args("") == none);
+        // any other key for --coreml-ffn in the section wins, whatever the key order
+        assert(presets.at("new-env").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
+        assert(presets.at("new-arg").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
+    }
+
+    argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304, 248032, 248320}));
 
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -334,6 +508,75 @@ static void test(void) {
     argv = {"binary_name", "-lm", "dio"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+
+    {
+        common_params cache_params;
+        cache_params.model.path = "model_file.gguf";
+        assert(cache_params.moe_cache_auto && !cache_params.moe_cache_auto_explicit);
+        for (const char * value : {"auto", "0", "128", "auto"}) {
+            argv = {"binary_name", "--moe-cache-mib", value};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_COMMON));
+            const bool automatic = std::string(value) == "auto";
+            assert(cache_params.moe_cache_auto == automatic);
+            assert(cache_params.moe_cache_auto_explicit == automatic);
+            assert(cache_params.moe_cache_size == (std::string(value) == "128" ? 128 * 1024 * 1024 : 0));
+        }
+    }
+
+    {
+        printf("test-arg-parser: test negated keys in presets\n\n");
+        // a unique name, so concurrent runs on one host do not share the file
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("test-arg-parser-preset-" + std::to_string(std::random_device{}()) + ".ini");
+        // removes the file on every exit, including an exception that main() catches
+        struct remove_on_exit {
+            std::filesystem::path file;
+            ~remove_on_exit() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        auto write_ini = [&](const std::string & contents) {
+            std::ofstream ini(path);
+            ini << contents;
+        };
+        write_ini("[neg-arg]\nno-kv-offload = true\n"
+                  "[neg-arg-false]\nno-kv-offload = false\n"
+                  "[neg-env]\nLLAMA_ARG_NO_KV_OFFLOAD = true\n"
+                  "[neg-env-false]\nLLAMA_ARG_NO_KV_OFFLOAD = false\n"
+                  "[pos-env]\nLLAMA_ARG_KV_OFFLOAD = false\n");
+        common_preset_context ctx(LLAMA_EXAMPLE_COMMON);
+        common_preset global;
+        const common_presets presets = ctx.load_from_ini(path, global);
+
+        auto kv_offload = [&](const char * name) {
+            common_params preset_params;
+            presets.at(name).apply_to_params(preset_params);
+            return !preset_params.no_kv_offload;
+        };
+        assert(kv_offload("neg-arg")       == false);
+        assert(kv_offload("neg-arg-false") == true);
+        assert(kv_offload("neg-env")       == false);
+        assert(kv_offload("neg-env-false") == true);
+        assert(kv_offload("pos-env")       == false);
+        // router mode starts child servers from to_args(); it also shows the *-false keys are applied,
+        // since KV offload is on by default
+        assert(presets.at("neg-env").to_args("")       == std::vector<std::string>{"--no-kv-offload"});
+        assert(presets.at("neg-arg-false").to_args("") == std::vector<std::string>{"--kv-offload"});
+        assert(presets.at("neg-env-false").to_args("") == std::vector<std::string>{"--kv-offload"});
+
+        // a negated key with a value that is neither true nor false is rejected
+        for (const char * line : {"no-kv-offload = yes", "no-kv-offload = False", "LLAMA_ARG_NO_KV_OFFLOAD = no"}) {
+            write_ini(std::string("[bad]\n") + line + "\n");
+            bool rejected = false;
+            try {
+                common_preset bad_global;
+                ctx.load_from_ini(path, bad_global);
+            } catch (const std::runtime_error & e) {
+                const std::string msg = e.what();
+                rejected = msg.find("invalid boolean value") != std::string::npos &&
+                           msg.find("in preset 'bad'") != std::string::npos;
+            }
+            assert(rejected);
+        }
+    }
 
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
@@ -376,6 +619,88 @@ static void test(void) {
     printf("test-arg-parser: skip on windows build\n");
 #else
     printf("test-arg-parser: test environment variables (valid + invalid usages)\n\n");
+
+    {
+        common_params cache_params;
+        cache_params.model.path = "model_file.gguf";
+        setenv("LLAMA_ARG_MOE_CACHE_MIB", "auto", true);
+        argv = {"binary_name"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(cache_params.moe_cache_auto && cache_params.moe_cache_auto_explicit);
+        argv = {"binary_name", "--moe-cache-mib", "0"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(!cache_params.moe_cache_auto && !cache_params.moe_cache_auto_explicit);
+        assert(cache_params.moe_cache_size == 0);
+        unsetenv("LLAMA_ARG_MOE_CACHE_MIB");
+    }
+
+    {
+        common_params dflash_params;
+        dflash_params.model.path = "model_file.gguf";
+        setenv("LLAMA_ARG_SPEC_DRAFT_N_MAX", "7", true);
+        argv = {"binary_name", "--spec-type", "draft-dflash"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), dflash_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(dflash_params.speculative.draft.n_max == 7);
+        unsetenv("LLAMA_ARG_SPEC_DRAFT_N_MAX");
+    }
+
+    {
+        common_params coreml_params;
+        argv = {"binary_name"};
+        setenv("LLAMA_ARG_COREML_FFN", "1", true);
+        setenv("LLAMA_ARG_COREML_FFN_VISION", "true", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == true);
+        assert(coreml_params.coreml_ffn_vision == true);
+
+        setenv("LLAMA_ARG_COREML_FFN", "false", true);
+        setenv("LLAMA_ARG_NO_COREML_FFN_VISION", "1", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == false);
+        assert(coreml_params.coreml_ffn_vision == false);
+
+        // the LLAMA_ARG_NO_ variable wins over the positive one, and the command line wins over both
+        setenv("LLAMA_ARG_COREML_FFN", "1", true);
+        setenv("LLAMA_ARG_NO_COREML_FFN", "1", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == false);
+
+        argv = {"binary_name", "--coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == true);
+
+        unsetenv("LLAMA_ARG_COREML_FFN");
+        unsetenv("LLAMA_ARG_NO_COREML_FFN");
+        unsetenv("LLAMA_ARG_COREML_FFN_VISION");
+        unsetenv("LLAMA_ARG_NO_COREML_FFN_VISION");
+    }
+
+    {
+        // the deprecated LLAMA_COREML: only a true value enables, the new variables and the command line override it
+        argv = {"binary_name"};
+        auto legacy_coreml_ffn = [&](const char * value) {
+            common_params legacy_params;
+            setenv("LLAMA_COREML", value, true);
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy_params, LLAMA_EXAMPLE_SERVER));
+            return legacy_params.coreml_ffn;
+        };
+        assert(legacy_coreml_ffn("1")   == true);
+        assert(legacy_coreml_ffn("0")   == false);
+        assert(legacy_coreml_ffn("yes") == false);
+
+        setenv("LLAMA_ARG_COREML_FFN", "0", true);
+        assert(legacy_coreml_ffn("1") == false);
+        unsetenv("LLAMA_ARG_COREML_FFN");
+
+        setenv("LLAMA_ARG_NO_COREML_FFN", "1", true);
+        assert(legacy_coreml_ffn("1") == false);
+        unsetenv("LLAMA_ARG_NO_COREML_FFN");
+
+        argv = {"binary_name", "--no-coreml-ffn"};
+        assert(legacy_coreml_ffn("1") == false);
+
+        unsetenv("LLAMA_COREML");
+    }
 
     setenv("LLAMA_ARG_THREADS", "blah", true);
     argv = {"binary_name"};

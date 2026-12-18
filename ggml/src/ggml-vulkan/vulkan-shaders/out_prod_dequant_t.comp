@@ -1,0 +1,91 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// a^T as f16 (k contiguous) for mul_mm, transposed through shared memory so that reads and writes stay coalesced
+// the host keeps m0 a multiple of TILE, and M too for quantized types
+layout (push_constant) uniform parameter
+{
+    uint klen;
+    uint nb01;
+    uint m0;
+    uint rows;
+    uint k0;
+} p;
+
+#include "types.glsl"
+
+// vk_out_prod_dequant_t_tile on the host; a multiple of 32 so both halves of a QUANT_R == 2 block land in one tile
+const uint TILE    = 64;
+const uint WG_SIZE = 256;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
+#endif
+layout (binding = 1) writeonly buffer D {float16_t data_d[];};
+
+#if !defined(DATA_A_F16)
+#include "dequant_funcs.glsl"
+#endif
+
+shared float tile[TILE][TILE + 1];  // [k][i], padded against bank conflicts
+
+void main() {
+    const uint ti     = gl_WorkGroupID.x;
+    const uint tk     = gl_WorkGroupID.y;
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint i_base = p.m0 + ti * TILE;
+
+    const uint y_offset = QUANT_R == 1 ? 1 : QUANT_K / 2;
+
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    [[unroll]] for (uint n = 0; n < TILE * TILE / 2 / WG_SIZE; ++n) {
+        const uint idx  = n * WG_SIZE + tid;
+        const uint kl   = idx / (TILE / 2);
+        const uint pair = idx % (TILE / 2);
+        const uint k    = tk * TILE + kl;
+
+        const uint i    = i_base + 2 * pair;
+        const uint ib   = (p.k0 + k) * p.nb01 + i / QUANT_K;
+        const uint iqs  = (i % QUANT_K) / QUANT_R;
+        const uint il   = QUANT_R == 1 ? 2 * pair : 2 * pair - iqs;
+
+        vec2 v = vec2(0.0);
+        if (k < p.klen) {
+#if defined(DATA_A_F16)
+            // f16 rows need not be a multiple of TILE
+            if (i     < p.m0 + p.rows) v.x = float(data_a[ib]);
+            if (i + 1 < p.m0 + p.rows) v.y = float(data_a[ib + 1]);
+#else
+            v = dequantize(ib, iqs, 0);
+            const vec2 dm = get_dm(ib, 0);
+            v = v * dm.x + dm.y;
+#endif
+        }
+
+        tile[kl][il]            = v.x;
+        tile[kl][il + y_offset] = v.y;
+    }
+
+    barrier();
+
+    [[unroll]] for (uint n = 0; n < TILE * TILE / WG_SIZE; ++n) {
+        const uint idx = n * WG_SIZE + tid;
+        const uint il  = idx / TILE;
+        const uint kl  = idx % TILE;
+        const uint k   = tk * TILE + kl;
+        const uint row = ti * TILE + il;
+        if (k < p.klen && row < p.rows) {
+            data_d[row * p.klen + k] = float16_t(tile[kl][il]);
+        }
+    }
+}

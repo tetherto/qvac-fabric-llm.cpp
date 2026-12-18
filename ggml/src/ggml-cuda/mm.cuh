@@ -2,6 +2,16 @@
 
 #include "common-context.cuh"
 
+// defined in mmq-cutlass.cuh
+struct ggml_cuda_cutlass_activation;
+
+// Q8_1 copy of src1 that the dense matmuls of one activation-plan group share; the first matmul to run writes it.
+struct ggml_cuda_mmq_shared_src1 {
+    char * q8_1      = nullptr;
+    size_t nbytes    = 0;
+    bool * quantized = nullptr;
+};
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
@@ -19,6 +29,7 @@ struct ggml_cuda_mm_fusion_args_host {
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
+    const void * gate_scales_linear = nullptr;
     const void * gate_bias = nullptr;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
@@ -30,7 +41,14 @@ struct ggml_cuda_mm_fusion_args_device {
     uint32_t shared_stride_col_dst = 0;
 };
 
-void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// returns false if a matmul with a repacked weight failed
+bool ggml_cuda_op_mul_mat(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation = nullptr,
+        const ggml_cuda_mmq_shared_src1 * shared_src1 = nullptr);
+
+// whether MMVQ can read the repacked weight src0 directly
+bool ggml_cuda_repacked_mmvq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
@@ -47,9 +65,12 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
         type == GGML_TYPE_NVFP4;
 }
 
+// Bytes of the Q8_1 copy of src1 that the dense MMQ path of the MUL_MAT dst quantizes, 0 if it does not quantize to Q8_1.
+size_t ggml_cuda_mmq_shared_src1_nbytes(const ggml_tensor * dst, int device);
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_cuda_mmq_shared_src1 * shared_src1 = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 

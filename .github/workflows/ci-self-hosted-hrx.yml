@@ -48,6 +48,7 @@ env:
 
 jobs:
   gpu-hrx:
+    if: false  # QVAC-23796: no matching hardware
     strategy:
       fail-fast: false
       matrix:

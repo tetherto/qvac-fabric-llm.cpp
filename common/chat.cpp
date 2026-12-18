@@ -1789,7 +1789,38 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
+    // Mark thinking as "forced open" when the chat template's generation-prompt
+    // suffix leaves the reasoning section open.
+    auto thinking_forced_open_from_gen_prompt = [](const std::string & gen_prompt,
+                                                   const std::string & start_tag,
+                                                   const std::vector<std::string> & end_tags) -> bool {
+        if (start_tag.empty() || gen_prompt.empty()) {
+            return false;
+        }
+        const auto last_start = gen_prompt.rfind(start_tag);
+        if (last_start == std::string::npos) {
+            return false;
+        }
+        if (end_tags.empty()) {
+            return true;
+        }
+        for (const auto & end_tag : end_tags) {
+            if (end_tag.empty()) {
+                return true;
+            }
+            const auto last_end = gen_prompt.rfind(end_tag);
+            if (last_end != std::string::npos && last_end > last_start) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (auto result = common_chat_try_specialized_template(tmpl, params)) {
+        result->thinking_forced_open  = result->supports_thinking &&
+            thinking_forced_open_from_gen_prompt(result->generation_prompt,
+                                                 result->thinking_start_tag,
+                                                 result->thinking_end_tags);
         return *result;
     }
 
@@ -1801,6 +1832,21 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         LOG_DBG("%s: using differential autoparser\n", __func__);
         const auto & autoparser = *tmpl.analysis;
         auto auto_params = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
+
+        const auto & tool = autoparser.tools;
+        const auto add_tool_marker = [&](const std::string & marker) {
+            auto text = trim_whitespace(marker);
+            if (!text.empty()) auto_params.tool_markers.push_back(std::move(text));
+        };
+        add_tool_marker(tool.format.section_start);
+        add_tool_marker(tool.format.section_end);
+        add_tool_marker(tool.format.per_call_start);
+        add_tool_marker(tool.format.per_call_end);
+        if (tool.format.mode == autoparser::tool_format::TAG_WITH_JSON ||
+            tool.format.mode == autoparser::tool_format::TAG_WITH_TAGGED) {
+            add_tool_marker(tool.function.name_prefix);
+            add_tool_marker(tool.function.close);
+        }
 
         common_chat_msg_delimiters delimiters;
         if (!autoparser.assistant_start.empty()) {
@@ -1820,6 +1866,21 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                 auto_params.thinking_end_tags = {std::move(end_tag)};
             }
         }
+        // Leave auto_params.generation_prompt as what generate_parser computed
+        // (character-level diff via common_chat_template_generation_prompt, plus
+        // any continuation-mode reasoning/content extensions). We previously
+        // overwrote this with params.generation_prompt (which uses the
+        // segment-based calculate_diff_split), but for templates like
+        // MiniMax-M2 whose role delimiters are bracket-shaped (`[e~[`, `]~b]`),
+        // segment-based diff includes the trailing `[e~[` of the prior message
+        // as part of the "right" diff. That makes auto_params.generation_prompt
+        // disagree with parser_generation_prompt (used to build the parser),
+        // and the PEG parser then fails on inputs that include the spurious
+        // delimiter prefix.
+        auto_params.thinking_forced_open = auto_params.supports_thinking &&
+            thinking_forced_open_from_gen_prompt(auto_params.generation_prompt,
+                                                 auto_params.thinking_start_tag,
+                                                 auto_params.thinking_end_tags);
         const auto & arena = auto_params.parser;
         LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
         return auto_params;
@@ -2057,16 +2118,41 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
     return input;
 }
 
+static void map_content_source(const common_peg_ast_arena & ast, const common_peg_parse_result & parsed,
+                               size_t prefill, std::vector<common_chat_content_source> * offsets) {
+    if (!offsets) return;
+    offsets->clear();
+    const auto generated_offset = [prefill](size_t end) { return end > prefill ? end - prefill : 0; };
+    ast.visit(parsed, [&](const common_peg_ast_node & node) {
+        if (node.tag != common_chat_peg_builder::CONTENT) return;
+        auto invalid = node.invalid_utf8.begin();
+        for (size_t position = node.start; position < node.end;) {
+            if (invalid != node.invalid_utf8.end() && position == invalid->pos) {
+                const auto first = generated_offset(position + 1);
+                position += invalid->len;
+                // The sanitized text uses the three-byte replacement character.
+                offsets->insert(offsets->end(), 3, {first, generated_offset(position)});
+                ++invalid;
+            } else {
+                const auto offset = generated_offset(++position);
+                offsets->push_back({offset, offset});
+            }
+        }
+    });
+}
+
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
-                                  const common_chat_parser_params & params) {
-    return common_chat_peg_parse(params.parser, input, is_partial, params);
+                                  const common_chat_parser_params & params,
+                                  std::vector<common_chat_content_source> * content_source) {
+    return common_chat_peg_parse(params.parser, input, is_partial, params, content_source);
 }
 
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+                                      const common_chat_parser_params & params,
+                                      std::vector<common_chat_content_source> * content_source) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -2081,7 +2167,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
 
-    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    common_peg_parse_flags flags = params.strict ? COMMON_PEG_PARSE_FLAG_NONE : COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
     }
@@ -2091,6 +2177,9 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
+    if (params.strict && (!result.success() || result.end != ctx.input.size())) {
+        throw std::runtime_error("The model produced incomplete or invalid chat output");
+    }
 
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
@@ -2108,6 +2197,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
                 mapper = std::make_unique<common_chat_peg_mapper>(msg);
             }
             mapper->from_ast(ctx.ast, result);
+            map_content_source(ctx.ast, result, params.generation_prompt.size(), content_source);
 
             if (ctx.is_debug()) {
                 fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
@@ -2132,6 +2222,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
     mapper->from_ast(ctx.ast, result);
+    map_content_source(ctx.ast, result, params.generation_prompt.size(), content_source);
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
@@ -2151,12 +2242,15 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     auto applied = common_chat_templates_apply(tmpls, inputs);
 
     templated    = true;
+    require_complete_tool_calls = params.require_complete_tool_calls;
+    track_content_source = params.track_content_source;
     prompt_parts = std::move(applied.prompt);
     result.role  = "assistant";
 
     grammar_text           = std::move(applied.grammar);
     grammar_lazy           = applied.grammar_lazy;
     stops                  = std::move(applied.additional_stops);
+    tool_markup            = std::move(applied.tool_markers);
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
@@ -2191,7 +2285,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !params.echo) {
         // start from the prefill so it is not emitted as part of the first delta
-        result = common_chat_parse(input, true, parser_params);
+        result = common_chat_parse(input, true, parser_params, track_content_source ? &content_offsets : nullptr);
     }
 }
 
@@ -2214,9 +2308,11 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto msg = common_chat_parse(input, true, parser_params);
+    std::vector<common_chat_content_source> offsets;
+    auto msg = common_chat_parse(input, true, parser_params, track_content_source ? &offsets : nullptr);
     if (!msg.empty()) {
         result = std::move(msg);
+        content_offsets = std::move(offsets);
     }
     return result;
 }
@@ -2225,9 +2321,20 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
-    if (!msg.empty()) {
+    std::vector<common_chat_content_source> offsets;
+    auto * source = track_content_source ? &offsets : nullptr;
+    auto msg = common_chat_parse(input, false, parser_params, source);
+    if (require_complete_tool_calls && !msg.tool_calls.empty()) {
+        parser_params.strict = true;
+        auto strict_msg = common_chat_parse(input, false, parser_params, source);
+        if (strict_msg.tool_calls != msg.tool_calls) {
+            throw std::runtime_error("The model produced an ambiguous tool call");
+        }
+        msg = std::move(strict_msg);
+    }
+    if (require_complete_tool_calls || !msg.empty()) {
         result = std::move(msg);
+        content_offsets = std::move(offsets);
     }
     return result;
 }

@@ -16,7 +16,9 @@ add_library(vendor::wuffs ALIAS ${TARGET})
 
 set_target_properties(${TARGET} PROPERTIES C_VISIBILITY_PRESET hidden)
 
-target_include_directories(${TARGET} PUBLIC ..)
+target_include_directories(${TARGET} PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
+    $<INSTALL_INTERFACE:${LLAMA_INCLUDE_INSTALL_DIR}>)
 target_compile_features(${TARGET} PRIVATE c_std_11)
 
 # disable warnings in 3rd party code, but keep them for wuffs-image.c

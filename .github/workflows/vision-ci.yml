@@ -1,0 +1,127 @@
+name: Vision engine
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/vision-ci.yml'
+      - 'CMakeLists.txt'
+      - 'engines/vision/**'
+      - 'ggml/**'
+  push:
+    branches: [temp-12429]
+    paths:
+      - '.github/workflows/vision-ci.yml'
+      - 'CMakeLists.txt'
+      - 'engines/vision/**'
+      - 'ggml/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Vision (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            mode: Linux DL
+            options: >-
+              -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+              -DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+              -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/gtest" -DGGML_OPENMP=OFF
+              -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON
+              -DBUILD_SHARED_LIBS=ON -DGGML_BLAS=OFF
+          - os: ubuntu-24.04
+            mode: Linux ASan
+            options: >-
+              -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              -DGGML_BACKEND_DL=OFF -DGGML_OPENMP=OFF -DGGML_BLAS=OFF
+              -DGGML_SANITIZE_ADDRESS=ON -DVISION_BUILD_FUZZING=ON
+              "-DCMAKE_CXX_FLAGS=-fsanitize=address -fno-omit-frame-pointer"
+              -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address
+          - os: macos-15
+            mode: macOS Metal
+            options: -DGGML_METAL=ON
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install GoogleTest on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtest-dev
+      # Fabric's Linux DL core uses libc++. Ubuntu's prebuilt GoogleTest
+      # uses libstdc++, so compile its packaged sources with the same ABI.
+      - name: Build GoogleTest with libc++
+        if: matrix.mode == 'Linux DL'
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-18 libc++-18-dev libc++abi-18-dev
+          cmake -S /usr/src/googletest -B "$RUNNER_TEMP/gtest-build" -DBUILD_GMOCK=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/gtest" \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-stdlib=libc++
+          cmake --build "$RUNNER_TEMP/gtest-build" --target install --parallel 3
+      - name: Install GoogleTest on macOS
+        if: runner.os == 'macOS'
+        run: brew install googletest
+      - name: Configure vision against Fabric ggml
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF \
+            -DFABRIC_BUILD_VISION=ON -DVISION_BUILD_TESTS=ON ${{ matrix.options }}
+      - run: cmake --build build --config Release --target test-vision --parallel 3
+      - uses: actions/setup-node@v6
+        if: matrix.mode == 'Linux DL'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Provision public MegaLoc and RTMDet checkpoints
+        if: matrix.mode == 'Linux DL'
+        run: bash engines/vision/test/prepare-checkpoints.sh public
+      - run: ctest --test-dir build -C Release -R '^test-vision$' --no-tests=error --verbose
+      - name: Fuzz JPEG, PNG and raw RGB preprocessing
+        if: matrix.mode == 'Linux ASan'
+        run: |
+          cmake --build build --target vision-preprocess-fuzz --parallel 3
+          corpus="$RUNNER_TEMP/vision-corpus"
+          mkdir -p "$corpus"
+          cp engines/vision/test/{images/meal_1.jpg,fixtures/bridgedepth-left.png} "$corpus/"
+          printf '\001\001\003\377\100\200' > "$corpus/raw"
+          build/bin/vision-preprocess-fuzz -runs=250 "$corpus"
+
+  # BridgeDepth and CleanPose are absent from the public registry. Keep
+  # access to the SDK model bucket out of pull request jobs.
+  full-checkpoints:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build vision tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtest-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LLAMA=OFF \
+            -DFABRIC_BUILD_VISION=ON -DVISION_BUILD_TESTS=ON -DGGML_BLAS=OFF
+          cmake --build build --target test-vision --parallel 3
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: eu-central-1
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject",
+            "Resource":"arn:aws:s3:::${{ secrets.MODEL_S3_BUCKET }}/qvac_models_compiled/ggml/*"}]}
+      - name: Provision all six SDK checkpoints
+        env:
+          MODEL_S3_BUCKET: ${{ secrets.MODEL_S3_BUCKET }}
+        run: bash engines/vision/test/prepare-checkpoints.sh full
+      - run: ctest --test-dir build -R '^test-vision$' --no-tests=error --verbose

@@ -115,9 +115,14 @@ void ggml_cl_im2col(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     CL_CHECK(clSetKernelArg(kernel,  19, sizeof(int),      &d0));
     CL_CHECK(clSetKernelArg(kernel,  20, sizeof(int),      &d1));
 
-    const int num_blocks = (pelements + 256 - 1) / 256;
-    size_t global_work_size[] = {(size_t)num_blocks*256, (size_t)OH, (size_t)batch*IC};
-    size_t local_work_size[] = {256, 1, 1};
+    size_t wg = GGML_OPENCL_IM2COL_WG_MIN;
+    while (wg < (size_t) CHW && wg < GGML_OPENCL_IM2COL_WG_MAX) {
+        wg *= 2;
+    }
+    wg = MIN(wg, (size_t) backend_ctx->get_kernel_workgroup_size(kernel));
+
+    size_t global_work_size[] = {(size_t)OW*wg, (size_t)OH, (size_t)batch};
+    size_t local_work_size[] = {wg, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }

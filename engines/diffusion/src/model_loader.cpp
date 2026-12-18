@@ -1,0 +1,2029 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <regex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "core/util.h"
+#include "model_io/gguf_io.h"
+#include "model_io/safetensors_io.h"
+#include "model_io/torch_legacy_io.h"
+#include "model_io/torch_zip_io.h"
+#include "model_loader.h"
+#include "runtime/imatrix.h"
+#include "stable-diffusion.h"
+
+#include "core/ggml_extend_backend.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml.h"
+#include "json.hpp"
+#include "zip.h"
+
+#include "name_conversion.h"
+
+/*================================================= Preprocess ==================================================*/
+
+#ifndef SD_GGML_HAS_FP8
+uint16_t f8_e4m3_to_f16(uint8_t f8) {
+    const uint32_t exponent_bias = 7;
+    if (f8 == 0xff) {
+        return ggml_fp32_to_fp16(-NAN);
+    } else if (f8 == 0x7f) {
+        return ggml_fp32_to_fp16(NAN);
+    }
+
+    uint32_t sign     = f8 & 0x80;
+    uint32_t exponent = (f8 & 0x78) >> 3;
+    uint32_t mantissa = f8 & 0x07;
+    uint32_t result   = sign << 24;
+    if (exponent == 0) {
+        if (mantissa > 0) {
+            exponent = 0x7f - exponent_bias;
+
+            // yes, 2 times
+            if ((mantissa & 0x04) == 0) {
+                mantissa &= 0x03;
+                mantissa <<= 1;
+                exponent -= 1;
+            }
+            if ((mantissa & 0x04) == 0) {
+                mantissa &= 0x03;
+                mantissa <<= 1;
+                exponent -= 1;
+            }
+
+            result |= (mantissa & 0x03) << 21;
+            result |= exponent << 23;
+        }
+    } else {
+        result |= mantissa << 20;
+        exponent += 0x7f - exponent_bias;
+        result |= exponent << 23;
+    }
+
+    return ggml_fp32_to_fp16(*reinterpret_cast<const float*>(&result));
+}
+
+uint16_t f8_e5m2_to_f16(uint8_t fp8) {
+    return static_cast<uint16_t>(fp8) << 8;
+}
+
+void f8_e4m3_to_f16_vec(uint8_t* src, uint16_t* dst, int64_t n) {
+    // support inplace op
+    for (int64_t i = n - 1; i >= 0; i--) {
+        dst[i] = f8_e4m3_to_f16(src[i]);
+    }
+}
+
+void f8_e5m2_to_f16_vec(uint8_t* src, uint16_t* dst, int64_t n) {
+    // support inplace op
+    for (int64_t i = n - 1; i >= 0; i--) {
+        dst[i] = f8_e5m2_to_f16(src[i]);
+    }
+}
+#endif
+
+void f64_to_f32_vec(double* src, float* dst, int64_t n) {
+    // support inplace op
+    for (int64_t i = 0; i < n; i++) {
+        dst[i] = (float)src[i];
+    }
+}
+
+void i64_to_i32_vec(int64_t* src, int32_t* dst, int64_t n) {
+    // support inplace op
+    for (int64_t i = 0; i < n; i++) {
+        dst[i] = (int32_t)src[i];
+    }
+}
+
+static void apply_regular_hadamard_4(float* values, size_t stride) {
+    const float a      = values[0 * stride];
+    const float b      = values[1 * stride];
+    const float c      = values[2 * stride];
+    const float d      = values[3 * stride];
+    values[0 * stride] = (a + b + c - d) * 0.5f;
+    values[1 * stride] = (a + b - c + d) * 0.5f;
+    values[2 * stride] = (a - b + c + d) * 0.5f;
+    values[3 * stride] = (-a + b + c + d) * 0.5f;
+}
+
+static bool dequantize_comfy_int8_tensorwise(const TensorStorage& tensor_storage,
+                                             const int8_t* quantized,
+                                             const float* scales,
+                                             void* dst,
+                                             ggml_type dst_type,
+                                             std::string* error) {
+    if (!tensor_storage.is_comfy_int8_tensorwise || tensor_storage.n_dims != 2 ||
+        tensor_storage.ne[0] <= 0 || tensor_storage.ne[1] <= 0) {
+        *error = "invalid ComfyUI Int8 tensor metadata";
+        return false;
+    }
+    if (dst_type != GGML_TYPE_F16 && dst_type != GGML_TYPE_F32) {
+        *error = "ComfyUI Int8 compatibility loading requires an F16 or F32 destination";
+        return false;
+    }
+
+    const size_t columns = static_cast<size_t>(tensor_storage.ne[0]);
+    const size_t rows    = static_cast<size_t>(tensor_storage.ne[1]);
+    if (rows > std::numeric_limits<size_t>::max() / columns || !tensor_storage.has_comfy_int8_scale() ||
+        tensor_storage.comfy_int8_scale.type != GGML_TYPE_F32 || tensor_storage.comfy_int8_scale.n_dims != 2 ||
+        tensor_storage.comfy_int8_scale.ne[0] != 1 || tensor_storage.comfy_int8_scale.ne[1] != static_cast<int64_t>(rows) ||
+        tensor_storage.comfy_int8_scale.nbytes != rows * sizeof(float)) {
+        *error = "invalid ComfyUI Int8 tensor dimensions or scale size";
+        return false;
+    }
+    const size_t group_size = tensor_storage.comfy_int8_convrot
+                                  ? static_cast<size_t>(tensor_storage.comfy_int8_group_size)
+                                  : std::min<size_t>(columns, 4096);
+    if (group_size == 0 || (tensor_storage.comfy_int8_convrot && columns % group_size != 0)) {
+        *error = "invalid ComfyUI Int8 ConvRot group size";
+        return false;
+    }
+
+    std::vector<float> values(group_size);
+    for (size_t row = 0; row < rows; ++row) {
+        const float scale = scales[row];
+        if (!std::isfinite(scale) || scale <= 0.f) {
+            *error = "ComfyUI Int8 tensor has a non-positive or non-finite scale";
+            return false;
+        }
+        for (size_t column = 0; column < columns; column += group_size) {
+            const size_t chunk_size = std::min(group_size, columns - column);
+            const size_t offset = row * columns + column;
+            for (size_t i = 0; i < chunk_size; ++i) {
+                values[i] = static_cast<float>(quantized[offset + i]) * scale;
+            }
+            if (tensor_storage.comfy_int8_convrot) {
+                for (size_t stride = 1; stride < group_size; stride *= 4) {
+                    const size_t block = stride * 4;
+                    for (size_t base = 0; base < group_size; base += block) {
+                        for (size_t i = 0; i < stride; ++i) {
+                            apply_regular_hadamard_4(values.data() + base + i, stride);
+                        }
+                    }
+                }
+            }
+            if (dst_type == GGML_TYPE_F16) {
+                auto* output = static_cast<ggml_fp16_t*>(dst) + offset;
+                ggml_fp32_to_fp16_row(values.data(), output, static_cast<int64_t>(chunk_size));
+            } else {
+                auto* output = static_cast<float*>(dst) + offset;
+                memcpy(output, values.data(), chunk_size * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+
+void convert_tensor(void* src,
+                    ggml_type src_type,
+                    void* dst,
+                    ggml_type dst_type,
+                    int64_t nrows,
+                    int64_t n_per_row,
+                    std::vector<float> imatrix) {
+    if (nrows <= 0 || n_per_row <= 0 ||
+        nrows > std::numeric_limits<int64_t>::max() / n_per_row) {
+        throw std::runtime_error("tensor conversion dimensions overflow");
+    }
+    const int64_t n = nrows * n_per_row;
+    if (ggml_is_quantized(src_type) && n % ggml_blck_size(src_type) != 0) {
+        throw std::runtime_error(sd_format("tensor conversion element count is not aligned for source type %s",
+                                           ggml_type_name(src_type)));
+    }
+    if (ggml_is_quantized(dst_type) && n % ggml_blck_size(dst_type) != 0) {
+        throw std::runtime_error(sd_format("tensor conversion element count is not aligned for destination type %s",
+                                           ggml_type_name(dst_type)));
+    }
+    if (src_type == dst_type) {
+        const int64_t block = ggml_blck_size(src_type);
+        if (n % block != 0) {
+            throw std::runtime_error(sd_format("tensor conversion element count is not aligned for type %s",
+                                               ggml_type_name(src_type)));
+        }
+        size_t nbytes = static_cast<size_t>(n / block) * ggml_type_size(src_type);
+        memcpy(((char*)dst), ((char*)src), nbytes);
+    } else if (src_type == GGML_TYPE_F32) {
+        if (dst_type == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row((float*)src, (ggml_fp16_t*)dst, n);
+        } else {
+            imatrix.resize(n_per_row, 1.0f);
+            const float* im = imatrix.data();
+            ggml_quantize_chunk(dst_type, (float*)src, dst, 0, nrows, n_per_row, im);
+        }
+    } else if (dst_type == GGML_TYPE_F32) {
+        if (src_type == GGML_TYPE_F16) {
+            ggml_fp16_to_fp32_row((ggml_fp16_t*)src, (float*)dst, n);
+        } else if (src_type == GGML_TYPE_I32) {
+            const auto* values = static_cast<const int32_t*>(src);
+            auto* output       = static_cast<float*>(dst);
+            for (int64_t i = 0; i < n; ++i) {
+                output[i] = static_cast<float>(values[i]);
+            }
+        } else {
+            auto qtype = ggml_get_type_traits(src_type);
+            if (qtype->to_float == nullptr) {
+                throw std::runtime_error(sd_format("type %s unsupported for integer quantization: no dequantization available",
+                                                   ggml_type_name(src_type)));
+            }
+            qtype->to_float(src, (float*)dst, n);
+        }
+    } else {
+        // src_type == GGML_TYPE_F16 => dst_type is quantized
+        // src_type is quantized => dst_type == GGML_TYPE_F16 or dst_type is quantized
+        auto qtype = ggml_get_type_traits(src_type);
+        if (qtype->to_float == nullptr) {
+            throw std::runtime_error(sd_format("type %s unsupported for integer quantization: no dequantization available",
+                                               ggml_type_name(src_type)));
+        }
+        // Convert in block-aligned row groups. ComfyUI may flatten a
+        // logical row width that is not divisible by the source quant block;
+        // dequantizing the full tensor would require multi-GB scratch buffers.
+        const int64_t src_block = ggml_blck_size(src_type);
+        int64_t rows_per_group  = src_block / std::gcd(src_block, n_per_row);
+        int64_t target_rows     = std::max<int64_t>(rows_per_group,
+                                                   (1 << 20) / std::max<int64_t>(1, n_per_row));
+        if (target_rows > std::numeric_limits<int64_t>::max() - rows_per_group + 1) {
+            throw std::runtime_error("tensor conversion row group overflows");
+        }
+        rows_per_group = ((target_rows + rows_per_group - 1) / rows_per_group) * rows_per_group;
+        rows_per_group = std::min(rows_per_group, nrows);
+
+        std::vector<float> buf(static_cast<size_t>(rows_per_group) * n_per_row);
+        if (dst_type != GGML_TYPE_F16) {
+            imatrix.resize(n_per_row, 1.0f);
+        }
+        const float* im          = imatrix.empty() ? nullptr : imatrix.data();
+        const size_t src_type_size = ggml_type_size(src_type);
+        const size_t dst_type_size = ggml_type_size(dst_type);
+        const int64_t dst_block     = ggml_blck_size(dst_type);
+
+        for (int64_t row = 0; row < nrows; row += rows_per_group) {
+            const int64_t group_rows     = std::min(rows_per_group, nrows - row);
+            if (group_rows > std::numeric_limits<int64_t>::max() / n_per_row) {
+                throw std::runtime_error("tensor conversion group dimensions overflow");
+            }
+            const int64_t group_elements = group_rows * n_per_row;
+            if (group_elements % src_block != 0) {
+                throw std::runtime_error(sd_format("tensor conversion source group is not aligned for type %s",
+                                                   ggml_type_name(src_type)));
+            }
+            const char* src_group = static_cast<const char*>(src) +
+                                    static_cast<size_t>(row) * n_per_row / src_block * src_type_size;
+            qtype->to_float(src_group, buf.data(), group_elements);
+
+            if (dst_type == GGML_TYPE_F16) {
+                auto* dst_group = static_cast<ggml_fp16_t*>(dst) + static_cast<size_t>(row) * n_per_row;
+                ggml_fp32_to_fp16_row(buf.data(), dst_group, group_elements);
+            } else {
+                if (n_per_row % dst_block != 0) {
+                    throw std::runtime_error(sd_format("tensor conversion destination row is not aligned for type %s",
+                                                       ggml_type_name(dst_type)));
+                }
+                char* dst_group = static_cast<char*>(dst) +
+                                  static_cast<size_t>(row) * n_per_row / dst_block * dst_type_size;
+                ggml_quantize_chunk(dst_type, buf.data(), dst_group, 0, group_rows, n_per_row, im);
+            }
+        }
+    }
+}
+
+/*================================================= ModelLoader ==================================================*/
+
+ModelLoader::ModelLoader()
+    : n_threads_(sd_get_num_physical_cores()) {
+}
+
+size_t ModelLoader::add_file_path(const std::string& file_path) {
+    auto it = std::find(file_paths_.begin(), file_paths_.end(), file_path);
+    if (it != file_paths_.end()) {
+        return static_cast<size_t>(it - file_paths_.begin());
+    }
+    invalidate_file_data();
+    file_paths_.push_back(file_path);
+    return file_paths_.size() - 1;
+}
+
+void ModelLoader::add_tensor_storage(const TensorStorage& tensor_storage) {
+    if (tensor_storage_map.count(tensor_storage.name) != 0) {
+        throw std::runtime_error("duplicate tensor in model source: " + tensor_storage.name);
+    }
+    tensor_storage_map[tensor_storage.name] = tensor_storage;
+}
+
+void ModelLoader::set_n_threads(int n_threads) {
+    n_threads_ = n_threads > 0 ? n_threads : sd_get_num_physical_cores();
+    LOG_VERBOSE("using %d threads for model loading", n_threads_);
+}
+
+bool ModelLoader::init_from_file(const std::string& file_path, const std::string& prefix) {
+    return add_file(file_path, prefix);
+}
+
+bool ModelLoader::parse_file(const std::string& file_path, const std::string& prefix) {
+    FileStamp stamp;
+    if (!read_file_stamp(file_path, stamp)) {
+        return false;
+    }
+    parsed_dependencies_.push_back(stamp);
+    if (is_directory(file_path)) {
+        const std::string diffusers_index_path = path_join(file_path, "model_index.json");
+        const std::string diffusers_unet_path  = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
+        const bool has_diffusers_layout        = file_exists(diffusers_index_path) || file_exists(diffusers_unet_path);
+
+        const std::string safetensors_index_path = path_join(file_path, "model.safetensors.index.json");
+        if (!has_diffusers_layout && file_exists(safetensors_index_path)) {
+            LOG_INFO("load %s using root safetensors index", file_path.c_str());
+            return parse_file(safetensors_index_path, prefix);
+        }
+        LOG_INFO("load %s using diffusers format", file_path.c_str());
+        return init_from_diffusers_file(file_path, prefix);
+    } else if (is_gguf_file(file_path)) {
+        LOG_INFO("load %s using gguf format", file_path.c_str());
+        return init_from_gguf_file(file_path, prefix);
+    } else if (ends_with(file_path, ".json")) {
+        LOG_INFO("load %s using safetensors index format", file_path.c_str());
+        return init_from_safetensors_index_file(file_path, prefix);
+    } else if (is_safetensors_file(file_path)) {
+        LOG_INFO("load %s using safetensors format", file_path.c_str());
+        return init_from_safetensors_file(file_path, prefix);
+    } else if (is_torch_zip_file(file_path)) {
+        LOG_INFO("load %s using torch zip format", file_path.c_str());
+        return init_from_torch_zip_file(file_path, prefix);
+    } else if (init_from_torch_legacy_file(file_path, prefix)) {
+        LOG_INFO("load %s using torch legacy format", file_path.c_str());
+        return true;
+    } else {
+        if (file_exists(file_path)) {
+            LOG_WARN("unknown format %s", file_path.c_str());
+        } else {
+            LOG_WARN("file %s not found", file_path.c_str());
+        }
+        return false;
+    }
+}
+
+void ModelLoader::convert_tensors_name() {
+    if (names_converted_) {
+        return;
+    }
+    names_converted_ = true;
+    rebuild_catalog();
+}
+
+bool ModelLoader::init_from_file_and_convert_name(const std::string& file_path, const std::string& prefix, SDVersion version) {
+    if (version_ == VERSION_COUNT && version != VERSION_COUNT) {
+        version_ = version;
+    }
+    if (!init_from_file(file_path, prefix)) {
+        return false;
+    }
+    convert_tensors_name();
+    return true;
+}
+
+/*================================================= GGUFModelLoader ==================================================*/
+
+bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::string& prefix) {
+    LOG_VERBOSE("init from '%s'", file_path.c_str());
+
+    std::vector<TensorStorage> tensor_storages;
+    std::string error;
+    if (!read_gguf_file(file_path, tensor_storages, &error)) {
+        LOG_ERROR("%s", error.c_str());
+        return false;
+    }
+
+    size_t file_index = add_file_path(file_path);
+
+    for (auto& tensor_storage : tensor_storages) {
+        // LOG_VERBOSE("%s", tensor_storage.name.c_str());
+
+        if (!starts_with(tensor_storage.name, prefix)) {
+            tensor_storage.name = prefix + tensor_storage.name;
+        }
+        tensor_storage.file_index = file_index;
+
+        add_tensor_storage(tensor_storage);
+    }
+
+    return true;
+}
+
+/*================================================= SafeTensorsModelLoader ==================================================*/
+
+bool ModelLoader::init_from_safetensors_file(const std::string& file_path, const std::string& prefix) {
+    LOG_VERBOSE("init from '%s', prefix = '%s'", file_path.c_str(), prefix.c_str());
+
+    std::vector<TensorStorage> tensor_storages;
+    std::string error;
+    if (!read_safetensors_file(file_path, tensor_storages, &error, &metadata_, &parsed_tensor_names_[file_path])) {
+        LOG_ERROR("%s", error.c_str());
+        return false;
+    }
+
+    size_t file_index = add_file_path(file_path);
+
+    for (auto& tensor_storage : tensor_storages) {
+        if (!starts_with(tensor_storage.name, prefix)) {
+            tensor_storage.name = prefix + tensor_storage.name;
+        }
+        tensor_storage.file_index = file_index;
+
+        add_tensor_storage(tensor_storage);
+
+        // LOG_VERBOSE("%s", tensor_storage.to_string().c_str());
+    }
+
+    return true;
+}
+
+bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path, const std::string& prefix) {
+    LOG_VERBOSE("init from safetensors index '%s', prefix = '%s'", file_path.c_str(), prefix.c_str());
+
+    std::vector<std::string> shard_paths;
+    std::string error;
+    if (!read_safetensors_index_file(file_path, shard_paths, &error)) {
+        LOG_ERROR("%s", error.c_str());
+        return false;
+    }
+
+    for (const std::string& shard_path : shard_paths) {
+        FileStamp stamp;
+        if (!read_file_stamp(shard_path, stamp)) {
+            return false;
+        }
+        parsed_dependencies_.push_back(stamp);
+        LOG_INFO("load %s using safetensors format", shard_path.c_str());
+        if (!init_from_safetensors_file(shard_path, prefix)) {
+            return false;
+        }
+    }
+
+    std::ifstream index_file(std::filesystem::u8path(file_path));
+    const auto index = nlohmann::json::parse(index_file);
+    for (const auto& entry : index.at("weight_map").items()) {
+        const auto expected = (std::filesystem::u8path(file_path).parent_path() /
+                               std::filesystem::u8path(entry.value().get<std::string>()))
+                                  .lexically_normal();
+        bool found          = false;
+        for (const auto& shard : parsed_tensor_names_) {
+            if (std::filesystem::u8path(shard.first).lexically_normal() == expected) {
+                found = shard.second.count(entry.key()) != 0;
+                break;
+            }
+        }
+        if (!found) {
+            LOG_ERROR("safetensors index tensor '%s' is missing from its declared shard", entry.key().c_str());
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*================================================= TorchLegacyModelLoader ==================================================*/
+
+bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, const std::string& prefix) {
+    LOG_VERBOSE("init from torch legacy '%s'", file_path.c_str());
+
+    std::vector<TensorStorage> tensor_storages;
+    std::string error;
+    if (!read_torch_legacy_file(file_path, tensor_storages, &error)) {
+        if ((!error.empty()) && (ends_with(file_path, ".pt") || ends_with(file_path, ".pth"))) {
+            LOG_WARN("%s", error.c_str());
+        }
+        return false;
+    }
+
+    size_t file_index = add_file_path(file_path);
+
+    for (auto& tensor_storage : tensor_storages) {
+        if (!starts_with(tensor_storage.name, prefix)) {
+            tensor_storage.name = prefix + tensor_storage.name;
+        }
+        tensor_storage.file_index = file_index;
+
+        add_tensor_storage(tensor_storage);
+    }
+
+    return true;
+}
+
+/*================================================= TorchZipModelLoader ==================================================*/
+
+bool ModelLoader::init_from_torch_zip_file(const std::string& file_path, const std::string& prefix) {
+    LOG_VERBOSE("init from '%s'", file_path.c_str());
+
+    std::vector<TensorStorage> tensor_storages;
+    std::string error;
+    if (!read_torch_zip_file(file_path, tensor_storages, &error)) {
+        LOG_ERROR("%s", error.c_str());
+        return false;
+    }
+
+    size_t file_index = add_file_path(file_path);
+
+    for (auto& tensor_storage : tensor_storages) {
+        if (!starts_with(tensor_storage.name, prefix)) {
+            tensor_storage.name = prefix + tensor_storage.name;
+        }
+        tensor_storage.file_index = file_index;
+
+        add_tensor_storage(tensor_storage);
+
+        // LOG_VERBOSE("%s", tensor_storage.to_string().c_str());
+    }
+
+    return true;
+}
+
+/*================================================= DiffusersModelLoader ==================================================*/
+
+bool ModelLoader::init_from_diffusers_file(const std::string& file_path, const std::string& prefix) {
+    std::string unet_path   = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
+    std::string vae_path    = path_join(file_path, "vae/diffusion_pytorch_model.safetensors");
+    std::string clip_path   = path_join(file_path, "text_encoder/model.safetensors");
+    std::string clip_g_path = path_join(file_path, "text_encoder_2/model.safetensors");
+
+    if (!parse_file(unet_path, prefix + "unet.")) {
+        return false;
+    }
+
+    if (file_exists(vae_path) && !parse_file(vae_path, prefix + "vae.")) {
+        return false;
+    }
+    if (file_exists(clip_path) && !parse_file(clip_path, prefix + "te.")) {
+        return false;
+    }
+    if (file_exists(clip_g_path) && !parse_file(clip_g_path, prefix + "te.1.")) {
+        return false;
+    }
+    return true;
+}
+
+SDVersion ModelLoader::get_sd_version() const {
+    TensorStorage token_embedding_weight, input_block_weight, context_ebedding_weight;
+
+    if (tensor_storage_map.count("model.diffusion_model.perceiver.latent_queries")) {
+        return VERSION_FIBO2;
+    }
+
+    if (tensor_storage_map.find("model.diffusion_model.emb_in.image.weight") != tensor_storage_map.end() &&
+        tensor_storage_map.find("model.diffusion_model.txt_mode_blocks.0.q_proj.weight") != tensor_storage_map.end()) {
+        return VERSION_FLUX3;
+    }
+
+    if (tensor_storage_map.count("model.diffusion_model.video_embedder.weight") &&
+        tensor_storage_map.count("model.diffusion_model.shared_block_modulation.weight")) {
+        return VERSION_MOSS_IMAGE;
+    }
+
+    bool has_multiple_encoders = false;
+    bool is_unet               = false;
+
+    bool is_xl                       = false;
+    bool is_flux                     = false;
+    bool is_flux2                    = false;
+    bool has_single_block_47         = false;
+    bool is_wan                      = false;
+    bool is_s2v                      = false;
+    bool has_act_control_adapter      = false;
+    int64_t patch_embedding_channels = 0;
+    bool has_img_emb                 = false;
+    bool has_middle_block_1          = false;
+    bool has_output_block_311        = false;
+    bool has_output_block_71         = false;
+    bool has_attn_1024               = false;
+    bool has_distilled_guidance      = false;
+    bool has_sdxl_add_embedding      = false;
+
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        if (tensor_storage.name.find("model.diffusion_model.double_blocks.") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.single_transformer_blocks.") != std::string::npos) {
+            is_flux = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.net.lq_proj.latent_proj.0.weight") != std::string::npos) {
+            return VERSION_PID;
+        }
+        if (tensor_storage.name.find("embed_image_indicator.weight") != std::string::npos) {
+            return VERSION_IDEOGRAM4;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.txtfusion.projector.weight") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.text_fusion.projector.weight") != std::string::npos) {
+            return VERSION_KREA2;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.nerf_final_layer_conv.") != std::string::npos) {
+            return VERSION_CHROMA_RADIANCE;
+        }
+        if (tensor_storage.name.find("distilled_guidance_layer.in_proj.weight") != std::string::npos) {
+            has_distilled_guidance = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.joint_blocks.") != std::string::npos) {
+            return VERSION_SD3;
+        }
+        if (tensor_storage.name.find("model.x_embedder.proj1.weight") != std::string::npos &&
+            tensor_storage_map.find("model.language_model.layers.0.self_attn.q_proj.weight") != tensor_storage_map.end()) {
+            return VERSION_HIDREAM_O1;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.transformer_blocks.0.attn.norm_added_q.weight") != std::string::npos &&
+            tensor_storage_map.find("model.diffusion_model.transformer_blocks.0.img_mlp.w1.weight") != tensor_storage_map.end()) {
+            return VERSION_LENS;
+        }
+        if (tensor_storage.name.find("net.img_embedder.proj1.weight") != std::string::npos) {
+            return VERSION_MINIT2I;
+        }
+        if (tensor_storage.name.find("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight") != std::string::npos) {
+            return VERSION_SENSENOVA_U1_5;
+        }
+        if (tensor_storage.name == "model.diffusion_model.txt_in.text_norm.weight") {
+            return VERSION_QWEN_IMAGE_2_1;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.transformer_blocks.0.img_mod.1.weight") != std::string::npos) {
+            auto img_in = tensor_storage_map.find("model.diffusion_model.img_in.weight");
+            if (img_in != tensor_storage_map.end() && img_in->second.ne[0] == 128) {
+                return VERSION_MAGE_FLOW;
+            }
+            if (tensor_storage_map.find("model.diffusion_model.time_text_embed.addition_t_embedding.weight") != tensor_storage_map.end()) {
+                return VERSION_QWEN_IMAGE_LAYERED;
+            }
+            return VERSION_QWEN_IMAGE;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.txt_in.individual_token_refiner.blocks.0.adaLN_modulation.1.weight") != std::string::npos) {
+            return VERSION_HUNYUAN_VIDEO;
+        }
+        if (tensor_storage.name.find("llm_adapter.blocks.0.cross_attn.q_proj.weight") != std::string::npos) {
+            return VERSION_ANIMA;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.double_stream_modulation_img.lin.weight") != std::string::npos) {
+            is_flux2 = true;
+        }
+        if (tensor_storage.name.find("dual_time_embed.semantic_embedder.linear_1.weight") != std::string::npos) {
+            return VERSION_SEFI_IMAGE;
+        }
+        if (tensor_storage.name.find("single_blocks.47.linear1.weight") != std::string::npos) {
+            has_single_block_47 = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.double_blocks.0.img_mlp.gate_proj.weight") != std::string::npos) {
+            return VERSION_OVIS_IMAGE;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.sigvq_embedder.1.weight") != std::string::npos) {
+            return VERSION_LLADA_IMAGE;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.cap_embedder.0.weight") != std::string::npos) {
+            if (tensor_storage_map.find("text_encoders.llm.connector.layers.0.self_attn.q_proj.weight") != tensor_storage_map.end()) {
+                return VERSION_MING_IMAGE;
+            }
+            if (tensor_storage_map.find("model.diffusion_model.local_decoder.out_conv.weight") != tensor_storage_map.end()) {
+                return VERSION_Z_IMAGE_L2P;
+            }
+            return VERSION_Z_IMAGE;
+        }
+        if (tensor_storage.name.find("double_stream_layers.0.img_instruct_attn.processor.img_to_q.weight") != std::string::npos) {
+            return VERSION_BOOGU_IMAGE;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.layers.0.adaLN_sa_ln.weight") != std::string::npos) {
+            return VERSION_ERNIE_IMAGE;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.t_block.1.weight") != std::string::npos &&
+            tensor_storage_map.find("model.diffusion_model.x_embedder.proj.weight") != tensor_storage_map.end() &&
+            tensor_storage_map.find("model.diffusion_model.audio_patchify_proj.weight") == tensor_storage_map.end()) {
+            return VERSION_PIXART;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.adaln_single.emb.timestep_embedder.linear_1.bias") != std::string::npos) {
+            // PixArt shares this timestep embedding with LTX-AV.
+            if (tensor_storage_map.find("model.diffusion_model.pos_embed.proj.weight") != tensor_storage_map.end() &&
+                tensor_storage_map.find("model.diffusion_model.adaln_single.linear.weight") != tensor_storage_map.end() &&
+                tensor_storage_map.find("model.diffusion_model.audio_patchify_proj.weight") == tensor_storage_map.end()) {
+                return VERSION_PIXART;
+            }
+            return VERSION_LTXAV;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.video_patch_proj.weight") != std::string::npos &&
+            tensor_storage_map.find("model.diffusion_model.audio_patch_proj.weight") != tensor_storage_map.end()) {
+            return VERSION_MINIMAX_H3;
+        }
+        if (name == "model.diffusion_model.y_embedder.layer_pool.weight" &&
+            tensor_storage_map.count("model.diffusion_model.modulation_cores.adaln_img.weight")) {
+            return VERSION_IRIS;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.blocks.0.cross_attn.norm_k.weight") != std::string::npos) {
+            is_wan = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.act_control_adapter.conv.weight") != std::string::npos) {
+            has_act_control_adapter = true;
+        }
+        if (tensor_storage.name.find("casual_audio_encoder.weights") != std::string::npos ||
+            tensor_storage.name.find("audio_injector.injector.0.q.weight") != std::string::npos) {
+            // S2V and T2V-14B share patch_embedding shapes.
+            is_s2v = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.patch_embedder.weight") != std::string::npos) {
+            return VERSION_LINGBOT_VIDEO;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.patch_embedding.weight") != std::string::npos) {
+            patch_embedding_channels = tensor_storage.ne[3];
+        }
+        if (tensor_storage.name.find("model.diffusion_model.img_emb") != std::string::npos) {
+            has_img_emb = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.input_blocks.") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.down_blocks.") != std::string::npos ||
+            tensor_storage.name.find("unet.down_blocks.") != std::string::npos) {
+            is_unet = true;
+            if (has_multiple_encoders) {
+                is_xl = true;
+            }
+        }
+        if (tensor_storage.name.find("conditioner.embedders.1") != std::string::npos ||
+            tensor_storage.name.find("cond_stage_model.1") != std::string::npos ||
+            tensor_storage.name.find("te.1") != std::string::npos) {
+            has_multiple_encoders = true;
+            if (is_unet) {
+                is_xl = true;
+            }
+        }
+        // A standalone SDXL UNet (--diffusion-model) identifies the family by its added
+        // text/time embedding; its clip_g never carries a checkpoint prefix.
+        if (tensor_storage.name.find("model.diffusion_model.add_embedding.") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.label_emb.0.0.") != std::string::npos) {
+            has_sdxl_add_embedding = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.input_blocks.8.0.time_mixer.mix_factor") != std::string::npos) {
+            return VERSION_SVD;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.middle_block.1.") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.mid_block.resnets.1.") != std::string::npos ||
+            tensor_storage.name.find("unet.mid_block.resnets.1.") != std::string::npos) {
+            has_middle_block_1 = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.output_blocks.3.1.transformer_blocks.1") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.up_blocks.1.attentions.0.transformer_blocks.1") != std::string::npos ||
+            tensor_storage.name.find("unet.up_blocks.1.attentions.0.transformer_blocks.1") != std::string::npos) {
+            has_output_block_311 = true;
+        }
+        if (tensor_storage.name.find("model.diffusion_model.output_blocks.7.1") != std::string::npos ||
+            tensor_storage.name.find("model.diffusion_model.up_blocks.2.attentions.1") != std::string::npos ||
+            tensor_storage.name.find("unet.up_blocks.2.attentions.1") != std::string::npos) {
+            has_output_block_71 = true;
+            if (tensor_storage.name.find("model.diffusion_model.output_blocks.7.1.transformer_blocks.0.attn1.to_k.weight") != std::string::npos) {
+                if (tensor_storage.ne[0] == 1024)
+                    has_attn_1024 = true;
+            }
+        }
+        if (tensor_storage.name == "cond_stage_model.transformer.text_model.embeddings.token_embedding.weight" ||
+            tensor_storage.name == "cond_stage_model.model.token_embedding.weight" ||
+            tensor_storage.name == "text_model.embeddings.token_embedding.weight" ||
+            tensor_storage.name == "te.text_model.embeddings.token_embedding.weight" ||
+            tensor_storage.name == "conditioner.embedders.0.model.token_embedding.weight" ||
+            tensor_storage.name == "conditioner.embedders.0.transformer.text_model.embeddings.token_embedding.weight") {
+            token_embedding_weight = tensor_storage;
+            // break;
+        }
+        if (tensor_storage.name == "model.diffusion_model.input_blocks.0.0.weight" ||
+            tensor_storage.name == "model.diffusion_model.conv_in.weight" ||
+            tensor_storage.name == "model.diffusion_model.img_in.weight" ||
+            tensor_storage.name == "unet.conv_in.weight") {
+            input_block_weight = tensor_storage;
+        }
+        if (tensor_storage.name == "model.diffusion_model.txt_in.weight" || tensor_storage.name == "model.diffusion_model.context_embedder.weight") {
+            context_ebedding_weight = tensor_storage;
+        }
+    }
+    if (is_wan) {
+        LOG_DEBUG("patch_embedding_channels %d", patch_embedding_channels);
+        if (has_act_control_adapter) {
+            return VERSION_ABOT_WORLD;
+        }
+        if (is_s2v) {
+            return VERSION_WAN2_2_S2V;
+        }
+        if (patch_embedding_channels == 184320 && !has_img_emb) {
+            return VERSION_WAN2_2_I2V;
+        }
+        if (patch_embedding_channels == 147456 && !has_img_emb) {
+            return VERSION_WAN2_2_TI2V;
+        }
+        return VERSION_WAN2;
+    }
+    bool is_inpaint = input_block_weight.ne[2] == 9;
+    bool is_ip2p    = input_block_weight.ne[2] == 8;
+    if (is_unet && has_sdxl_add_embedding) {
+        is_xl = true;
+    }
+    if (is_xl) {
+        if (is_inpaint) {
+            return VERSION_SDXL_INPAINT;
+        }
+        if (is_ip2p) {
+            return VERSION_SDXL_PIX2PIX;
+        }
+        if (!has_middle_block_1) {
+            if (!has_output_block_311) {
+                return VERSION_SDXL_VEGA;
+            }
+            return VERSION_SDXL_SSD1B;
+        }
+        return VERSION_SDXL;
+    }
+
+    if (is_flux && !is_flux2) {
+        if (has_distilled_guidance) {
+            return VERSION_CHROMA;
+        }
+        if (context_ebedding_weight.ne[0] == 3584) {
+            return VERSION_LONGCAT;
+        } else {
+            if (input_block_weight.ne[0] == 384) {
+                return VERSION_FLUX_FILL;
+            }
+            if (input_block_weight.ne[0] == 128) {
+                return VERSION_FLUX_CONTROLS;
+            }
+            if (input_block_weight.ne[0] == 196) {
+                return VERSION_FLEX_2;
+            }
+            return VERSION_FLUX;
+        }
+    }
+
+    if (is_flux2) {
+        if (has_single_block_47) {
+            return VERSION_FLUX2;
+        }
+        return VERSION_FLUX2_KLEIN;
+    }
+
+    if (token_embedding_weight.ne[0] == 768) {
+        if (is_inpaint) {
+            return VERSION_SD1_INPAINT;
+        }
+        if (is_ip2p) {
+            return VERSION_SD1_PIX2PIX;
+        }
+        if (!has_middle_block_1) {
+            if (!has_output_block_71) {
+                return VERSION_SDXS_512_DS;
+            }
+            return VERSION_SD1_TINY_UNET;
+        }
+        return VERSION_SD1;
+    } else if (token_embedding_weight.ne[0] == 1024) {
+        if (is_inpaint) {
+            return VERSION_SD2_INPAINT;
+        }
+        if (!has_middle_block_1) {
+            return has_attn_1024 ? VERSION_SDXS_09 : VERSION_SD2_TINY_UNET;
+        }
+        return VERSION_SD2;
+    }
+    return VERSION_COUNT;
+}
+
+std::map<ggml_type, uint32_t> ModelLoader::get_wtype_stat() const {
+    std::map<ggml_type, uint32_t> wtype_stat;
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        auto iter = wtype_stat.find(tensor_storage.type);
+        if (iter != wtype_stat.end()) {
+            iter->second++;
+        } else {
+            wtype_stat[tensor_storage.type] = 1;
+        }
+    }
+    return wtype_stat;
+}
+
+std::map<ggml_type, uint32_t> ModelLoader::get_conditioner_wtype_stat() const {
+    std::map<ggml_type, uint32_t> wtype_stat;
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        if ((tensor_storage.name.find("text_encoders") == std::string::npos &&
+             tensor_storage.name.find("cond_stage_model") == std::string::npos &&
+             tensor_storage.name.find("te.text_model.") == std::string::npos &&
+             tensor_storage.name.find("conditioner") == std::string::npos)) {
+            continue;
+        }
+
+        auto iter = wtype_stat.find(tensor_storage.type);
+        if (iter != wtype_stat.end()) {
+            iter->second++;
+        } else {
+            wtype_stat[tensor_storage.type] = 1;
+        }
+    }
+    return wtype_stat;
+}
+
+std::map<ggml_type, uint32_t> ModelLoader::get_diffusion_model_wtype_stat() const {
+    std::map<ggml_type, uint32_t> wtype_stat;
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        if (tensor_storage.name.find("model.diffusion_model.") == std::string::npos && tensor_storage.name.find("unet.") == std::string::npos) {
+            continue;
+        }
+
+        auto iter = wtype_stat.find(tensor_storage.type);
+        if (iter != wtype_stat.end()) {
+            iter->second++;
+        } else {
+            wtype_stat[tensor_storage.type] = 1;
+        }
+    }
+    return wtype_stat;
+}
+
+std::map<ggml_type, uint32_t> ModelLoader::get_vae_wtype_stat() const {
+    std::map<ggml_type, uint32_t> wtype_stat;
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        if (tensor_storage.name.find("vae.") == std::string::npos &&
+            tensor_storage.name.find("first_stage_model") == std::string::npos) {
+            continue;
+        }
+
+        auto iter = wtype_stat.find(tensor_storage.type);
+        if (iter != wtype_stat.end()) {
+            iter->second++;
+        } else {
+            wtype_stat[tensor_storage.type] = 1;
+        }
+    }
+    return wtype_stat;
+}
+
+TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules) {
+    TensorTypeRules result;
+    for (const auto& item : split_string(tensor_type_rules, ',')) {
+        if (item.size() == 0)
+            continue;
+        std::string::size_type pos = item.find('=');
+        if (pos == std::string::npos) {
+            LOG_WARN("ignoring invalid quant override \"%s\"", item.c_str());
+            continue;
+        }
+        std::string tensor_pattern = item.substr(0, pos);
+        std::string type_name      = item.substr(pos + 1);
+
+        ggml_type tensor_type = GGML_TYPE_COUNT;
+
+        if (type_name == "f32") {
+            tensor_type = GGML_TYPE_F32;
+        } else {
+            for (size_t i = 0; i < GGML_TYPE_COUNT; i++) {
+                auto trait = ggml_get_type_traits((ggml_type)i);
+                if (trait->to_float && trait->type_size && type_name == trait->type_name) {
+                    tensor_type = (ggml_type)i;
+                }
+            }
+        }
+
+        if (tensor_type != GGML_TYPE_COUNT) {
+            result.emplace_back(tensor_pattern, tensor_type);
+        } else {
+            LOG_WARN("ignoring invalid quant override \"%s\"", item.c_str());
+        }
+    }
+    return result;
+}
+
+void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_rules) {
+    wtype_override_    = wtype;
+    tensor_type_rules_ = tensor_type_rules;
+    auto map_rules     = parse_tensor_type_rules(tensor_type_rules);
+    for (auto& [name, tensor_storage] : tensor_storage_map) {
+        tensor_storage.expected_type = tensor_storage.is_comfy_int8_tensorwise ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+        ggml_type dst_type           = wtype;
+        bool explicit_rule           = false;
+        for (const auto& tensor_type_rule : map_rules) {
+            std::regex pattern(tensor_type_rule.first);
+            if (std::regex_search(name, pattern)) {
+                dst_type      = tensor_type_rule.second;
+                explicit_rule = true;
+                break;
+            }
+        }
+        if (dst_type == GGML_TYPE_COUNT) {
+            continue;
+        }
+        if (!tensor_should_be_converted(tensor_storage, dst_type, explicit_rule)) {
+            continue;
+        }
+        if (tensor_storage.is_comfy_int8_tensorwise && ggml_is_quantized(dst_type)) {
+            LOG_WARN("ignoring quantized weight-type override for ComfyUI Int8 tensor '%s'", name.c_str());
+            continue;
+        }
+        tensor_storage.expected_type = dst_type;
+    }
+    invalidate_file_data();
+    ++revision_;
+}
+
+void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
+    if (model_files_processed) {
+        return;
+    }
+
+    std::vector<TensorStorage> processed_tensor_storages;
+    for (const auto& [name, tensor_storage] : tensor_storage_map) {
+        processed_tensor_storages.push_back(tensor_storage);
+    }
+
+    for (size_t file_index = 0; file_index < file_paths_.size(); file_index++) {
+        std::string file_path = file_paths_[file_index];
+
+        std::vector<TensorStorage> file_tensors;
+        for (const auto& ts : processed_tensor_storages) {
+            if (ts.file_index == file_index) {
+                file_tensors.push_back(ts);
+            }
+        }
+        if (file_tensors.empty()) {
+            continue;
+        }
+
+        bool is_zip = false;
+        for (auto const& ts : file_tensors) {
+            if (ts.index_in_zip >= 0) {
+                is_zip = true;
+                break;
+            }
+        }
+
+        ModelFileData fdata = {};
+        fdata.path          = file_path;
+        fdata.is_zip        = is_zip;
+        fdata.tensors       = std::move(file_tensors);
+
+        if (enable_mmap && !is_zip) {
+            LOG_VERBOSE("using mmap for I/O");
+            std::unique_ptr<MmapWrapper> mmapped = MmapWrapper::create(file_path, writable_mmap);
+            if (mmapped) {
+                uint8_t* mmap_data             = static_cast<uint8_t*>(mmapped->writable_data());
+                ggml_backend_buffer_t buf_mmap = ggml_backend_cpu_buffer_from_ptr(mmap_data, mmapped->size());
+                if (buf_mmap) {
+                    LOG_INFO("using mmap for '%s'", file_path.c_str());
+                    fdata.mmbuffer = std::shared_ptr<struct ggml_backend_buffer>(buf_mmap, ggml_backend_buffer_free);
+                } else {
+                    LOG_WARN("mmap: failed to create backend buffer for file %s", fdata.path.c_str());
+                }
+                fdata.mmapped = std::shared_ptr<MmapWrapper>(std::move(mmapped));
+            } else {
+                LOG_WARN("failed to memory-map '%s' (falling back to read())", file_path.c_str());
+            }
+        }
+
+        file_data.push_back(std::move(fdata));
+    }
+
+    model_files_processed = true;
+}
+
+std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                                                       std::set<std::string> ignore_tensors,
+                                                       bool writable_mmap,
+                                                       ggml_backend_dev_t device) {
+    std::set<std::string> names;
+    for (const auto& entry : tensors) {
+        names.insert(entry.first);
+    }
+    if (!validate_sources(&names)) {
+        return {};
+    }
+    process_model_files(true, writable_mmap);
+
+    std::vector<MmapTensorStore> result;
+    uint64_t mapped_bytes = 0;
+    size_t mapped_tensors = 0;
+
+    LOG_VERBOSE("memory-mapping tensors...");
+
+    int64_t t_start = ggml_time_ms();
+
+    for (auto& fdata : file_data) {
+        if (!fdata.mmbuffer)
+            continue;
+
+        // Wrapped on first use: a device buffer makes the whole file resident on that device.
+        std::shared_ptr<struct ggml_backend_buffer> file_buffer = device == nullptr ? fdata.mmbuffer : nullptr;
+        bool file_unmappable                                    = false;
+
+        auto buffer_for_file = [&]() -> ggml_backend_buffer_t {
+            if (file_buffer || file_unmappable) {
+                return file_buffer.get();
+            }
+            auto cached = fdata.device_mmbuffers.find(device);
+            if (cached != fdata.device_mmbuffers.end()) {
+                file_buffer = cached->second;
+                return file_buffer.get();
+            }
+            size_t max_tensor_size = 0;
+            for (const auto& ts : fdata.tensors) {
+                max_tensor_size = std::max(max_tensor_size, static_cast<size_t>(ts.nbytes()));
+            }
+            ggml_backend_buffer_t buf = sd_backend_dev_buffer_from_host_ptr(device,
+                                                                            fdata.mmapped->writable_data(),
+                                                                            fdata.mmapped->size(),
+                                                                            max_tensor_size);
+            if (buf == nullptr) {
+                LOG_WARN("mmap: %s cannot map '%s', loading it instead",
+                         ggml_backend_dev_name(device), fdata.path.c_str());
+                file_unmappable = true;
+                return nullptr;
+            }
+            LOG_INFO("mmap: mapped '%s' for %s", fdata.path.c_str(), ggml_backend_dev_name(device));
+            file_buffer                    = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
+            fdata.device_mmbuffers[device] = file_buffer;
+            return file_buffer.get();
+        };
+
+        const std::vector<TensorStorage>& file_tensors = fdata.tensors;
+
+        size_t file_mapped_bytes   = 0;
+        size_t file_mapped_tensors = 0;
+
+        for (const auto& tensor_storage : file_tensors) {
+            const std::string& name = tensor_storage.name;
+
+            bool is_ignored = false;
+            for (const auto& ignore_prefix : ignore_tensors) {
+                if (starts_with(name, ignore_prefix)) {
+                    is_ignored = true;
+                    break;
+                }
+            }
+            if (is_ignored)
+                continue;
+
+            auto it = tensors.find(name);
+            if (it == tensors.end())
+                continue;
+
+            ggml_tensor* dst_tensor = it->second;
+            if (dst_tensor == nullptr)
+                continue;
+
+            if (tensor_storage.is_f64 ||
+                tensor_storage.is_i64 ||
+#ifndef SD_GGML_HAS_FP8
+                tensor_storage.is_f8_e4m3 ||
+                tensor_storage.is_f8_e5m2 ||
+#endif
+                tensor_storage.type != dst_tensor->type) {
+                continue;
+            }
+
+            size_t tensor_size   = tensor_storage.nbytes();
+            size_t tensor_offset = tensor_storage.offset;
+
+            if (tensor_storage.ne[0] != dst_tensor->ne[0] ||
+                tensor_storage.ne[1] != dst_tensor->ne[1] ||
+                tensor_storage.ne[2] != dst_tensor->ne[2] ||
+                tensor_storage.ne[3] != dst_tensor->ne[3] ||
+                tensor_size != ggml_nbytes(dst_tensor)) {
+                // let load_tensors worry about this
+                continue;
+            }
+
+            ggml_backend_buffer_t buf_mmap = buffer_for_file();
+            if (buf_mmap == nullptr) {
+                break;
+            }
+            uint8_t* mmap_data = static_cast<uint8_t*>(ggml_backend_buffer_get_base(buf_mmap));
+            dst_tensor->buffer = buf_mmap;
+            dst_tensor->data   = mmap_data + tensor_offset;
+
+            file_mapped_bytes += tensor_size;
+            file_mapped_tensors++;
+        }
+
+        if (file_mapped_bytes > 0) {
+            mapped_tensors += file_mapped_tensors;
+            mapped_bytes += file_mapped_bytes;
+            result.push_back({fdata.mmapped, file_buffer});
+        }
+    }
+
+    int64_t t_end       = ggml_time_ms();
+    int64_t duration_ms = t_end - t_start;
+
+    LOG_INFO("memory-mapped %zu tensors in %zu files (%.2f MB), taking %.2fs",
+             mapped_tensors,
+             result.size(),
+             mapped_bytes / (1024.0 * 1024.0),
+             duration_ms / 1000.0);
+
+    return result;
+}
+
+std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const {
+    std::vector<ggml_backend_buffer_t> buffers;
+    for (const auto& fdata : file_data) {
+        for (const auto& entry : fdata.device_mmbuffers) {
+            buffers.push_back(entry.second.get());
+        }
+    }
+    return buffers;
+}
+
+bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                               bool enable_mmap,
+                               const std::set<std::string>* target_tensor_names,
+                               bool log_progress) {
+    if (!validate_sources(target_tensor_names)) {
+        return false;
+    }
+    process_model_files(enable_mmap, false);
+
+    std::atomic<int64_t> read_time_ms(0);
+    std::atomic<int64_t> memcpy_time_ms(0);
+    std::atomic<int64_t> copy_to_backend_time_ms(0);
+    std::atomic<int64_t> convert_time_ms(0);
+    std::atomic<uint64_t> bytes_processed(0);
+
+    int num_threads_to_use = n_threads_;
+
+    int64_t start_time = ggml_time_ms();
+
+    size_t total_tensors_to_process = 0;
+    std::vector<size_t> file_tensors_to_process_counts;
+    file_tensors_to_process_counts.reserve(file_data.size());
+    for (const auto& fdata : file_data) {
+        size_t file_tensors_to_process = 0;
+        if (target_tensor_names == nullptr) {
+            file_tensors_to_process = fdata.tensors.size();
+        } else {
+            for (const TensorStorage& tensor_storage : fdata.tensors) {
+                if (target_tensor_names->find(tensor_storage.name) != target_tensor_names->end()) {
+                    file_tensors_to_process++;
+                }
+            }
+        }
+        file_tensors_to_process_counts.push_back(file_tensors_to_process);
+        total_tensors_to_process += file_tensors_to_process;
+    }
+
+    bool success                   = true;
+    size_t total_tensors_processed = 0;
+    const int64_t t_start          = start_time;
+    int last_n_threads             = 1;
+    SDVersion imatrix_version      = (version_ == VERSION_COUNT) ? get_sd_version() : version_;
+
+    for (size_t file_index = 0; file_index < file_data.size(); ++file_index) {
+        auto& fdata                  = file_data[file_index];
+        const std::string& file_path = fdata.path;
+
+        const std::vector<TensorStorage>& file_tensors = fdata.tensors;
+        std::vector<const TensorStorage*> tensors_to_process;
+        size_t file_tensors_to_process = file_tensors_to_process_counts[file_index];
+        tensors_to_process.reserve(file_tensors_to_process);
+        if (target_tensor_names == nullptr) {
+            for (const TensorStorage& tensor_storage : file_tensors) {
+                tensors_to_process.push_back(&tensor_storage);
+            }
+        } else {
+            for (const TensorStorage& tensor_storage : file_tensors) {
+                if (target_tensor_names->find(tensor_storage.name) != target_tensor_names->end()) {
+                    tensors_to_process.push_back(&tensor_storage);
+                }
+            }
+        }
+        if (tensors_to_process.empty()) {
+            continue;
+        }
+        if (log_progress) {
+            LOG_VERBOSE("loading %zu/%zu tensors from %s",
+                        tensors_to_process.size(),
+                        file_tensors.size(),
+                        file_path.c_str());
+        }
+
+        bool is_zip = fdata.is_zip;
+
+        std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
+
+        int n_threads = is_zip ? 1 : std::min(num_threads_to_use, (int)tensors_to_process.size());
+        if (n_threads < 1) {
+            n_threads = 1;
+        }
+        last_n_threads = n_threads;
+
+        std::atomic<size_t> tensor_idx(0);
+        std::atomic<bool> failed(false);
+        std::vector<std::thread> workers;
+        std::mutex backend_tensor_set_mutex;
+
+        for (int i = 0; i < n_threads; ++i) {
+            workers.emplace_back([&, file_path, is_zip]() {
+                std::ifstream file;
+                zip_t* zip = nullptr;
+                if (is_zip) {
+                    zip = zip_open(file_path.c_str(), 0, 'r');
+                    if (zip == nullptr) {
+                        LOG_ERROR("failed to open zip '%s'", file_path.c_str());
+                        failed = true;
+                        return;
+                    }
+                } else if (!mmapped) {
+                    file.open(std::filesystem::u8path(file_path), std::ios::binary);
+                    if (!file.is_open()) {
+                        LOG_ERROR("failed to open '%s'", file_path.c_str());
+                        failed = true;
+                        return;
+                    }
+                }
+
+                std::vector<uint8_t> read_buffer;
+                std::vector<uint8_t> convert_buffer;
+                std::vector<uint8_t> zip_entry_buffer;
+
+                while (true) {
+                    int64_t t0, t1;
+                    size_t idx = tensor_idx.fetch_add(1);
+                    if (idx >= tensors_to_process.size() || failed) {
+                        break;
+                    }
+
+                    const TensorStorage& tensor_storage = *tensors_to_process[idx];
+                    ggml_tensor* dst_tensor             = nullptr;
+
+                    t0 = ggml_time_ms();
+
+                    if (!on_new_tensor_cb(tensor_storage, &dst_tensor)) {
+                        LOG_WARN("process tensor failed: '%s'", tensor_storage.name.c_str());
+                        failed = true;
+                        break;
+                    }
+
+                    if (dst_tensor == nullptr) {
+                        t1 = ggml_time_ms();
+                        read_time_ms.fetch_add(t1 - t0);
+                        continue;
+                    }
+
+                    if (dst_tensor->data == nullptr) {
+                        LOG_ERROR("process tensor data failed: '%s'", tensor_storage.name.c_str());
+                        failed = true;
+                        break;
+                    }
+
+                    // skip mmapped tensors
+                    if (dst_tensor->buffer != nullptr && dst_tensor->buffer == fdata.mmbuffer.get()) {
+                        continue;
+                    }
+                    if (dst_tensor->buffer != nullptr &&
+                        std::any_of(fdata.device_mmbuffers.begin(), fdata.device_mmbuffers.end(),
+                                    [&](const auto& entry) { return entry.second.get() == dst_tensor->buffer; })) {
+                        continue;
+                    }
+
+                    size_t nbytes_to_read = tensor_storage.nbytes_to_read();
+
+                    auto read_data = [&](char* buf, size_t n) -> bool {
+                        if (zip != nullptr) {
+                            if (zip_entry_openbyindex(zip, tensor_storage.index_in_zip) != 0) {
+                                LOG_ERROR("failed to open zip entry for tensor '%s'", tensor_storage.name.c_str());
+                                return false;
+                            }
+                            size_t entry_size = zip_entry_size(zip);
+                            if (tensor_storage.offset > entry_size) {
+                                LOG_ERROR("tensor '%s' exceeds its zip storage entry", tensor_storage.name.c_str());
+                                zip_entry_close(zip);
+                                return false;
+                            }
+                            size_t tensor_offset = static_cast<size_t>(tensor_storage.offset);
+                            if (n > entry_size - tensor_offset) {
+                                LOG_ERROR("tensor '%s' exceeds its zip storage entry", tensor_storage.name.c_str());
+                                zip_entry_close(zip);
+                                return false;
+                            }
+
+                            if (entry_size != n) {
+                                int64_t t_memcpy_start;
+                                zip_entry_buffer.resize(entry_size);
+                                auto bytes_read = zip_entry_noallocread(zip, (void*)zip_entry_buffer.data(), entry_size);
+                                if (bytes_read < 0 || static_cast<size_t>(bytes_read) != entry_size) {
+                                    LOG_ERROR("failed to read zip entry for tensor '%s'", tensor_storage.name.c_str());
+                                    zip_entry_close(zip);
+                                    return false;
+                                }
+                                t_memcpy_start = ggml_time_ms();
+                                memcpy((void*)buf, (void*)(zip_entry_buffer.data() + tensor_offset), n);
+                                memcpy_time_ms.fetch_add(ggml_time_ms() - t_memcpy_start);
+                            } else {
+                                auto bytes_read = zip_entry_noallocread(zip, (void*)buf, n);
+                                if (bytes_read < 0 || static_cast<size_t>(bytes_read) != n) {
+                                    LOG_ERROR("failed to read zip entry for tensor '%s'", tensor_storage.name.c_str());
+                                    zip_entry_close(zip);
+                                    return false;
+                                }
+                            }
+                            zip_entry_close(zip);
+                        } else if (mmapped) {
+                            if (!mmapped->copy_data(buf, n, tensor_storage.offset)) {
+                                LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                return false;
+                            }
+                        } else {
+                            file.seekg(tensor_storage.offset);
+                            file.read(buf, n);
+                            if (!file) {
+                                LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    auto read_comfy_int8_scales = [&](char* buf, size_t n) -> bool {
+                        if (zip != nullptr) {
+                            LOG_ERROR("ComfyUI Int8 tensor '%s' cannot be stored in a zip file", tensor_storage.name.c_str());
+                            return false;
+                        }
+                        if (mmapped) {
+                            if (!mmapped->copy_data(buf, n, tensor_storage.comfy_int8_scale.offset)) {
+                                LOG_ERROR("read ComfyUI Int8 scales failed: '%s'", file_path.c_str());
+                                return false;
+                            }
+                        } else {
+                            file.clear();
+                            file.seekg(static_cast<std::streamoff>(tensor_storage.comfy_int8_scale.offset));
+                            file.read(buf, static_cast<std::streamsize>(n));
+                            if (!file) {
+                                LOG_ERROR("read ComfyUI Int8 scales failed: '%s'", file_path.c_str());
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    char* read_buf    = nullptr;
+                    char* target_buf  = nullptr;
+                    char* convert_buf = nullptr;
+                    const bool is_comfy_int8 = tensor_storage.is_comfy_int8_tensorwise;
+                    if (is_comfy_int8) {
+                        read_buffer.resize(nbytes_to_read);
+                        read_buf = reinterpret_cast<char*>(read_buffer.data());
+                        if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                            target_buf = reinterpret_cast<char*>(dst_tensor->data);
+                        } else {
+                            convert_buffer.resize(ggml_nbytes(dst_tensor));
+                            target_buf = reinterpret_cast<char*>(convert_buffer.data());
+                        }
+                    } else if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                        if (tensor_storage.type == dst_tensor->type) {
+                            GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
+                            if (tensor_storage.is_f64 || tensor_storage.is_i64) {
+                                read_buffer.resize(tensor_storage.nbytes_to_read());
+                                read_buf = (char*)read_buffer.data();
+                            } else {
+                                read_buf = (char*)dst_tensor->data;
+                            }
+                            target_buf = (char*)dst_tensor->data;
+                        } else {
+                            read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+                            read_buf    = (char*)read_buffer.data();
+                            target_buf  = read_buf;
+                            convert_buf = (char*)dst_tensor->data;
+                        }
+                    } else {
+                        read_buffer.resize(std::max(tensor_storage.nbytes(), tensor_storage.nbytes_to_read()));
+                        read_buf   = (char*)read_buffer.data();
+                        target_buf = read_buf;
+
+                        if (tensor_storage.type != dst_tensor->type) {
+                            convert_buffer.resize(ggml_nbytes(dst_tensor));
+                            convert_buf = (char*)convert_buffer.data();
+                        }
+                    }
+
+                    t0 = ggml_time_ms();
+                    if (!read_data(read_buf, nbytes_to_read)) {
+                        failed = true;
+                        break;
+                    }
+                    t1 = ggml_time_ms();
+                    read_time_ms.fetch_add(t1 - t0);
+
+                    t0 = ggml_time_ms();
+                    if (is_comfy_int8) {
+                        std::vector<float> scale_buffer(tensor_storage.comfy_int8_scale.nbytes / sizeof(float));
+                        if (!read_comfy_int8_scales(reinterpret_cast<char*>(scale_buffer.data()), tensor_storage.comfy_int8_scale.nbytes)) {
+                            failed = true;
+                            break;
+                        }
+                        std::string dequantization_error;
+                        if (!dequantize_comfy_int8_tensorwise(tensor_storage,
+                                                              reinterpret_cast<const int8_t*>(read_buf),
+                                                              scale_buffer.data(),
+                                                              target_buf,
+                                                              dst_tensor->type,
+                                                              &dequantization_error)) {
+                            LOG_ERROR("ComfyUI Int8 tensor '%s' cannot be reconstructed: %s",
+                                      tensor_storage.name.c_str(),
+                                      dequantization_error.c_str());
+                            failed = true;
+                            break;
+                        }
+                        convert_buf = target_buf;
+                    } else if (tensor_storage.is_f64) {
+                        f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
+                    } else if (tensor_storage.is_i64) {
+                        i64_to_i32_vec((int64_t*)read_buf, (int32_t*)target_buf, tensor_storage.nelements());
+#ifndef SD_GGML_HAS_FP8
+                    } else if (tensor_storage.is_f8_e4m3) {
+                        f8_e4m3_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
+                    } else if (tensor_storage.is_f8_e5m2) {
+                        f8_e5m2_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
+#endif
+                    }
+                    if (!is_comfy_int8 && tensor_storage.type != dst_tensor->type) {
+                        if (convert_buf == nullptr) {
+                            LOG_ERROR("read tensor data failed: too less memory for conversion");
+                            failed = true;
+                            return;
+                        }
+                        std::string processed_name = convert_tensor_name(tensor_storage.name, imatrix_version);
+                        std::vector<float> imatrix = get_imatrix_collector().get_values(processed_name);
+                        convert_tensor((void*)target_buf,
+                                       tensor_storage.type,
+                                       convert_buf,
+                                       dst_tensor->type,
+                                       tensor_storage.nelements() / tensor_storage.ne[0],
+                                       tensor_storage.ne[0],
+                                       std::move(imatrix));
+                    } else if (!is_comfy_int8) {
+                        convert_buf = read_buf;
+                    }
+                    t1 = ggml_time_ms();
+                    convert_time_ms.fetch_add(t1 - t0);
+
+                    if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                        t0 = ggml_time_ms();
+
+                        std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+                        ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+
+                        t1 = ggml_time_ms();
+                        copy_to_backend_time_ms.fetch_add(t1 - t0);
+                    }
+
+                    bytes_processed.fetch_add((uint64_t)nbytes_to_read +
+                                              (is_comfy_int8 ? tensor_storage.comfy_int8_scale.nbytes : 0));
+                }
+                if (zip != nullptr) {
+                    zip_close(zip);
+                }
+            });
+        }
+
+        while (true) {
+            size_t current_idx = tensor_idx.load();
+            if (current_idx >= tensors_to_process.size() || failed) {
+                break;
+            }
+            size_t curr_num       = total_tensors_processed + current_idx;
+            float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
+            if (log_progress && total_tensors_to_process > 0) {
+                pretty_bytes_progress(static_cast<int>(curr_num),
+                                      static_cast<int>(total_tensors_to_process),
+                                      bytes_processed.load(),
+                                      elapsed_seconds);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
+        }
+
+        for (auto& w : workers) {
+            w.join();
+        }
+
+        if (failed) {
+            success = false;
+            break;
+        }
+        total_tensors_processed += tensors_to_process.size();
+        if (log_progress && total_tensors_to_process > 0) {
+            pretty_bytes_progress(static_cast<int>(total_tensors_processed),
+                                  static_cast<int>(total_tensors_to_process),
+                                  bytes_processed.load(),
+                                  (ggml_time_ms() - t_start) / 1000.0f);
+        }
+        if (log_progress && total_tensors_processed < total_tensors_to_process && total_tensors_to_process > 0) {
+            printf("\n");
+        }
+    }
+
+    int64_t end_time = ggml_time_ms();
+    if (log_progress) {
+        LOG_INFO("loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
+                 (end_time - start_time) / 1000.f,
+                 (read_time_ms.load() / (float)last_n_threads) / 1000.f,
+                 (memcpy_time_ms.load() / (float)last_n_threads) / 1000.f,
+                 (convert_time_ms.load() / (float)last_n_threads) / 1000.f,
+                 (copy_to_backend_time_ms.load() / (float)last_n_threads) / 1000.f);
+    }
+    return success && validate_sources(target_tensor_names);
+}
+
+bool ModelLoader::load_tensor(const TensorStorage& tensor_storage, ggml_tensor* dst_tensor) {
+    if (dst_tensor == nullptr || dst_tensor->data == nullptr) {
+        LOG_ERROR("load tensor failed: null destination for '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+
+    bool loaded = false;
+    std::set<std::string> target_tensor_names{tensor_storage.name};
+    auto on_new_tensor_cb = [&](const TensorStorage& current_tensor_storage, ggml_tensor** out_tensor) -> bool {
+        *out_tensor = nullptr;
+        if (current_tensor_storage.name != tensor_storage.name) {
+            return true;
+        }
+
+        if (current_tensor_storage.file_id != tensor_storage.file_id ||
+            current_tensor_storage.file_revision != tensor_storage.file_revision ||
+            current_tensor_storage.file_index != tensor_storage.file_index ||
+            current_tensor_storage.offset != tensor_storage.offset ||
+            current_tensor_storage.index_in_zip != tensor_storage.index_in_zip) {
+            LOG_ERROR("load tensor failed: storage mismatch for '%s'", tensor_storage.name.c_str());
+            return false;
+        }
+
+        if (current_tensor_storage.n_dims != tensor_storage.n_dims ||
+            current_tensor_storage.nelements() != tensor_storage.nelements()) {
+            LOG_ERROR("load tensor failed: metadata changed for '%s'", tensor_storage.name.c_str());
+            return false;
+        }
+
+        for (int i = 0; i < current_tensor_storage.n_dims; i++) {
+            if (current_tensor_storage.ne[i] != dst_tensor->ne[i]) {
+                LOG_ERROR("load tensor failed: shape mismatch for '%s'", tensor_storage.name.c_str());
+                return false;
+            }
+        }
+
+        *out_tensor = dst_tensor;
+        loaded      = true;
+        return true;
+    };
+
+    if (!load_tensors(on_new_tensor_cb, false, &target_tensor_names, false)) {
+        LOG_ERROR("load tensor failed: '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+
+    if (!loaded) {
+        LOG_ERROR("load tensor failed: tensor '%s' not found", tensor_storage.name.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+bool ModelLoader::load_comfy_int8_tensorwise(const TensorStorage& tensor_storage,
+                                             ggml_tensor* dst_weight,
+                                             ggml_tensor* dst_scale) {
+    if (!tensor_storage.is_comfy_int8_convrot_weight()) {
+        LOG_ERROR("native ComfyUI Int8 load requested for invalid ConvRot tensor '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+    const bool q8_decomp = dst_weight != nullptr && dst_weight->type == GGML_TYPE_Q8_0;
+    if ((dst_weight == nullptr && dst_scale == nullptr) ||
+        (dst_weight != nullptr && dst_weight->data == nullptr) ||
+        (dst_scale != nullptr && dst_scale->data == nullptr)) {
+        LOG_ERROR("native ComfyUI Int8 load has null destination for '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+    const bool weight_shape_ok = dst_weight == nullptr || (ggml_n_dims(dst_weight) == 2 && dst_weight->ne[0] == tensor_storage.ne[0] &&
+                                 dst_weight->ne[1] == tensor_storage.ne[1]);
+    const bool weight_storage_ok = dst_weight == nullptr || (q8_decomp
+                                       ? ggml_nbytes(dst_weight) == ggml_row_size(GGML_TYPE_Q8_0, tensor_storage.ne[0]) * static_cast<size_t>(tensor_storage.ne[1])
+                                       : dst_weight->type == GGML_TYPE_I8 && ggml_nbytes(dst_weight) == static_cast<size_t>(tensor_storage.nbytes()));
+    if (!weight_shape_ok || !weight_storage_ok) {
+        LOG_ERROR("native ComfyUI Int8 weight destination is incompatible for '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+    const int64_t output_rows = tensor_storage.ne[1];
+    const bool scale_shape_ok = dst_scale == nullptr || q8_decomp ||
+                                (dst_scale->type == GGML_TYPE_F32 &&
+                                 ((ggml_n_dims(dst_scale) == 1 && dst_scale->ne[0] == output_rows) ||
+                                  (ggml_n_dims(dst_scale) == 2 && dst_scale->ne[0] == 1 && dst_scale->ne[1] == output_rows)));
+    if (dst_scale != nullptr && !q8_decomp && (!scale_shape_ok || ggml_nbytes(dst_scale) != tensor_storage.comfy_int8_scale.nbytes)) {
+        LOG_ERROR("native ComfyUI Int8 scale destination is incompatible for '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+    if (tensor_storage.file_index >= file_paths_.size()) {
+        LOG_ERROR("native ComfyUI Int8 source file is unavailable for '%s'", tensor_storage.name.c_str());
+        return false;
+    }
+    if (tensor_storage.index_in_zip >= 0) {
+        LOG_ERROR("native ComfyUI Int8 tensor '%s' cannot be loaded from a zip container", tensor_storage.name.c_str());
+        return false;
+    }
+
+    const size_t weight_nbytes = static_cast<size_t>(tensor_storage.nbytes());
+    const size_t scale_nbytes  = static_cast<size_t>(tensor_storage.comfy_int8_scale.nbytes);
+    std::vector<uint8_t> weights(dst_weight != nullptr ? weight_nbytes : 0);
+    std::vector<uint8_t> scales(scale_nbytes);
+    std::ifstream file(file_paths_[tensor_storage.file_index], std::ios::binary);
+    if (!file.is_open()) {
+        LOG_ERROR("failed to open native ComfyUI Int8 source '%s'", file_paths_[tensor_storage.file_index].c_str());
+        return false;
+    }
+    const auto read_at = [&](uint64_t offset, uint8_t* dst, size_t n, const char* what) -> bool {
+        if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+            LOG_ERROR("native ComfyUI Int8 %s offset overflows for '%s'", what, tensor_storage.name.c_str());
+            return false;
+        }
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(offset));
+        file.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n));
+        if (!file) {
+            LOG_ERROR("failed to read native ComfyUI Int8 %s for '%s'", what, tensor_storage.name.c_str());
+            return false;
+        }
+        return true;
+    };
+    if ((dst_weight != nullptr && !read_at(tensor_storage.offset, weights.data(), weights.size(), "weight")) ||
+        !read_at(tensor_storage.comfy_int8_scale.offset, scales.data(), scales.size(), "scale")) {
+        return false;
+    }
+
+    // The compact native path does not dequantize on the host, so validate the
+    // sidecar before uploading it.  Otherwise a malformed zero/NaN scale
+    // reaches the backend without the compatibility loader's validation.
+    const size_t scale_count = static_cast<size_t>(output_rows);
+    std::vector<float> scale_values(scale_count);
+    for (size_t row = 0; row < scale_count; ++row) {
+        memcpy(&scale_values[row], scales.data() + row * sizeof(float), sizeof(float));
+        if (!std::isfinite(scale_values[row]) || scale_values[row] <= 0.f) {
+            LOG_ERROR("native ComfyUI Int8 tensor '%s' has a non-positive or non-finite scale", tensor_storage.name.c_str());
+            return false;
+        }
+    }
+
+    const auto upload = [](ggml_tensor* dst, const void* src, size_t n) {
+        if (dst->buffer != nullptr && !ggml_backend_buffer_is_host(dst->buffer)) {
+            ggml_backend_tensor_set(dst, src, 0, n);
+        } else {
+            memcpy(dst->data, src, n);
+        }
+    };
+    if (q8_decomp) {
+        size_t subnormal_rows           = 0;
+        double max_scale_relative_error = 0.0;
+        for (size_t row = 0; row < scale_count; ++row) {
+            const float original = scale_values[row];
+            const float packed   = ggml_fp16_to_fp32(ggml_fp32_to_fp16(original));
+            if (!std::isfinite(packed) || packed <= 0.0f) {
+                LOG_ERROR("ConvRot Q8_0 scale for '%s' row %zu is outside the finite positive F16 range; use SD_CONVROT_MODE=native",
+                          tensor_storage.name.c_str(), row);
+                return false;
+            }
+            subnormal_rows += original < 0x1p-14f;
+            max_scale_relative_error = std::max(max_scale_relative_error,
+                                                double(std::fabs(packed - original)) / original);
+        }
+        if (subnormal_rows > 0) {
+            LOG_WARN("ConvRot Q8_0 '%s': %zu/%zu scales are F16 subnormal; max scale relative error %.3g",
+                     tensor_storage.name.c_str(), subnormal_rows, scale_count, max_scale_relative_error);
+        }
+        const size_t packed_size = ggml_convrot_repack_q8_0(nullptr, nullptr,
+                                                            tensor_storage.ne[0], tensor_storage.ne[1], nullptr);
+        if (packed_size != ggml_nbytes(dst_weight)) {
+            LOG_ERROR("unexpected Q8_0 size while repacking '%s'", tensor_storage.name.c_str());
+            return false;
+        }
+        std::vector<uint8_t> packed(packed_size);
+        ggml_convrot_repack_q8_0(reinterpret_cast<const int8_t*>(weights.data()), scale_values.data(),
+                                 tensor_storage.ne[0], tensor_storage.ne[1], packed.data());
+        upload(dst_weight, packed.data(), packed.size());
+    } else {
+        if (dst_weight != nullptr) upload(dst_weight, weights.data(), weights.size());
+        if (dst_scale != nullptr) upload(dst_scale, scales.data(), scales.size());
+    }
+    return true;
+}
+
+bool ModelLoader::load_float_tensor(const std::string& name,
+                                    std::vector<float>& data,
+                                    int n_threads,
+                                    bool use_mmap) {
+    data.clear();
+
+    auto tensor_storage_it = tensor_storage_map.find(name);
+    if (tensor_storage_it == tensor_storage_map.end()) {
+        return false;
+    }
+
+    const TensorStorage& tensor_storage = tensor_storage_it->second;
+    int64_t n_elements                  = tensor_storage.nelements();
+    if (n_elements <= 0) {
+        LOG_ERROR("tensor '%s' has invalid element count: %" PRId64, name.c_str(), n_elements);
+        return false;
+    }
+    if (tensor_storage.n_dims <= 0 || tensor_storage.n_dims > GGML_MAX_DIMS) {
+        LOG_ERROR("tensor '%s' has unsupported dims: %d", name.c_str(), tensor_storage.n_dims);
+        return false;
+    }
+
+    std::vector<float> loaded_data(static_cast<size_t>(n_elements));
+    ggml_init_params params;
+    params.mem_size   = ggml_tensor_overhead();
+    params.mem_buffer = nullptr;
+    params.no_alloc   = true;
+
+    ggml_context* ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        LOG_ERROR("failed to create context for tensor '%s'", name.c_str());
+        return false;
+    }
+
+    ggml_tensor* tensor = ggml_new_tensor(ctx, GGML_TYPE_F32, tensor_storage.n_dims, tensor_storage.ne);
+    ggml_set_name(tensor, name.c_str());
+    tensor->data = loaded_data.data();
+
+    bool loaded           = false;
+    auto on_new_tensor_cb = [&](const TensorStorage& current_tensor_storage, ggml_tensor** dst_tensor) -> bool {
+        *dst_tensor = nullptr;
+        if (current_tensor_storage.name != name) {
+            return true;
+        }
+        if (current_tensor_storage.nelements() != n_elements) {
+            LOG_ERROR("tensor '%s' element count changed during load", name.c_str());
+            return false;
+        }
+        *dst_tensor = tensor;
+        loaded      = true;
+        return true;
+    };
+
+    std::set<std::string> target_tensor_names{name};
+    if (n_threads > 0) {
+        set_n_threads(n_threads);
+    }
+    bool success = load_tensors(on_new_tensor_cb, use_mmap, &target_tensor_names);
+    ggml_free(ctx);
+
+    if (!success || !loaded) {
+        data.clear();
+        return false;
+    }
+
+    data = std::move(loaded_data);
+    return true;
+}
+
+bool ModelLoader::load_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                               std::set<std::string> ignore_tensors,
+                               bool enable_mmap) {
+    std::set<std::string> tensor_names_in_file;
+    std::mutex tensor_names_mutex;
+    auto on_new_tensor_cb = [&](const TensorStorage& tensor_storage, ggml_tensor** dst_tensor) -> bool {
+        const std::string& name = tensor_storage.name;
+        // LOG_VERBOSE("%s", tensor_storage.to_string().c_str());
+        {
+            std::lock_guard<std::mutex> lock(tensor_names_mutex);
+            tensor_names_in_file.insert(name);
+        }
+
+        ggml_tensor* real;
+        if (tensors.find(name) != tensors.end()) {
+            real = tensors[name];
+        } else {
+            for (auto& ignore_tensor : ignore_tensors) {
+                if (starts_with(name, ignore_tensor)) {
+                    return true;
+                }
+            }
+            LOG_INFO("unknown tensor '%s' in model file", tensor_storage.to_string().c_str());
+            return true;
+        }
+
+        if (
+            real->ne[0] != tensor_storage.ne[0] ||
+            real->ne[1] != tensor_storage.ne[1] ||
+            real->ne[2] != tensor_storage.ne[2] ||
+            real->ne[3] != tensor_storage.ne[3]) {
+            LOG_ERROR(
+                "tensor '%s' has wrong shape in model file: "
+                "got [%d, %d, %d, %d], expected [%d, %d, %d, %d]",
+                name.c_str(),
+                (int)tensor_storage.ne[0], (int)tensor_storage.ne[1], (int)tensor_storage.ne[2], (int)tensor_storage.ne[3],
+                (int)real->ne[0], (int)real->ne[1], (int)real->ne[2], (int)real->ne[3]);
+            return false;
+        }
+
+        *dst_tensor = real;
+
+        return true;
+    };
+
+    bool success = load_tensors(on_new_tensor_cb, enable_mmap);
+    if (!success) {
+        LOG_ERROR("load tensors from file failed");
+        return false;
+    }
+
+    bool some_tensor_not_init = false;
+
+    for (auto pair : tensors) {
+        if (pair.first.find("cond_stage_model.transformer.text_model.encoder.layers.23") != std::string::npos) {
+            continue;
+        }
+
+        if (pair.first.find("alphas_cumprod") != std::string::npos) {
+            continue;
+        }
+
+        if (tensor_names_in_file.find(pair.first) == tensor_names_in_file.end()) {
+            LOG_ERROR("tensor '%s' not in model file", pair.first.c_str());
+            some_tensor_not_init = true;
+        }
+    }
+
+    if (some_tensor_not_init) {
+        return false;
+    }
+    return true;
+}
+
+static bool is_one_dimensional(const TensorStorage& tensor_storage) {
+    return tensor_storage.nelements() == tensor_storage.ne[0];
+}
+
+bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage, ggml_type type, bool explicit_rule) const {
+    const std::string& name = tensor_storage.name;
+    if (tensor_storage.is_int8_tensorwise) {
+        return false;
+    }
+    if (!explicit_rule && type != GGML_TYPE_COUNT && ggml_is_quantized(type) && is_one_dimensional(tensor_storage)) {
+        return false;
+    }
+    if (type != GGML_TYPE_COUNT) {
+        if (ggml_is_quantized(type) && tensor_storage.ne[0] % ggml_blck_size(type) != 0) {
+            // Pass, do not convert
+        } else if (ends_with(name, ".bias")) {
+            // Pass, do not convert
+        } else if (ends_with(name, ".scale")) {
+            // Pass, do not convert
+        } else if (ends_with(name, ".weight_scale")) {
+            // Pass, do not convert
+        } else if (contains(name, "img_in.") ||
+                   contains(name, "txt_in.") ||
+                   contains(name, "time_in.") ||
+                   contains(name, "vector_in.") ||
+                   contains(name, "guidance_in.") ||
+                   contains(name, "final_layer.")) {
+            // Pass, do not convert. For FLUX
+        } else if (contains(name, "x_embedder.") ||
+                   contains(name, "t_embedder.") ||
+                   contains(name, "y_embedder.") ||
+                   contains(name, "pos_embed") ||
+                   contains(name, "context_embedder.")) {
+            // Pass, do not convert. For MMDiT
+        } else if (contains(name, "time_embed.") || contains(name, "label_emb.")) {
+            // Pass, do not convert. For Unet
+        } else if (contains(name, "embedding")) {
+            // Pass, do not convert embedding
+        } else if (contains(name, "scale_shift_table")) {
+            // Pass, do not convert. adaLN modulation tables (PixArt, LTXV) are sliced
+            // element-wise, which is invalid on quantized block layouts.
+        } else if (ends_with(name, "_pad_token")) {
+            // Pass, do not convert. LLaDA-Image stores its pad tokens far outside the f16
+            // range, so any format with an f16 scale or payload turns them into inf.
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t ModelLoader::get_params_mem_size(ggml_backend_t backend, ggml_type type) const {
+    size_t alignment = 128;
+    if (backend != nullptr) {
+        alignment = ggml_backend_get_alignment(backend);
+    }
+    int64_t mem_size = 0;
+    std::vector<TensorStorage> processed_tensor_storages;
+    for (auto [name, tensor_storage] : tensor_storage_map) {
+        if (tensor_should_be_converted(tensor_storage, type)) {
+            tensor_storage.type = type;
+        }
+        mem_size += tensor_storage.nbytes() + alignment;
+    }
+
+    return mem_size;
+}

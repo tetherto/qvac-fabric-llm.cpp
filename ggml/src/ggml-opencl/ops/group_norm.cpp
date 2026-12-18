@@ -23,6 +23,18 @@ void ggml_cl_load_kernels_group_norm(ggml_backend_opencl_context * backend_ctx) 
     }
 }
 
+static size_t ggml_cl_group_norm_subgroup_size(const ggml_backend_opencl_context * backend_ctx) {
+    constexpr size_t adreno_subgroup_size = 64;
+    constexpr size_t intel_subgroup_size  = 32;
+    if (backend_ctx->gpu_family == ADRENO) {
+        return adreno_subgroup_size;
+    }
+    if (backend_ctx->gpu_family == INTEL) {
+        return intel_subgroup_size;
+    }
+    GGML_ABORT("Unsupported GPU");
+}
+
 void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor) {
     GGML_ASSERT(gn_tensor && mul_tensor && add_tensor);
 
@@ -49,11 +61,10 @@ void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_te
     memcpy(&eps, (char *)gn_tensor->op_params + sizeof(int), sizeof(float));
 
     cl_kernel kernel = backend_ctx->group_norm.kernel_group_norm_mul_add;
-    int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
     int ne = ggml_nelements(src0);
     int group_size = ne / groups;
 
-    size_t lws[] = { (size_t)MIN(max_workgroup_size, group_size) };
+    size_t lws[] = { ggml_cl_group_norm_subgroup_size(backend_ctx) };
     size_t gws[] = { (size_t)groups * lws[0] };
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra0->data_device));
@@ -98,14 +109,7 @@ void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const 
 
     cl_kernel kernel = backend_ctx->group_norm.kernel_group_norm;
 
-    size_t sgs = 64;
-    if (backend_ctx->gpu_family == ADRENO) {
-        sgs = 64;
-    } else if (backend_ctx->gpu_family == INTEL) {
-        sgs = 32;
-    } else {
-        GGML_ASSERT(false && "Unsupported GPU");
-    }
+    size_t sgs = ggml_cl_group_norm_subgroup_size(backend_ctx);
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0->data_device));
     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));

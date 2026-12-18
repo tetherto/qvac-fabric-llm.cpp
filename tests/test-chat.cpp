@@ -3792,8 +3792,76 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        // Qwen3: a required tool call may follow the reasoning block, in either reasoning format
+        auto tst = peg_tester("models/templates/Qwen-Qwen3-0.6B.jinja");
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(
+               "<think>\nI'm\nthinking\n</think>\n\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(
+               "<think>\nI'm\nthinking\n</think>\n\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect_content("<think>\nI'm\nthinking\n</think>\n\n")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // Continuing a message that already holds content keeps that content before a required call
+        tst.test(
+               "world!\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_content })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect_reasoning("I'm thinking")
+            .expect_content("Hello, world!\n")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+    }
+
+    {
         // Qwen-QwQ-32B (reasoning model)
         auto tst = peg_tester("models/templates/Qwen-QwQ-32B.jinja");
+
+        // A required tool call after the reasoning block the generation prompt opened
+        tst.test(
+               "I'm\nthinking\n</think>\n\n"
+               "<tool_call>\n"
+               "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+               "</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect(message_assist_call_thoughts)
+            .run();
 
         // QwQ always has thinking forced open - input starts after the <think>\n in the prompt
         tst.test("Let me think about this...\n</think>\nThe answer is 42.")
@@ -9945,6 +10013,151 @@ static void test_reasoning_budget_message_per_request() {
     }
 }
 
+// Under tool_choice required the grammar accepts end of generation only after a call. Text allowed before the call lets
+// the model answer in prose and never reach it, so the grammar must accept the reasoning block and nothing else first.
+static void test_required_tool_call_grammar_rejects_content() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string call =
+        "<tool_call>\n"
+        "{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n"
+        "</tool_call>";
+
+    struct template_case {
+        std::string path;
+        bool        thinking_opened_by_prompt;
+    };
+    // Qwen3 opens its reasoning block in the output; QwQ's generation prompt already opened it.
+    for (const auto & tc : { template_case{ "models/templates/Qwen-Qwen3-0.6B.jinja", false },
+                             template_case{ "models/templates/Qwen-QwQ-32B.jinja", true } }) {
+        auto              tmpls     = read_templates(tc.path);
+        const std::string reasoning = tc.thinking_opened_by_prompt ? "I'm\nthinking\n</think>\n\n" :
+                                                                     "<think>\nI'm\nthinking\n</think>\n\n";
+
+        for (auto reasoning_format : { COMMON_REASONING_FORMAT_NONE, COMMON_REASONING_FORMAT_AUTO }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.tools            = { special_function_tool };
+            inputs.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            inputs.reasoning_format = reasoning_format;
+
+            common_chat_session    session(tmpls.get(), nullptr, inputs, {});
+            common_params_sampling sampling;
+            session.apply_sampling(sampling);
+            const std::string what = "required tool call (" + tc.path + ", " +
+                                     common_reasoning_format_name(reasoning_format) + "): ";
+            if (sampling.grammar_lazy) {
+                throw std::runtime_error(what + "the grammar is lazy");
+            }
+
+            auto accepts = [&](const std::string & output) {
+                auto grammar = build_grammar(session.grammar());
+                if (!grammar) {
+                    throw std::runtime_error(what + "failed to build grammar: " + session.grammar());
+                }
+                return match_string(sampling.generation_prompt + output, grammar.get());
+            };
+
+            if (!tc.thinking_opened_by_prompt && !accepts(call)) {
+                throw std::runtime_error(what + "grammar rejects a bare call");
+            }
+            if (!accepts(reasoning + call)) {
+                throw std::runtime_error(what + "grammar rejects reasoning before the call");
+            }
+            if (!tc.thinking_opened_by_prompt && accepts("Hello! How can I help?\n" + call)) {
+                throw std::runtime_error(what + "grammar accepts content before the call");
+            }
+            if (accepts(reasoning + "Hello! How can I help?\n" + call)) {
+                throw std::runtime_error(what + "grammar accepts content after the reasoning");
+            }
+        }
+    }
+}
+
+// An Inkling response format allows one thinking block before the JSON with thinking on and none with it off.
+static void test_inkling_response_format_thinking_blocks() {
+    const std::string H      = "<|message_model|>";
+    const std::string E      = "<|end_message|>";
+    const std::string THINK  = H + "<|content_thinking|>I'm thinking" + E;
+    const std::string JSON   = H + "<|content_text|>{\"amount\": 123.45}" + E;
+    const std::string schema = R"({"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]})";
+
+    for (const char * path : { "models/templates/thinkingmachines-Inkling.jinja",
+                               "models/templates/thinkingmachines-Inkling-2-Small.jinja" }) {
+        auto tmpls = read_templates(path);
+        for (const bool thinking : { true, false }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.json_schema      = schema;
+            inputs.enable_thinking  = thinking;
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+            common_chat_session    session(tmpls.get(), nullptr, inputs, {});
+            common_params_sampling sampling;
+            session.apply_sampling(sampling);
+            const std::string what =
+                std::string("inkling response format (") + path + (thinking ? ", thinking): " : ", no thinking): ");
+
+            // Each output is the whole reply, so it already holds Inkling 1's prompt header.
+            auto accepts = [&](const std::string & output) {
+                auto grammar = build_grammar(session.grammar());
+                if (!grammar) {
+                    throw std::runtime_error(what + "failed to build grammar: " + session.grammar());
+                }
+                return match_string(output, grammar.get());
+            };
+
+            if (!accepts(JSON)) {
+                throw std::runtime_error(what + "grammar rejects the JSON alone");
+            }
+            if (accepts(THINK + JSON) != thinking) {
+                throw std::runtime_error(
+                    what + (thinking ? "grammar rejects one thinking block" : "grammar accepts a thinking block"));
+            }
+            if (accepts(THINK + THINK + JSON)) {
+                throw std::runtime_error(what + "grammar accepts two thinking blocks");
+            }
+        }
+
+        // Continuing an assistant message that has reasoning puts its thinking block in the prefill, which
+        // the grammar must accept even with thinking off.
+        for (const bool thinking : { true, false }) {
+            for (const auto continuation : { COMMON_CHAT_CONTINUATION_REASONING, COMMON_CHAT_CONTINUATION_CONTENT }) {
+                const bool      reasoning_only = continuation == COMMON_CHAT_CONTINUATION_REASONING;
+                common_chat_msg prefill;
+                prefill.role              = "assistant";
+                prefill.reasoning_content = "I'm thinking";
+                prefill.content           = reasoning_only ? "" : "{\"amount\": ";
+
+                common_chat_templates_inputs inputs;
+                inputs.messages               = { message_user, prefill };
+                inputs.json_schema            = schema;
+                inputs.enable_thinking        = thinking;
+                inputs.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
+                inputs.add_generation_prompt  = false;
+                inputs.continue_final_message = continuation;
+
+                common_chat_session    session(tmpls.get(), nullptr, inputs, {});
+                common_params_sampling sampling;
+                session.apply_sampling(sampling);
+                const std::string what = std::string("inkling response format continuation (") + path +
+                                         (thinking ? ", thinking, " : ", no thinking, ") +
+                                         (reasoning_only ? "reasoning): " : "content): ");
+
+                auto grammar = build_grammar(session.grammar());
+                if (!grammar) {
+                    throw std::runtime_error(what + "failed to build grammar: " + session.grammar());
+                }
+                const std::string rest = reasoning_only ? " more" + E + JSON : "123.45}" + E;
+                if (!match_string(sampling.generation_prompt + rest, grammar.get())) {
+                    throw std::runtime_error(
+                        what + "grammar rejects the continued reply: " + sampling.generation_prompt + rest);
+                }
+            }
+        }
+    }
+}
+
 static void test_reasoning_effort_caps() {
     LOG_DBG("%s\n", __func__);
 
@@ -10160,6 +10373,8 @@ int main(int argc, char ** argv) {
         test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
+        test_required_tool_call_grammar_rejects_content();
+        test_inkling_response_format_thinking_blocks();
         test_prompt_parts();
         test_chat_session();
         test_qwen4_chat_session();

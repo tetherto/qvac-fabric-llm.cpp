@@ -87,7 +87,8 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
     }
 }
 
-void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+// cache_view, when set, is the recurrent-cache view a fused CPY would fill: the state snapshots are also written there.
+void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * cache_view) {
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
 
@@ -129,8 +130,8 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     const int kda = (src_g->ne[0] == (int64_t) S_v) ? 1 : 0;
 
     // TODO: Optimize when S_v!=128. Not necessary for now as Qwen3.5/6 are all S_v=128
-    // token generation mode (tgpp=0):
-    // process 1 token at a time, so columns per lane (cpl) == 1
+    // token generation mode (tgpp=0), also used for speculative verify batches:
+    // columns per lane (cpl) == 1, so 4x more work-groups than the prefill variant
     // prompt processing mode (tgpp=1):
     // cpl=4 to process 4 tokens for single-token. 4 is chosen for Adreno 750 as per
     // work-item/thread has at most 128 registers.
@@ -143,7 +144,7 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     // subgroups_per_workgroup (spw) can be set to 1,2,4,8,16 for tg and 1,2,4 for pp
     // for S_v=128.
     // Empirically found that when spw=1, we get the best performance for both tg and pp
-    const int tgpp = (n_tokens == 1) ? 0 : 1;
+    const int tgpp = (n_tokens <= GGML_CL_SMALL_BATCH_MAX) ? 0 : 1;
     const int cpl  = (tgpp == 0) ? 1 : 4;
     // spw needs adjustment when S_v != 128
     const int spw  = (tgpp == 0) ? 1 : 1;
@@ -187,6 +188,18 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     const cl_ulong off_state = extra_state->offset + src_state->view_offs;
     const cl_ulong off_dst   = extra_dst->offset   + dst->view_offs;
 
+    cl_mem   cache_mem         = extra_dst->data_device;
+    cl_ulong off_cache         = off_dst;
+    cl_uint  cache_slot_stride = 0;
+    cl_uint  write_cache       = 0;
+    if (cache_view) {
+        const ggml_tensor_extra_cl * extra_cache = (const ggml_tensor_extra_cl *) cache_view->extra;
+        cache_mem         = extra_cache->data_device;
+        off_cache         = extra_cache->offset + cache_view->view_offs;
+        cache_slot_stride = (cl_uint) (cache_view->nb[2] / sizeof(float));
+        write_cache       = 1;
+    }
+
     int idx = 0;
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_q->data_device));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_q));
@@ -202,10 +215,14 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_state));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_dst->data_device));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_dst));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &cache_mem));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_cache));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &H_v));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &n_tokens));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &n_seqs));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &s_off));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &cache_slot_stride));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &write_cache));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq1));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq2));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq3));

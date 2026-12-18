@@ -118,7 +118,8 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tens
 
     // Q columns per block as in launch_fattn_tile_switch_ncols2 and launch_fattn_tile_switch_ncols1.
     const int  gqa_ratio   = Q->ne[2] / K->ne[2];
-    const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const int64_t n_kv     = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
+    const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     const int  ncols2      = !use_gqa_opt ? 1 : gqa_ratio % 8 == 0 ? 8 : gqa_ratio % 4 == 0 ? 4 : gqa_ratio % 2 == 0 ? 2 : 1;
     int ncols = std::max(ncols2, 2);
     while (ncols < 64 && ncols < Q->ne[1]*ncols2) {

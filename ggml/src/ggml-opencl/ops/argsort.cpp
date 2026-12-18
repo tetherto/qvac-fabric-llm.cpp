@@ -1,7 +1,17 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <mutex>
+
 void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
+    if (backend_ctx->kernels_loaded_argsort) {
+        return;
+    }
+    // Serialize concurrent first-use kernel compilation (see load_cl_kernels).
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
+    if (backend_ctx->kernels_loaded_argsort) {
+        return;
+    }
     // compiler options for general kernels
     auto opencl_c_std =
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
@@ -58,6 +68,8 @@ void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, const ggm
 
     int order = (enum ggml_sort_order) dst->op_params[0];
 
+    // the kernel is built lazily; supports_op is not always called first (e.g. behind an RPC server)
+    ggml_cl_load_kernels_argsort(backend_ctx);
     cl_kernel kernel = backend_ctx->argsort.kernel_argsort_f32_i32;
 
     CL_CHECK(clSetKernelArg(kernel,   0, sizeof(cl_mem),            &extra0->data_device));

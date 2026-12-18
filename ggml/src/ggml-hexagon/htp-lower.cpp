@@ -61,6 +61,55 @@ ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
     return c;
 }
 
+// In-place SET as a copy from src1 into the strided region of dst it overwrites
+ggml_tensor htp_set_region(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src1 = op->src[1];
+    const size_t offset = (size_t) ggml_get_op_params_i32(op, 3);
+
+    ggml_tensor region = *op;
+    region.op = GGML_OP_CPY;
+    std::fill(std::begin(region.src), std::end(region.src), nullptr);
+    region.src[0] = op->src[1];
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        region.ne[i] = src1->ne[i];
+    }
+    region.nb[0] = ggml_type_size(op->type);
+    region.nb[1] = (size_t) ggml_get_op_params_i32(op, 0);
+    region.nb[2] = (size_t) ggml_get_op_params_i32(op, 1);
+    region.nb[3] = (size_t) ggml_get_op_params_i32(op, 2);
+    region.view_offs += offset;
+    if (region.data) {
+        region.data = (char *) region.data + offset;
+    }
+    return region;
+}
+
+bool htp_set_is_inplace(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_SET && ggml_get_op_params_i32(op, 4) != 0 && op->src[1]->type == op->type;
+}
+
+static bool htp_span_extend(uint64_t * end, int64_t ne, uint64_t nb) {
+    uint64_t span = 0;
+    return ne > 0 && !__builtin_mul_overflow((uint64_t) (ne - 1), nb, &span) && !__builtin_add_overflow(*end, span, end);
+}
+
+static bool htp_region_span_extend(const ggml_tensor & region, uint64_t * end) {
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (!htp_span_extend(end, region.ne[i], region.nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// every byte SET writes, from its offset to the end of its last element, lies inside dst
+bool htp_set_fits(const struct ggml_tensor * op) {
+    const ggml_tensor region = htp_set_region(op);
+    uint64_t end = (uint64_t) (uint32_t) ggml_get_op_params_i32(op, 3);
+    return ggml_get_op_params_i32(op, 3) >= 0 && !__builtin_add_overflow(end, (uint64_t) region.nb[0], &end) &&
+           htp_region_span_extend(region, &end) && end <= ggml_nbytes(op);
+}
+
 // Collapse contiguous dims of elementwise ops so that rows fill at least one HVX vector
 static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, size_t elem_size, uint32_t n_hvx) {
     for (size_t t = 0; t < n_tensors; t++) {
@@ -426,6 +475,53 @@ void htp_lightning_indexer_collapse_tensors(
     }
 }
 
+static const size_t HTP_BINARY_PLANE_ROW_MAX_BYTES = 64 * 1024;
+
+static bool htp_tensor_has_contiguous_planes(const struct ggml_tensor * t) {
+    const size_t elem_size = ggml_type_size(t->type);
+    return t->nb[0] == elem_size && t->nb[1] == (size_t) t->ne[0] * elem_size;
+}
+
+static bool htp_binary_scales_whole_planes(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst, uint32_t n_hvx) {
+    const size_t plane_bytes = (size_t) src0->ne[0] * src0->ne[1] * ggml_type_size(src0->type);
+    const bool   per_plane   = src1->ne[0] == 1 && src1->ne[1] == 1 && ggml_nelements(src1) > 1;
+    const bool   same_layout = ggml_are_same_shape(src0, dst) && src0->type == dst->type && src0->type == src1->type;
+    return per_plane && same_layout && src0->ne[1] > 1 &&
+           htp_tensor_has_contiguous_planes(src0) && htp_tensor_has_contiguous_planes(dst) &&
+           plane_bytes <= HTP_BINARY_PLANE_ROW_MAX_BYTES &&
+           (uint64_t) src0->ne[2] * src0->ne[3] >= n_hvx;
+}
+
+static struct ggml_tensor htp_tensor_merge_plane_rows(const struct ggml_tensor * t) {
+    struct ggml_tensor merged = *t;
+    merged.ne[0] = t->ne[0] * t->ne[1];
+    merged.ne[1] = t->ne[2];
+    merged.ne[2] = t->ne[3];
+    merged.ne[3] = 1;
+    merged.nb[1] = t->nb[2];
+    merged.nb[2] = t->nb[3];
+    merged.nb[3] = t->nb[3] * t->ne[3];
+    return merged;
+}
+
+static bool htp_opnode_merge_binary_plane_rows(const struct ggml_hexagon_session * sess, uint32_t opcode,
+                                               struct ggml_tensor * src0, struct ggml_tensor * src1, struct ggml_tensor * dst) {
+    if (!htp_binary_scales_whole_planes(src0, src1, dst, htp_session_n_hvx(sess))) {
+        return false;
+    }
+    const struct ggml_tensor src0_merged = htp_tensor_merge_plane_rows(src0);
+    const struct ggml_tensor src1_merged = htp_tensor_merge_plane_rows(src1);
+    const struct ggml_tensor dst_merged  = htp_tensor_merge_plane_rows(dst);
+    struct htp_binary_kernel_params probe;
+    if (!htp_kparams_solve_binary_impl(sess, opcode, &src0_merged, &src1_merged, nullptr, &dst_merged, &probe)) {
+        return false;
+    }
+    *src0 = src0_merged;
+    *src1 = src1_merged;
+    *dst  = dst_merged;
+    return true;
+}
+
 static void htp_collapse_opnode_tensors(
     uint32_t n_hvx,
     const htp_opnode & node,
@@ -652,7 +748,8 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
         }
     }
 
-    const bool may_collapse = htp_op_may_collapse(node.opcode);
+    const bool is_plain_binary = htp_opnode_is_plain_binary(node);
+    const bool may_collapse    = is_plain_binary || htp_op_may_collapse(node.opcode);
     if (!any_f16 && !may_collapse) {
         return;
     }
@@ -710,7 +807,15 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
         out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
     }
 
-    htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
+    if (is_plain_binary) {
+        if (htp_opnode_merge_binary_plane_rows(sess, node.opcode, &in_mat[0], &in_mat[1], &out_mat[0])) {
+            in_dirty[0]  = true;
+            in_dirty[1]  = true;
+            out_dirty[0] = true;
+        }
+    } else {
+        htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
+    }
 
     const ggml_tensor * orig_in[HTP_OP_MAX_INPUTS];
     for (size_t i = 0; i < n_in; ++i) {

@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -55,6 +56,9 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #define ROUND_UP(M, N) (CEIL_DIV(M, N) * (N))
 
 #define UNUSED(x) (void)(x)
+
+// Largest src1 column count handled as a small (speculative verify) batch.
+static constexpr int64_t GGML_CL_SMALL_BATCH_MAX = 8;
 
 #define CL_CHECK(err)                                               \
     do {                                                            \
@@ -197,7 +201,16 @@ struct ggml_cl_image2d {
             desc.image_width  = width;
             desc.image_height = height;
             cl_int err;
-            CL_CHECK((image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err), err));
+            image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+            if (err != CL_SUCCESS && (width != w || height != h)) {
+                // the union of the old and new shape may not fit, try the requested shape alone
+                width  = w;
+                height = h;
+                desc.image_width  = width;
+                desc.image_height = height;
+                image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+            }
+            CL_CHECK(err);
         }
         return image;
     }
@@ -273,6 +286,7 @@ static inline void populateProfilingInfo(
 struct ggml_backend_opencl_context;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_xmem_swapped_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
 
 
@@ -317,6 +331,9 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_repack_v_for_wmm    = nullptr;
     cl_kernel kernel_repack_mask_for_wmm = nullptr;
 #endif
+
+    // Guards the maps and argument state of their shared kernels.
+    std::mutex mutex;
 
     // f16 Q / f16 KV
     std::map<std::pair<int, int>, cl_kernel> f16;
@@ -478,6 +495,17 @@ struct ggml_cl_adreno_xmem_attn_state {
 };
 #endif
 
+struct ggml_cl_xmem_swapped_scratch {
+    cl_mem weights      = nullptr;
+    size_t weight_bytes = 0;
+    cl_mem src_img      = nullptr;
+    size_t src_w        = 0;
+    size_t src_h        = 0;
+    cl_mem dst_img      = nullptr;
+    size_t dst_w        = 0;
+    size_t dst_h        = 0;
+};
+
 // backend context
 struct ggml_backend_opencl_context {
     int ref_count;
@@ -502,7 +530,8 @@ struct ggml_backend_opencl_context {
     size_t alignment;
     size_t global_mem_size;
     size_t max_alloc_size;
-    cl_ulong local_mem_size;
+    cl_ulong local_mem_size = 0;                 // CL_DEVICE_LOCAL_MEM_SIZE (0 = unknown)
+    cl_uint  compute_units  = 0;                 // CL_DEVICE_MAX_COMPUTE_UNITS (0 = unknown)
     size_t max_workgroup_size;
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
@@ -513,7 +542,9 @@ struct ggml_backend_opencl_context {
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
-    bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
+    bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head); cleared when the 64x16 launch exceeds a kernel's cap
+    cl_ulong f16_mrow_static_local = 0;          // CL_KERNEL_LOCAL_MEM_SIZE of the mrow kernels, on top of the per-launch activation buffer
+    bool wide_gemv_wg_ok = true;                 // every tiled/o4 lm_head GEMV kernel accepts the {64,4,1} launch on this device (checked at creation)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 
     // ragged moe, use int to directly pass to kernel
@@ -529,6 +560,13 @@ struct ggml_backend_opencl_context {
 
     // whether to fold the MoE down-projection bias add into the combine
     cl_uint fuse_moe_bias_combine;
+
+    // QVAC-21914 submission bounds (resolved once at init from env, logged there).
+    // flush_work_budget: bytes of estimated enqueued work per driver submission in
+    // graph_compute; 0 disables. fa_max_nq: max q rows per flash-attention dispatch;
+    // 0 disables chunking.
+    int64_t flush_work_budget;
+    int     fa_max_nq;
 
     bool adreno_has_large_buffer;
     bool adreno_use_large_buffer;
@@ -569,6 +607,9 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_moe_qa_trans;    // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da_trans;    // per-block d  [tok_slots * ne00/32] (float)
     ggml_cl_buffer prealloc_moe_qda_on_chip;
+    // int8 src1 of the PQ2_0 mat-vec and its per-16-element (scale, scaled sum)
+    ggml_cl_buffer prealloc_pq2_0_act_q;
+    ggml_cl_buffer prealloc_pq2_0_act_ds;
     // scratch copy of the router weights to avoid dst aliasing
     ggml_cl_buffer prealloc_moe_combine_w;
     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
@@ -645,6 +686,7 @@ struct ggml_backend_opencl_context {
     ggml_cl_image2d adreno_xmem_src_img;
     ggml_cl_image2d adreno_xmem_dst_img;
     bool adreno_xmem_gemm_enabled = false;
+    ggml_cl_xmem_swapped_scratch xmem_swapped;
 #endif
 
     // prealloc buffers for MoE router table preprocess
@@ -720,9 +762,17 @@ struct ggml_backend_opencl_context {
     ggml_opencl_concat_kernels concat = {};
     ggml_opencl_conv_2d_kernels conv_2d = {};
     ggml_opencl_conv_2d_dw_kernels conv_2d_dw = {};
+    ggml_opencl_pool_2d_kernels pool_2d = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
+    ggml_opencl_gru_kernels gru = {};
+    ggml_opencl_zero_upsample_kernels zero_upsample = {};
+    ggml_opencl_channel_shuffle_kernels channel_shuffle = {};
+    ggml_opencl_affine_prelu_kernels affine_prelu = {};
+    ggml_opencl_snake_kernels snake = {};
+    ggml_opencl_unary_f32_kernels unary_f32 = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
 #ifdef GGML_OPENCL_PROFILING
     std::vector<ProfilingInfo> profiling_info;
@@ -782,7 +832,27 @@ struct ggml_backend_opencl_context {
             return;
         }
 
-        // Dump a csv
+        // QVAC: aggregate per-kernel device time to logcat (directs OpenCL
+        // op-level optimization on Adreno). Only active with GGML_OPENCL_PROFILING.
+        {
+            std::map<std::string, std::pair<double, int>> agg;
+            double total_ms = 0.0;
+            for (const ProfilingInfo & info : profiling_results) {
+                const double ms = info.cmd_duration_ns / 1.e6;
+                agg[info.kernel_name].first += ms;
+                agg[info.kernel_name].second += 1;
+                total_ms += ms;
+            }
+            for (const auto & kv : agg) {
+                GGML_LOG_WARN("CLPROF kernel=%s total_ms=%.2f calls=%d\n",
+                    kv.first.c_str(), kv.second.first, kv.second.second);
+            }
+            GGML_LOG_WARN("CLPROF TOTAL device_ms=%.2f nodes=%zu\n",
+                total_ms, profiling_results.size());
+        }
+
+        // Dump a csv (best-effort; cwd often not writable on Android — the
+        // logcat CLPROF lines above are the authoritative output there).
         FILE * fperf = fopen("cl_profiling.csv", "w");
         if (!fperf) {
             GGML_LOG_ERROR("Failed to open cl_profiling.csv\n");
@@ -977,6 +1047,7 @@ struct ggml_backend_opencl_context {
             dequant_f16_pool.clear();
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
+            ggml_cl_xmem_swapped_release_scratch(this);
 #endif
         }
     }
@@ -1772,14 +1843,24 @@ struct ggml_backend_opencl_buffer_context {
     }
 
     ~ggml_backend_opencl_buffer_context() {
-        for (cl_mem buf : buffer) {
-            CL_CHECK(clReleaseMemObject(buf));
-        }
+        release_images();
+        delete_tensor_extras();
+        release_parent_buffers();
+    }
+
+    void release_images() {
         for (cl_mem im : img) {
             CL_CHECK(clReleaseMemObject(im));
         }
+    }
 
-        // Delete all extras to trigger their destructors
+    void release_parent_buffers() {
+        for (cl_mem buf : buffer) {
+            CL_CHECK(clReleaseMemObject(buf));
+        }
+    }
+
+    void delete_tensor_extras() {
         for (ggml_tensor_extra_cl * e : temp_tensor_extras) {
             delete e;
         }
@@ -2437,16 +2518,18 @@ struct ggml_backend_opencl_buffer_context {
     std::vector<ggml_tensor_extra_cl_q6_K *> temp_tensor_extras_q6_K;
     std::vector<ggml_tensor_extra_cl_q6_K *> temp_tensor_extras_q6_K_in_use;
 
-    // q8_0 tensors with AoS->SoA layout conversion installed by set_tensor.
+    // Extras of q8_0 tensors with AoS->SoA layout conversion installed by set_tensor.
+    // Keyed by extra, not by tensor: an RPC server sees a new ggml_tensor for every
+    // command, while the extra stays the same.
     // Two types of tensors get SOA'ed - normal weights and MoE weights.
     // In Q8_0's case, we only have normal weights. If we ever have Q8_0 as MoE
     // weights, they need to be added to this set in `set_tensors`.
-    std::unordered_set<const ggml_tensor *> q8_0_soa_tensors;
+    std::unordered_set<const void *> q8_0_soa_tensors;
 
     // Same for q4_0. KV-cache q4_0 tensors are allocated but never pass
     // through set_tensor, so they stay AoS and aren't in this set.
     // In Q4_0's case, in addition to normal weights, we have MoE weights.
-    std::unordered_set<const ggml_tensor *> q4_0_soa_tensors;
+    std::unordered_set<const void *> q4_0_soa_tensors;
 
     // The buffer_context is initially created by ggml_backend_buft_alloc_buffer
     // before any tensor is initialized (at the beginning of alloc_tensor_range).
@@ -2478,19 +2561,20 @@ cl_program build_program_from_binary(
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
 std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx);
+extern std::recursive_mutex s_kernel_compile_mutex;
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void transpose_2d_as_8b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                         size_t size, cl_int stride, cl_int rows,
-                        bool blocking = true, bool auto_local = false);
+                        bool blocking = true);
 void transpose_2d_as_16b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
-                         bool blocking = true, bool auto_local = false);
+                         bool blocking = true);
 void transpose_2d_as_32b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
-                         bool blocking = true, bool auto_local = false);
+                         bool blocking = true);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 bool use_q4_0_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q4_k_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
@@ -2513,11 +2597,19 @@ bool use_adreno_moe_kernels(const ggml_backend_opencl_context * backend_ctx, con
 bool enable_adreno_trans_weight(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q6k_tiled(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q4k_tiled(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
+bool q6k_gemv_o4_enabled(const ggml_backend_opencl_context * backend_ctx);
+bool q4k_gemv_o4_enabled(const ggml_backend_opencl_context * backend_ctx);
+bool adreno_e031_47_compiler(const ggml_backend_opencl_context * backend_ctx);
+bool kernel_fits_workgroup(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name, size_t needed);
+void check_wide_gemv_workgroup(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name);
+void check_f16_mrow_kernel(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name);
 bool enable_adreno_trans_weight_q5_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_flat_gemv_for_large_m_q4_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor);
 bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor);
+bool ggml_cl_pq2_0_matches_weight_rows(const ggml_tensor * t);
+void ggml_cl_set_pq2_0_layout_args(cl_kernel kernel, const ggml_tensor * tensor);
 cl_mem ggml_cl_img_pool_get_or_create(
         ggml_backend_opencl_context * backend_ctx,
         std::map<ggml_backend_opencl_context::ImagePoolKey,

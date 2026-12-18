@@ -349,6 +349,7 @@ private:
     std::map<std::string, std::shared_ptr<struct server_log_ring>> log_rings;
 
     void update_meta(const std::string & name, const server_model_meta & meta);
+    void validate_download_locked(const std::string & name);
 
     // not thread-safe, caller must hold mutex
     void add_model(server_model_meta && meta);
@@ -387,6 +388,7 @@ public:
 
     // check if a model instance exists (thread-safe)
     bool has_model(const std::string & name);
+    void validate_download(const std::string & name);
 
     // downloads that never finished, with their sidecar kinds (thread-safe)
     std::vector<server_unfinished_download> unfinished_downloads_get();

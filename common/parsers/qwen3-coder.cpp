@@ -18,6 +18,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         "</tool_call>",
     };
 
+    data.tool_markers = data.preserved_tokens;
+    data.tool_markers.insert(data.tool_markers.end(), {"<function=", "</function>"});
+
     auto is_qwen3_coder  = !supports_reasoning;
 
     // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the

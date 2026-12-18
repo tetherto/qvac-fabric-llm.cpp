@@ -2,16 +2,19 @@
 
 #include "test-log.h"
 
-#include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_memory_get_tensors, llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_memory_get_tensors, llama_memory_seq_state_split, llama_arch_from_string
 
 #include "common.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <regex>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 
 const double NMSE_THRESHOLD = 1e-5;
 
@@ -236,6 +239,31 @@ bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, con
     return true;
 }
 
+bool get_seq_state_split(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, seq_state & state) {
+    if (!llama_memory_seq_state_split(llama_get_memory(ctx), seq_id, flags, state.meta, state.values)) {
+        TLOG_ERR("%s: the state of seq %d could not be split\n", __func__, seq_id);
+        return false;
+    }
+
+    return true;
+}
+
+double seq_state_nmse(const seq_state & ref, const seq_state & got) {
+    if (ref.meta != got.meta || ref.values.size() != got.values.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+
+    std::vector<float> a = ref.values;
+    std::vector<float> b = got.values;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) && std::memcmp(&a[i], &b[i], sizeof(float)) == 0) {
+            a[i] = b[i] = 0.0f;
+        }
+    }
+
+    return compare_logits(a.data(), b.data(), a.size()).nmse();
+}
+
 bool seq_rm(llama_context * ctx, llama_seq_id seq_id) {
     if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1)) {
         TLOG_ERR("%s: failed to remove sequence %d\n", __func__, seq_id);
@@ -300,15 +328,50 @@ bool corrupt_state(std::vector<uint8_t> & data) {
 
 // the recurrent state tensors: the conv and ssm rows of llama_memory_recurrent and the DeepSeek V4 compressor state
 static bool is_state_tensor(const ggml_tensor * tensor) {
-    static const std::regex re_state("^cache_(r|s|ple_r)_l[0-9]+$|_state_");
+    // qvac: h and d are the conv history and the pending records of the deferred gated delta net commit
+    static const std::regex re_state("^cache_(r|s|h|d|ple_r)_l[0-9]+$|_state_");
 
     return std::regex_search(tensor->name, re_state);
 }
 
+// the scheduler reads GGML_SCHED_DEBUG_REALLOC when the context is created; the models run on
+// several threads, so every context is created while holding this lock and the variable is only
+// changed under it
+static llama_context * init_from_model(llama_model * model, const llama_context_params & cparams, bool realloc_check) {
+    static std::mutex env_mutex;
+    std::lock_guard<std::mutex> lock(env_mutex);
+
+    if (realloc_check) {
+        return llama_init_from_model(model, cparams);
+    }
+
+    const auto set_env = [](const char * value) {
+#ifdef _WIN32
+        _putenv_s("GGML_SCHED_DEBUG_REALLOC", value ? value : "");
+#else
+        if (value) {
+            setenv("GGML_SCHED_DEBUG_REALLOC", value, 1);
+        } else {
+            unsetenv("GGML_SCHED_DEBUG_REALLOC");
+        }
+#endif
+    };
+
+    const char *      prev     = getenv("GGML_SCHED_DEBUG_REALLOC");
+    const bool        prev_set = prev != nullptr;
+    const std::string prev_val = prev_set ? prev : "";
+
+    set_env("0");
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    set_env(prev_set ? prev_val.c_str() : nullptr);
+
+    return ctx;
+}
+
 // fill the buffers of the cache before a restore - a restore that reads cells it never wrote
 // then produces garbage instead of silently passing
-llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill) {
-    llama_context_ptr ctx{llama_init_from_model(model, cparams)};
+llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check) {
+    llama_context_ptr ctx{init_from_model(model, cparams, realloc_check)};
     if (!ctx || fill == 0) {
         return ctx;
     }
@@ -382,8 +445,12 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
     if (opts.type_v != GGML_TYPE_COUNT) {
         cparams.type_v = opts.type_v;
     }
+    if (opts.cb_eval) {
+        cparams.cb_eval           = opts.cb_eval;
+        cparams.cb_eval_user_data = opts.cb_eval_user_data;
+    }
 
-    return init_ctx(model, cparams, opts.fill);
+    return init_ctx(model, cparams, opts.fill, opts.realloc_check);
 }
 
 llama_sampler_ptr make_dist_sampler(uint32_t seed) {
@@ -399,6 +466,11 @@ bool arch_reserves_single_seq(const llama_model * model) {
     const llm_arch arch = llama_arch_from_string(arch_name);
 
     return arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_MINIMAX_01;
+}
+
+bool has_metal_backend() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("MTL");
+    return reg != nullptr && ggml_backend_reg_dev_count(reg) > 0;
 }
 
 //

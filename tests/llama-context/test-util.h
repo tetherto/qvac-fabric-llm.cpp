@@ -89,6 +89,18 @@ bool get_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, std
 // llama_state_seq_set_data_ext, with the length verified
 bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, const std::vector<uint8_t> & state);
 
+// a seq state with the bytes the memory writes itself apart from its tensor values
+struct seq_state {
+    std::vector<uint8_t> meta;
+    std::vector<float>   values;
+};
+
+bool get_seq_state_split(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, seq_state & state);
+
+// the nmse of the values of two seq states, infinite when their metadata or value counts differ. values that are not
+// finite and bitwise equal in both match (rows the state never wrote keep the 0xff fill of the cache buffers)
+double seq_state_nmse(const seq_state & ref, const seq_state & got);
+
 // drop a sequence entirely
 bool seq_rm(llama_context * ctx, llama_seq_id seq_id);
 
@@ -123,9 +135,17 @@ struct ctx_opts {
 
     // a probe that expects the context to be refused should not report it as an error
     bool quiet = false;
+
+    // false creates the context with GGML_SCHED_DEBUG_REALLOC=0, for a case whose re-reserves
+    // depend on the backend
+    bool realloc_check = true;
+
+    // a scheduler eval callback, for a case that inspects the graph nodes (null = none)
+    ggml_backend_sched_eval_callback cb_eval           = nullptr;
+    void *                           cb_eval_user_data = nullptr;
 };
 
-llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill);
+llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check = true);
 llama_context_ptr make_ctx(llama_model * model, const common_params & params, const ctx_opts & opts);
 
 llama_sampler_ptr make_dist_sampler(uint32_t seed);
@@ -135,6 +155,10 @@ llama_sampler_ptr make_dist_sampler(uint32_t seed);
 // when GGML_SCHED_DEBUG_REALLOC is enabled
 // see [TAG_RESERVE_DIAG_DECAY] in llama-context.cpp
 bool arch_reserves_single_seq(const llama_model * model);
+
+// the metal backend reorders each graph for concurrency, and the order depends on the tensor shapes, so a
+// ubatch whose shapes differ from the reserve's can re-reserve at an unchanged graph size
+bool has_metal_backend();
 
 //
 // the state of a single model run, handed to every case

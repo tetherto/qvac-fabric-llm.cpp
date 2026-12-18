@@ -299,6 +299,77 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_PQ2_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_pq2_0 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+#if defined(__ARM_NEON)
+    // same 2-bit codec as Q2_0, one fp16 scale per 128 elements (4 q8_0 sub-blocks)
+    // replicate pattern: each byte repeated 4 times
+    static const uint8_t tbl_idx_lo[16] = {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3};
+    static const uint8_t tbl_idx_hi[16] = {4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7};
+    // right-shift amounts: 0,2,4,6 repeated for each group of 4
+    static const int8_t shift_vals[16] = {0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6};
+
+    const uint8x16_t idx_lo  = vld1q_u8(tbl_idx_lo);
+    const uint8x16_t idx_hi  = vld1q_u8(tbl_idx_hi);
+    const int8x16_t  shifts  = vld1q_s8(shift_vals);
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const int8x16_t  one     = vdupq_n_s8(1);
+
+    float32x4_t sumv = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < nb; i++) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        for (int k = 0; k < 4; k++) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + k];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+
+            const uint8x8_t raw = vld1_u8(&x[i].qs[k * 8]);
+            const uint8x16_t raw16 = vcombine_u8(raw, raw);
+
+            uint8x16_t bytes0 = ggml_vqtbl1q_u8(raw16, idx_lo);
+            int8x16_t qv0 = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes0, shifts), mask2)),
+                one);
+
+            uint8x16_t bytes1 = ggml_vqtbl1q_u8(raw16, idx_hi);
+            int8x16_t qv1 = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes1, shifts), mask2)),
+                one);
+
+            const int8x16_t y0 = vld1q_s8(yb->qs);
+            const int8x16_t y1 = vld1q_s8(yb->qs + 16);
+
+            int32x4_t p0 = ggml_vdotq_s32(vdupq_n_s32(0), qv0, y0);
+            int32x4_t p1 = ggml_vdotq_s32(p0, qv1, y1);
+
+            sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), d0 * d1);
+        }
+    }
+
+    sumf = vaddvq_f32(sumv);
+#else
+    ggml_vec_dot_pq2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+    return;
+#endif
+
+    *s = sumf;
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -1913,6 +1984,14 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     UNUSED(nb);
     ggml_vec_dot_tq2_0_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
+}
+
+void ggml_vec_dot_tq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_tq2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+}
+
+void ggml_vec_dot_tq2_0_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_tq2_0_q8_1_generic(n, s, bs, vx, bx, vy, by, nrc);
 }
 
 void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -3922,6 +4001,70 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
     ggml_vec_dot_iq2_xxs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+static inline void ggml_vec_dot_iq2_xxs_q8_K_grouped(int n, float * s, const void * vx, const void * const * vy, int n_cols) {
+    assert(n % QK_K == 0);
+    const block_iq2_xxs * x = vx;
+    float result[4] = { 0 };
+
+    for (int i = 0; i < n / QK_K; ++i) {
+        float sums[4][2] = { { 0 } };
+        const uint16_t * q2 = x[i].qs;
+        for (int k = 0; k < QK_K / 32; k += 2) {
+            uint32_t codes[4];
+            memcpy(codes, q2 + 4 * k, sizeof(codes));
+            ggml_int8x16x4_t weights;
+            float scales[2];
+            for (int group = 0; group < 2; ++group) {
+                const uint8_t * grid = (const uint8_t *) &codes[2 * group];
+                const uint32_t signs = codes[2 * group + 1];
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int j = pair * 2;
+                    const int8x16_t values = vcombine_s8(vld1_s8((const int8_t *) &iq2xxs_grid[grid[j]]),
+                                                        vld1_s8((const int8_t *) &iq2xxs_grid[grid[j + 1]]));
+                    const int8_t * signs0 = keven_signs_q2xs + 8 * ((signs >> (7 * j)) & 127);
+                    const int8_t * signs1 = keven_signs_q2xs + 8 * ((signs >> (7 * (j + 1))) & 127);
+                    const int8x16_t multipliers = vcombine_s8(vld1_s8(signs0), vld1_s8(signs1));
+                    weights.val[2 * group + pair] = vmulq_s8(values, multipliers);
+                }
+                scales[group] = 0.5f + (signs >> 28);
+            }
+
+            for (int col = 0; col < n_cols; ++col) {
+                const block_q8_K * y = vy[col];
+                const ggml_int8x16x4_t activations = ggml_vld1q_s8_x4(y[i].qs + 32 * k);
+                for (int group = 0; group < 2; ++group) {
+                    const int j = 2 * group;
+                    int32x4_t dot = ggml_vdotq_s32(vdupq_n_s32(0), weights.val[j], activations.val[j]);
+                    dot = ggml_vdotq_s32(dot, weights.val[j + 1], activations.val[j + 1]);
+                    sums[col][group] += vaddvq_s32(dot) * scales[group];
+                }
+            }
+        }
+        for (int col = 0; col < n_cols; ++col) {
+            const block_q8_K * y = vy[col];
+            const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+            result[col] += d * (sums[col][0] + sums[col][1]);
+        }
+    }
+    for (int col = 0; col < n_cols; ++col) {
+        s[col] = 0.25f * result[col];
+    }
+}
+
+void ggml_vec_dot_iq2_xxs_q8_K_pair(int n, float * s0, float * s1, const void * vx, const void * vy0, const void * vy1) {
+    const void * vy[2] = { vy0, vy1 };
+    float result[2];
+    ggml_vec_dot_iq2_xxs_q8_K_grouped(n, result, vx, vy, 2);
+    *s0 = result[0];
+    *s1 = result[1];
+}
+
+void ggml_vec_dot_iq2_xxs_q8_K_quad(int n, float s[4], const void * vx, const void * const vy[4]) {
+    ggml_vec_dot_iq2_xxs_q8_K_grouped(n, s, vx, vy, 4);
+}
+#endif
 
 void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);

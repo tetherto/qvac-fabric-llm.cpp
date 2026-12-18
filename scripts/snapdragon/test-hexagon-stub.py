@@ -214,9 +214,10 @@ def suite_archs(bin_dir: Path, arch_filter: Optional[str], verbose: bool) -> Tup
         return True, f"{n_executed} arch configs ran cleanly"
 
     arch_regex = "^(" + "|".join(re.escape(a) for a in archs_to_check) + ")$"
+    # LLAMA_RS_RAGGED=0: the ragged ubatch check asks for SSM_CONV_RAGGED, which HTP0 rejects, and then uses the same graph
     rc, out = run_cmd(
         [arch_bin, "-b", "HTP0", "-a", arch_regex, "-v", "5"],
-        env_overrides={"GGML_HEXAGON_VERBOSE": "1"},
+        env_overrides={"GGML_HEXAGON_VERBOSE": "1", "LLAMA_RS_RAGGED": "0"},
         timeout=300,
     )
     err = check_no_crash(rc, out, allow_rc1=True)
@@ -274,7 +275,8 @@ def suite_ops_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     op_filter = "RMS_NORM_MUL|NORM_MUL_ADD|ADD_RMS_NORM|MUL_MAT_ADD|MUL_MAT_ID_FUSION|UNARY_SCALE|ADD_UNARY_MUL|FUSION"
     cmd = [ops_bin, "test", "-b", "HTP0", "-o", op_filter]
 
-    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=300)
+    # the downstream fusion cases take about 2.4x the upstream time on 4 cores
+    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=900)
     err = check_no_crash(rc, out, allow_rc1=True)
     if err:
         return False, f"test-backend-ops fusion run failed: {err}\n{out[-2000:]}"

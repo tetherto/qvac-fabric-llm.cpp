@@ -31,8 +31,12 @@ cache-mode: none
 permissions:
   contents: read
 
+# QVAC divergence from upstream: dedupe per PR and per branch, so a re-push or
+# re-dispatch supersedes the in-flight run. The default branch deliberately
+# keeps upstream's run_id behaviour — master pushes must not cancel each other,
+# or a merged commit can end with no CI verdict. See QVAC-24627.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -48,7 +52,7 @@ jobs:
     strategy:
       matrix:
         rocm_version: ['7.2.4']
-    runs-on: [self-hosted, Linux, devlab-dispatch]
+    runs-on: ubuntu-22.04
     container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
     env:
       HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908
@@ -64,6 +68,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 2
+
+      - name: Setup Node.js (build the embedded web UI from source)
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          check-latest: true
 
       # The first parent of the tested merge commit is the exact baseline.
       - name: Get baseline SHA

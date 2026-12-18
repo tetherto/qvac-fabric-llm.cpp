@@ -23,6 +23,10 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     add_definitions(/MP)
 endif()
 
+# Add options to disable cooperative matrix support
+option(GGML_VULKAN_DISABLE_COOPMAT "Disable VK_KHR_cooperative_matrix support" OFF)
+option(GGML_VULKAN_DISABLE_COOPMAT2 "Disable VK_NV_cooperative_matrix2 support" OFF)
+
 function(detect_host_compiler)
     if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
         find_program(HOST_C_COMPILER NAMES cl gcc clang NO_CMAKE_FIND_ROOT_PATH)
@@ -52,7 +56,39 @@ set_target_properties(ggml-vulkan PROPERTIES
                       VISIBILITY_INLINES_HIDDEN ON)
 
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
-target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(ggml-vulkan
+    PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ../../../vendor
+
+)
+if (ANDROID)
+    # The Android NDK ships only the C Vulkan headers (vulkan/vulkan.h). The
+    # ggml Vulkan backend additionally needs the C++ bindings
+    # (vulkan/vulkan.hpp), which the NDK does not provide. Fetch a pinned,
+    # header-only copy so the Android Vulkan build works out of the box.
+    include(FetchContent)
+    # SOURCE_SUBDIR points at a directory without a CMakeLists.txt so that
+    # FetchContent only downloads the headers and does NOT add_subdirectory()
+    # their project (Vulkan-Headers would otherwise re-declare the
+    # Vulkan::Headers target already created by find_package(Vulkan)).
+    FetchContent_Declare(
+        vulkan_headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        vulkan-sdk-1.4.350.1
+        GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  headers-only-no-build
+    )
+    FetchContent_MakeAvailable(vulkan_headers)
+    # The NDK has no spirv/unified1/spirv.hpp either. Use the copy of the pinned Shaderc build, also with GGML_VULKAN_SHADERC_SHARED.
+    target_include_directories(ggml-vulkan PRIVATE
+        "${vulkan_headers_SOURCE_DIR}/include"
+        $<TARGET_PROPERTY:ggml-vulkan::shaderc,INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
+
+if (FORCE_GGML_VK_PERF_LOGGER)
+  add_compile_definitions(FORCE_GGML_VK_PERF_LOGGER)
+endif()
 
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
@@ -61,9 +97,24 @@ if (GGML_VULKAN_CHECK_RESULTS)
     target_link_libraries(ggml-vulkan PRIVATE ggml-cpu)
 endif()
 
+if (GGML_VULKAN_DISABLE_COOPMAT)
+    message(STATUS "VK_KHR_cooperative_matrix support disabled by GGML_VULKAN_DISABLE_COOPMAT")
+    add_compile_definitions(GGML_VULKAN_DISABLE_COOPMAT)
+endif()
+
+if (GGML_VULKAN_DISABLE_COOPMAT2)
+    message(STATUS "VK_NV_cooperative_matrix2 support disabled by GGML_VULKAN_DISABLE_COOPMAT2")
+    add_compile_definitions(GGML_VULKAN_DISABLE_COOPMAT2)
+endif()
+
 if (GGML_VULKAN_DEBUG)
     add_compile_definitions(GGML_VULKAN_DEBUG)
 endif()
+
+if (GGML_VULKAN_BUILD_ADRENO_SHADERS)
+    add_compile_definitions(GGML_VULKAN_BUILD_ADRENO_SHADERS)
+endif()
+list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -DGGML_VULKAN_BUILD_ADRENO_SHADERS=${GGML_VULKAN_BUILD_ADRENO_SHADERS})
 
 if (GGML_VULKAN_MEMORY_DEBUG)
     add_compile_definitions(GGML_VULKAN_MEMORY_DEBUG)
@@ -157,7 +208,7 @@ add_custom_command(
     VERBATIM)
 
 set(sources "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shader-sources.cpp")
-file(GLOB includes CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.glsl")
+file(GLOB_RECURSE includes CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.glsl")
 add_custom_command(
     OUTPUT ${sources}
     COMMAND ${CMAKE_COMMAND} -DINPUT_DIR=${_ggml_vk_input_dir} -DOUTPUT=${sources}
@@ -178,8 +229,12 @@ if (GGML_VULKAN_SHADERC_SHARED)
     target_link_libraries(ggml-vulkan-shaderc PRIVATE ggml-vulkan::shaderc)
     target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan-shaderc)
     install(TARGETS ggml-vulkan-shaderc EXPORT ggml-vulkan-shaderc-targets)
-    install(EXPORT ggml-vulkan-shaderc-targets NAMESPACE ggml:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ggml)
+    # ggml-config.cmake includes this file from its own directory
+    install(EXPORT ggml-vulkan-shaderc-targets NAMESPACE ggml:: DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/ggml)
 else()
     target_sources(ggml-vulkan PRIVATE ggml-vulkan-shaderc.cpp ${sources})
-    target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan::shaderc)
+    # For a static lib, a plain PRIVATE link leaks the build-only Shaderc target into the installed ggml-targets export and breaks find_package(ggml). The export links the installed archive instead.
+    target_link_libraries(ggml-vulkan PRIVATE
+        $<BUILD_INTERFACE:ggml-vulkan::shaderc>
+        $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/${CMAKE_STATIC_LIBRARY_PREFIX}ggml-vulkan-shaderc-combined${CMAKE_STATIC_LIBRARY_SUFFIX}>)
 endif()

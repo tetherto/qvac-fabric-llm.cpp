@@ -1,0 +1,3 @@
+/start-server.sh text eol=lf
+/start-server.bat text eol=crlf
+/examples/server/frontend-video-cache-default.patch text eol=lf

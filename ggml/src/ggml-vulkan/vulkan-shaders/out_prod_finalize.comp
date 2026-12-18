@@ -1,0 +1,32 @@
+#version 450
+
+// undoes the per-column scaling of out_prod_prep_y; src is the dense temp, or dst itself (in place)
+layout (push_constant) uniform parameter
+{
+    uint rows;
+    uint dst_stride;
+    uint dst_off;
+    uint acc;
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer S {float data_s[];};
+layout (binding = 1) readonly  buffer E {int   data_e[];};
+layout (binding = 2)           buffer D {float data_d[];};
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint j = gl_WorkGroupID.y;
+    if (i >= p.rows) {
+        return;
+    }
+    
+    const float v   = data_s[i + j * p.rows] * ldexp(1.0, -data_e[j]);
+    const uint  idx = p.dst_off + i + j * p.dst_stride;
+    if (p.acc != 0) {
+        data_d[idx] += v;
+    } else {
+        data_d[idx] = v;
+    }
+}

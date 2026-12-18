@@ -22,6 +22,15 @@
  * WARNING: This API is experimental and subject to many BREAKING CHANGES.
  *          Issues related to API usage may receive lower priority support.
  *
+ * WARNING: consumers MUST be rebuilt against these headers on every libmtmd update.
+ *          mtmd_context_params is passed and returned BY VALUE, and fields get appended to
+ *          it, so its size changes without a SOVERSION bump (SOVERSION stays 0 in
+ *          tools/mtmd/CMakeLists.txt). Linking a binary compiled against an older layout
+ *          against a newer libmtmd lets mtmd_context_params_default() write past the
+ *          caller's struct and mtmd_init_from_file() read uninitialized bytes past it.
+ *          Build from source against a pinned commit; do not treat libmtmd as a stable
+ *          drop-in shared object.
+ *
  * For the usage, see an example in mtmd-cli.cpp
  *
  * For contributors:
@@ -133,6 +142,43 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+    const char * backend_device; // optional GPU backend name (e.g. "CUDA", "Metal", "Vulkan"), if null will use env var or default
+
+    // tile encoding mode for multi-tile vision models (Qwen3VL): 0=batched, 1=sequential (default), 2=disabled.
+    // WARNING: the DEFAULT is sequential, but the ZERO value is 0=batched — so a zero-initialized
+    // params struct ({}, memset, calloc) selects BATCHED (the ne[3] one-pass path not yet verified on
+    // all backends), NOT the default. Always initialize via mtmd_context_params_default() (which sets
+    // sequential) or set image_tile_mode explicitly. Values are fixed API (consumers pass "0"/"1"/"2").
+    int image_tile_mode;
+
+    // override preproc_max_tiles from GGUF; -1 or 0 = use model default (4 for Qwen3VL 2B/4B).
+    // Only a positive value is treated as an explicit override, so a zero-initialized struct
+    // keeps the model default instead of forcing single-tile.
+    // needed for 8B+ models whose GGUFs may lack the clip.vision.preproc_max_tiles key
+    int image_max_tiles;
+
+    // override clip.vision.preproc_no_upscale for idefics3-style preprocessing:
+    // -1 = use the GGUF/model default, 0 = force off, 1 = force on.
+    // On: the long side is rounded up to a whole number of slices and capped, rather
+    // than always stretched to the cap. Changes the number of output tokens, so a
+    // checkpoint whose GGUF omits the key needs this set to preprocess correctly.
+    int image_no_upscale;
+
+    // skip loading the audio encoder even when the mmproj declares one. The vision
+    // and audio-generation encoders still load, so mtmd_support_audio() returns false
+    // and audio input is rejected. Use it when the caller never sends audio and wants
+    // the memory back.
+    bool skip_audio;
+
+    // writable directory for the Core ML FFN programs of the vision encoder, NULL disables them.
+    // Only the user may write to it: cached programs are loaded without a check.
+    // Needs a -DLLAMA_COREML=ON build; unsupported encoders keep the normal FFN.
+    const char * coreml_ffn_cache;
+
+    // compiled Qwen3-TTS code predictor (.mlmodelc). NULL reads MTMD_QWEN3TTS_COREML_MODEL;
+    // an empty string disables the sidecar. The sidecar must match the GGUF projector.
+    const char * audio_code_predictor_coreml_model;
+    bool audio_code_predictor_coreml_required; // fail initialization or generation if the sidecar is unavailable
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -146,6 +192,15 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct mtmd_context_params ctx_params);
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
+
+// Set up logging to use llama's logging callback
+// This redirects all mtmd logging through llama's logging system
+// Call this after llama_log_set to ensure mtmd uses the same logging callback
+// Kept for backward compatibility, equivalent to mtmd_log_set()
+// Example:
+//   llama_log_set(my_log_callback, my_user_data);
+//   mtmd_log_set_llama_callback(my_log_callback, my_user_data);
+MTMD_API void mtmd_log_set_llama_callback(ggml_log_callback llama_cb, void * llama_user_data);
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
@@ -218,6 +273,7 @@ MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool merge
 // on a lazy bitmap: the expanded chunks are one video, wrapped by the model's video begin/end tokens
 //                   with MTMD_VIDEO_TEMPLATE_LFM3_OMNI, its audio bitmaps are the pieces of one soundtrack, in order
 MTMD_API void         mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video);
+
 // transcript of an audio bitmap is optional, some TTS models use it to clone the speaker voice more closely (--tts-speaker-text)
 MTMD_API void         mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript);
 
@@ -494,6 +550,19 @@ struct mtmd_gen_audio_info {
 };
 
 MTMD_API struct mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx);
+MTMD_API bool mtmd_gen_audio_supports_instructions(const mtmd_context * ctx);
+MTMD_API bool mtmd_gen_audio_supports_reference_transcript(const mtmd_context * ctx);
+// Maximum mono reference samples at mtmd_get_audio_sample_rate(), or 0 if transcripts are unsupported.
+MTMD_API uint64_t mtmd_gen_audio_reference_max_samples(const mtmd_context * ctx);
+
+enum mtmd_audio_code_predictor_coreml_status {
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF,
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_READY,    // loaded, no prediction yet
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_ACTIVE,   // at least one prediction completed
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_FALLBACK, // unavailable or failed; strict mode stops instead of falling back
+};
+
+MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
 
 // read a named tensor of the gen audio model as F32, returns the element count (0 if not found), out may be null to query the size
 MTMD_API size_t mtmd_gen_audio_read_tensor(mtmd_context * ctx, const char * name, float * out, size_t n_max);
@@ -509,6 +578,8 @@ MTMD_API int32_t mtmd_gen_audio_g2p(const mtmd_context * ctx, const char * word,
 // predefined voice with this name as a voice bitmap, to pass as speaker reference
 // returns nullptr if there is no such voice, the caller must free it
 MTMD_API mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * name);
+// language override of a predefined voice, or nullptr if the voice has none
+MTMD_API const char * mtmd_gen_audio_voice_language(const mtmd_context * ctx, const mtmd_bitmap * voice);
 
 
 enum mtmd_gen_process_type {
@@ -596,6 +667,7 @@ MTMD_API void             mtmd_gen_state_free(mtmd_gen_state * state);
 MTMD_API void             mtmd_gen_state_reset(mtmd_gen_state * state);
 
 // copy the gen-side reference data of the last mtmd_encode_chunk() call into the state (speaker clip or predefined voice)
+// Qwen3-TTS uses the reference to prime the waveform decoder before returning generated audio.
 // returns non-zero if the last encode produced no such data
 MTMD_API int32_t          mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state);
 
