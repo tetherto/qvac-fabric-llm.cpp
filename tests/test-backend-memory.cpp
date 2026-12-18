@@ -246,7 +246,7 @@ void check_copy_prefix_cpu() {
 
 int check_copy_prefix_device() {
     constexpr int capacity = 8;
-    constexpr int width = 32;
+    static constexpr int width = 32;
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 5, nullptr, true}));
     check(cpu && ctx, "copy prefix device probe initialization failed");
