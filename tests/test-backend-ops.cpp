@@ -5453,16 +5453,19 @@ static int64_t backend_fusion_label_count(ggml_backend_t backend, const char * l
     return total;
 }
 
-// GGML_OP_RMS_NORM + GGML_OP_MUL + SILU gate (the gated norm of the gated delta net output)
+// GGML_OP_RMS_NORM + GGML_OP_MUL + SILU or SIGMOID gate (the gated norm of the gated delta net output; qwen4exp: sigmoid)
 struct test_rms_norm_mul_gate : public test_case {
     const std::array<int64_t, 4> ne;
     const bool norm_used; // the weighted norm also feeds the output, so the fusion must not fire
     const int64_t z_offs; // the gate starts this many floats into its buffer
     const int64_t z_pad;  // floats of padding after each gate row
+    const bool sigmoid;   // sigmoid gate instead of silu
+    const int64_t n_qkv;  // > 0: the gate is a per-head view of the last ne[0]*ne[1] columns of a [n_qkv + ne[0]*ne[1], tokens]
+                          // matmul output (two VIEWs, as qwen4exp slices z from its qkvz projection)
 
     // the fused kernel reads float4 gate rows when ne[0] % 4 == 0, so they must be 16-byte aligned
     bool z_misaligned() const {
-        return ne[0] % 4 == 0 && (z_offs % 4 != 0 || z_pad % 4 != 0);
+        return ne[0] % 4 == 0 && (z_offs % 4 != 0 || z_pad % 4 != 0 || n_qkv % 4 != 0);
     }
 
     static constexpr const char * fusion_label = "RMS_NORM+MUL+UNARY+MUL";
@@ -5477,7 +5480,7 @@ struct test_rms_norm_mul_gate : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(ne, norm_used, z_offs, z_pad);
+        return VARS_TO_STR6(ne, norm_used, z_offs, z_pad, sigmoid, n_qkv);
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -5494,8 +5497,9 @@ struct test_rms_norm_mul_gate : public test_case {
         return has_fusion_label && (norm_used || z_misaligned());
     }
 
-    test_rms_norm_mul_gate(std::array<int64_t, 4> ne = {128, 48, 1, 1}, bool norm_used = false, int64_t z_offs = 0, int64_t z_pad = 0)
-        : ne(ne), norm_used(norm_used), z_offs(z_offs), z_pad(z_pad) {}
+    test_rms_norm_mul_gate(std::array<int64_t, 4> ne = {128, 48, 1, 1}, bool norm_used = false, int64_t z_offs = 0, int64_t z_pad = 0,
+            bool sigmoid = false, int64_t n_qkv = 0)
+        : ne(ne), norm_used(norm_used), z_offs(z_offs), z_pad(z_pad), sigmoid(sigmoid), n_qkv(n_qkv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -5505,7 +5509,13 @@ struct test_rms_norm_mul_gate : public test_case {
         ggml_set_name(w, "w");
 
         ggml_tensor * z = nullptr;
-        if (z_offs == 0 && z_pad == 0) {
+        if (n_qkv > 0) {
+            const int64_t n_z = ne[0]*ne[1];
+            ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_qkv + n_z, ne[2]*ne[3]);
+            ggml_set_name(qkvz, "qkvz");
+            ggml_tensor * z2 = ggml_view_2d(ctx, qkvz, n_z, ne[2]*ne[3], qkvz->nb[1], n_qkv*sizeof(float));
+            z = ggml_view_4d(ctx, z2, ne[0], ne[1], ne[2], ne[3], ne[0]*sizeof(float), z2->nb[1], z2->nb[1]*ne[2], 0);
+        } else if (z_offs == 0 && z_pad == 0) {
             z = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         } else {
             const int64_t row = ne[0] + z_pad;
@@ -5517,7 +5527,7 @@ struct test_rms_norm_mul_gate : public test_case {
         ggml_set_name(z, "z");
 
         ggml_tensor * y    = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
-        ggml_tensor * gate = ggml_silu(ctx, z);
+        ggml_tensor * gate = sigmoid ? ggml_sigmoid(ctx, z) : ggml_silu(ctx, z);
         ggml_tensor * out  = ggml_mul(ctx, y, gate);
 
         if (norm_used) {
@@ -6231,9 +6241,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    identity;
     const bool    gated;
     const bool    strided;
+    const bool    norm; // the next mixer's grouped norm reads the combine (qwen4exp): rms_norm(out)*w, added to out
 
-    // the Metal fusion of the sigmoid and the scale into the combine (GGML_METAL_FUSION_HC_POST_GATE)
-    static constexpr const char * fusion_label = "UNARY+SCALE+DSV4_HC_POST";
+    // the Metal fusion of the sigmoid and the scale into the combine (GGML_METAL_FUSION_HC_POST_GATE), and with norm of
+    // the next mixer's norm too (GGML_METAL_FUSION_HC_POST_NORM)
+    const char * fusion_label() const {
+        return norm ? "UNARY+SCALE+DSV4_HC_POST+RMS_NORM+MUL" : "UNARY+SCALE+DSV4_HC_POST";
+    }
 
     mutable bool has_fusion_label = false;
 
@@ -6243,7 +6257,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, strided);
+        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, strided) + (norm ? ",norm=1" : "");
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain; strided: the raw post
@@ -6251,15 +6265,16 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     bool run_whole_graph() override { return gated; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        const int64_t count = backend_fusion_label_count(backend, fusion_label());
         has_fusion_label = count >= 0;
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion() override { return has_fusion_label && gated; }
+    bool expect_fusion() override { return has_fusion_label && gated && (!norm || identity); }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool strided = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), strided(strided) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool strided = false,
+            bool norm = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), strided(strided), norm(norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -6287,6 +6302,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
         out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
         ggml_set_name(out, "out");
+
+        if (norm) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_set_name(w, "w_norm");
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), w);
+            out = ggml_add(ctx, out, xn);
+            ggml_set_name(out, "out_norm");
+        }
         return out;
     }
 };
@@ -8578,10 +8601,70 @@ struct test_ssm_conv_state : public test_case {
 // row k*cells + c. the graph has the order the Metal graph optimize gives the model graphs (the concat and the SET_ROWS
 // next to the conv, see test-metal-graph-optimize), which the compare here does not run
 // the tail of the qwen4exp hyper-connection mixer: SCALE of the down rows, SILU of the first 256, the up projection to
-// hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM)
+// GGML_OP_GLU (swiglu of one [gate | up] tensor) + GGML_OP_MUL_MAT, as qwen4exp's shared expert: the merged gate/up
+// projection's rows, then the down projection [k -> m] (GGML_METAL_FUSION_GLU_MUL_MAT). glu_out: the GLU output is a
+// graph output too, so it must stay unfused
+struct test_swiglu_merged_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t m, n, k;
+    const bool glu_out;
+
+    static constexpr const char * fusion_label = "GLU+MUL_MAT";
+
+    mutable bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SWIGLU_MERGED_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, m, n, k, glu_out);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    // Metal: q8_0 on the per-block few-row MMA kernel, which takes 2-8 src1 rows on every GPU family
+    bool expect_fusion()    override { return has_fusion_label && type == GGML_TYPE_Q8_0 && !glu_out && n >= 2 && n <= 8; }
+    bool expect_no_fusion() override { return has_fusion_label && (glu_out || n < 2 || type != GGML_TYPE_Q8_0); }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_swiglu_merged_mul_mat(ggml_type type = GGML_TYPE_Q8_0, int64_t m = 2048, int64_t n = 8, int64_t k = 512, bool glu_out = false)
+        : type(type), m(m), n(n), k(k), glu_out(glu_out) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*k, n);
+        ggml_set_name(gu, "gate_up");
+
+        ggml_tensor * g = ggml_swiglu(ctx, gu);
+        ggml_set_name(g, "glu");
+        if (glu_out) {
+            ggml_set_output(g);
+        }
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_set_name(w, "w_down");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, w, g);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM). with down, r is the down projection of the
+// mixer [hc*n_embd -> 256 + hc] of a normed input, as qwen4exp builds it (GGML_METAL_FUSION_HC_MIX: in K slices)
 struct test_hc_pre_mm : public test_case {
     const ggml_type type;
     const int64_t n_embd, hc, n_t;
+    const bool down;
 
     mutable bool has_fusion_label = false;
 
@@ -8596,28 +8679,44 @@ struct test_hc_pre_mm : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, n_embd, hc, n_t);
+        return VARS_TO_STR4(type, n_embd, hc, n_t) + (down ? ",down=1" : "");
     }
 
+    // the tail fused alone or with the down projection
     uint64_t fusion_count(ggml_backend_t backend) override {
         const int64_t count = backend_fusion_label_count(backend, "SCALE+UNARY+MUL_MAT+DSV4_HC_PRE");
+        const int64_t mix   = backend_fusion_label_count(backend, "MUL_MAT+SCALE+UNARY+MUL_MAT+DSV4_HC_PRE");
         has_fusion_label = count >= 0;
-        return has_fusion_label ? (uint64_t) count : 0;
+        return has_fusion_label ? (uint64_t) count + (uint64_t) std::max<int64_t>(mix, 0) : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label && n_t <= 8; }
-    bool expect_no_fusion() override { return has_fusion_label && n_t >  8; }
+    // 4 streams fuse to 32 tokens (Metal: on the matrix units), others to 8
+    int64_t max_fused() const { return hc == 4 && n_embd % 8 == 0 ? 32 : 8; }
 
-    // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT
-    double max_nmse_err() override { return 5e-4; }
+    bool expect_fusion()    override { return has_fusion_label && n_t <= max_fused(); }
+    bool expect_no_fusion() override { return has_fusion_label && n_t >  max_fused(); }
 
-    test_hc_pre_mm(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t hc = 4, int64_t n_t = 8)
-        : type(type), n_embd(n_embd), hc(hc), n_t(n_t) {}
+    // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT (with the down
+    // projection, twice). Vulkan sums a q8_0 mat-mul of more than 8 tokens in f16 on devices without cooperative
+    // matrices (MoltenVK): over the hc*n_embd = 8192 of the down projection, 1.4-1.6e-3
+    double max_nmse_err() override { return down ? (type == GGML_TYPE_Q8_0 ? 3e-3 : 1e-3) : 5e-4; }
+
+    test_hc_pre_mm(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t hc = 4, int64_t n_t = 8, bool down = false)
+        : type(type), n_embd(n_embd), hc(hc), n_t(n_t), down(down) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_lo = 256;
 
-        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        ggml_tensor * r = nullptr;
+        if (down) {
+            ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, n_t);
+            ggml_set_name(xn, "xn");
+            ggml_tensor * wd = ggml_new_tensor_2d(ctx, type, hc*n_embd, n_lo + hc);
+            ggml_set_name(wd, "w_down");
+            r = ggml_mul_mat(ctx, wd, xn);
+        } else {
+            r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        }
         ggml_set_name(r, "r");
         ggml_tensor * sc = ggml_scale(ctx, r, 1.0f/(float) hc);
         ggml_set_name(sc, "sc");
@@ -12529,6 +12628,7 @@ enum class mmid_repack_variant {
     glu_stacked, // gate_up MUL_MAT_ID, the gate and up halves as views, SWIGLU (Qwen4-35B-A3B's ffn_gate_up_exps)
     glu_split,   // gate and up MUL_MAT_IDs of two weights, SWIGLU
     mul,         // MUL_MAT_ID times the routing weights
+    glu_split_down, // glu_split, then the down MUL_MAT_ID of the same ids, routed by an argsort's top k (a MoE FFN)
 };
 
 static const char * mmid_repack_variant_name(mmid_repack_variant v) {
@@ -12537,6 +12637,7 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_stacked: return "glu_stacked";
         case mmid_repack_variant::glu_split:   return "glu_split";
         case mmid_repack_variant::mul:         return "mul";
+        case mmid_repack_variant::glu_split_down: return "glu_split_down";
     }
     return "?";
 }
@@ -12578,6 +12679,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_stacked: return { "MUL_MAT_ID+GLU", "MUL_MAT_ID+VIEW+VIEW+GLU" };
             case mmid_repack_variant::glu_split:   return { "MUL_MAT_ID+MUL_MAT_ID+GLU" };
             case mmid_repack_variant::mul:         return { "MUL_MAT_ID+MUL" };
+            case mmid_repack_variant::glu_split_down: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
             default:                               return {};
         }
     }
@@ -12611,11 +12713,20 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         ggml_tensor * as = ggml_new_tensor_3d(ctx_weights, type_a, k, glu_stacked ? 2*m : m, n_mats);
         ggml_set_name(as, "as");
 
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
-        ggml_set_name(ids, "ids");
-        if (n_used != n_mats) {
-            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
-            ggml_set_name(ids, "view_of_ids");
+        ggml_tensor * ids = nullptr;
+        if (variant == mmid_repack_variant::glu_split_down) {
+            // the experts of a router: never -1, so the sorted kernels skip their zeroing
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mats, n);
+            ggml_set_name(logits, "logits");
+            ids = ggml_argsort_top_k(ctx, logits, n_used);
+            ggml_set_name(ids, "ids_top_k");
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            if (n_used != n_mats) {
+                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+                ggml_set_name(ids, "view_of_ids");
+            }
         }
 
         ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
@@ -12643,6 +12754,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
                     ggml_set_name(w, "w");
                     out = ggml_mul(ctx, out, w);
+                } break;
+            case mmid_repack_variant::glu_split_down:
+                {
+                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+                    ggml_set_name(as_up, "as_up");
+                    out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_mats);
+                    ggml_set_name(as_down, "as_down");
+                    out = ggml_mul_mat_id(ctx, as_down, out, ids);
                 } break;
         }
         ggml_set_name(out, "out");
@@ -15340,7 +15460,9 @@ struct test_rms_norm_mul_mv_glu : public test_case {
 
 // RMS_NORM + MUL (weight) + ROPE over the full row width, as the per-head Q/K norms of Qwen3, optionally followed by
 // SET_ROWS of the rotated rows into a cache through a 2D view, as the K-cache write. a backend may fuse the chain;
-// n_dims < ne0 (partial rotation) and extra_use (the normalized rows have another consumer) must keep it unfused
+// n_dims < ne0 (partial rotation) and extra_use (the normalized rows have another consumer) must keep it unfused.
+// MROPE/IMROPE modes take four positions per token and rotate the first n_dims (qwen4exp: IMROPE, 64 of 256 dims);
+// strided reads the rows as the first half of rows twice as long, as qwen4exp's Q interleaved with its gate
 struct test_rms_norm_rope : public test_case {
     const int64_t ne0;      // row width (head dim)
     const int64_t n_head;
@@ -15353,12 +15475,41 @@ struct test_rms_norm_rope : public test_case {
     const float ext_factor;
     const int n_dims;
     const bool extra_use;
+    const bool strided;
 
     static constexpr int64_t n_rows_dst = 64;
     static constexpr int     n_ctx      = 4096;
 
+    bool multi() const {
+        return mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    }
+
+    // the multi-section chains a backend that reports fusion labels must fuse (Metal: rows a multiple of 32 up to 256
+    // wide, n_dims 64, 128 or 256) or keep unfused; the other modes are not checked
+    static constexpr const char * fusion_label = "RMS_NORM+MUL+ROPE";
+
+    mutable bool has_fusion_label = false;
+
+    bool multi_fusable() const {
+        return ne0 % 32 == 0 && ne0 <= 256 && (n_dims == 64 || n_dims == 128 || n_dims == 256) && !extra_use && !set_rows;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label && multi() && multi_fusable();
+    }
+
+    bool expect_no_fusion() override {
+        return has_fusion_label && multi() && !multi_fusable();
+    }
+
     std::string vars() override {
-        return VARS_TO_STR11(ne0, n_head, n_tok, mode, set_rows, type_dst, type_idx, freq, ext_factor, n_dims, extra_use);
+        return VARS_TO_STR12(ne0, n_head, n_tok, mode, set_rows, type_dst, type_idx, freq, ext_factor, n_dims, extra_use, strided);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -15374,16 +15525,23 @@ struct test_rms_norm_rope : public test_case {
 
     test_rms_norm_rope(int64_t ne0 = 128, int64_t n_head = 8, int64_t n_tok = 1, int mode = GGML_ROPE_TYPE_NEOX,
             bool set_rows = false, ggml_type type_dst = GGML_TYPE_F16, ggml_type type_idx = GGML_TYPE_I64,
-            bool freq = false, float ext_factor = 0.0f, int n_dims = -1, bool extra_use = false)
+            bool freq = false, float ext_factor = 0.0f, int n_dims = -1, bool extra_use = false, bool strided = false)
         : ne0(ne0), n_head(n_head), n_tok(n_tok), mode(mode), set_rows(set_rows), type_dst(type_dst), type_idx(type_idx),
-          freq(freq), ext_factor(ext_factor), n_dims(n_dims < 0 ? (int) ne0 : n_dims), extra_use(extra_use) {}
+          freq(freq), ext_factor(ext_factor), n_dims(n_dims < 0 ? (int) ne0 : n_dims), extra_use(extra_use), strided(strided) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, n_head, n_tok);
+        ggml_tensor * x = nullptr;
+        if (strided) {
+            ggml_tensor * xg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*ne0*n_head, n_tok);
+            ggml_set_name(xg, "x_gate");
+            x = ggml_view_3d(ctx, xg, ne0, n_head, n_tok, 2*ne0*sizeof(float), xg->nb[1], 0);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, n_head, n_tok);
+        }
         ggml_set_name(x, "x");
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
         ggml_set_name(w, "w");
-        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tok);
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (multi() ? 4 : 1)*n_tok);
         ggml_set_name(pos, "pos");
         ggml_tensor * ff = nullptr;
         if (freq) {
@@ -15392,7 +15550,15 @@ struct test_rms_norm_rope : public test_case {
         }
 
         ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
-        ggml_tensor * out = ggml_rope_ext(ctx, cur, pos, ff, n_dims, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * out = nullptr;
+        if (multi()) {
+            // uneven sections over the n_dims/2 rotation pairs, as qwen4exp's [11, 11, 10, 0] over 32
+            const int np = n_dims/2;
+            int sections[GGML_MROPE_SECTIONS] = { np - 2*(np/3), np/3, np/3, 0 };
+            out = ggml_rope_multi(ctx, cur, pos, ff, n_dims, sections, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        } else {
+            out = ggml_rope_ext(ctx, cur, pos, ff, n_dims, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        }
 
         if (set_rows) {
             ggml_tensor * dst = ggml_new_tensor_2d(ctx, type_dst, ne0*n_head, n_rows_dst);
@@ -19762,6 +19928,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+    // the combine and the next mixer's norm (GGML_METAL_FUSION_HC_POST_NORM): qwen4exp's 2048-wide streams at verify sizes
+    for (int64_t nt : { 1, 8, 32 }) {
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true, true, true));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 3, true, true, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -19993,6 +20165,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 4096, 5, 4, 1, 1, false, false, 0, 0.03f));
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // rows shorter than a simdgroup (Metal: a thread per row), as tree verify gathers single conv columns: 72 of 81 columns
+    // of each of 1024 channels
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  1, 81, 72, 1024, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  3, 40, 300, 3, 2, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  7, 9, 33, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 31, 5, 4, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32,  5, 6, 70, 3, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 8, 5, 4, 1, true));
     // per-expert scales: 128 experts, 8 used, decode to prefill; and wider rows
     for (int64_t tokens : {1, 7, 512}) {
         test_cases.emplace_back(new test_get_rows_repeat(1, 128, 8, tokens));
@@ -21181,6 +21361,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, true));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, false, 1, 0));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 2, 1 }, false, 0, 1));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 2, 1 }, false, 4, 0));       // an aligned VIEW of the gate
+    // qwen4exp: sigmoid gate, read through two VIEWs of the qkvz matmul output (32 heads of 128, verify sizes)
+    for (int64_t nt : { 1, 8, 32 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, nt, 1 }, false, 0, 0, true, 8192));
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 8, 1 }, false, 0, 0, true));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 30, 7, 3, 2 }, false, 0, 0, true, 6));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, 8, 1 }, false, 0, 0, true, 2)); // misaligned: no fusion
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, 8, 1 }, true,  0, 0, true, 8192));
 
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));
@@ -21930,6 +22119,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));  // partial rotation: keep
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, -1, true)); // other use: keep
     }
+    // multi-section modes over the first n_dims: qwen4exp's Q (16 heads, read from rows interleaved with the gate), K (2) and
+    // indexer q (4 x 128), 64 of the dims rotated; full-width and 128-wide rotations, frequency factors, YaRN, and the
+    // shapes that stay unfused (n_dims 32, a row not a multiple of 32, another consumer)
+    for (int mode : {GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE}) {
+        for (int64_t nt : { 1, 8, 32 }) {
+            test_cases.emplace_back(new test_rms_norm_rope(256, 16, nt, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, false, true));
+        }
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 8, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  4, 8, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  3, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 128));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  3, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 256));
+        test_cases.emplace_back(new test_rms_norm_rope(192,  5, 3, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 128, false, true));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, true,  0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 1.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 32));        // keep
+        test_cases.emplace_back(new test_rms_norm_rope(144,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));        // keep
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, true));  // keep
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 192));       // keep: no q3 kernel
+    }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16, 24, 33, 64}) {
@@ -22250,7 +22458,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1152, 256, 1024, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  512, 384, 1024, {2, 3}, {1, 1}));
     }
-
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));
@@ -22617,6 +22824,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_stacked));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, false, 2048, n, 512,  mmid_repack_variant::mul));
     }
+    // gate and up of separate weights with their GLU from the sorted kernel's token counts (Metal: kernel_mul_mm_id_srt_glu
+    // on the devices with the sorted kernel), Qwen4-35B-A3B's shapes
+    for (int64_t n : { 12, 16, 32, 64, 128 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_split));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split));
+    // the whole expert FFN (gate, up, SWIGLU, down) with argsort-routed ids: from 12 tokens one sort of the pairs serves
+    // both sorted passes (Metal GGML_METAL_FUSION_MOE_SRT), below the mat-vec path
+    for (int64_t n : { 5, 12, 16, 33, 64 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split_down));
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
@@ -24471,11 +24690,44 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Qwen4-35B-A3B hyper-connection mixer tail, decode to 32-token verify batches, and past the fused range
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 24, 32, 40}) {
+        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 17, 24, 31, 32, 33, 40}) {
             test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
+        test_cases.emplace_back(new test_hc_pre_mm(t, 80, 4, 11));
+        // the whole mixer after its norm: the down projection in K slices (Metal)
+        for (int64_t n_t : {1, 2, 5, 8, 13, 16, 24, 32, 40}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t, true));
+        }
+        test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
     }
+
+    // q8_0 projections of 2048 or more rows at 16-64 tokens (Metal: kernel_mul_mm_mpp on the matrix units), a partial row tile,
+    // token counts that are not a multiple of 16, and the edges of the range
+    for (int64_t n : {15, 16, 17, 31, 32, 33, 48, 64, 65}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2080, n, 1024, {1, 1}, {1, 1}));
+        // rows not a multiple of 4: an LM head of an odd vocab asked for every draft token's logits
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4098, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2050, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        // a residual add after it (Metal: added in the store, GGML_METAL_FUSION_MUL_MAT_ADD), in place, and over its input
+        for (mul_mat_add_mode mode : { MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_B_INPLACE }) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, n, 4096, mode));
+        }
+        test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4098, n, 2048));
+    }
+
+    // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens
+    for (int64_t n : {1, 2, 5, 8, 13, 16, 24, 32, 48, 64}) {
+        test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, n, 512));
+    }
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, 8, 512, true));
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 96, 3, 256));
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_BF16, 2048, 8, 512));
 
     // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches
     for (int64_t T : {1, 3, 8, 16, 32}) {
@@ -25604,6 +25856,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_tdt_step(1024, 2, 3, 0, 8));
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_SIGLU, GGML_TYPE_F32, { 2048, 139, 1, 1 }, 0, false));
 
+    // Qwen4-35B-A3B dense q8_0 projections at verify sizes: qkvz, ssm_out/wo, q, and the LM head
+    for (int64_t n : {8, 16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {8, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 248320, n, 2048, {1, 1}, {1, 1}));
+    }
+
+    // Qwen4-35B-A3B hyper-connection mixer: the down projection (8192 -> 260: few rows, long K), the up projection and the
+    // fused up + gated stream mean, decode to 32-token verify batches
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 8, 16, 32}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1}));
+        }
+        for (int64_t n_t : {1, 8}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
+        }
+    }
     return test_cases;
 }
 

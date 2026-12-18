@@ -510,7 +510,8 @@ typedef struct {
     uint64_t pe_nb3;
 } ggml_metal_kargs_rope_flux;
 
-// fused RMS_NORM + MUL + ROPE (+ SET_ROWS): the rows are normalized, weighted and rotated over their full width
+// fused RMS_NORM + MUL + ROPE (+ SET_ROWS): the rows are normalized, weighted and rotated over their full width, or for
+// the multi-section modes (kernel_rms_norm_rope_multi) over their first n_dims
 typedef struct {
     int32_t  ne00;     // row width: the norm width and the RoPE dims
     int32_t  ne01;     // rows per token (heads)
@@ -531,6 +532,11 @@ typedef struct {
     bool     src2;     // RoPE frequency factors
     bool     set_rows; // write each token to the dst row given by the indices instead of its own row
     bool     idx_i32;  // the indices are i32, else i64
+    int32_t  n_dims;   // the rotated width (multi-section modes)
+    int32_t  sect_0;   // the multi-section sections
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
 } ggml_metal_kargs_norm_rope;
 
 typedef struct {
@@ -889,6 +895,7 @@ typedef struct {
 // epilogues of the fused rms_norm kernel, with the arithmetic of the unfused kernels
 #define GGML_METAL_NORM_EPI_NONE      0
 #define GGML_METAL_NORM_EPI_SILU_GATE 1 // silu(g)*y (UNARY(SILU) + MUL)
+#define GGML_METAL_NORM_EPI_SIGMOID_GATE 2 // sigmoid(g)*y (UNARY(SIGMOID) + MUL)
 
 // NORM
 // RMS_NORM
@@ -2010,6 +2017,9 @@ typedef struct {
     uint64_t nb_x1;   // hc_pre x [n_embd, hc, n_t] strides
     uint64_t nb_x2;
     uint64_t nb_d1;   // hc_pre output token stride
+    int32_t  nt;      // tokens (kernel_hc_pre_mm_mma; the scalar kernel takes them as a function constant)
+    int32_t  nsplit;  // kernel_hc_pre_mm_mma: the SCALE input is the sum of nsplit K slices of the down projection,
+    uint64_t nb_rs;   // nb_rs bytes apart (GGML_METAL_FUSION_HC_MIX)
 } ggml_metal_kargs_hc_pre_mm;
 
 typedef struct {
@@ -2196,6 +2206,15 @@ typedef struct {
     int32_t syc;
 } ggml_metal_kargs_pad_replicate_1d;
 
+
+// GGML_METAL_FUSION_HC_POST_NORM: the norm of the combine rows, xn = d*rsqrt(mean(d^2) + eps)*w, besides the combine args
+typedef struct {
+    float    eps;
+    uint64_t nb_w1; // stream stride of the [n_embd, hc] weight
+    uint64_t nb_n0; // xn strides
+    uint64_t nb_n1;
+    uint64_t nb_n2;
+} ggml_metal_kargs_hc_post_norm;
 
 // GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
 typedef struct {

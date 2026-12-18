@@ -305,8 +305,9 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_MUL_MAT:
             {
                 ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
-                const bool has_tensor = ggml_metal_device_get_props(ctx_dev)->has_tensor;
-                const size_t extra = ggml_metal_op_mul_mat_extra_splitk(tensor, has_tensor);
+                const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
+                const size_t extra = std::max(ggml_metal_op_mul_mat_extra_splitk(tensor, props->has_tensor),
+                        props->has_simdgroup_mm ? ggml_metal_op_mul_mat_extra_splitk_mma(tensor, props->gpu_family) : 0);
                 if (extra > 0) {
                     res = GGML_PAD(res, 256) + extra;
                 }
@@ -315,6 +316,17 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
                 res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
+            } break;
+        case GGML_OP_GLU:
+            {
+                // a sorted MUL_MAT_ID pair fused with its GLU sorts its pairs into the GLU's buffer
+                // (GGML_METAL_FUSION_MUL_MV_GLU, ggml_metal_op_mul_mat_id_srt_glu). the sizes need the mat-mul's weights
+                // (the number of experts) and ids: an RPC server rebuilds only one level of srcs, so it sees neither
+                const ggml_tensor * mm = tensor->src[0];
+                if (mm && mm->op == GGML_OP_MUL_MAT_ID && mm->src[0] && mm->src[2]) {
+                    res += ggml_metal_op_mul_mat_id_extra_tpe(mm);
+                    res += ggml_metal_op_mul_mat_id_extra_ids(mm);
+                }
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
@@ -1101,6 +1113,14 @@ static void ggml_backend_metal_event_record(ggml_backend_t backend, ggml_backend
 static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
     ggml_metal_event_t ev = (ggml_metal_event_t)event->context;
+
+    // the backends of a device share its queue, which starts command buffers in commit order, and the buffers are
+    // hazard-tracked: the wait is a no-op when the signal is on that queue. a wait command buffer would also make the next
+    // synchronize of this backend wait for the signal, i.e. the host would wait for the work of the other backend, e.g.
+    // in the input copies of the scheduler before the next graph of this backend
+    if (ggml_metal_event_is_ordered(ctx, ev)) {
+        return;
+    }
 
     ggml_metal_event_wait(ctx, ev);
 }
