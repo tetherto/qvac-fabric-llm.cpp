@@ -9525,8 +9525,10 @@ static std::string var_to_str(gdn_cache_state_src src) {
 }
 
 // rec_idx of the deferred gated delta net ops: {pending, read_row, write_row} per seq, with tree the replay path and the
-// parents of the block's tokens after it (random: path rows below K, parents[t] in [-1, t))
-static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending = false);
+// parents of the block's tokens after it (random: path rows below K, parents[t] in [-1, t)). A seq of more than K tokens
+// (n_tok) gets a chain, as llama gives it (a tree verify block holds at most K tokens, see set_input_gdn_deferred)
+static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending = false,
+        int64_t n_tok = 0);
 
 // the ragged rec_idx: the row of gdn_deferred_rec_idx followed by {tok_off, n_tok} of each seq
 static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, const std::vector<int64_t> & seq_lens, int64_t K, bool tree,
@@ -9538,6 +9540,11 @@ static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, cons
     int64_t off = 0;
     for (int64_t s = 0; s < n_seqs; ++s) {
         std::copy_n(base.data() + n_idx*s, n_idx, idx.data() + (n_idx + 2)*s);
+        if (tree && seq_lens[s] > K) {
+            for (int64_t t = 0; t < K; ++t) {
+                idx[(n_idx + 2)*s + 3 + K + t] = (int32_t) t - 1;
+            }
+        }
         idx[(n_idx + 2)*s + n_idx + 0] = (int32_t) off;
         idx[(n_idx + 2)*s + n_idx + 1] = (int32_t) seq_lens[s];
         off += seq_lens[s];
@@ -9546,7 +9553,8 @@ static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, cons
 }
 
 // full_pending: every seq replays all K recorded rows (Metal's verify kernel stages only the first ones)
-static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending) {
+static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending,
+        int64_t n_tok) {
     const int64_t n_idx = tree ? 3 + 2*K : 3;
     std::vector<int32_t> idx(n_idx * n_seqs);
     for (int64_t s = 0; s < n_seqs; ++s) {
@@ -9563,6 +9571,9 @@ static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_s
             }
             for (int64_t t = 0; t < K; ++t) {
                 r[3 + K + t] = t == 0 ? -1 : (int32_t) (rng() % (t + 1)) - 1;
+                if (n_tok > K) {
+                    r[3 + K + t] = (int32_t) t - 1;
+                }
             }
         }
     }
@@ -9813,7 +9824,8 @@ struct test_gated_delta_net_deferred : public test_case {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             } else if (strcmp(t->name, "rec_idx") == 0) {
                 const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
+                    gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -9862,7 +9874,7 @@ struct test_gdn_conv_deferred : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rec_idx") == 0) {
                 const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -12547,6 +12559,28 @@ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = fals
     }
 }
 
+// rows of an f32 activation for the edge cases of a quantization per 32 values (the Metal int8 prompt kernels quantize
+// them per block with a float scale, the CPU's q8_0 vec_dot with a half one): rows of zeros, rows of values below 1e-30
+// (zero after either quantization), rows with an outlier of 64 in one block (larger ones overflow the half GLU rows of the
+// half MoE path that unaligned views take) and blocks of zeros among values. t is a contiguous tensor or view
+static void init_mul_mat_edge_rows(ggml_tensor * t) {
+    GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+    const int64_t ne0 = t->ne[0];
+    std::vector<float> v(ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+        float * row = v.data() + r*ne0;
+        switch (r % 6) {
+            case 0: std::fill(row, row + ne0, 0.0f); break;
+            case 1: for (int64_t i = 0; i < ne0; ++i) { row[i] *= 1e-31f; } break;
+            case 2: row[(r*37) % ne0] = (r & 1) ? 64.0f : -64.0f; break;
+            case 3: for (int64_t i = 0; i < ne0; i += 64) { std::fill(row + i, row + std::min(i + 32, ne0), 0.0f); } break;
+            default: break;
+        }
+    }
+    ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+}
+
 static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = false) {
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
         if (t->type != GGML_TYPE_I32) {
@@ -13078,6 +13112,55 @@ static ggml_backend_buffer_type_t test_metal_repack_buffer_type(ggml_backend_t b
     return nullptr;
 }
 
+// a q8_0 x f32 MUL_MAT with b a view b_offs floats into a larger tensor (not 16-byte aligned for 1-3: the Metal int8 prompt
+// kernel reads it in float4 loads and must leave it to the other kernels) and the edge rows of init_mul_mat_edge_rows
+struct test_mul_mat_q8_b_view : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t b_offs;
+    const bool    edge;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(m, n, k, b_offs, edge);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_q8_b_view(int64_t m, int64_t n, int64_t k, int64_t b_offs, bool edge) :
+        m(m), n(n), k(k), b_offs(b_offs), edge(edge) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n + b_offs);
+        ggml_set_name(base, "b_base");
+        ggml_tensor * b = ggml_view_2d(ctx, base, k, n, k*sizeof(float), b_offs*sizeof(float));
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+        if (edge) {
+            init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
+    }
+};
+
 enum class mmid_repack_variant {
     plain,       // MUL_MAT_ID
     glu_stacked, // gate_up MUL_MAT_ID, the gate and up halves as views, SWIGLU (Qwen4-35B-A3B's ffn_gate_up_exps)
@@ -13110,12 +13193,17 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
 // to 1024 the sorted matrix-unit kernel, more mul_mm_id. m is the rows of one weight (of each half for glu_stacked)
 struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const mmid_repack_variant variant;
+    const bool skew; // glu_split_down: router-like popularity of the experts, the last one always picked (a shared expert)
+    const int64_t b_offs; // b a view this many floats into a larger tensor (an offset not 16-byte aligned for 1-3)
+    const bool edge;      // b rows of zeros, tiny values and outliers (init_mul_mat_edge_rows)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
-                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false) :
-        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant) {}
+                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false,
+                                 int64_t b_offs = 0, bool edge = false) :
+        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
+        b_offs(b_offs), edge(edge) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -13123,7 +13211,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     }
 
     std::string vars() override {
-        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant);
+        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "") +
+            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13207,7 +13296,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             }
         }
 
-        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : ids->ne[0], n);
+        ggml_tensor * b = nullptr;
+        if (b_offs > 0) {
+            const int64_t ne1 = this->b ? 1 : ids->ne[0];
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*ne1*n + b_offs);
+            ggml_set_name(base, "b_base");
+            b = ggml_view_3d(ctx, base, k, ne1, n, k*sizeof(float), k*ne1*sizeof(float), b_offs*sizeof(float));
+        } else {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : ids->ne[0], n);
+        }
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
@@ -13280,11 +13377,30 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
         // valid weights again for the matmul
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+        // b is in the compute context, not the weight one
+        if (edge && ggml_get_tensor(ctx, "b") != nullptr) {
+            init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
 
         // the extra slot is the last expert
         if (ggml_tensor * extra = ggml_get_tensor(ctx, "extra_ids")) {
             std::vector<int32_t> data(ggml_nelements(extra), n_mats);
             ggml_backend_tensor_set(extra, data.data(), 0, ggml_nbytes(extra));
+        }
+        // the top-k of log p_e plus Gumbel noise samples n_used experts in proportion to p_e without replacement:
+        // p_e ~ 1/(rank + 4)^0.9 over a fixed permutation of the routed experts, and the last expert always first
+        ggml_tensor * logits = skew ? ggml_get_tensor(ctx, "logits") : nullptr;
+        if (logits != nullptr) {
+            std::vector<float> v(ggml_nelements(logits));
+            std::mt19937 rng(1234);
+            std::uniform_real_distribution<double> u(1e-12, 1.0);
+            for (int64_t t = 0; t < logits->ne[1]; ++t) {
+                for (int e = 0; e < n_mats; ++e) {
+                    const int rank = (e*97) % (n_mats - 1);
+                    v[t*n_mats + e] = e == n_mats - 1 ? 1e4f : (float) (-0.9*log(rank + 4.0) - log(-log(u(rng))));
+                }
+            }
+            ggml_backend_tensor_set(logits, v.data(), 0, ggml_nbytes(logits));
         }
     }
 
@@ -20471,9 +20587,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : { 1, 8, 32 }) {
         test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true, true, true));
     }
-    // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches and past
+    // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches, and
+    // the prompt-size path past them (a down projection in K slices at every size, partial token groups of the tail)
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65 }) {
+        for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65, 77, 128, 200, 256, 513, 2048 }) {
             test_cases.emplace_back(new test_hc_mix_chain(t, 2048, nt));
         }
     }
@@ -23391,6 +23508,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, n_used, true, 256, n, 512, mmid_repack_variant::glu_split_down_cat));
         }
     }
+    // from 256 tokens on the int8 matrix units (Metal kernel_moe_i8, tiles of 64 pairs): partial and full tiles, the
+    // 257 experts of Qwen4-35B-A3B with router-like picks
+    for (int64_t n : { 256, 300, 1024 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
+    // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
+    // several 128-row tiles, an odd number of blocks never reaches it (k = 96)
+    for (int64_t n : { 256, 300, 1030 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 384, n, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300,   96, {1, 1}, {1, 1}));
+    // the int8 inputs: rows of zeros, tiny values and outliers, b views at aligned and unaligned offsets (the latter keep
+    // the other kernels), dense and MoE
+    for (int64_t b_offs : { 0, 1, 4 }) {
+        test_cases.emplace_back(new test_mul_mat_q8_b_view(384, 300, 2048, b_offs, true));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, 300, 2048, mmid_repack_variant::glu_split_down,
+            false, false, b_offs, true));
+    }
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
@@ -25503,6 +25640,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 3, 2, false, 16, true, true,
             GDN_STATE_SEPARATE, tree, { 4, 16, 1 }, true, 1, true));
     }
+    // prompt-size blocks with K = 16 (Metal: kernel_gated_delta_net_deferred_scan for the seqs of more than K tokens): the
+    // record of the last K tokens, the new base at t_base, partial staged blocks; ragged prompts beside verify blocks
+    // (the cache-fused cases take the gated norm: the test's sum of the cpy and the outputs needs fewer outputs than a state)
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 17, 100, 300 }) {
+            for (int64_t n_seqs : { 1, 2 }) {
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, true, true,
+                    GDN_STATE_IN_PLACE, tree, {}, true));
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, false, true,
+                    GDN_STATE_SEPARATE, tree));
+            }
+        }
+        for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 300, 8, 40, 3 }, { 17, 1 }, { 5, 70 } }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                true, true, GDN_STATE_IN_PLACE, tree, lens, true));
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                false, true, GDN_STATE_SEPARATE, tree, lens));
+        }
+    }
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 1, 1, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 4, 2, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(10240, 128, 32, 8, 1, 8));
@@ -25722,6 +25878,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int n : {1, 4, 8, 16}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
+        }
+    }
+    // Qwen4-35B-A3B's dense q8_0 projections of a 2048-token prompt ubatch
+    for (auto mk : std::vector<std::array<int64_t, 2>>{ {12288, 2048}, {2048, 4096}, {8192, 2048} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 2048, mk[1], {1, 1}, {1, 1}));
+    }
+
+    // Qwen4-35B-A3B MoE experts of a prompt ubatch: gate, up, SWIGLU and down of 9 of 257 experts (Q8_0, Metal repacked),
+    // uniform and router-like (skew) picks
+    for (int n : {64, 128, 256, 512, 1024, 2048}) {
+        for (bool skew : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, skew));
         }
     }
     add_single_query_softmax_tests(test_cases, true);

@@ -151,6 +151,21 @@ struct ggml_metal_depth_mix_nodes {
 
 struct ggml_metal_depth_mix_nodes ggml_metal_fusion_depth_mix_nodes(const struct ggml_tensor * const * nodes, int n);
 
+// the hyper-connection mixer (GGML_METAL_FUSION_HC_MIX): its tail fuses up to this many tokens on the skinny path; past
+// it, from ggml_metal_fusion_hc_mix_big_min_tokens(), the prompt-size path takes the whole mixer
+#define GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA 64
+
+// the devices of the process can run the prompt-size mixer (has_tensor_mmid; called when a Metal device is initialized,
+// all of them must support it).
+// Both the fusion check and the encoder (ggml_metal_op_sk_mix_check) read it through
+// ggml_metal_fusion_hc_mix_big_min_tokens, so a device without it never matches the pattern past
+// GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens
+void ggml_metal_fusion_set_hc_mix_big_supported(bool supported);
+
+// the fewest tokens of a prompt-size mixer: GGML_METAL_HC_MIX_BIG_MINT (65, at least 65); INT64_MAX when
+// GGML_METAL_HC_MIX_BIG=0 or the device does not support it
+int64_t ggml_metal_fusion_hc_mix_big_min_tokens(void);
+
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);

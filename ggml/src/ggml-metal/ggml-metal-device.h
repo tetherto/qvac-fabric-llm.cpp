@@ -159,6 +159,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_del
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_c8_prep(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred(ggml_metal_library_t lib, const struct ggml_tensor * op, bool norm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_verify  (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, bool norm);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_deferred(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
@@ -187,6 +188,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm   
 // the same with src1 taken as tsrc1 (a half copy of an f32 src1, see ggml_metal_op_mul_mat)
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const struct ggml_tensor * op, int nsplit, enum ggml_type tsrc1);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_reduce(ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix_lo           (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm_big       (ggml_metal_library_t lib, enum ggml_type tw, int nf);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add, bool norm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_convrot   (ggml_metal_library_t lib, const struct ggml_tensor * op, const char * stage);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_convrot           (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -437,6 +440,7 @@ struct ggml_metal_device_props {
     bool has_bfloat;
     bool has_tensor;
     bool has_tensor_mmid; // the cooperative tensor layout of kernel_mul_mm_id_grp (checked at init)
+    bool has_tensor_i8;   // the same layout for the int32 destination of an int8 matmul (kernel_moe_i8, checked at init)
     bool use_residency_sets;
     bool use_shared_buffers;
     bool use_repack; // the REPACK buffer type for Q8_0 MUL_MAT_ID weights (see ggml_backend_metal_device_get_preferred_bufts)

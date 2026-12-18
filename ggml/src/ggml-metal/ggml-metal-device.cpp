@@ -1,5 +1,6 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
+#include "ggml-metal-fusion.h"
 
 #include "ggml-metal-impl.h"
 #include "ggml-metal-tuning.h"
@@ -44,6 +45,9 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
     if (devs[device] == nullptr) {
         GGML_LOG_INFO("ggml_metal_device_get: initialising device %d (this triggers a single newLibraryWithSource compile)\n", device);
         devs[device].reset(ggml_metal_device_init(device, n_devices));
+        if (devs[device] != nullptr) {
+            ggml_metal_fusion_set_hc_mix_big_supported(ggml_metal_device_get_props(devs[device].get())->has_tensor_mmid);
+        }
     }
 
     return devs[device].get();
@@ -1081,6 +1085,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char base[256];
+    char name[256];
+
+    const int K = ggml_get_op_params_i32(op, 0);
+
+    snprintf(base, 256, "kernel_gated_delta_net_deferred_scan_128");
+    snprintf(name, 256, "%s_K=%d", base, K);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, K, FC_GATED_DELTA_NET_DEFERRED + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg = 4;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_c8_prep(ggml_metal_library_t lib) {
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_c8_prep");
     if (!res.pipeline) {
@@ -1702,6 +1731,16 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_or_compile(ggml_me
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_reduce(ggml_metal_library_t lib) {
     return ggml_metal_library_get_or_compile(lib, "kernel_mul_mm_splitk_reduce");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_mix_lo(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_or_compile(lib, "kernel_hc_mix_lo");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm_big(ggml_metal_library_t lib, ggml_type tw, int nf) {
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_hc_pre_mm_big_%s_f%d", ggml_type_name(tw), nf);
+    return ggml_metal_library_get_or_compile(lib, name);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_convrot(ggml_metal_library_t lib, const ggml_tensor * op, const char * stage) {

@@ -1359,8 +1359,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
 
                 // kernel_mul_mm_id_grp writes and reads the elements of its 16 x 32 x 32 matmul cooperative tensors by the
-                // layout below, which is implementation defined: run a probe of it and use the kernel only if it matches
+                // layout below, which is implementation defined: run a probe of it and use the kernel only if it matches. The
+                // int8 kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0) read the int32 destination of an int8 x int8 matmul by
+                // the same layout: probed apart (has_tensor_i8)
                 dev->props.has_tensor_mmid = false;
+                dev->props.has_tensor_i8   = false;
                 if (dev->props.has_tensor && getenv("GGML_METAL_TENSOR_MMID_DISABLE") == NULL) {
                     const char * src_coop = "\n"
                         "#include <metal_stdlib> \n"
@@ -1384,6 +1387,13 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         "    probe_dump(cL, out, 0, l); \n"
                         "    probe_dump(cR, out, 1, l); \n"
                         "    probe_dump(cT, out, 2, l); \n"
+                        "    threadgroup int8_t ta[16*32]; \n"
+                        "    threadgroup int8_t tw[32*32]; \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(ta, dextents<int32_t, 2>(32, 16)); \n"
+                        "    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tW(tw, dextents<int32_t, 2>(32, 32)); \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroup> mi; \n"
+                        "    auto cI = mi.get_destination_cooperative_tensor<decltype(tA), decltype(tW), int32_t>(); \n"
+                        "    probe_dump(cI, out, 3, l); \n"
                         "}";
 
                     ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_coop, false);
@@ -1391,7 +1401,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                         struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_coop_layout", "probe_coop_layout", nil);
                         if (ppl.pipeline) {
                             @autoreleasepool {
-                                const size_t n = 3*32*65;
+                                const size_t n = 4*32*65;
                                 id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:n*sizeof(int32_t) options:MTLResourceStorageModeShared];
                                 id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
                                 id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoder];
@@ -1425,9 +1435,27 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                                     }
                                 }
 
+                                // the int32 destination of the int8 matmul: element i of lane l at column x + 16*(i/8) + i%4,
+                                // row y + 8*((i/4)%2), x and y as m0 and kb above
+                                bool ok_i8 = ok;
+                                for (int l = 0; ok_i8 && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * I = out + (3*32 + l)*65;
+
+                                    ok_i8 = I[0] == 16;
+                                    for (int i = 0; ok_i8 && i < 16; ++i) {
+                                        ok_i8 = I[1 + 2*i] == kb + i%4 + 16*(i/8) && I[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                }
+
                                 dev->props.has_tensor_mmid = ok;
+                                dev->props.has_tensor_i8   = ok_i8;
                                 if (!ok) {
                                     GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
+                                } else if (!ok_i8) {
+                                    GGML_LOG_INFO("%s: int8 matmul2d destination layout differs from the expected one - the int8 prompt kernels are disabled\n", __func__);
                                 }
 
                                 [buf release];
@@ -2633,6 +2661,7 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
     dev->props.has_tensor      = false;
     dev->props.has_tensor_mmid = false;
+    dev->props.has_tensor_i8   = false;
     dev->props.use_repack      = false;
 
     ggml_metal_set_tensor_mmid(false);

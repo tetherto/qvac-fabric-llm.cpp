@@ -1007,6 +1007,16 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(sched.get(), cparams.prefetch_weights);
 
+    // with the graph cache, the cached schedulers run the small ubatches and this one the prompt ubatches: a prompt shorter
+    // than the reserved ubatch is planned anew, not run at the reserve graph's offsets (1k-token Qwen4-35B-A3B prompt on an
+    // M5 Ultra: 152.4 -> 149.0 ms). LLAMA_GRAPH_REPLAN_SHRINK=0 turns it off
+    static const bool replan_shrink = [] {
+        const char * e = getenv("LLAMA_GRAPH_REPLAN_SHRINK");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    ggml_backend_sched_set_replan_shrink(sched.get(), replan_shrink && graph_cache_tokens > 0 && !cparams.pipeline_parallel &&
+            !cparams.training && !graph_reuse_disable);
+
     sched_params_cur = params;
 }
 
@@ -4142,6 +4152,8 @@ llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ub
     if (!ggml_backend_sched_share_compute_buffers(e.sched.get(), sched.get())) {
         LLAMA_LOG_WARN("%s: the compute buffers cannot be shared, not caching graphs\n", __func__);
         graph_cache_tokens = 0;
+        // the main scheduler runs all ubatches now, see sched_new
+        ggml_backend_sched_set_replan_shrink(sched.get(), false);
         return nullptr;
     }
 

@@ -523,6 +523,15 @@ struct ggml_gallocr {
     struct ggml_cgraph * deps_graph;
     struct alloc_deps deps;
     struct alloc_deps planned_deps;
+    // called before a buffer is freed or replaced [ggml_gallocr_set_sync_callback]
+    void (*sync_cb)(ggml_backend_buffer_type_t buft, void * user_data);
+    void * sync_cb_user_data;
+
+    // plan a graph anew when it needs much less than its plan [ggml_gallocr_set_replan_shrink]
+    bool replan_shrink;
+    bool plan_shrunk;         // the plan in effect was made for a graph that shrank below the previous plan
+    bool shrink_pending;      // the last needs_realloc asked for such a plan
+    bool last_realloc_replan; // the last needs_realloc came from the shrink policy [ggml_gallocr_last_realloc_replan]
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -587,6 +596,15 @@ static void ggml_gallocr_shared_buffers_unref(struct ggml_gallocr_shared_buffers
 
     free(shared->buffers);
     free(shared);
+}
+
+void ggml_gallocr_set_sync_callback(ggml_gallocr_t galloc, void (*cb)(ggml_backend_buffer_type_t buft, void * user_data), void * user_data) {
+    galloc->sync_cb           = cb;
+    galloc->sync_cb_user_data = user_data;
+}
+
+void ggml_gallocr_set_replan_shrink(ggml_gallocr_t galloc, bool enabled) {
+    galloc->replan_shrink = enabled;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -1262,6 +1280,24 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
+    // a computation in flight may still use the buffers replaced below: the ones that grow, or every one when this
+    // allocator detaches from shared buffers (freed with the last reference)
+    if (galloc->sync_cb != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            bool seen = galloc->buffers[i] == NULL;
+            for (int j = 0; j < i && !seen; j++) {
+                seen = galloc->buf_tallocs[j] == galloc->buf_tallocs[i];
+            }
+            bool grows = galloc->shared_buffers != NULL;
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && !seen && !grows; c++) {
+                grows = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+            }
+            if (!seen && grows) {
+                galloc->sync_cb(galloc->bufts[i], galloc->sync_cb_user_data);
+            }
+        }
+    }
+
     // Never resize storage still referenced by another gallocr.
     if (galloc->shared_buffers != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
         GGML_LOG_DEBUG("%s: detaching shared compute buffers for a larger reservation\n", __func__);
@@ -1340,7 +1376,12 @@ void ggml_gallocr_reserve_n_size(
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    const bool ok = ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    if (ok) {
+        galloc->plan_shrunk = galloc->shrink_pending;
+    }
+    galloc->shrink_pending = false;
+    return ok;
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
@@ -1420,7 +1461,10 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
-static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+// the least a graph must need below its plan to be planned anew [ggml_gallocr_set_replan_shrink]
+#define GGML_GALLOCR_REPLAN_SHRINK_MIN ((size_t) 64*1024*1024)
+
+static bool ggml_gallocr_needs_realloc_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool * shrink) {
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1435,6 +1479,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         return true;
     }
 
+    // the bytes the plan holds for the nodes the graph allocates, and the bytes they need
+    size_t planned = 0;
+    size_t needed  = 0;
+
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
@@ -1444,6 +1492,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
             return true;
+        }
+
+        if (galloc->replan_shrink && !node->data && !node->view_src) {
+            planned += node_alloc->dst.size_max;
+            needed  += ggml_backend_buft_get_alloc_size(galloc->bufts[node_alloc->dst.buffer_id], node);
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1472,7 +1525,30 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         }
     }
 
+    // a graph that needs much less than its plan, such as a prompt shorter than the ubatch the buffers were reserved
+    // for, would run at the offsets planned for the larger graph, its tensors spread over memory sized for that one
+    if (galloc->replan_shrink && needed < planned - planned/4 && planned - needed >= GGML_GALLOCR_REPLAN_SHRINK_MIN) {
+#ifndef NDEBUG
+        GGML_LOG_DEBUG("%s: the graph needs %zu of the %zu bytes of its plan\n", __func__, needed, planned);
+#endif
+        *shrink = true;
+        return true;
+    }
+
     return false;
+}
+
+static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    bool shrink = false;
+    const bool res = ggml_gallocr_needs_realloc_impl(galloc, graph, &shrink);
+    // a shrink re-plan, and the re-plan of a larger graph after one, are the policy's, not a reservation that fell short
+    galloc->shrink_pending      = res && shrink;
+    galloc->last_realloc_replan = res && (shrink || galloc->plan_shrunk);
+    return res;
+}
+
+bool ggml_gallocr_last_realloc_replan(ggml_gallocr_t galloc) {
+    return galloc->last_realloc_replan;
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {

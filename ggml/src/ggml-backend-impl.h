@@ -114,6 +114,25 @@ extern "C" {
 #endif
     void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
 
+    // called before the allocator frees or replaces a buffer, which a computation in flight may still use
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    void ggml_gallocr_set_sync_callback(struct ggml_gallocr * galloc, void (*cb)(ggml_backend_buffer_type_t buft, void * user_data), void * user_data);
+
+    // plan a graph anew when it needs much less than the plan in effect, which it would otherwise run in
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    void ggml_gallocr_set_replan_shrink(struct ggml_gallocr * galloc, bool enabled);
+
+    // the last reallocation check asked for a new plan because of the shrink policy: a graph that needs much less than the
+    // plan in effect, or a larger graph after such a plan
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    bool ggml_gallocr_last_realloc_replan(struct ggml_gallocr * galloc);
+
     //
     // Backend (meta)
     //

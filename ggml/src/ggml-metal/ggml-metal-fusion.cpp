@@ -7,6 +7,7 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -552,13 +553,37 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS
 // tokens unfused
 
-static bool ggml_metal_fusion_check_hc_pre_mm(
+// -1 until a device is initialized, then whether all the initialized devices support it
+static std::atomic<int> g_hc_mix_big_supported{-1};
+
+void ggml_metal_fusion_set_hc_mix_big_supported(bool supported) {
+    int cur = g_hc_mix_big_supported.load();
+    while (!g_hc_mix_big_supported.compare_exchange_weak(cur, cur == -1 ? (int) supported : (int) (cur == 1 && supported))) {}
+}
+
+// the prompt-size mixer (ggml_metal_op_hc_mix_big_encode, after GGML_METAL_FUSION_HC_POST_NORM) takes the whole mixer from
+// GGML_METAL_HC_MIX_BIG_MINT tokens (65); GGML_METAL_HC_MIX_BIG=0 keeps HC_MIX to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA
+int64_t ggml_metal_fusion_hc_mix_big_min_tokens(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_METAL_HC_MIX_BIG");
+        if (e != nullptr && atoi(e) == 0) {
+            return INT64_MAX;
+        }
+        const char * m = getenv("GGML_METAL_HC_MIX_BIG_MINT");
+        return (int64_t) std::max<int64_t>(GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA + 1, m != nullptr ? atoi(m) : 65);
+    }();
+    return g_hc_mix_big_supported.load() == 1 ? v : INT64_MAX;
+}
+
+// big: the tail of the prompt-size mixer (GGML_METAL_FUSION_HC_MIX), any token count from ggml_metal_fusion_hc_mix_big_min_tokens
+static bool ggml_metal_fusion_check_hc_pre_mm_nt(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         const ggml_cgraph            * gf,
         const int                    * node_idxs,
               int                      idx,
-              ggml_metal_fusion_mode   mode) {
+              ggml_metal_fusion_mode   mode,
+              bool                     big) {
     GGML_UNUSED(fusion);
 
     const ggml_tensor * sc  = nodes[0];
@@ -575,7 +600,7 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     const int64_t n_embd = pre->ne[0];
     const int64_t hc     = x->ne[1];
 
-    const int64_t max_nt = hc == 4 && n_embd % 8 == 0 ? GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA : GGML_METAL_HC_PRE_MM_MAX_TOKENS;
+    const int64_t max_nt = hc == 4 && n_embd % 8 == 0 ? (big ? INT64_MAX : GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA) : GGML_METAL_HC_PRE_MM_MAX_TOKENS;
 
     if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
         !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1) {
@@ -629,6 +654,16 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     return true;
 }
 
+static bool ggml_metal_fusion_check_hc_pre_mm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    return ggml_metal_fusion_check_hc_pre_mm_nt(fusion, nodes, gf, node_idxs, idx, mode, false);
+}
+
 // MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE: the whole Qwen4 hyper-connection mixer after its norm. The
 // down projection [hc*n_embd -> 256 + hc] runs few threadgroups (one per 8 output rows), so it splits K over the grid
 // and the tail (kernel_hc_pre_mm_mma) adds the partial sums up as it reads them. The down projection must feed only the
@@ -656,7 +691,12 @@ static bool ggml_metal_fusion_check_hc_mix(
         return false;
     }
 
-    if (!ggml_metal_fusion_check_hc_pre_mm(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+    const bool big = xd->ne[1] > GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA;
+    if (big && xd->ne[1] < ggml_metal_fusion_hc_mix_big_min_tokens()) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_check_hc_pre_mm_nt(fusion, nodes + 1, gf, node_idxs, idx + 1, mode, big)) {
         return false;
     }
 
