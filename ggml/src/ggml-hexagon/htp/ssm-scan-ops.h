@@ -131,11 +131,10 @@ static inline void htp_ssm_scan_vtcm_layout_build(
 
         off = hex_align_up(off, 2048U);
         layout->off_hmx_scales      = off; off += 2048U;
-        // C, transposed B and transposed state each include FP16 residual tiles.
-        layout->off_hmx_c_row       = off; off += 2U * tile_64xds_sz;
-        layout->off_hmx_b_t_col     = off; off += 2U * tile_64xds_sz;
+        layout->off_hmx_c_row       = off; off += tile_64xds_sz;
+        layout->off_hmx_b_t_col     = off; off += tile_64xds_sz;
         layout->off_hmx_b_col       = off; off += tile_64xds_sz;
-        layout->off_hmx_s_t_col     = off; off += 2U * tile_dxds_sz;
+        layout->off_hmx_s_t_col     = off; off += tile_dxds_sz;
         layout->off_hmx_q_m         = off; off += tile_64x64_sz;
         layout->off_hmx_y_tiles     = off; off += tile_64xd_sz;
         layout->off_hmx_x_tilde_col = off; off += tile_64xd_sz;
