@@ -66,10 +66,13 @@ int main(int argc, char ** argv) {
     llama_context * ctx_dft = params.speculative.draft.ctx_dft;
 
     // check if the context supports partial sequence removal
-    const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-    const bool use_ckpt_dft = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const auto rm_tgt = common_context_can_seq_rm(ctx_tgt);
+    const auto rm_dft = common_context_can_seq_rm(ctx_dft);
+    const bool use_ckpt_dft = rm_dft == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const uint32_t rollback_limit = std::min(common_speculative_rollback_limit(rm_tgt, ctx_tgt),
+                                             common_speculative_rollback_limit(rm_dft, ctx_dft));
 
-    if (use_ckpt_tgt) {
+    if (rollback_limit == 0) {
         LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
     }
 
@@ -202,10 +205,8 @@ int main(int argc, char ** argv) {
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
-            if (!draft.empty()) {
-                if (use_ckpt_tgt) {
-                    ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                }
+            if (draft.size() > rollback_limit) {
+                ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             }
 
             // reset the draft context to the checkpoint before verification
@@ -218,7 +219,7 @@ int main(int argc, char ** argv) {
             }
         } else {
             // we have a previous (partial) draft to reuse from checkpoint restoration
-            if (use_ckpt_tgt) {
+            if (draft.size() > rollback_limit) {
                 GGML_ASSERT(!ckpt.empty());
             }
         }
@@ -245,7 +246,7 @@ int main(int argc, char ** argv) {
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
-        if (use_ckpt_tgt) {
+        if (draft.size() > rollback_limit) {
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
@@ -268,7 +269,7 @@ int main(int argc, char ** argv) {
         // check for partial draft acceptance:
         // if the context doesn't support partial sequence removal, restore the checkpoint
         // and make the accepted tokens the new partial draft for the next iteration
-        if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
+        if (n_draft > rollback_limit && ids.size() - 1 < n_draft) {
             LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, n_draft);
 
             draft = std::move(ids);

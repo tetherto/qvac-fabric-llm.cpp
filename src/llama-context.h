@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -47,6 +48,11 @@ struct llama_memory_buffer {
 };
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
+
+// the tokens a block drafter reserves: one noise block per sequence, without a wrap of the 32-bit product
+inline uint32_t llama_block_reserve_tokens(uint32_t n_tokens, uint32_t n_seq_max, uint32_t block_size) {
+    return (uint32_t) std::min<uint64_t>(n_tokens, (uint64_t) n_seq_max * block_size);
+}
 
 struct llama_compute_state {
     ggml_backend_sched_t sched = nullptr;
@@ -327,6 +333,7 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    uint32_t n_tokens_reserve() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -730,6 +737,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

@@ -54,12 +54,15 @@ struct llama_cparams {
     bool auto_fa;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
+    bool fused_lid_rows;     // score the k-pool in place through its row list (ggml_lightning_indexer_rows), small graphs only
+    bool auto_flidr;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool qsa_output_rows;   // a QSA last layer attends for the output rows only
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)

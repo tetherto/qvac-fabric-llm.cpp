@@ -3,9 +3,13 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -852,6 +856,132 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static server_task make_task(int id, server_task_type type) {
+    server_task task(type);
+    task.id = id;
+    return task;
+}
+
+// long enough that a yield ends while the worker still holds the task
+static constexpr auto YIELD_TASK_TIME  = std::chrono::milliseconds(20);
+static constexpr auto YIELD_WAIT_LIMIT = std::chrono::seconds(10);
+static constexpr auto YIELD_WAIT_POLL  = std::chrono::milliseconds(1);
+static constexpr int  EMPTY_YIELDS     = 8;
+
+// one update_slots() call that runs before(), then work() inside a yield, then ends the loop
+static void run_in_yield(server_queue & queue, const std::function<void()> & before,
+                         const std::function<void()> & work) {
+    queue.on_update_slots([&] {
+        before();
+        queue.yield_to_queue([&] { work(); });
+        queue.terminate();
+    });
+    queue.start_loop();
+}
+
+static bool wait_for_flag(const std::atomic<bool> & flag) {
+    const auto t_end = std::chrono::steady_clock::now() + YIELD_WAIT_LIMIT;
+    while (!flag && std::chrono::steady_clock::now() < t_end) {
+        std::this_thread::sleep_for(YIELD_WAIT_POLL);
+    }
+    return flag;
+}
+
+struct yield_probe {
+    std::thread::id   main_id = std::this_thread::get_id();
+    std::atomic<bool> started{false};
+    std::atomic<bool> finished{false};
+    std::atomic<bool> on_worker{false};
+
+    void attach(server_queue & queue) {
+        queue.on_new_task([this](server_task &&, bool is_yielding) {
+            on_worker = is_yielding && std::this_thread::get_id() != main_id;
+            started   = true;
+            std::this_thread::sleep_for(YIELD_TASK_TIME);
+            finished = true;
+            return true;
+        });
+    }
+};
+
+static void test_server_queue_yield(testing & t) {
+    t.test("a task posted during a yield runs on the worker and the yield waits for it", [&](testing & t) {
+        server_queue queue;
+        yield_probe probe;
+        probe.attach(queue);
+        bool seen = false;
+        run_in_yield(queue, [] {}, [&] {
+            queue.post(make_task(1, SERVER_TASK_TYPE_METRICS));
+            seen = wait_for_flag(probe.started);
+        });
+        t.assert_true("taken during the yield", seen);
+        t.assert_true("on the worker thread", probe.on_worker);
+        t.assert_true("finished before the yield returned", probe.finished);
+    });
+
+    t.test("a task queued before a yield runs during it", [&](testing & t) {
+        server_queue queue;
+        yield_probe probe;
+        probe.attach(queue);
+        bool seen = false;
+        run_in_yield(queue, [&] { queue.post(make_task(2, SERVER_TASK_TYPE_METRICS)); }, [&] {
+            seen = wait_for_flag(probe.started);
+        });
+        t.assert_true("taken during the yield", seen);
+        t.assert_true("on the worker thread", probe.on_worker);
+        t.assert_true("finished before the yield returned", probe.finished);
+    });
+
+    t.test("a deferred task popped during a yield wakes the idle worker", [&](testing & t) {
+        server_queue queue;
+        std::atomic<bool> first_done{false};
+        std::atomic<bool> deferred_started{false};
+        queue.on_new_task([&](server_task && task, bool) {
+            (task.id == 3 ? deferred_started : first_done) = true;
+            return true;
+        });
+        bool seen = false;
+        run_in_yield(queue, [&] { queue.defer(make_task(3, SERVER_TASK_TYPE_METRICS)); }, [&] {
+            queue.post(make_task(4, SERVER_TASK_TYPE_METRICS));
+            wait_for_flag(first_done);
+            // the worker goes back to waiting before the deferred task moves into the queue
+            std::this_thread::sleep_for(YIELD_TASK_TIME);
+            queue.pop_deferred_task(-1);
+            seen = wait_for_flag(deferred_started);
+        });
+        t.assert_true("taken during the yield", seen);
+    });
+
+    t.test("yields without tasks do not wake the worker", [&](testing & t) {
+        server_queue queue;
+        std::atomic<bool> started{false};
+        queue.on_new_task([&](server_task &&, bool) {
+            started = true;
+            return true;
+        });
+        queue.on_update_slots([&] {
+            for (int i = 0; i < EMPTY_YIELDS; ++i) {
+                queue.yield_to_queue([] {});
+            }
+            queue.post(make_task(5, SERVER_TASK_TYPE_METRICS));
+            queue.yield_to_queue([&] { wait_for_flag(started); });
+            queue.terminate();
+        });
+        queue.start_loop();
+        t.assert_equal("worker wakeups", (size_t) 1, queue.worker_wakeups());
+    });
+
+    t.test("a yield without tasks returns", [&](testing & t) {
+        server_queue queue;
+        yield_probe probe;
+        probe.attach(queue);
+        bool ran = false;
+        run_in_yield(queue, [] {}, [&] { ran = true; });
+        t.assert_true("work ran", ran);
+        t.assert_true("no task callback", !probe.started);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -880,6 +1010,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_queue_yield", test_server_queue_yield);
 
     return t.summary();
 }

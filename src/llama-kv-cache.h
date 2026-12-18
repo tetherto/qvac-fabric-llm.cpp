@@ -118,7 +118,8 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // extra K streams past the cells, used for k-pool private rows
-                     uint32_t   n_stream_k_extra = 0);
+                     uint32_t   n_stream_k_extra = 0,
+                     uint32_t   k_pad = 0);
 
     ~llama_kv_cache() = default;
 

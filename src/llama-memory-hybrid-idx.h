@@ -7,6 +7,22 @@
 #include <memory>
 #include <vector>
 
+inline size_t llama_idx_row_pad(size_t logical_bytes, uint32_t kpool, size_t element_bytes) {
+    constexpr size_t dram_interleave = 256;
+    constexpr size_t period = 2 * dram_interleave;
+    constexpr size_t row_alignment = 16;
+
+    if (kpool > 1) {
+        for (size_t pad = 0; pad < period; ++pad) {
+            const size_t pitch = logical_bytes + pad * element_bytes;
+            if (pitch % row_alignment == 0 && (pitch * kpool) % period == dram_interleave) {
+                return pad;
+            }
+        }
+    }
+    return 0;
+}
+
 //
 // llama_memory_hybrid_idx
 //
@@ -83,6 +99,7 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    uint32_t get_kpool_row() const { return hparams_idx.indexer_kpool_row; }
 
     // pools a token picks (glm5-next and qwen4exp)
     uint32_t get_kpool_top() const { return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0; }
@@ -160,7 +177,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, uint32_t row_slots);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;

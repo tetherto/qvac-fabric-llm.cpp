@@ -1154,6 +1154,7 @@ private:
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    uint32_t spec_rollback_limit = 0;
 
     common_speculative_ptr spec;
 
@@ -1163,7 +1164,7 @@ private:
     bool spec_tree_multi_tgt = false;
 
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
-    server_spec_n_auto spec_n_auto;
+    server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
 
     // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
@@ -1654,9 +1655,10 @@ private:
             }
         }
 
-        if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-        }
+        ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        // A rejected suffix is removed from both contexts, even when the copy drafter supplied it.
+        spec_rollback_limit = std::min(common_speculative_rollback_limit(ctx_tgt_seq_rm_type, ctx_tgt),
+                                       common_speculative_rollback_limit(ctx_dft_seq_rm_type, ctx_dft));
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
@@ -2045,8 +2047,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        if (spec_n_auto.ready()) {
-            spec_n_auto.reset_seq(slot.id);
+        if (spec_width.history.ready()) {
+            spec_width.history.reset_seq(slot.id);
         }
 
         // per-request lora if given, otherwise the global config
@@ -2199,6 +2201,14 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+
+        const bool is_text = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
+        spec_width.begin_request(params_base.speculative.draft, task.params.sampling,
+                slots.size() == 1 && is_text && common_speculative_has_dflash2(spec.get()) &&
+                common_speculative_get_synth_probs(spec.get()).empty());
+        if (params_base.speculative.draft.n_auto_confidence) {
+            SLT_INF(slot, "DFlash2 width policy: %s\n", spec_width.rate ? "rate" : "n_auto");
+        }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -3812,7 +3822,7 @@ private:
 
         // the whole step (draft, verify, sampling) is the cost of its rows
         if (n_step_rows > 0 && !step_failed) {
-            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start), spec_n_auto_gen);
+            spec_width.history.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start), spec_n_auto_gen);
         }
     }
 
@@ -4019,12 +4029,17 @@ private:
         };
 
         // --spec-draft-n-auto: one draft length for all generating slots
+        // A mixed chain picks one model width; its copy drafters still get the slot's full budget.
         int32_t n_draft_cap = -1;
         bool    spec_n_auto_timed = false;
         spec_n_auto_rows = 0;
-        if (spec && params_base.speculative.draft.n_auto) {
-            if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()), params_base.speculative.draft.n_min);
+        auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto);
+        if (!history && params_base.speculative.draft.n_auto && !tree_slots.empty()) {
+            history = &spec_width.history; // trees are sized by the step times of n-auto, not by a rate policy
+        }
+        if (spec && history) {
+            if (!history->ready()) {
+                history->init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
             }
 
             std::vector<int32_t> seqs;
@@ -4044,11 +4059,13 @@ private:
                 spec_n_auto_timed = timed;
                 spec_n_auto_gen   = (int32_t) tree_slots.size();
             } else if (!seqs.empty()) {
-                n_draft_cap      = spec_n_auto.pick(seqs);
+                n_draft_cap      = history->pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
                 spec_n_auto_gen  = (int32_t) seqs.size();
             }
         }
+        const bool model_only = history && history->model_only;
+        const int32_t n_max_model = model_only ? n_draft_cap : -1;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -4080,7 +4097,7 @@ private:
                 // batch into one ubatch per length (split_equal), a full pass over the weights each. Inkling 2 Mini at 16
                 // requests on an M5 Ultra: a 61-row step with one short draft took 140-260 ms, a 64-row one 68 ms
                 int n_draft_max = slot.get_n_draft_max(/*cap_remaining =*/ n_draft_cap < 0);
-                if (n_draft_cap >= 0) {
+                if (!model_only && n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
@@ -4110,6 +4127,10 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        auto * rate = spec_width.rate ? &*spec_width.rate : nullptr;
+                        if (rate) {
+                            rate->probs.clear();
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4121,6 +4142,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .rate_policy = */ rate,
                         };
 
                         // greedy only: the tree accept walk below takes the target's argmax at each node
@@ -4140,7 +4162,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+                common_speculative_draft(spec.get(), n_max_model);
             });
         }
 
@@ -4224,7 +4246,7 @@ private:
             }
 
             int32_t k_best = n_min;
-            const bool auto_k = params_base.speculative.draft.n_auto && spec_n_auto.ready() && n_min > 0;
+            const bool auto_k = params_base.speculative.draft.n_auto && spec_width.history.ready() && n_min > 0;
             if (auto_k) {
                 // one size for many steps: the drafter's estimates of the kept nodes predict a step's tokens well (M5 Ultra, 3-7
                 // nodes: 2-7% low), but a step's own estimates swing 2-5x, and sizing each step from them lost to a fixed size
@@ -4259,11 +4281,11 @@ private:
                 }
 
                 const auto t_of = [&](int32_t k) {
-                    return spec_n_auto.n_meas_gk(n_gen, k) >= 2 ? spec_n_auto.t_meas_gk(n_gen, k) : 0.0;
+                    return spec_width.history.n_meas_gk(n_gen, k) >= 2 ? spec_width.history.t_meas_gk(n_gen, k) : 0.0;
                 };
                 const auto rate = [&](int32_t k) {
                     const double t = t_of(k);
-                    return spec_n_auto.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
+                    return spec_width.history.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
                 };
 
                 // the best of the sizes with two timed steps, if 2% better than the last one. The step cost runs in steps of
@@ -4300,7 +4322,7 @@ private:
                 int32_t & probe_k    = spec_tree_probe_k[n_gen];
                 int32_t & probe_left = spec_tree_probe_left[n_gen];
                 bool probing = false;
-                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_n_auto.allowed(probe_k)) {
+                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_width.history.allowed(probe_k)) {
                     k_best = probe_k;
                     --probe_left;
                     probing = true;
@@ -4310,17 +4332,17 @@ private:
                     bool fresh = false;
                     for (const int32_t o : probe_offs) {
                         const int32_t k = k_prev + o;
-                        fresh = fresh || (k >= 0 && k <= n_min && spec_n_auto.allowed(k) && spec_n_auto.n_meas_gk(n_gen, k) < 2);
+                        fresh = fresh || (k >= 0 && k <= n_min && spec_width.history.allowed(k) && spec_width.history.n_meas_gk(n_gen, k) < 2);
                     }
                     const int64_t every = fresh ? 8 : server_spec_n_auto::probe_every;
 
                     const int64_t i = spec_tree_steps[n_gen]++;
                     if (i % every == every - 1) {
                         const int32_t kp = k_prev + probe_offs[(i / every) % probe_offs.size()];
-                        if (kp >= 0 && kp <= n_min && spec_n_auto.allowed(kp)) {
+                        if (kp >= 0 && kp <= n_min && spec_width.history.allowed(kp)) {
                             k_best     = kp;
                             probe_k    = kp;
-                            probe_left = spec_n_auto.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
+                            probe_left = spec_width.history.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
                             probing    = true;
                         }
                     }
@@ -4338,7 +4360,7 @@ private:
                     double v_best = -INFINITY;
                     for (int32_t k = 0; k <= n_min; ++k) {
                         const double t = t_of(k);
-                        if (t <= 0.0 || !spec_n_auto.allowed(k)) {
+                        if (t <= 0.0 || !spec_width.history.allowed(k)) {
                             continue;
                         }
                         const double v = n_gen*e_now[k] - lam*t;
@@ -4449,9 +4471,7 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = draft.size() > spec_rollback_limit;
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -4478,7 +4498,13 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            const int32_t rows_before = batch.size();
             slot.handle_last_sampled_token(batch);
+            if (n_max_model >= 0 && spec_n_auto_rows > 0 &&
+                    (batch.size() - rows_before != n_max_model + 1 ||
+                     !history->planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay))) {
+                spec_n_auto_rows = 0;
+            }
         });
 
         // process in chunks of params.n_batch
@@ -5614,9 +5640,7 @@ private:
             // verify and try to accept the draft
             {
                 // the sampler is only restored together with a checkpoint below, and n_rollback <= n_draft
-                const bool may_load_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const bool may_load_ckpt_tgt = n_draft > spec_rollback_limit;
 
                 common_sampler_ptr smpl_save(may_load_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
@@ -5734,20 +5758,23 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 // a replay is not a new draft
-                if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay && spec_chain) {
-                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
+                if (!slot.spec_is_replay) {
+                    if (spec_width.rate && !spec_width.rate->probs.empty()) {
+                        GGML_ASSERT(spec_width.rate->probs.size() == n_draft);
+                        SLT_DBG(slot, "DFlash2 rate width %zu, accepted %zu\n", n_draft, accepted.size() - 1);
+                        spec_width.rate->observe(accepted.size() - 1);
+                    } else if (auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto)) {
+                        if (history->ready() && spec_chain) {
+                            history->observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
+                        }
+                    }
                 }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                    if (may_load_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }

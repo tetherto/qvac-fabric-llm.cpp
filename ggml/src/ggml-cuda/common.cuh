@@ -463,16 +463,18 @@ static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 }
 
 // Maximum number of bytes that can be copied in a single instruction.
+static constexpr __host__ __device__ int ggml_cuda_get_max_cpy_bytes(const int arch) {
+    return arch >= GGML_CUDA_CC_VOLTA ? 16 : 8;
+}
+
 static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return 16;
-#else
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    return 16;
+#elif defined(__CUDA_ARCH__)
+    return ggml_cuda_get_max_cpy_bytes(__CUDA_ARCH__);
 #else
     return 8;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#endif
 }
 
 template <typename T>
