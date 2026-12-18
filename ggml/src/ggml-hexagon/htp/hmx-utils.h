@@ -22,6 +22,22 @@ static inline void hmx_init_column_scales(void *out_scales, HVX_Vector v_scale) 
     pv[1] = Q6_V_vzero();
 }
 
+// v69 uses a signed six-bit exponent in each column control word.
+// The FP16 1.0 encoding for later revisions clips v69 outputs near +/-2.
+#if __HVX_ARCH__ == 69
+static inline uint32_t hmx_scale_exp(int exponent) {
+    return (uint32_t) exponent & 63u;
+}
+#endif
+
+static inline void hmx_init_identity_scales(void * scales) {
+#if __HVX_ARCH__ == 69
+    hmx_init_column_scales(scales, Q6_V_vzero());
+#else
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+#endif
+}
+
 // --- Shared scatter offsets and interleave helper ---
 
 // vscatter offsets for fused dequant+transpose: write K-values directly to [K][N] tile.

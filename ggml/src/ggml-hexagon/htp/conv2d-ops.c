@@ -75,15 +75,23 @@ static void conv2d_hmx_rt_scale(__fp16 * scales, const __fp16 * w, uint32_t n_ti
     int32_t e = (int32_t) (bound.u >> 23) - 127 + ((bound.u & 0x7fffff) != 0);
     e = MAX(0, MIN(e, 24));
 
+#if __HVX_ARCH__ == 69
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(hmx_scale_exp(-e)));
+#else
     // 2^-e in fp16, subnormal below 2^-14
     const uint32_t s16 = e <= 14 ? (uint32_t) (15 - e) << 10 : 1u << (24 - e);
     hmx_init_column_scales(scales, Q6_V_vsplat_R(s16));
+#endif
 }
 
-// f32 splat of 1 / scale of row tile rt. The scale is 2^-e, so decode e from its fp16 bits (subnormal for e > 14).
+// Restore 2^e in FP32 from the v69 signed exponent or the FP16 scale.
 static inline HVX_Vector conv2d_hmx_rt_restore(const __fp16 * scales, uint32_t rt) {
     const uint32_t s16 = Q6_R_vextract_VR(*(const HVX_Vector *) (scales + (size_t) rt * CONV2D_HMX_SCALES_N), 0) & 0xffff;
+#if __HVX_ARCH__ == 69
+    const uint32_t e = (-s16) & 63u;
+#else
     const uint32_t e   = s16 >= 0x400 ? 15 - (s16 >> 10) : 24 - (31 - __builtin_clz(s16));
+#endif
     return Q6_V_vsplat_R((127 + e) << 23);
 }
 

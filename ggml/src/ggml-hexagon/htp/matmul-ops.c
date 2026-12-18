@@ -2720,16 +2720,6 @@ typedef struct {
     uint32_t       n_dot_tiles;
 } hmx_matmul_job_t;
 
-// On v69 a zero control word gives an unscaled FP16 result. The v73+
-// encoding for 1.0 (0x3c00) clips v69 outputs at +/-1.9990234375.
-static inline void hmx_mm_init_scales(void * scales) {
-#if __HVX_ARCH__ == 69
-    hmx_init_column_scales(scales, Q6_V_vzero());
-#else
-    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
-#endif
-}
-
 static void hmx_matmul_worker_fn(const htp_thread_t * th, void * data) {
     hmx_matmul_job_t * job = (hmx_matmul_job_t *) data;
     FARF(HIGH, "hmx-mm-job: n_row_tiles %u n_col_tiles %u n_dot_tiles %u", job->n_row_tiles, job->n_col_tiles, job->n_dot_tiles);
@@ -2834,7 +2824,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_mm_init_scales(vtcm_scales);
+    hmx_init_identity_scales(vtcm_scales);
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
     }
@@ -3106,7 +3096,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_mm_init_scales(vtcm_scales);
+    hmx_init_identity_scales(vtcm_scales);
     if (L.lut_bytes > 0) {
         iq2xxs_lut_copy(base + L.off_lut);
     }
@@ -3438,7 +3428,7 @@ static int hmx_mm_batched(struct htp_context *ctx, const hmx_mm_batched_params_t
         dma_queue_pop(params->weight_dma);
     }
 
-    hmx_mm_init_scales(vtcm_scales);
+    hmx_init_identity_scales(vtcm_scales);
 
     FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
             __func__, params->m, params->k, params->n, group_size, params->ne13,
@@ -3723,7 +3713,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
         return -1;
     }
 
-    hmx_mm_init_scales(vtcm_scales);
+    hmx_init_identity_scales(vtcm_scales);
     if (lut_size) {
         iq2xxs_lut_copy(vtcm_lut);
     }
