@@ -4210,17 +4210,55 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
-static void check_cross_attention_reuse(llm_arch arch) {
+#ifdef LLAMA_TEST_INTERNALS
+static void check_cohere_encode_retry(llama_context * ctx, llama_batch_ext * batch, ggml_backend_dev_t device) {
+    auto sched = ctx->get_sched();
+    if (!device) {
+        device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) != device) {
+            continue;
+        }
+        auto & probe = mtp_probes[backend];
+        probe.iface = backend->iface;
+        probe.fail = true;
+        backend->iface.graph_compute = mtp_graph_compute;
+        backend->iface.synchronize = mtp_synchronize;
+
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch) == -3);
+        GGML_ASSERT(!probe.fail && !probe.pending);
+        backend->iface = probe.iface;
+        mtp_probes.erase(backend);
+
+        const auto reused = llama_perf_context(ctx).n_reused;
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch) == 0);
+        GGML_ASSERT(llama_perf_context(ctx).n_reused == reused);
+        return;
+    }
+    GGML_ABORT("missing Cohere test backend");
+}
+#endif
+
+static void check_cross_attention_reuse(llm_arch arch, ggml_backend_dev_t device = nullptr) {
     init_normal_pool(42, 0.1f);
     auto metadata = get_gguf_ctx(arch, false);
-    auto model = get_model(metadata.get(), nullptr, 42, 0.1f, {});
+    std::vector<ggml_backend_dev_t> devices;
+    if (device) {
+        devices.push_back(device);
+    }
+    auto model = get_model(metadata.get(), nullptr, 42, 0.1f, devices);
 
     const auto n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-    const auto decode = [&](bool reuse) {
+    const auto decode = [&](bool reuse, bool retry = false) {
         set_env_var("LLAMA_GRAPH_REUSE_DISABLE", reuse ? "0" : "1");
         auto params = llama_context_default_params();
         params.n_threads = params.n_threads_batch = 2;
         params.no_perf = false;
+        if (device && !reuse) {
+            params.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+        }
         llama_context_ptr ctx(llama_init_from_model(model.get(), params));
         GGML_ASSERT(ctx);
 
@@ -4233,7 +4271,14 @@ static void check_cross_attention_reuse(llm_arch arch) {
             for (int i = 0; i < n; ++i) {
                 batch.add(audio[i], i, 0, true);
             }
-            GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+#ifdef LLAMA_TEST_INTERNALS
+            if (retry) {
+                check_cohere_encode_retry(ctx.get(), batch.get(), device);
+            } else
+#endif
+            {
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+            }
             for (int pos = 0; pos < 4; ++pos) {
                 common_batch step(ctx.get());
                 step.add(pos + 1, pos, 0, true);
@@ -4248,6 +4293,11 @@ static void check_cross_attention_reuse(llm_arch arch) {
 
     const auto reference = decode(false);
     GGML_ASSERT(nmse(reference, decode(true)) < 1e-6);
+#ifdef LLAMA_TEST_INTERNALS
+    if (arch == LLM_ARCH_COHERE_ASR_V2) {
+        GGML_ASSERT(nmse(reference, decode(true, true)) < 1e-6);
+    }
+#endif
 }
 
 static int test_hexagon_moe_overlap(const char * device, const char * model_path) {
@@ -4615,6 +4665,10 @@ int main(int argc, char ** argv) {
     if (argc == 2 && strcmp(argv[1], "--cohere-cross-attention-reuse") == 0) {
         check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2);
         check_cross_attention_reuse(LLM_ARCH_T5);
+        ggml_backend_load_all();
+        if (auto device = ggml_backend_dev_by_name("CUDA0")) {
+            check_cross_attention_reuse(LLM_ARCH_COHERE_ASR_V2, device);
+        }
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--hadamard-contracts") == 0) {
