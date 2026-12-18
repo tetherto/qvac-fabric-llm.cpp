@@ -4040,6 +4040,20 @@ ggml_tensor * pointwise_conv_2d(ggml_context * ctx, ggml_tensor * a, ggml_tensor
     return ggml_reshape_4d(ctx, y, b->ne[0], b->ne[1], a->ne[3], 1);
 }
 
+// The first 3x3 convolution has K=9. Its im2col matmul cannot use
+// Hexagon's 32-wide HMX tiles, but the direct kernel pads K internally.
+static ggml_tensor * subsampling_conv0(ggml_context * ctx, ggml_backend_t backend,
+                                        ggml_tensor * kernel, ggml_tensor * input, int pad) {
+    if (backend && backend_is_hexagon(backend) && kernel->type == GGML_TYPE_F16 &&
+        kernel->ne[0] == 3 && kernel->ne[1] == 3 && kernel->ne[2] == 1) {
+        ggml_tensor * direct = ggml_conv_2d_direct(ctx, kernel, input, 2, 2, pad, pad, 1, 1);
+        if (ggml_backend_supports_op(backend, direct)) {
+            return direct;
+        }
+    }
+    return conv_2d_im2col(ctx, kernel, input, 2, pad);
+}
+
 ggml_tensor * subsampling_graph(ggml_context    * gctx,
                                 ggml_tensor     * mel_in,
                                 const SubsamplingWeights & S,
@@ -4048,7 +4062,8 @@ ggml_tensor * subsampling_graph(ggml_context    * gctx,
                                 int               n_valid_frames,
                                 int               n_out_frames,
                                 bool              causal_downsampling,
-                                bool              dw_direct) {
+                                bool              dw_direct,
+                                ggml_backend_t    backend) {
     ggml_tensor * x = valid_mel_prefix(gctx, mel_in, n_valid_frames);
 
     // NeMo's CausalConv2D for `causal_downsampling=true` applies an
@@ -4096,7 +4111,7 @@ ggml_tensor * subsampling_graph(ggml_context    * gctx,
     };
 
     x = causal_pad(x);
-    x = conv_2d_im2col(gctx, S.conv0_w, x, 2, conv_pad);
+    x = subsampling_conv0(gctx, backend, S.conv0_w, x, conv_pad);
     x = ggml_add(gctx, x, conv_bias_bcast(gctx, S.conv0_b, subsampling_channels));
     x = ggml_relu(gctx, x);
 
@@ -4845,7 +4860,7 @@ static int build_subsampling_graph_ctx(ParakeetCtcModel & model,
     g.out = subsampling_graph(g.ctx, g.mel_in, model.subsampling, C_sub, d_model,
                               mel_valid, L3,
                               model.encoder_cfg.causal_downsampling,
-                              model.impl->dw_direct_planar);
+                              model.impl->dw_direct_planar, model.impl->backend_active);
     ggml_set_name(g.out, "sub_out");
     ggml_set_output(g.out);
 
@@ -5242,7 +5257,7 @@ static int build_encoder_graph_cached(const ParakeetCtcModel & model,
         g.sub_out_node = nullptr;
     } else {
         x = subsampling_graph(gctx, g.mel_in, model.subsampling, C_sub, d_model,
-                              mel_valid, L3, enc.causal_downsampling, model.impl->dw_direct_planar);
+                              mel_valid, L3, enc.causal_downsampling, model.impl->dw_direct_planar, backend);
         g.sub_out_node = x;
         ggml_set_name(g.sub_out_node, "subsampling_out");
         ggml_set_output(g.sub_out_node);

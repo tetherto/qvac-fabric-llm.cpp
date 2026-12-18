@@ -11,7 +11,7 @@
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return false; } } while (0)
 
-enum class op { gdn, scan, attention, conv, indexer };
+enum class op { gdn, scan, attention, conv, conv0, indexer };
 struct test_case {
     const char * name;
     op kind;
@@ -27,6 +27,7 @@ static const test_case cases[] = {
     { "conv1",   op::conv,        1, 1e-6 },
     { "conv2",   op::conv,        2, 1e-6 },
     { "indexer", op::indexer,   128, 1e-6 },
+    { "conv0",   op::conv0,    1100, 1e-6 },
 };
 
 // Generate the same input tensors for two independently allocated graphs.
@@ -75,6 +76,21 @@ static bool run(ggml_backend_t backend, const test_case & tc, bool reference, bo
             auto * k = tensor(h, size, 512, 2, 1.0f);
             auto * v = tensor(h, size, 512, 2);
             out = ggml_flash_attn_ext(c, q, k, v, nullptr, 1.f / std::sqrt(float(size)), 0, 0);
+        } break;
+        case op::conv0: {
+            // Parakeet TDT 0.6B, 11 seconds of log-mel input. Use the same
+            // planar output layout as the encoder's single-batch lowering.
+            auto * w = ggml_new_tensor_4d(c, h, 3, 3, 1, 256);
+            inputs.push_back({w, 0.5f, 0.f});
+            auto * x = tensor(f, 128, size, 1, 1.f);
+            if (!reference && nhmx && std::strcmp(nhmx, "0") == 0) {
+                auto * patches = ggml_im2col(c, w, x, 2, 2, 1, 1, 1, 1, true, h);
+                auto * cols = ggml_reshape_2d(c, patches, 9, patches->ne[1] * patches->ne[2]);
+                auto * y = ggml_mul_mat(c, cols, ggml_reshape_2d(c, w, 9, 256));
+                out = ggml_reshape_4d(c, y, patches->ne[1], patches->ne[2], 256, 1);
+            } else {
+                out = ggml_conv_2d_direct(c, w, x, 2, 2, 1, 1, 1, 1);
+            }
         } break;
         case op::conv: {
             auto * w = ggml_new_tensor_4d(c, h, 3, 3, 32, 64);
