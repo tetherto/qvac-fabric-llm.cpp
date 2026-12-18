@@ -5073,6 +5073,30 @@ static bool htp_kparams_solve_conv2d_dw(
     const uint32_t w_size = (uint32_t) (kw * kh * c * ggml_type_size(src0->type));
 
     uint32_t max_hvx_sess = (uint32_t) htp_session_n_hvx(sess);
+    // With one spatial row and one batch, divide channels across workers.
+    // The 2D DMA descriptors must represent the stride between frames.
+    if (cwhn && src0->type == GGML_TYPE_F32 && kw == 9 && kh == 1 && h == 1 && n == 1 &&
+        s0 == 1 && s1 == 1 && p0 == 4 && p1 == 0 && d0 == 1 && d1 == 1 &&
+        c >= 32 && c % 32 == 0 && c * sizeof(float) <= UINT16_MAX && w > 0 && max_hvx_sess > 0 &&
+        src0->nb[3] == sizeof(float) && src0->nb[0] == c * sizeof(float) &&
+        src1->nb[2] == sizeof(float) && src1->nb[0] == c * sizeof(float) &&
+        dst->nb[2] == sizeof(float) && dst->nb[0] == c * sizeof(float) &&
+        htp_session_mdev_count(sess) <= 1) {
+        const uint32_t frames = (std::min)(w, 192u);
+        const uint32_t bytes  = htp_dw9_tile_rows(frames) * c * sizeof(float);
+        if (bytes <= vtcm_budget) {
+            kparams->kernel_type = HTP_CONV2D_DW_KERNEL_CWHN_K9;
+            kparams->total_tasks = c / 32;
+            kparams->n_hvx       = (uint8_t) (std::min)(max_hvx_sess, kparams->total_tasks);
+            kparams->vtcm_size   = bytes;
+            kparams->cwhn        = 1;
+            kparams->c           = c;
+            kparams->w           = w;
+            kparams->oh_chunk    = frames;
+            return true;
+        }
+    }
+
     uint32_t oh_chunk = oh_u;
 
     uint32_t n_hvx = max_hvx_sess;

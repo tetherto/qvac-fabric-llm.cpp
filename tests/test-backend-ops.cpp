@@ -20342,6 +20342,36 @@ struct test_depthwise_conv_1d_fused : test_case {
     }
 };
 
+// Parakeet Conformer: 9-tap time filter in channel-contiguous layout,
+// then the two metadata views, inference batch norm and activation.
+struct test_speech_dw9 : test_case {
+    const int frames;
+    const int channels;
+    const int post_ops;
+    const bool reuse;
+
+    test_speech_dw9(int frames, int channels, int post_ops, bool reuse = false)
+        : frames(frames), channels(channels), post_ops(post_ops), reuse(reuse) {}
+
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "CONV_2D_DW"; }
+    std::string vars() override { return VARS_TO_STR4(frames, channels, post_ops, reuse); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, channels, frames, 1, 1);
+        // Put a singleton axis before the taps to satisfy the CPU CWHN stride check.
+        auto * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, channels, 1, 9, 1);
+        auto * conv = ggml_conv_2d_dw_direct(ctx, ggml_permute(ctx, w, 3, 2, 0, 1),
+                                              ggml_permute(ctx, x, 2, 0, 1, 3), 1, 1, 4, 0, 1, 1);
+        if (post_ops == 0) return conv;
+        auto * flat = ggml_reshape_2d(ctx, ggml_permute(ctx, conv, 1, 2, 0, 3), channels, frames);
+        auto * y = ggml_mul(ctx, flat, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels));
+        if (post_ops >= 2) y = ggml_add(ctx, y, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels));
+        if (post_ops >= 3) y = ggml_silu(ctx, y);
+        return reuse ? ggml_add(ctx, y, flat) : y;
+    }
+};
+
 struct test_speech_conv_zero : test_speech_htp<test_conv_2d_dw> {
     using test_speech_htp<test_conv_2d_dw>::test_speech_htp;
 
@@ -20427,6 +20457,15 @@ static void add_speech_htp_dma_cases(std::vector<std::unique_ptr<test_case>> & c
 }
 
 static void add_speech_htp_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int steps = 0; steps <= 3; ++steps) {
+        cases.emplace_back(new test_speech_htp<test_speech_dw9>(138, 1024, steps));
+    }
+    cases.emplace_back(new test_speech_htp<test_speech_dw9>(3, 64, 3));
+    cases.emplace_back(new test_speech_htp<test_speech_dw9>(193, 224, 3));
+    cases.emplace_back(new test_speech_htp<test_speech_dw9>(389, 1024, 3));
+    cases.emplace_back(new test_speech_htp<test_speech_dw9>(17, 128, 3, true));
+    cases.emplace_back(new test_speech_htp<test_speech_dw9>(17, 65, 3));
+
     add_speech_htp_dma_cases(cases);
     cases.emplace_back(new test_speech_conv_weights(GGML_TYPE_F32));
     cases.emplace_back(new test_speech_conv_weights(GGML_TYPE_F16));
