@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 static inline bool htp_same_tensor_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -404,7 +405,35 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
     return true;
 }
 
+// A separately enabled down epilogue for the paired v79 DSP. Leave gate/up
+// scheduling unchanged. Never overwrite a weight, route, or activation.
+static bool fuse_moe_weight(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_MUL_MAT_ID || prev.inputs.size() != 3 ||
+        !prev.kparams<htp_mm_kernel_params>()->n_hmx || htp_session_mdev_count(sess) > 1) return false;
+    const char * enabled = std::getenv("GGML_HEXAGON_MOE_WEIGHTED");
+    if (!enabled || std::atoi(enabled) != 1) return false;
+    const ggml_tensor * scale = nullptr;
+    if (!htp_match_consumer(prev, cur, false, &scale) || cur.src0() != prev.dst() ||
+        (prev.dst()->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+    const auto * w = prev.inputs[0];
+    const auto * dst = cur.dst();
+    if ((w->type != GGML_TYPE_IQ2_XXS && w->type != GGML_TYPE_Q2_K) ||
+        w->ne[0] != 512 || w->ne[1] != 2048 || w->ne[2] != 256 ||
+        !ggml_hexagon_tensor_is_tiled(w) || !ggml_are_same_layout(prev.dst(), dst) ||
+        dst->type != GGML_TYPE_F32 || dst->ne[1] != 8 || dst->ne[2] < 1024 ||
+        dst->ne[2] > 2048 || dst->ne[3] != 1 || !ggml_is_contiguous(dst) ||
+        scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || scale->ne[0] != 1 ||
+        scale->ne[1] != 8 || scale->ne[2] != dst->ne[2] || scale->ne[3] != 1 ||
+        htp_tensors_overlap(dst, scale)) return false;
+    for (const auto * input : prev.inputs) if (htp_tensors_overlap(input, dst)) return false;
+    prev.inputs.push_back(scale);
+    prev.outputs = {dst};
+    prev.fused.push_back(cur.node);
+    return true;
+}
+
 static bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode == HTP_OP_MUL_MAT_ID && prev.inputs.size() != 3) return false;
     if (prev.opcode != HTP_OP_MUL_MAT_ID && prev.opcode != HTP_OP_MUL_MAT_ID_NX) return false;
 
     const uint32_t curr_n = (uint32_t) prev.outputs.size();
@@ -821,7 +850,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_NORM_AFFINE)   && fuse_norm_affine_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_MUL:
-            return (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
+            return fuse_moe_weight(sess, prev, cur) ||
+                   (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
                    (htp_fusion_enabled(HTP_FUSE_NORM_AFFINE)    && fuse_norm_mul(sess, prev, cur))       ||
                    (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)  && fuse_unary_mul_glu(sess, prev, cur))  ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR) && fuse_mul_mul_scalar(sess, prev, cur)) ||

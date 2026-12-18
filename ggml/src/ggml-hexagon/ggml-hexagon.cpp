@@ -343,6 +343,8 @@ struct ggml_hexagon_session {
     size_t runtime_max_buffer = 0;
 
     std::atomic<uint64_t> batch_req_seq{0};
+    uint64_t summary_graphs = 0;
+    uint64_t summary_syncs = 0;
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
 
@@ -1912,7 +1914,7 @@ struct ggml_hexagon_opqueue {
         req.n_tensors = op_batch->n_tens;
         req.n_ops     = op_batch->n_ops;
 
-        if (opt_profile) {
+        if (opt_profile && opt_profile != HTP_PROF_SUMMARY) {
             op_cache[slot].assign(op_batch->ops.begin(), op_batch->ops.begin() + req.n_ops);
         }
 
@@ -1992,6 +1994,33 @@ struct ggml_hexagon_opqueue {
         uint8_t * m_ptr = (uint8_t*) dbuf.ptr;
         uint8_t * p_ptr = m_ptr + (b_size + t_size + o_size);
 
+        if (opt_profile == HTP_PROF_SUMMARY) {
+            const auto * sess = shm_buf->sess;
+            const auto * pd = (const htp_prof_desc *) p_ptr;
+            uint64_t totals[4];
+            memcpy(totals, rsp.n_traces, sizeof(totals));
+            uint32_t routed_us = 0, nx = 0, op_us = 0;
+            for (uint32_t i = 0; i < rsp.n_ops; ++i) {
+                op_us += pd[i].usecs;
+                if (pd[i].pmu[7]) {
+                    const auto * v = pd[i].pmu;
+                    fprintf(stderr, "HTP_MOE %" PRIu64 " %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                        rsp.seq, pd[i].usecs, pd[i].cycles_stop - pd[i].cycles_start,
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]&65535, (v[7]>>16)&1, v[7]>>24);
+                }
+                if (pd[i].opcode == HTP_OP_MUL_MAT_ID_NX) ++nx;
+                if (pd[i].opcode == HTP_OP_MUL_MAT_ID_NX || pd[i].opcode == HTP_OP_MUL_MAT_ID)
+                    routed_us += pd[i].usecs;
+            }
+            // Sequence, cumulative graphs and syncs, batch us/cycles, operator
+            // us, routed us, NX count, HMX and three HVX worker-cycle sums.
+            fprintf(stderr, "HTP_BATCH %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %" PRIu64
+                    " %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                    rsp.seq, sess->summary_graphs, sess->summary_syncs, rsp.usecs,
+                    rsp.cycles_stop - rsp.cycles_start, op_us, routed_us, nx,
+                    totals[0], totals[1], totals[2], totals[3]);
+            return;
+        }
         if (rsp.n_ops > 0 && opt_profile) {
             auto & ops = op_cache[slot];
             GGML_ASSERT(rsp.n_ops <= ops.size());
@@ -2090,6 +2119,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
 }
 
 void ggml_hexagon_session::flush_sync(bool all) {
+    if (opt_profile == HTP_PROF_SUMMARY) ++summary_syncs;
     htp_runtime_activity activity;
     flush_async();
     flush_pending(all);
@@ -2832,6 +2862,7 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     htp_runtime_activity activity;
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+    if (opt_profile == HTP_PROF_SUMMARY) ++sess->summary_graphs;
 
     if (sess->last_error > HTP_STATUS_OK) {
         return GGML_STATUS_FAILED;
@@ -4517,7 +4548,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                 case 8:  opt_profile = 2;    return v;           // mode with custom  pmu events
                 default: opt_profile = 0;    return {};          // garbage input
             }}();
-        if (opt_profile == 1) opt_pmu_evt = {};
+        if (opt_profile == 1 || opt_profile == HTP_PROF_SUMMARY) opt_pmu_evt = {};
         GGML_LOG_INFO("ggml-hex: Profiling mode %u : pmu-evt [ %s ]\n", opt_profile,
                 vec_to_str<uint32_t, 16>(opt_pmu_evt).c_str());
     }

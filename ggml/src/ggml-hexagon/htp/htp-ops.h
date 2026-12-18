@@ -225,6 +225,7 @@ enum htp_profiler_mode {
     HTP_PROF_BASIC    = 1,
     HTP_PROF_PMU      = 2,
     HTP_PROF_TRACE    = 3,
+    HTP_PROF_SUMMARY  = 4, // per-batch worker counters, no event stream
 };
 
 // DCVS/HMX power profile requested for the session.
@@ -308,6 +309,7 @@ struct htp_opbatch_rsp {
     uint32_t n_tensors;      // Number of tensors
     uint32_t n_ops;          // Number of op profile descriptors
     uint32_t usecs;          // Number of usec
+    // SUMMARY reuses the trace-count payload for four 64-bit cycle totals.
     uint32_t n_traces[HTP_OP_MAX_NTHREADS];
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };

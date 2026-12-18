@@ -223,3 +223,22 @@ reads and packing for that tensor have completed.
 `GGML_HEXAGON_MOE_PIPELINE` selects independent gate and up submissions (0),
 joining eligible adjacent splits (1), or joining only when the second weight
 is ready (2). The original allocation and dependency checks still apply.
+
+## Routed HMX prefill
+
+The HMX path handles eligible IQ2_XXS and Q2_K expert matrices with
+256 experts, eight routes, and 1,024 to 2,048 prompt rows. It checks the
+activation layout, projection dimensions, available VTCM and queue support.
+Unsupported layouts continue through the existing matmul implementation.
+The planner compares all routing IDs before reusing a plan. Reusing the
+same tensor address alone does not establish that the routes are unchanged.
+
+Set `GGML_HEXAGON_MOE_WEIGHTED=1` to apply FP32 routing weights during
+the output conversion for eligible down projections. The final reduction
+still sums the eight contributions in the original order. This option is
+independent of the gate/up submission policy.
+
+Set `GGML_HEXAGON_PROFILE=4` to report per-batch worker counters and routed
+operator summaries without collecting a full event trace. Worker-cycle
+sums can include parallel work. They are unsuitable for estimating wall
+time by addition. Use a matching host and DSP build when profiling.

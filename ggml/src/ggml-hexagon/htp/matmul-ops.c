@@ -3625,6 +3625,8 @@ static void transfer_output_chunk_scattered_threaded(
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state, actual_hvx);
 }
 
+#include "moe-pipeline.h"
+
 static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                          dma_queue *weight_dma,
                                          float *restrict dst,
@@ -4431,6 +4433,16 @@ int op_matmul_id(struct htp_ops_context * octx) {
         return status;
     }
 
+    const struct htp_tensor * route = octx->src[3];
+    if (route && (htp_tensor_is_extended(route) || route->type != HTP_TYPE_F32 ||
+            route->ne[0] != 1 || route->ne[1] != 8 || route->ne[2] != dst->ne[2] ||
+            route->ne[3] != 1 || dst->ne[0] != 2048 || dst->ne[1] != 8 || dst->ne[3] != 1 ||
+            dst->type != HTP_TYPE_F32 || !htp_tensor_is_contiguous(route, 4) ||
+            !htp_tensor_is_contiguous(dst, 4) || octx->ctx->mdev.count > 1)) return HTP_STATUS_NO_SUPPORT;
+    if (kparams->n_hmx && hmx_moe_pipeline(octx, 1)) {
+        return HTP_STATUS_OK;
+    }
+
     struct htp_thread_trace * tr = &octx->ctx->trace[0];
     htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -4520,6 +4532,17 @@ int op_matmul_id(struct htp_ops_context * octx) {
         free(mapping_buf);
     }
 
+    // The host may have joined the route multiply before we learned of
+    // unavailable VTCM or skipped IDs. Preserve it on the generic path.
+    if (route && s == HTP_STATUS_OK) {
+        const float * weights = (const float *)route->data;
+        for (unsigned r = 0; r < dst->ne[1]*dst->ne[2]; ++r) {
+            float * row = (float *)dst->data + r*dst->ne[0];
+            HVX_Vector factor = hvx_vec_splat_f32(weights[r]);
+            for (unsigned c = 0; c < dst->ne[0]; c += 32)
+                hvx_vmemu(row+c) = moe_scale_vec(hvx_vmemu(row+c), factor);
+        }
+    }
     return s;
 }
 
@@ -4531,6 +4554,10 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     const int status = htp_mm_init_context(octx, kparams);
     if (status != HTP_STATUS_OK) {
         return status;
+    }
+
+    if (kparams->n_hmx && hmx_moe_pipeline(octx, kparams->n_weights)) {
+        return HTP_STATUS_OK;
     }
 
     struct htp_thread_trace * tr = &octx->ctx->trace[0];

@@ -1624,7 +1624,8 @@ static void transfer_activation_chunk_fp32_to_fp16_gathered(
             size_t nb12,
             uint32_t cne1,
             uint32_t k_valid) {
-    const uint32_t n_rows_padded = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+    // The caller pads the block. Each HVX worker owns only its row pairs.
+    const uint32_t n_rows_padded = hex_align_up(n_rows, 2);
     const uint32_t n_rows_tiled  = (n_rows / HTP_MM_HMX_TILE_N_ROWS) * HTP_MM_HMX_TILE_N_ROWS;
 
     uint32_t r = 0;
@@ -1749,7 +1750,8 @@ static void transfer_activation_chunk_fp32_to_fp16_gathered_flat(
             size_t nb12,
             uint32_t cne1,
             uint32_t k_valid) {
-    const uint32_t n_rows_padded = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+    // The caller pads the block. Each HVX worker owns only its row pairs.
+    const uint32_t n_rows_padded = hex_align_up(n_rows, 2);
     const uint32_t n_rows_tiled  = (n_rows / HTP_MM_HMX_TILE_N_ROWS) * HTP_MM_HMX_TILE_N_ROWS;
 
     uint32_t r = 0;
