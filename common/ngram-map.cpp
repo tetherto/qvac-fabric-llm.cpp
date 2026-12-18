@@ -61,16 +61,28 @@ llama_tokens common_ngram_simple_draft(
     if (n == 0 || m == 0 || len < n) {
         return {};
     }
+    const bool period = config.strix_period;
+    if (!period && len <= n + m + 1) {
+        return {};
+    }
 
     // Search from the nearest previous occurrence, comparing the final token first.
-    // An overlapping match (distance <= n) proves that the suffix contains at
-    // least two complete periods. Continue it even if no full m-gram fits in the
-    // history. Each proposed token still goes through the ordinary verifier.
+    // With strix_period, an overlapping match (distance <= n) proves that the suffix
+    // contains at least two complete periods. Continue it even if no full m-gram fits
+    // in the history. Each proposed token still goes through the ordinary verifier.
     const size_t at = len + 1 - n;
-    for (size_t distance = 1; distance <= at; ++distance) {
+    // the original lookup skips a match that touches the current n-gram and one at position 0
+    const size_t first = period ? 1 : 2;
+    const size_t last = period ? at : at - 1;
+    for (size_t distance = first; distance <= last; ++distance) {
         if (tokens[len - distance] != sampled ||
                 !std::equal(tokens.begin() + at, tokens.end(), tokens.begin() + (at - distance))) {
             continue;
+        }
+        if (!period) {
+            const size_t copy_max = std::min(m, distance - 1);
+            const auto source = tokens.begin() + (len + 1 - distance);
+            return copy_max < n ? llama_tokens() : llama_tokens(source, source + copy_max);
         }
         if (distance <= n) {
             // Avoid extrapolating long runs from just one or two matching tokens.

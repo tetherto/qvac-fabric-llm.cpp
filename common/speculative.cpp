@@ -4687,8 +4687,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 uint16_t mgram_size_value = ngram_map.size_value;
 
                 auto config_simple = common_ngram_simple_config {
-                    /* .size_ngram = */ ngram_size_key,
-                    /* .size_mgram = */ mgram_size_value
+                    /* .size_ngram   = */ ngram_size_key,
+                    /* .size_mgram   = */ mgram_size_value,
+                    /* .strix_period = */ config.params.radv_gfx1151.value_or(false)
                 };
                 auto state = std::make_unique<common_speculative_impl_ngram_simple>(
                     /* .params = */ config.params,

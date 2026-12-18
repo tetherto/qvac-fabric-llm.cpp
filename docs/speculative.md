@@ -308,9 +308,10 @@ An example to use this approach can be the rewriting of source code by a LLM.
 #### n-gram Map (`ngram-simple`)
 
 This implementation looks for the most recent occurrence of the current n-gram in the token history and proposes up to m tokens from its continuation.
-If the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
-For a suffix of at least six tokens, the drafter can extend that period up to m tokens even if the history holds fewer than m tokens after the match.
-The period extension is on by default and is not behind a flag; it changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
+On a RADV gfx1151 (Strix Halo) target only, if the two occurrences overlap or are adjacent, they contain at least two complete periods of a repeated suffix.
+For a suffix of at least six tokens, the drafter then extends that period up to m tokens even if the history holds fewer than m tokens after the match, and it also accepts matches at distance 1 and at the start of the history.
+On every other device the original lookup is used: it needs more than n + m + 1 tokens of history, skips such matches, and drafts only when the matched n-gram is followed by at least n tokens.
+The period extension changes the draft length, acceptance rate and verification batch shapes of `ngram-simple` and of mixed chains that contain it, never the greedy output.
 `--spec-ngram-simple-series` additionally lets it propose a repeated pattern whose decimal fields grow in an arithmetic progression (for example numbered lines). It is off by default.
 The target verifies each proposed token.
 
