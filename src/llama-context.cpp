@@ -886,7 +886,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         // the lists of 8 tokens on the Metal vec kernel are compute-bound: shared by 8 queries a list of 2560 rows
         // takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a prompt is faster
         // over the dense mask. a Metal device keeps the lists to decode-size ubatches unless its backend runs the
-        // probe's row-list attention on the matrix-unit kernel, whose tiles of 1-2 tokens take lists of 2 there: a
+        // probe's row-list attention on a row-list kernel (M1-M4: the simdgroup-matrix one below, lists of 4), or on
+        // the matrix-unit kernel, whose tiles of 1-2 tokens take lists of 2 there: a
         // tile attends the union of its list's picks, which grows with the tokens that share it (Qwen4-35B-A3B Q8_0,
         // M5 Ultra, llama-bench pp2048 at 32k, ub 2048: dense mask 3820, lists of 8 4258, of 2 4944 t/s; QSA
         // attention 112.7 -> 64.1 ms a 2048-token ubatch from 8 to 1). LLAMA_KV_ROWS_GRP=0/1 overrides

@@ -1534,9 +1534,25 @@ static int32_t ggml_backend_metal_fa_rows_sg(ggml_backend_dev_t dev, const struc
         return 0;
     }
 
-    static const int32_t n_grp = getenv("GGML_METAL_FA_ROWS_SG_GRP") ? atoi(getenv("GGML_METAL_FA_ROWS_SG_GRP")) : 4;
+    // GGML_METAL_FA_ROWS_SG_GRP=2/4/8, any other value takes the default with a warning
+    static const int32_t n_grp = [] {
+        const char * e = getenv("GGML_METAL_FA_ROWS_SG_GRP");
+        const int32_t n = e ? atoi(e) : 4;
+        if (n != 2 && n != 4 && n != 8) {
+            GGML_LOG_WARN("%s: GGML_METAL_FA_ROWS_SG_GRP=%s is not 2, 4 or 8, using 4\n", "ggml_backend_metal_fa_rows_sg", e);
+            return 4;
+        }
+        return n;
+    }();
 
-    return n_grp == 2 || n_grp == 4 || n_grp == 8 ? n_grp : 0;
+    // the lists stay on the dense mask where the pipeline cannot run a simdgroup per token of a list
+    ggml_metal_library_t lib = ggml_metal_device_get_library(ctx_dev);
+    ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_rows_sg(lib, op, n_grp);
+    if (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32*n_grp) {
+        return 0;
+    }
+
+    return n_grp;
 }
 
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.

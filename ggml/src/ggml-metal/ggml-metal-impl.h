@@ -225,6 +225,9 @@
 #define OP_LIGHTNING_INDEXER_NBPTG   8
 // kernel_lightning_indexer_fh: keys of a threadgroup
 #define OP_LIGHTNING_INDEXER_FH_NK  64
+// kernel_lightning_indexer_fh: the fewest tokens of a batch it takes, the prompt-size ubatches of a QSA model (its
+// decode-size ubatches have at most 64 tokens, qwen4exp's sel_group)
+#define OP_LIGHTNING_INDEXER_FH_MIN_BATCH 64
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -763,7 +766,10 @@ typedef struct {
 // GGML_OP_FLASH_ATTN_EXT with kv_rows lists shared by the 2, 4 or 8 query rows of a slice on simdgroup matrices, for
 // the GPUs without the tensor API (kernel_flash_attn_ext_rows_sg): a threadgroup takes the GQA query heads of one KV
 // head for every query row of the slice and the whole list, in steps of C cells
-#define OP_FLASH_ATTN_EXT_ROWS_SG_C 32
+#define OP_FLASH_ATTN_EXT_ROWS_SG_C   32
+// the query heads of a KV head (the rows of one 8x8 simdgroup matrix) and the K/V head size the kernel is built for
+#define OP_FLASH_ATTN_EXT_ROWS_SG_GQA 8
+#define OP_FLASH_ATTN_EXT_ROWS_SG_DK  256
 
 typedef struct {
     int32_t  ne01;  // query rows of a slice

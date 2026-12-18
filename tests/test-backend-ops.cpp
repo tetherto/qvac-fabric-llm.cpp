@@ -17734,6 +17734,7 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const ggml_type type_V; // type_KV unless set
     const int64_t live;     // live entries of a list (0: kv minus a per-slice share), cells mod n_cells
     const bool gate;        // then the attention gate of qwen4exp's QSA, sigmoid(gate)*o per head (a fusion on Metal)
+    const int64_t hole;     // padding entries (-1) inside the live part of each list, from entry 69 on (0: none)
 
     std::vector<int32_t> rows;
 
@@ -17764,6 +17765,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         if (gate) {
             s += "," + VAR_TO_STR(gate);
         }
+        if (hole > 0) {
+            s += "," + VAR_TO_STR(hole);
+        }
         return s;
     }
 
@@ -17774,10 +17778,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, int64_t run = 0,
                                 float logit_softcap = 0.0f, bool sinks = false, ggml_type type_V = GGML_TYPE_COUNT,
-                                int64_t live = 0, bool gate = false)
+                                int64_t live = 0, bool gate = false, int64_t hole = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), run(run),
           logit_softcap(logit_softcap), sinks(sinks), type_V(type_V == GGML_TYPE_COUNT ? type_KV : type_V), live(live),
-          gate(gate) {}
+          gate(gate), hole(hole) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -17844,6 +17848,13 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             for (int64_t i = 0; i < n_used; ++i) {
                 GGML_ASSERT(order[i] < n_cells);
                 rows[s*kv + i] = order[i];
+            }
+            // ggml_top_k_rows lists -1 for dead picks and cells out of range inside the live part too
+            if (hole > 0) {
+                GGML_ASSERT(69 + hole < n_used);
+                for (int64_t i = 69; i < 69 + hole; ++i) {
+                    rows[s*kv + i] = -1;
+                }
             }
         }
 
@@ -24630,9 +24641,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 3));
     }
     // lists shared by the 2, 4 or 8 query rows of a slice (Metal without the tensor API: kernel_flash_attn_ext_rows_sg),
-    // QSA-shaped: blocks of 4 cells, nb*2304 entries with a live part that ends mid-step, alone and with the gate
+    // QSA-shaped: blocks of 4 cells, nb*2304 entries with a live part that ends mid-step, alone and with the gate; and
+    // padding inside the live part that fills whole steps of 32 entries
     for (int64_t nb : {2, 4, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 2, GGML_TYPE_F16, 0,
+                                                                0.0f, false, GGML_TYPE_COUNT, 0, false, 96));
         for (bool gate : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, nb*2304, nb, 5, GGML_TYPE_F16, 4,
                                                                     0.0f, false, GGML_TYPE_COUNT, 3001, gate));

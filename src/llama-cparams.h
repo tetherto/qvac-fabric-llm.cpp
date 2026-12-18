@@ -63,7 +63,8 @@ struct llama_cparams {
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)
-    uint32_t kv_rows_grp_n;  // tokens of a shared list: 8, or 2 on Metal's matrix-unit row-list kernel
+    uint32_t kv_rows_grp_n;  // tokens of a shared list: 8, or on Metal 2 (matrix-unit row-list kernel) or 4 (M1-M4's
+                             // simdgroup-matrix row-list kernel, GGML_METAL_FA_ROWS_SG_GRP)
     int8_t qsa_lists_reserve; // -1, else a graph reserve forces the kind of the lists (1) or of the dense mask (0)
                               // whatever its shape (see llama_qsa_lists_shape, llama_context::graph_reserve)
     bool kv_view_all;        // with fused_kv_rows: attention over cell lists views the whole cache, so its graph keeps

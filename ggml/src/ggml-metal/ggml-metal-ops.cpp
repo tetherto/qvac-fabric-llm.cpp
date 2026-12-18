@@ -2601,18 +2601,31 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
 
         const int64_t nh = q->ne[1];
 
-        if (fh_enabled && (nh == 2 || nh == 4 || nh == 8) && q->ne[2] >= 64) {
-            const int nk  = OP_LIGHTNING_INDEXER_FH_NK;
-            const int ntg = fh_nsg*(8/nh); // tokens of a threadgroup
+        // a pipeline that cannot run the simdgroups of a threadgroup (register pressure) takes 8 of them, and the
+        // older kernel if it cannot run those either
+        ggml_metal_pipeline_with_params pipeline = {};
+        int nsg = 0;
+        if (fh_enabled && (nh == 2 || nh == 4 || nh == 8) && q->ne[2] >= OP_LIGHTNING_INDEXER_FH_MIN_BATCH) {
+            for (int n : { fh_nsg, 8 }) {
+                pipeline = ggml_metal_library_get_pipeline_lightning_indexer_fh(ctx->lib, op, n);
+                if (pipeline.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 32*n) {
+                    nsg = n;
+                    break;
+                }
+            }
+        }
 
-            auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_fh(ctx->lib, op, fh_nsg);
+        if (nsg > 0) {
+            const int nk  = OP_LIGHTNING_INDEXER_FH_NK;
+            const int ntg = nsg*(8/nh); // tokens of a threadgroup
+
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) nk*OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t), 0);
             ggml_metal_encoder_dispatch_threadgroups(enc,
                     (n_kv + nk - 1)/nk,
                     (q->ne[2] + ntg - 1)/ntg,
-                    q->ne[3], 32, fh_nsg, 1);
+                    q->ne[3], 32, nsg, 1);
 
             return 1;
         }
@@ -8149,6 +8162,16 @@ bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool h
 // sparse vec kernel of a prompt's dense mask reads a query's cells once per head (Qwen4-35B-A3B's QSA). F16 K/V, heads of
 // 256, a GQA of 8 and no sinks, ALiBi, softcap or indexed bias. any_rows: the query rows a slice of this op may have, for
 // llama's choice of the list size. GGML_METAL_FA_ROWS_SG=0 keeps the vec kernel
+// threadgroup memory of kernel_flash_attn_ext_rows_sg for nrt query rows: the stage of C rows, probabilities, masks,
+// row scales, flag
+size_t ggml_metal_op_flash_attn_ext_rows_sg_smem(int32_t nrt, int64_t dk, int64_t dv) {
+    const size_t c = OP_FLASH_ATTN_EXT_ROWS_SG_C;
+    const size_t m = (size_t) nrt*OP_FLASH_ATTN_EXT_ROWS_SG_GQA;
+
+    return GGML_PAD(c*std::max(dk, dv)*sizeof(ggml_fp16_t) + m*c*sizeof(ggml_fp16_t) + (size_t) nrt*c*sizeof(ggml_fp16_t) +
+            m*sizeof(float) + 16, 16);
+}
+
 bool ggml_metal_op_flash_attn_ext_use_rows_sg(const ggml_tensor * op, const ggml_metal_device_props * props, bool any_rows) {
     static const bool enabled = getenv("GGML_METAL_FA_ROWS_SG") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_SG")) != 0;
 
@@ -8168,16 +8191,28 @@ bool ggml_metal_op_flash_attn_ext_use_rows_sg(const ggml_tensor * op, const ggml
     const ggml_tensor * mask = op->src[3];
     const ggml_tensor * rows = op->src[5];
 
+    constexpr int64_t dk = OP_FLASH_ATTN_EXT_ROWS_SG_DK;
+
+    // the kernel gathers K/V rows in 16-byte (uint4) loads, scans the lists in int4 loads and loads Q in 8x8 float
+    // blocks: the start of each view must be aligned as well as its strides (a buffer's base is page-aligned, so data
+    // is the offset that counts; an unallocated tensor of a probe has none)
+    const auto aligned = [](const ggml_tensor * t, size_t a) { return ((uintptr_t) t->data) % a == 0; };
+
+    // the threadgroup memory of the most query rows a slice may have
+    const int32_t nrt_max = any_rows ? 8 : (int32_t) q->ne[1];
+
     return max_bias == 0.0f && logit_softcap == 0.0f &&
         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
-        k->ne[0] == 256 && v->ne[0] == 256 && q->ne[0] == 256 &&
+        k->ne[0] == dk && v->ne[0] == dk && q->ne[0] == dk &&
         k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
         k->nb[1] % 16 == 0 && v->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && v->nb[2] % 16 == 0 &&
         q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
         mask->nb[0] == sizeof(ggml_fp16_t) && mask->nb[1] % 4 == 0 &&
+        aligned(k, 16) && aligned(v, 16) && aligned(q, 16) && aligned(rows, 16) &&
         k->ne[3] == 1 && v->ne[3] == 1 &&
-        q->ne[2] % k->ne[2] == 0 && q->ne[2]/k->ne[2] == 8 &&
+        q->ne[2] % k->ne[2] == 0 && q->ne[2]/k->ne[2] == OP_FLASH_ATTN_EXT_ROWS_SG_GQA &&
         (any_rows || q->ne[1] == 2 || q->ne[1] == 4 || q->ne[1] == 8) && mask->ne[1] >= q->ne[1] &&
+        ggml_metal_op_flash_attn_ext_rows_sg_smem(nrt_max, dk, dk) <= props->max_theadgroup_memory_size &&
         rows->ne[0] % OP_FLASH_ATTN_EXT_ROWS_SG_C == 0 &&
         mask->ne[2] == 1 && q->ne[3] % mask->ne[3] == 0 &&
         op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
@@ -8689,6 +8724,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
+    ggml_metal_pipeline_with_params pipeline_rows_sg = {};
+
     if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup
@@ -8964,13 +9001,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
             ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg, gate, gout);
         }
-    } else if (ggml_metal_op_flash_attn_ext_use_rows_sg(op, props_dev, false)) {
+    } else if (ggml_metal_op_flash_attn_ext_use_rows_sg(op, props_dev, false) &&
+               (pipeline_rows_sg = ggml_metal_library_get_pipeline_flash_attn_ext_rows_sg(lib, op, ne01)).pipeline != nullptr &&
+               ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_rows_sg) >= 32*ne01) {
         // kv_rows lists shared by the query rows of a slice on simdgroup matrices (kernel_flash_attn_ext_rows_sg): a
         // threadgroup per KV head and slice takes the whole list and normalizes its rows itself. the attention gate
-        // stays its own ops: made in this kernel it was no faster (M3 Ultra, Qwen4-35B-A3B's QSA)
+        // stays its own ops: made in this kernel it was no faster (M3 Ultra, Qwen4-35B-A3B's QSA). a pipeline that
+        // cannot run a simdgroup per query row leaves the lists to the kernels below
         const int32_t nrt = ne01; // query rows of a slice, all in one threadgroup
-        const int32_t m   = nrt*(ne02/ne12);
-        const int32_t c   = OP_FLASH_ATTN_EXT_ROWS_SG_C;
 
         GGML_ASSERT(nb10_attn == sizeof(ggml_fp16_t) && nb20_attn == sizeof(ggml_fp16_t));
 
@@ -8991,15 +9029,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.scale =*/ scale,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_rows_sg(lib, op, nrt);
+        // checked by ggml_metal_op_flash_attn_ext_use_rows_sg
+        const size_t smem = ggml_metal_op_flash_attn_ext_rows_sg_smem(nrt, ne00, ne20);
 
-        // the stage of C rows, probabilities, masks, row scales, flag
-        const size_t smem = GGML_PAD((size_t) c*std::max(ne00, ne20)*sizeof(ggml_fp16_t) + (size_t) m*c*sizeof(ggml_fp16_t) +
-                (size_t) nrt*c*sizeof(ggml_fp16_t) + (size_t) m*sizeof(float) + 16, 16);
-
-        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
-
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_pipeline(enc, pipeline_rows_sg);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
         ggml_metal_encoder_set_buffer  (enc, bid_k,    2);

@@ -281,8 +281,9 @@ template [[host_name("kernel_flash_attn_ext_tb_f16_dk256_bk64")]] kernel flash_a
 // row of the list, which a step gathers once for all of them into threadgroup memory, the K rows for Q*K^T and then
 // the V rows in their place for P*V (the vec kernel reads a list once per query row and head group). simdgroup s keeps
 // the queries of fused rows 8s..8s+7 (query row s and its heads) in registers and runs their scores and softmax in
-// registers, and holds the columns DV/NSG*s.. of O for all M rows. such a list has its live entries first and the
-// padding last, so the first step of padding ends the loop, and the output is normalized here
+// registers, and holds the columns DV/NSG*s.. of O for all M rows. the steps whose cells are all padding (-1) are skipped:
+// a list has its live entries first and the padding last, but entries of dead picks and cells out of range are -1 inside
+// the live part too (ggml_top_k_rows). the output is normalized here
 // grid: (1, KV heads, slices), NRT simdgroups
 template<short DK, short DV, short NRT, short C>
 kernel void kernel_flash_attn_ext_rows_sg(
@@ -298,7 +299,7 @@ kernel void kernel_flash_attn_ext_rows_sg(
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr short GQA = 8;
+    constexpr short GQA = OP_FLASH_ATTN_EXT_ROWS_SG_GQA;
     constexpr short M   = NRT*GQA;
     constexpr short NSG = NRT;           // a simdgroup per query row: its 8 heads are the rows of one 8x8 matrix
     constexpr short NT  = 32*NSG;
@@ -323,7 +324,7 @@ kernel void kernel_flash_attn_ext_rows_sg(
     threadgroup half  * sp = sk + C*DS;                           // [M, C]   probabilities
     threadgroup half  * sm = sp + M*C;                            // [NRT, C] masks of the step
     threadgroup float * sr = (threadgroup float *) (sm + NRT*C);  // [M]      per-row scale of O, at the end 1/S
-    threadgroup int   * sf = (threadgroup int   *) (sr + M);      // [1]      last step (ic0 + 1) that rescaled O
+    threadgroup atomic_int * sf = (threadgroup atomic_int *) (sr + M); // [1] last step (ic0 + 1) that rescaled O
 
     // an 8x8 simdgroup matrix gives lane tiisg the elements (fm, fn) and (fm, fn + 1)
     const short fm = (tiisg/4 & 4) + (tiisg/2)%4;
@@ -358,7 +359,7 @@ kernel void kernel_flash_attn_ext_rows_sg(
     float Sr = 0.0f;
 
     if (tiitg == 0) {
-        sf[0] = 0;
+        atomic_store_explicit(sf, 0, memory_order_relaxed);
     }
 
     device const int  * list = (device const int *) rows + (int64_t) (iq3%args.ne33)*args.ne11;
@@ -370,15 +371,31 @@ kernel void kernel_flash_attn_ext_rows_sg(
     const int n_steps = args.ne11/C;
 
     for (int ic0 = 0; ic0 < n_steps; ++ic0) {
-        const int ic = ic0*C;
-
         // the readers of the previous step's masks, stage and probabilities are done
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // a step of padding ends the list: every simdgroup reads the same cells, so they all stop together
-        if (simd_all(list[ic + tiisg] < 0)) {
-            break;
+        // skip the steps of padding, 4 at a time (a lane reads 4 entries), and end at the list's end: every simdgroup
+        // reads the same entries, so they all take the same steps
+        {
+            bool live = false;
+            while (ic0 < n_steps) {
+                const int  i = ic0*C + 4*tiisg;
+                const int4 x = i < args.ne11 ? *((device const int4 *) (list + i)) : int4(-1);
+
+                const uint bits = (uint) (simd_vote::vote_t) simd_ballot(any(x >= 0));
+                if (bits != 0) {
+                    ic0 += ctz(bits)/(C/4);
+                    live = true;
+                    break;
+                }
+                ic0 += 4;
+            }
+            if (!live) {
+                break;
+            }
         }
+
+        const int ic = ic0*C;
 
         for (int i = tiitg; i < NRT*C; i += NT) {
             sm[i] = ((device const half *) (pm + (i/C)*args.nb31))[ic + i%C];
@@ -460,8 +477,9 @@ kernel void kernel_flash_attn_ext_rows_sg(
             if ((tiisg & 9) == 0) {
                 sr[8*sgitg + fm] = fac;
             }
+            // every simdgroup that rescaled stores the same value
             if (simd_any(fac != 1.0f) && tiisg == 0) {
-                sf[0] = ic0 + 1;
+                atomic_store_explicit(sf, ic0 + 1, memory_order_relaxed);
             }
         }
 
@@ -488,7 +506,7 @@ kernel void kernel_flash_attn_ext_rows_sg(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // O = O*fac + P*V on the columns of this simdgroup
-        if (sf[0] == ic0 + 1) {
+        if (atomic_load_explicit(sf, memory_order_relaxed) == ic0 + 1) {
             FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
                 const float f = sr[8*rb + fm];
 
@@ -543,8 +561,14 @@ kernel void kernel_flash_attn_ext_rows_sg(
     }
 }
 
-typedef decltype(kernel_flash_attn_ext_rows_sg<256, 256, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>) flash_attn_ext_rows_sg_t;
+#define DK_SG OP_FLASH_ATTN_EXT_ROWS_SG_DK
 
-template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r2")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 2, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
-template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r4")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 4, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
-template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r8")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+static_assert(DK_SG == 256, "the host names of kernel_flash_attn_ext_rows_sg say dk256_dv256");
+
+typedef decltype(kernel_flash_attn_ext_rows_sg<DK_SG, DK_SG, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>) flash_attn_ext_rows_sg_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r2")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<DK_SG, DK_SG, 2, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r4")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<DK_SG, DK_SG, 4, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r8")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<DK_SG, DK_SG, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+
+#undef DK_SG
