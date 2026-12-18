@@ -2661,8 +2661,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = n_threads;
             } break;
-        case GGML_OP_POOL_1D:
         case GGML_OP_POOL_2D:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_POOL_1D:
         case GGML_OP_POOL_2D_BACK:
             {
                 n_tasks = 1;
@@ -3281,6 +3284,12 @@ struct ggml_cplan ggml_graph_plan(
                         }
                     } break;
                 case GGML_OP_CONV_2D:
+                    {
+                        const struct ggml_tensor * knl = node->src[0];
+                        const size_t packed = ggml_conv_2d_work_size(knl->ne[0] * knl->ne[1] * knl->ne[2], knl->ne[3],
+                                                                     knl->type == GGML_TYPE_F32, n_tasks);
+                        cur = MAX(GGML_IM2COL_WORK_SIZE, packed);
+                    } break;
                 case GGML_OP_CONV_3D:
                     {
                         cur = GGML_IM2COL_WORK_SIZE;

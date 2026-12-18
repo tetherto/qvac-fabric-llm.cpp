@@ -246,6 +246,8 @@ static void simd_gemm(
 
 #else // scalar path
 
+#define GGML_SIMD_GEMM_SCALAR
+
 static void simd_gemm(
     float       * GGML_RESTRICT C,
     const float * GGML_RESTRICT A,

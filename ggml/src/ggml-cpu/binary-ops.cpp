@@ -94,6 +94,17 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
             // src1 is broadcastable across src0 and dst in i1, i2, i3
             const int64_t nr0 = ne00 / ne10;
 
+            if (ne10 == 1 && nr0 > 1) {
+                constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
+                constexpr auto src1_to_f32 = type_conversion_table<src1_t>::to_f32;
+                constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
+                const float y = src1_to_f32(*src1_ptr);
+                for (int64_t i = 0; i < ne00; ++i) {
+                    dst_ptr[i] = f32_to_dst(op(src0_to_f32(src0_ptr[i]), y));
+                }
+                continue;
+            }
+
             for (int64_t r = 0; r < nr0; ++r) {
 #ifdef GGML_USE_ACCELERATE
                 if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
