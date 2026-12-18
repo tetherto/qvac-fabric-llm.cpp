@@ -412,10 +412,65 @@ DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa)
 DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa)
 DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa)
 
-// Element-wise conversion over an arbitrary stride quadruple on both sides, for
-// same-extent sources whose rows are not packed (permuted or transposed views):
-// the row-based conversion kernels above need packed inner rows. Scalar on
-// purpose; the speech encoders emit a handful of these per layer.
+// Convert into the low halfwords with CPU round-to-nearest-even semantics.
+// The v69 qfloat conversion rounds ties differently and saturates on overflow.
+static inline HVX_Vector cpy_f32_to_f16_rne(HVX_Vector x) {
+    const HVX_Vector one = Q6_V_vsplat_R(1);
+    const HVX_Vector mag = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff));
+    const HVX_Vector sign = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_V_vsplat_R(0x8000));
+
+    // Rebase the exponent for normal halves. For subnormals restore the
+    // implicit leading bit and shift one extra place per missing exponent.
+    HVX_Vector capped = Q6_Vw_vmin_VwVw(mag, Q6_V_vsplat_R(0x47800000));
+    HVX_Vector normal = Q6_Vw_vsub_VwVw(capped, Q6_V_vsplat_R(0x38000000));
+    HVX_Vector mant = Q6_V_vor_VV(Q6_V_vand_VV(mag, Q6_V_vsplat_R(0x7fffff)), Q6_V_vsplat_R(0x800000));
+    HVX_Vector raw = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(0x38800000), mag), mant, normal);
+    HVX_Vector shift = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(126), Q6_Vuw_vlsr_VuwR(mag, 23));
+    shift = Q6_Vw_vmax_VwVw(Q6_V_vsplat_R(13), Q6_Vw_vmin_VwVw(shift, Q6_V_vsplat_R(25)));
+
+    // Add half an ulp minus one, plus the retained low bit for even ties.
+    HVX_Vector odd = Q6_V_vand_VV(Q6_Vw_vlsr_VwVw(raw, shift), one);
+    HVX_Vector half = Q6_Vw_vasl_VwVw(one, Q6_Vw_vsub_VwVw(shift, one));
+    HVX_Vector bias = Q6_Vw_vadd_VwVw(Q6_Vw_vsub_VwVw(half, one), odd);
+    HVX_Vector bits = Q6_Vw_vlsr_VwVw(Q6_Vw_vadd_VwVw(raw, bias), shift);
+    // ggml canonicalizes NaNs while preserving their sign.
+    bits = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(mag, Q6_V_vsplat_R(0x7f800000)), Q6_V_vsplat_R(0x7e00), bits);
+    return Q6_V_vor_VV(sign, bits);
+}
+
+// Parakeet casts permute(1, 2, 0, 3) before its pointwise convolutions. Collapse
+// the two packed spatial dimensions into one axis. Each pair of channels becomes
+// a single word per position, so a word transpose produces packed FP16 rows.
+static void cpy_thread_transpose_f32_f16(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_copy_context * ct = (const struct htp_copy_context *) data;
+    const struct htp_tensor * src = ct->octx->src[0];
+    const struct htp_tensor * dst = ct->octx->dst;
+    const uint8_t * in = (const uint8_t *) (uintptr_t) src->data;
+    uint8_t * out = (uint8_t *) (uintptr_t) dst->data;
+    const uint32_t first = ith * ct->tiles_per_hvx;
+    const uint32_t end = MIN(first + ct->tiles_per_hvx, ct->ntiles);
+    HVX_Vector tile[32] __attribute__((aligned(128)));
+
+    for (uint32_t t = first; t < end; ++t) {
+        const uint32_t pos = t * 32;
+        // A final 16 positions share a load with the preceding 16. Rotate
+        // after packing and store only valid rows, without overreading.
+        const uint32_t count = MIN(ct->nrows - pos, 32u);
+        const uint32_t start = pos - (32 - count);
+        for (uint32_t c = 0; c < src->ne[0]; c += 64) {
+            const uint8_t * p = in + c * src->nb[0] + start * sizeof(float);
+            for (uint32_t i = 0; i < 32; ++i) {
+                HVX_Vector a = *(const HVX_UVector *) (p + (2 * i) * src->nb[0]);
+                HVX_Vector b = *(const HVX_UVector *) (p + (2 * i + 1) * src->nb[0]);
+                HVX_Vector pair = Q6_Vh_vshuffe_VhVh(cpy_f32_to_f16_rne(b), cpy_f32_to_f16_rne(a));
+                tile[i] = Q6_V_vror_VR(pair, (32 - count) * 4);
+            }
+            hvx_transpose_32x32_w_shuff(out + pos * dst->nb[1] + c * sizeof(__fp16), dst->nb[1], tile, count, 32);
+        }
+    }
+}
+
+// Scalar fallback for other layouts, unaligned destinations and partitioned copies.
 #define DEFINE_CPY_CONVERT_STRIDED(NAME, SRC_TYPE, DST_TYPE)                                          \
 static void cpy_thread_##NAME##_strided(const htp_thread_t * th, unsigned int nth,                  \
                                         unsigned int ith, void * data) {                            \
@@ -640,7 +695,13 @@ static int cpy_strided_convert(struct htp_ops_context * octx, const struct htp_c
 
     work_queue_func_t copy_fun = NULL;
     if (src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F16) {
-        copy_fun = cpy_thread_f32_f16_strided;
+        if (kparams->u.strided.transpose_f32_f16 && nrows == kparams->total_rows && (dst->data & 127) == 0) {
+            ct.ntiles = (nrows + 31) / 32;
+            ct.tiles_per_hvx = fastdiv(ct.ntiles + n_hvx - 1, &octx->n_hvx_div);
+            copy_fun = cpy_thread_transpose_f32_f16;
+        } else {
+            copy_fun = cpy_thread_f32_f16_strided;
+        }
     } else if (src0->type == HTP_TYPE_F16 && dst->type == HTP_TYPE_F32) {
         copy_fun = cpy_thread_f16_f32_strided;
     } else {

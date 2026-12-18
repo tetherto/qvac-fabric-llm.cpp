@@ -21511,6 +21511,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F32, {width, 7, 1, 1}));
     }
 
+    // Parakeet pointwise convolutions: full HVX tiles and an incomplete spatial tile.
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {32, 275, 256, 1}, {-1,-1,-1,-1}, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {16, 139, 256, 1}, {-1,-1,-1,-1}, {1, 2, 0, 3}));
+
     // f32 <-> f16 conversions of a permuted source whose rows are not packed (the speech encoders cast
     // permuted attention operands this way; the second shape also writes a permuted destination). The
     // large shapes stay above the Hexagon scheduler threshold for this copy, the small ones below it.

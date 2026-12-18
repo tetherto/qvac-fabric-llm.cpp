@@ -3256,6 +3256,16 @@ static bool htp_kparams_solve_cpy(
         kparams->kernel_type             = HTP_COPY_KERNEL_STRIDED_CONVERT;
         kparams->total_rows              = (uint32_t) (src0->ne[1] * src0->ne[2] * src0->ne[3]);
         kparams->n_hvx                   = n_hvx > 0 ? (uint8_t) n_hvx : 4;
+        // Spatial-major FP32 planes to interleaved FP16 channels. The HVX
+        // transpose handles 32 positions at a time and a final half tile.
+        const size_t rows = kparams->total_rows;
+        kparams->u.strided.transpose_f32_f16 =
+            src0->type == GGML_TYPE_F32 && src0->ne[3] == 1 && src0->ne[0] % 64 == 0 &&
+            rows >= 32 && rows % 16 == 0 && mdev_count <= 1 &&
+            src0->nb[0] == rows * sizeof(float) && src0->nb[1] == sizeof(float) &&
+            src0->nb[2] == src0->ne[1] * sizeof(float) &&
+            dst->nb[0] == dst_type_size && dst->nb[1] == src0->ne[0] * dst_type_size &&
+            dst->nb[2] == src0->ne[1] * dst->nb[1];
         kparams->u.strided.div_ne01      = init_fastdiv_values((uint32_t) src0->ne[1]);
         kparams->u.strided.div_ne02_ne01 = init_fastdiv_values((uint32_t) (src0->ne[2] * src0->ne[1]));
         return true;
