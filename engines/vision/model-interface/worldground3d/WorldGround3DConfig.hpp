@@ -24,6 +24,18 @@ inline constexpr const char* MODEL_NAME = "WorldGround3D-2B";
 inline constexpr std::string_view VISION_START = "<|vision_start|>";
 inline constexpr std::string_view VISION_END = "<|vision_end|>";
 
+inline constexpr uint32_t BUNDLE_ID_HEX_DIGITS = 64;
+inline constexpr uint32_t MAX_CANVAS_SIDE = 8192;
+inline constexpr uint32_t MAX_POINT_FREQUENCIES = 64;
+// Image, template and query share the same text context.
+inline constexpr uint32_t CONTEXT_TOKENS = 4096;
+inline constexpr uint32_t REFERENCE_VALUES = 2;
+// 3D regression outputs for the 6D rotation: centre offset (2), depth (1),
+// dimensions (3) and rotation (6).
+inline constexpr uint32_t REG3D_OUTPUTS = 12;
+inline constexpr uint32_t BOX2D_OUTPUTS = 4;
+inline constexpr uint32_t CAMERA_OUTPUTS = 4;
+
 // Pixels per merged image token: 16-pixel patches, merged 2x2.
 inline constexpr uint32_t TOKEN_PIXELS = 32;
 // Upper bounds on the head shapes, far above WorldGround3D-2B's, that keep

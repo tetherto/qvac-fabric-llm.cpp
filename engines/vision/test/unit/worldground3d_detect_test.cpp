@@ -39,13 +39,8 @@ using namespace worldground3d_reference;
 
 namespace {
 
-struct Bundle {
-  const char* head = std::getenv("QVAC_WORLDGROUND3D_HEAD");
-  const char* text = std::getenv("QVAC_WORLDGROUND3D_TEXT");
-  const char* mmproj = std::getenv("QVAC_WORLDGROUND3D_MMPROJ");
+struct Bundle : vision_test::WorldGround3DBundle {
   const char* backend = std::getenv("QVAC_WORLDGROUND3D_BACKEND");
-
-  [[nodiscard]] bool complete() const { return head && text && mmproj; }
 
   [[nodiscard]] wg3d::WorldGround3DModel model() const {
     return wg3d::WorldGround3DModel(

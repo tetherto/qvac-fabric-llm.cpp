@@ -549,6 +549,22 @@ BackboneFootprint Backbone::measure(
   if (prefixTokens < 0)
     failed("could not tokenize the prompt prefix");
   result.tokensBeforeImage = static_cast<uint32_t>(prefixTokens);
+  if (result.tokensBeforeImage >= CONTEXT_TOKENS - config.imageTokens)
+    throw StatusError(
+        InvalidArgument,
+        std::string(MODEL_NAME) + " image prefix leaves no room for a query");
+
+  // The public memory breakdown combines KV and fixed recurrent buffers.
+  // Measure the prefix with the same no-alloc model so only KV shrinks.
+  auto prefixParams = textContextParams(threads);
+  prefixParams.n_ctx = result.tokensBeforeImage + config.imageTokens;
+  const std::unique_ptr<llama_context, decltype(&llama_free)> prefixContext{
+      llama_init_from_model(model.get(), prefixParams), llama_free};
+  if (!prefixContext)
+    failed("could not measure the image prefix");
+  const auto buffers = textBuffers(prefixContext.get(), device);
+  result.prefixContextBytes =
+      buffers.hostContextBytes + buffers.deviceContextBytes;
 
   // Weights alone without the warmup, weights and the compute buffers it
   // reserves with it.
@@ -584,13 +600,15 @@ uint64_t Backbone::keptImageBound(
       config.layerInpIds.size() * static_cast<uint64_t>(config.hiddenSize);
   const uint64_t imageEnd =
       static_cast<uint64_t>(footprint.tokensBeforeImage) + config.imageTokens;
-  // A snapshot holds the KV cache rows of the prompt so far, the recurrent
-  // state and a few bytes of cell metadata per token: under the context's
-  // memory, which has rows for every one of its CONTEXT_TOKENS cells.
+  // Allow for serialized cell positions, sequence IDs and M-RoPE coordinates,
+  // plus per-layer K/V and recurrent tensor headers in
+  // llama_state_seq_get_data.
+  constexpr uint64_t cellBytes = 32;
+  constexpr uint64_t headerBytes = 64 * (MAX_LAYERS + 1);
   return static_cast<uint64_t>(config.canvasWidth) * config.canvasHeight * 3 +
          footprint.tokensBeforeImage * sizeof(llama_token) +
-         imageEnd * tokenWidth * sizeof(float) +
-         footprint.text.deviceContextBytes + footprint.text.hostContextBytes;
+         imageEnd * tokenWidth * sizeof(float) + footprint.prefixContextBytes +
+         imageEnd * cellBytes + headerBytes;
 }
 
 void Backbone::forgetImage() { impl_->kept.reset(); }

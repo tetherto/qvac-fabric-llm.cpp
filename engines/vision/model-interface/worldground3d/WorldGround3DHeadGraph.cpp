@@ -371,8 +371,8 @@ struct HeadGraph::Impl {
     if (input.imageStart > input.tokens ||
         config.imageTokens > input.tokens - input.imageStart)
       invalid("the image tokens lie outside the head input");
-    if (input.anchors.size() % 2 ||
-        input.anchors.size() / 2 > config.maxVisualPrompts)
+    if (input.anchors.size() % REFERENCE_VALUES ||
+        input.anchors.size() / REFERENCE_VALUES > config.maxVisualPrompts)
       invalid("the head takes 1 to maxVisualPrompts anchors");
     if (!std::ranges::all_of(input.anchors, [](float v) {
           return std::isfinite(v) && v >= 0.0F && v <= 1.0F;
@@ -404,7 +404,7 @@ struct HeadGraph::Impl {
     check(input);
     const bool visual = !input.anchors.empty();
     const auto queryCount =
-        visual ? static_cast<uint32_t>(input.anchors.size() / 2)
+        visual ? static_cast<uint32_t>(input.anchors.size() / REFERENCE_VALUES)
                : config.queries;
     const GraphContext context = graphContext();
     const Graph g = buildGraph(
@@ -500,7 +500,9 @@ BufferFootprint HeadGraph::measure(
     const HeadWeights& weights, const HeadConfig& config, ggml_backend_t device,
     ggml_backend_t cpu, uint32_t tokens) {
   if (tokens == 0 || tokens > MAX_TOKENS || tokens < config.imageTokens)
-    invalid("the head is measured over 1 image and up to 65536 tokens");
+    invalid(
+        "the head is measured over 1 image and up to " +
+        std::to_string(MAX_TOKENS) + " tokens");
   BufferFootprint largest;
   // A scheduler keeps each compute buffer at the largest size any graph has
   // needed, so the two graphs are measured apart and combined per buffer.

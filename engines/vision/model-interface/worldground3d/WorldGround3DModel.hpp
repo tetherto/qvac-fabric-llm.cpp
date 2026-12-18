@@ -110,6 +110,8 @@ public:
   // job and never reuse an ID on this instance, even after cancellation.
   // Finish one job before admitting the next.
   void jobStarting(uint64_t id);
+  // Release the cached image prefix when idle. Waits for any running job.
+  void forgetImage();
   [[nodiscard]] RuntimeStats runtimeStats() const;
   // Stops the process() call running now with "Job cancelled", at the next
   // text decode step or between stages; a call that starts later is not
@@ -122,7 +124,12 @@ private:
   struct Impl;
   Config config_;
   std::unique_ptr<Impl> impl_;
-  mutable std::mutex mutex_;
+  std::mutex runMutex_;
+  // Readers see the last completed job without waiting for inference.
+  mutable std::mutex statsMutex_;
+  uint32_t lastTokens_ = 0;
+  bool lastReusedImage_ = false;
+  size_t keptImageBytes_ = 0;
   double lastInferenceMs_ = 0;
   enum class Mode : uint8_t { Unset, Direct, Scheduled };
   // Picks `mode` on the first call; throws when the other one was picked.

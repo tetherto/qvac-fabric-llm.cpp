@@ -34,6 +34,23 @@ inline std::string checkpointPath(const char* name) {
   return {};
 }
 
+// A head alone can run saved head references. Supplying a companion
+// requests a complete bundle, so a partial pair must never silently skip.
+struct WorldGround3DBundle {
+  std::string head = checkpointPath("QVAC_WORLDGROUND3D_HEAD");
+  std::string text = checkpointPath("QVAC_WORLDGROUND3D_TEXT");
+  std::string mmproj = checkpointPath("QVAC_WORLDGROUND3D_MMPROJ");
+
+  WorldGround3DBundle() {
+    if ((!text.empty() || !mmproj.empty()) && !complete())
+      throw std::runtime_error("Set QVAC_WORLDGROUND3D_HEAD, _TEXT and _MMPROJ together");
+  }
+
+  [[nodiscard]] bool complete() const {
+    return !head.empty() && !text.empty() && !mmproj.empty();
+  }
+};
+
 inline std::string mobileNetPath() {
   const char* path = std::getenv("QVAC_CLASSIFICATION_MODEL_PATH");
   return path && *path ? path : QVAC_VISION_DIR "/weights/mobilenetv3_3class_v3_fp16.gguf";

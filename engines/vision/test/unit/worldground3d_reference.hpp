@@ -25,6 +25,7 @@
 
 #include <gtest/gtest.h>
 
+#include "fixtures.hpp"
 #include "model-interface/worldground3d/WorldGround3DDecode.hpp"
 #include "model-interface/worldground3d/WorldGround3DQuery.hpp"
 
@@ -146,11 +147,23 @@ inline PackCase readCase(const std::filesystem::path& directory) {
 // The runs of the pack that hold `file`, sorted; none without the pack.
 inline std::vector<std::filesystem::path> packCases(const char* file) {
   const char* pack = std::getenv("QVAC_WORLDGROUND3D_PACK");
+  if (pack && !*pack)
+    pack = nullptr;
+  const char* required = std::getenv("QVAC_VISION_REQUIRE_CHECKPOINTS");
+  if (!pack && required && std::string_view(required) == "1")
+    throw std::runtime_error("QVAC_WORLDGROUND3D_PACK is not set");
   std::vector<std::filesystem::path> cases;
-  if (pack)
+  if (pack) {
+    if (!std::filesystem::is_directory(pack))
+      throw std::runtime_error(
+          "QVAC_WORLDGROUND3D_PACK must point to a directory");
     for (const auto& entry : std::filesystem::directory_iterator(pack))
-      if (std::filesystem::exists(entry.path() / file))
+      if (std::filesystem::is_regular_file(entry.path() / file))
         cases.push_back(entry.path());
+    if (cases.empty() && required && std::string_view(required) == "1")
+      throw std::runtime_error(
+          std::string("QVAC_WORLDGROUND3D_PACK has no cases with ") + file);
+  }
   std::ranges::sort(cases);
   return cases;
 }

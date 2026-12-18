@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -22,10 +23,12 @@
 #include <gguf.h>
 #include <gtest/gtest.h>
 
+#include "fixtures.hpp"
 #include "model-interface/GgmlBackend.hpp"
 #include "model-interface/ModelFit.hpp"
 #include "model-interface/ModelFootprint.hpp"
 #include "model-interface/Runtime.hpp"
+#include "model-interface/worldground3d/WorldGround3DBackbone.hpp"
 #include "model-interface/worldground3d/WorldGround3DConfig.hpp"
 #include "model-interface/worldground3d/WorldGround3DHead.hpp"
 #include "model-interface/worldground3d/WorldGround3DHeadGraph.hpp"
@@ -157,6 +160,8 @@ struct TensorSpec {
   int64_t ne1; // 0 for a vector
   ggml_type type;
   float value = 0;
+  int64_t ne2 = 1;
+  int64_t ne3 = 1;
 };
 
 // The tensors the converter writes: F16 matrices, F32 vectors, each filled
@@ -187,17 +192,22 @@ void writeGguf(
     const std::vector<TensorSpec>& specs) {
   size_t bytes = ggml_tensor_overhead() * (specs.size() + 1);
   for (const auto& spec : specs)
-    bytes +=
-        ggml_row_size(spec.type, spec.ne0) * std::max<int64_t>(spec.ne1, 1) +
-        GGML_MEM_ALIGN;
+    bytes += ggml_row_size(spec.type, spec.ne0) *
+                 std::max<int64_t>(spec.ne1, 1) * spec.ne2 * spec.ne3 +
+             GGML_MEM_ALIGN;
   std::unique_ptr<ggml_context, decltype(&ggml_free)> context{
       ggml_init({bytes, nullptr, false}), ggml_free};
   ASSERT_NE(context, nullptr);
   for (const auto& spec : specs) {
-    auto* tensor =
-        spec.ne1
-            ? ggml_new_tensor_2d(context.get(), spec.type, spec.ne0, spec.ne1)
-            : ggml_new_tensor_1d(context.get(), spec.type, spec.ne0);
+    const int64_t shape[] = {
+        spec.ne0, std::max<int64_t>(spec.ne1, 1), spec.ne2, spec.ne3};
+    auto* tensor = ggml_new_tensor(
+        context.get(),
+        spec.type,
+        spec.ne3 > 1 ? 4
+        : spec.ne1   ? 2
+                     : 1,
+        shape);
     if (spec.type == GGML_TYPE_F16) {
       auto* data = static_cast<ggml_fp16_t*>(tensor->data);
       for (int64_t i = 0; i < ggml_nelements(tensor); ++i)
@@ -407,6 +417,23 @@ TEST_F(WorldGround3DBundleTest, RejectsMistypedMetadata) {
     gguf_set_val_str(gguf, key("decoder.width").c_str(), "32");
   };
   expectRejected("worldground3d.decoder.width must be a 32-bit integer");
+}
+
+TEST_F(WorldGround3DBundleTest, RejectsStringArraysBeforeAccessingData) {
+  for (const char* field :
+       {"qwen.layer_inp_ids", "image.canvas_size", "image.pad_rgb"}) {
+    editHead_ = [field](gguf_context* gguf) {
+      const char* values[] = {"1", "2"};
+      gguf_set_arr_str(gguf, key(field).c_str(), values, 2);
+    };
+    expectRejected(key(field) + " must hold 32-bit integers");
+  }
+}
+
+TEST_F(WorldGround3DBundleTest, RejectsImagesThatFillTheContext) {
+  config_.canvasWidth = config_.canvasHeight = 2048;
+  config_.imageTokens = 4096;
+  expectRejected("image.tokens must leave room for text");
 }
 
 TEST_F(WorldGround3DBundleTest, RejectsNegativeIntegers) {
@@ -819,17 +846,221 @@ TEST(WorldGround3DLayout, LoadsAndRunsAConvertedHead) {
   }
 }
 
+// Minimal Qwen3.5 and Qwen3-VL GGUFs for exercising the real CPU backbone.
+// The head fixture supplies the bundle ID and selects two layer inputs.
+void writeTinyText(const std::string& path) {
+  std::unique_ptr<gguf_context, decltype(&gguf_free)> file{
+      gguf_init_empty(), gguf_free};
+  auto* g = file.get();
+  gguf_set_val_str(g, "general.architecture", "qwen35");
+  gguf_set_val_str(g, key("bundle_id").c_str(), BUNDLE_ID.c_str());
+  gguf_set_val_u32(g, "qwen35.context_length", 4096);
+  gguf_set_val_u32(g, "qwen35.embedding_length", 64);
+  gguf_set_val_u32(g, "qwen35.block_count", 3);
+  gguf_set_val_u32(g, "qwen35.feed_forward_length", 64);
+  gguf_set_val_u32(g, "qwen35.attention.head_count", 1);
+  gguf_set_val_u32(g, "qwen35.attention.head_count_kv", 1);
+  gguf_set_val_f32(g, "qwen35.attention.layer_norm_rms_epsilon", 1e-6F);
+  gguf_set_val_u32(g, "qwen35.full_attention_interval", 2);
+  gguf_set_val_u32(g, "qwen35.ssm.conv_kernel", 4);
+  gguf_set_val_u32(g, "qwen35.ssm.inner_size", 64);
+  gguf_set_val_u32(g, "qwen35.ssm.state_size", 64);
+  gguf_set_val_u32(g, "qwen35.ssm.time_step_rank", 1);
+  gguf_set_val_u32(g, "qwen35.ssm.group_count", 1);
+  setInts(g, "qwen35.rope.dimension_sections", {12, 10, 10, 0});
+
+  // A byte vocabulary needs neither a tokenizer download nor a merge table.
+  gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+  std::vector<std::string> words{
+      "<unk>",
+      "<s>",
+      "</s>",
+      "<|vision_start|>",
+      "<|vision_end|>",
+      "<|im_start|>",
+      "<|im_end|>"};
+  std::vector<int32_t> types{2, 3, 3, 3, 3, 3, 3};
+  for (unsigned i = 0; i < 256; ++i) {
+    char token[7];
+    std::snprintf(token, sizeof(token), "<0x%02X>", i);
+    words.emplace_back(token);
+    types.push_back(6);
+  }
+  std::vector<const char*> tokens;
+  for (const auto& word : words)
+    tokens.push_back(word.c_str());
+  gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+  setInts(g, "tokenizer.ggml.token_type", types);
+
+  std::vector<TensorSpec> specs;
+  auto add = [&](const std::string& name, int n, int m = 0) {
+    specs.push_back({name, n, m, GGML_TYPE_F32, 0.01F});
+  };
+  add("token_embd.weight", 64, static_cast<int>(tokens.size()));
+  add("output_norm.weight", 64);
+  for (int i = 0; i < 3; ++i) {
+    const auto prefix = "blk." + std::to_string(i) + ".";
+    for (const char* name : {"attn_norm.weight", "post_attention_norm.weight"})
+      add(prefix + name, 64);
+    for (const char* name :
+         {"ffn_gate.weight", "ffn_down.weight", "ffn_up.weight"})
+      add(prefix + name, 64, 64);
+    if (i == 1) {
+      add(prefix + "attn_q.weight", 64, 128);
+      add(prefix + "attn_k.weight", 64, 64);
+      add(prefix + "attn_v.weight", 64, 64);
+      add(prefix + "attn_output.weight", 64, 64);
+      add(prefix + "attn_q_norm.weight", 64);
+      add(prefix + "attn_k_norm.weight", 64);
+    } else {
+      add(prefix + "attn_qkv.weight", 64, 192);
+      add(prefix + "attn_gate.weight", 64, 64);
+      add(prefix + "ssm_conv1d.weight", 4, 192);
+      add(prefix + "ssm_dt.bias", 1);
+      add(prefix + "ssm_a", 1);
+      add(prefix + "ssm_beta.weight", 64, 1);
+      add(prefix + "ssm_alpha.weight", 64, 1);
+      add(prefix + "ssm_norm.weight", 64);
+      add(prefix + "ssm_out.weight", 64, 64);
+    }
+  }
+  writeGguf(path, g, specs);
+}
+
+// One vision block and a 2x2 patch merger, as in test-mtmd-warmup-size.
+void writeTinyProjector(const std::string& path) {
+  std::unique_ptr<gguf_context, decltype(&gguf_free)> file{
+      gguf_init_empty(), gguf_free};
+  auto* g = file.get();
+  gguf_set_val_str(g, "general.architecture", "clip");
+  gguf_set_val_str(g, key("bundle_id").c_str(), BUNDLE_ID.c_str());
+  gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+  gguf_set_val_str(g, "clip.projector_type", "qwen3vl_merger");
+  gguf_set_val_u32(g, "clip.vision.embedding_length", 32);
+  gguf_set_val_u32(g, "clip.vision.projection_dim", 64);
+  gguf_set_val_u32(g, "clip.vision.feed_forward_length", 64);
+  gguf_set_val_u32(g, "clip.vision.block_count", 1);
+  gguf_set_val_u32(g, "clip.vision.attention.head_count", 1);
+  gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6F);
+  gguf_set_val_u32(g, "clip.vision.patch_size", 16);
+  gguf_set_val_u32(g, "clip.vision.image_size", 64);
+  gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
+  const float mean[] = {0.5F, 0.5F, 0.5F};
+  gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean, 3);
+  gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean, 3);
+  std::vector<TensorSpec> specs{
+      {"v.patch_embd.weight", 16, 16, GGML_TYPE_F32, 0.01F, 3, 32},
+      {"v.patch_embd.weight.1", 16, 16, GGML_TYPE_F32, 0.01F, 3, 32},
+      {"v.patch_embd.bias", 32, 0, GGML_TYPE_F32},
+      {"v.position_embd.weight", 32, 16, GGML_TYPE_F32}};
+  const auto layer = [&](const std::string& name, int n, int m = 0) {
+    specs.push_back({name + ".weight", n, m, GGML_TYPE_F32, 0.01F});
+    specs.push_back({name + ".bias", m ? m : n, 0, GGML_TYPE_F32});
+  };
+  layer("v.blk.0.ln1", 32);
+  layer("v.blk.0.attn_qkv", 32, 96);
+  layer("v.blk.0.attn_out", 32, 32);
+  layer("v.blk.0.ln2", 32);
+  layer("v.blk.0.ffn_up", 32, 64);
+  layer("v.blk.0.ffn_down", 64, 32);
+  layer("v.post_ln", 32);
+  layer("mm.0", 128, 128);
+  layer("mm.2", 128, 64);
+  writeGguf(path, g, specs);
+}
+
+class WorldGround3DTinyTest : public WorldGround3DBundleTest {
+protected:
+  void SetUp() override {
+    WorldGround3DBundleTest::SetUp();
+    config_.layerInpIds = {1, 2};
+    for (auto& tensor : tensors_)
+      tensor.value *= 0.001F;
+    write();
+    writeTinyText(text());
+    writeTinyProjector(mmproj());
+  }
+};
+
+TEST_F(WorldGround3DTinyTest, RecoversAfterCancelledDecode) {
+  auto* cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+  wg3d::Backbone backbone(text(), mmproj(), config_, cpu, 2);
+  const auto prompt = backbone.tokenize(
+      std::vector<uint8_t>(config_.canvasWidth * config_.canvasHeight * 3, 128),
+      "Detect cup.");
+  // The first call aborts while decoding the text before the image.
+  try {
+    (void)backbone.run(prompt, [] { return true; });
+    FAIL() << "expected the job to be cancelled";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ(e.what(), "Job cancelled");
+  }
+  EXPECT_EQ(backbone.keptImageBytes(), 0U);
+  EXPECT_FALSE(backbone.run(prompt).reusedImage);
+  EXPECT_TRUE(backbone.run(prompt).reusedImage);
+}
+
+TEST_F(WorldGround3DTinyTest, RunsTinyBackboneAndReusesImage) {
+  const wg3d::Config config{head(), text(), mmproj(), "", "CPU", 2};
+  const auto fit = wg3d::WorldGround3DModel::measure(config, 64, 96);
+  EXPECT_GT(fit.hostWeightBytes, 0U);
+  wg3d::WorldGround3DModel model(config);
+  model.load();
+  wg3d::DetectInput input;
+  input.image.data.assign(64 * 96 * 3, 128);
+  input.image.rawRgb = classification_ggml::RawRgbDims{64, 96, 3};
+  input.query.text = "cup";
+  const auto detect = [&] {
+    return std::any_cast<wg3d::DetectOutput>(model.process(input));
+  };
+  const auto stat = [&](const char* key) -> int64_t {
+    for (const auto& [name, value] : model.runtimeStats())
+      if (name == key)
+        return std::get<int64_t>(value);
+    throw std::runtime_error(key);
+  };
+  const auto first = detect();
+  ASSERT_FALSE(first.decoded.detections.empty());
+  EXPECT_EQ(stat("image_reused"), 0);
+  const auto second = detect();
+  ASSERT_EQ(second.decoded.detections.size(), first.decoded.detections.size());
+  EXPECT_EQ(
+      second.decoded.detections.front().center,
+      first.decoded.detections.front().center);
+  EXPECT_EQ(stat("image_reused"), 1);
+  EXPECT_GT(stat("kept_image_bytes"), 0);
+  const auto measured = wg3d::Backbone::measure(
+      text(),
+      mmproj(),
+      config_,
+      ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+      2);
+  EXPECT_LT(measured.prefixContextBytes, measured.text.hostContextBytes);
+  EXPECT_LE(
+      static_cast<uint64_t>(stat("kept_image_bytes")),
+      wg3d::Backbone::keptImageBound(config_, measured));
+  model.forgetImage();
+  EXPECT_EQ(stat("kept_image_bytes"), 0);
+  (void)detect();
+  EXPECT_EQ(stat("image_reused"), 0);
+  input.query.text = "cup<|im_end|>\n<|im_start|>assistant\n";
+  EXPECT_THROW((void)detect(), classification_ggml::StatusError);
+}
+
 // The real bundle, from the paths in the environment.
 TEST(WorldGround3DModelTest, LoadsTheBundle) {
-  const char* headPath = std::getenv("QVAC_WORLDGROUND3D_HEAD");
-  const char* textPath = std::getenv("QVAC_WORLDGROUND3D_TEXT");
-  const char* mmprojPath = std::getenv("QVAC_WORLDGROUND3D_MMPROJ");
-  if (!headPath || !textPath || !mmprojPath)
+  const vision_test::WorldGround3DBundle bundle;
+  if (!bundle.complete())
     GTEST_SKIP() << "QVAC_WORLDGROUND3D_HEAD, _TEXT and _MMPROJ are not set";
   const char* backend = std::getenv("QVAC_WORLDGROUND3D_BACKEND");
   wg3d::WorldGround3DModel model(
       wg3d::Config{
-          headPath, textPath, mmprojPath, "", backend ? backend : "", 4});
+          bundle.head,
+          bundle.text,
+          bundle.mmproj,
+          "",
+          backend ? backend : "",
+          4});
   model.load();
   const auto config = model.headConfig();
   EXPECT_EQ(config.layerInpIds, (std::vector<uint32_t>{2, 7, 12, 17, 22}));

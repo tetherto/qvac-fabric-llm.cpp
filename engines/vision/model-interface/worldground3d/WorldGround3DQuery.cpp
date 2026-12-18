@@ -248,6 +248,12 @@ PreparedQuery prepareQuery(
 std::string backboneText(
     const HeadConfig& config, const std::string& promptText,
     const std::string& marker) {
+  // Only the template may supply Qwen chat and vision delimiters. Preserve
+  // joint tokenization of ordinary text and its surrounding whitespace.
+  const auto start = promptText.find("<|");
+  if (start != std::string::npos &&
+      promptText.find("|>", start + 2) != std::string::npos)
+    fail("prompt must not contain Qwen control tokens");
   const std::string prefix = config.promptPrefix.substr(
       0, config.promptPrefix.size() - VISION_START.size());
   const std::string suffix = replaceOnce(

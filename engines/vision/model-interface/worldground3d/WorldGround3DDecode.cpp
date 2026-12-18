@@ -201,29 +201,30 @@ CanvasBoxes decodeBoxes(
 
   CanvasBoxes boxes;
   boxes.scores.resize(count);
-  boxes.box2d.resize(count * 4);
-  boxes.xyxy.resize(count * 4);
+  boxes.box2d.resize(count * BOX2D_OUTPUTS);
+  boxes.xyxy.resize(count * BOX2D_OUTPUTS);
   boxes.center.resize(count * 3);
   boxes.dimensions.resize(count * 3);
   boxes.rotation.resize(count * 9);
   for (size_t q = 0; q < count; ++q) {
-    const float* reference = output.references.data() + q * 2;
-    const float* logits = output.boxLogits.data() + q * 4;
-    const float* reg = output.reg3d.data() + q * 12;
+    const float* reference = output.references.data() + q * REFERENCE_VALUES;
+    const float* logits = output.boxLogits.data() + q * BOX2D_OUTPUTS;
+    const float* reg = output.reg3d.data() + q * REG3D_OUTPUTS;
     // Sigmoid and clamping would turn infinities into plausible detections.
-    if (!std::isfinite(output.logits[q]) || !allFinite({reference, 2}) ||
-        !allFinite({logits, 4})) {
+    if (!std::isfinite(output.logits[q]) ||
+        !allFinite({reference, REFERENCE_VALUES}) ||
+        !allFinite({logits, BOX2D_OUTPUTS})) {
       boxes.scores[q] = std::numeric_limits<float>::quiet_NaN();
       continue;
     }
     boxes.scores[q] = sigmoid(output.logits[q]);
 
-    float* box = boxes.box2d.data() + q * 4;
+    float* box = boxes.box2d.data() + q * BOX2D_OUTPUTS;
     for (int i = 0; i < 2; ++i) {
       box[i] = sigmoid(logits[i] + inverseSigmoid(reference[i]));
       box[2 + i] = sigmoid(logits[2 + i]);
     }
-    float* xyxy = boxes.xyxy.data() + q * 4;
+    float* xyxy = boxes.xyxy.data() + q * BOX2D_OUTPUTS;
     for (int i = 0; i < 2; ++i) {
       const float half = box[2 + i] * 0.5F;
       xyxy[i] = std::clamp(box[i] - half, 0.0F, 1.0F) * size[i];
@@ -232,7 +233,7 @@ CanvasBoxes decodeBoxes(
 
     // Keep the valid 2D box for visual prompts. Zero dimensions mark the
     // 3D box invalid, so decode() drops it for category/referring queries.
-    if (!allFinite({reg, 12}))
+    if (!allFinite({reg, REG3D_OUTPUTS}))
       continue;
     std::array<float, 2> projected{};
     for (int i = 0; i < 2; ++i) {
@@ -290,19 +291,21 @@ Decoded decode(
     std::ranges::stable_sort(order, [&](uint32_t a, uint32_t b) {
       return boxes.scores[a] > boxes.scores[b];
     });
-    if (order.size() > options.topK)
-      order.resize(options.topK);
   }
 
   Decoded decoded;
   decoded.intrinsicsProvided = canvasK.has_value();
   for (const uint32_t q : order) {
+    // Invalid 3D boxes must not consume a top-k slot.
+    if (!visual && decoded.detections.size() == options.topK)
+      break;
     Detection detection;
     detection.score = boxes.scores[q];
     detection.queryIndex = q;
     if (!visual && detection.score < options.scoreThreshold)
       continue;
-    const float* xyxy = boxes.xyxy.data() + static_cast<size_t>(q) * 4;
+    const float* xyxy =
+        boxes.xyxy.data() + static_cast<size_t>(q) * BOX2D_OUTPUTS;
     for (int i = 0; i < 4; ++i)
       detection.box2d[i] =
           i % 2 ? (xyxy[i] - transform.translateY) / transform.scaleY

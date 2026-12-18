@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include <mtmd.h>
 
+#include "fixtures.hpp"
 #include "model-interface/GgmlBackend.hpp"
 #include "model-interface/ImagePreprocessor.hpp"
 #include "model-interface/Runtime.hpp"
@@ -626,18 +627,16 @@ TEST(WorldGround3DReference, MatchesTheReferenceInputs) {
 
 TEST(WorldGround3DReference, TokenizesLikeTheReference) {
   const auto cases = packCases("case.txt");
-  const char* headPath = std::getenv("QVAC_WORLDGROUND3D_HEAD");
-  const char* textPath = std::getenv("QVAC_WORLDGROUND3D_TEXT");
-  const char* mmprojPath = std::getenv("QVAC_WORLDGROUND3D_MMPROJ");
-  if (cases.empty() || !headPath || !textPath || !mmprojPath)
+  const vision_test::WorldGround3DBundle bundle;
+  if (cases.empty() || !bundle.complete())
     GTEST_SKIP() << "QVAC_WORLDGROUND3D_PACK, _HEAD, _TEXT and _MMPROJ are "
                     "not all set";
-  const wg3d::HeadFile head(headPath);
+  const wg3d::HeadFile head(bundle.head);
   const auto& config = head.config();
   classification_ggml::GgmlBackends backends("CPU", "", 4, "test");
   const wg3d::Backbone backbone(
-      textPath,
-      mmprojPath,
+      bundle.text,
+      bundle.mmproj,
       config,
       ggml_backend_get_device(backends.device()),
       4);

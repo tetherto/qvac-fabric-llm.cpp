@@ -17,9 +17,6 @@ struct mtmd_input_chunks;
 
 namespace classification_ggml::worldground3d {
 
-// Tokens the backbone context holds: the 1024 image tokens, the prompt
-// template and a query or up to 100 visual prompts.
-inline constexpr uint32_t CONTEXT_TOKENS = 4096;
 // Tokens one llama_decode call takes; the image chunk goes in one call, so
 // its rows are contiguous in the layer_inp outputs.
 inline constexpr uint32_t BATCH_TOKENS = 2048;
@@ -87,6 +84,8 @@ struct BackboneFootprint {
   uint64_t visionOutputBytes = 0;
   // Tokens every prompt has before its image tokens.
   uint32_t tokensBeforeImage = 0;
+  // Prefix-sized KV cache and the complete recurrent state.
+  uint64_t prefixContextBytes = 0;
 };
 
 // The Qwen3.5 text model with the decoder-layer inputs the head reads
@@ -139,8 +138,7 @@ public:
   // Host bytes the kept image prefix holds; 0 when none is kept.
   [[nodiscard]] size_t keptImageBytes() const;
   // The most keptImageBytes() reaches: the canvas, the text before the image
-  // and the layer inputs up to its end, and a context snapshot, bounded by
-  // the whole context memory.
+  // and the layer inputs up to its end, and the serialized prefix state.
   static uint64_t
   keptImageBound(const HeadConfig& config, const BackboneFootprint& footprint);
 

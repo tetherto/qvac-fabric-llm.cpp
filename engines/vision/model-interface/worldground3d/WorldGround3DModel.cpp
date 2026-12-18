@@ -170,7 +170,7 @@ uint64_t hostStagingBytes(
   // HeadGraph's learned references and their encoding, and the image
   // tokens' position encoding.
   const uint64_t tables =
-      (static_cast<uint64_t>(head.queries) * (2 + encoding) +
+      (static_cast<uint64_t>(head.queries) * (REFERENCE_VALUES + encoding) +
        static_cast<uint64_t>(head.imageTokens) * head.width) *
       floatBytes;
   const uint64_t betweenJobs = backbone.outputBytes +
@@ -181,7 +181,9 @@ uint64_t hostStagingBytes(
   // Per query: its point encoding and reference, then the targetness logit,
   // the 4 box and the 12 regression outputs.
   const uint64_t queryBytes =
-      queries * (encoding + 2 + 1 + 4 + 12) * floatBytes;
+      queries *
+      (encoding + REFERENCE_VALUES + 1 + BOX2D_OUTPUTS + REG3D_OUTPUTS) *
+      floatBytes;
   // The image copied from JS stays for the whole job. Next to it, the larger
   // of decoding it and what follows the decode: its RGB, the canvases, the
   // prompt and the head.
@@ -257,7 +259,7 @@ ModelFootprint WorldGround3DModel::measure(
 }
 
 void WorldGround3DModel::load() {
-  std::scoped_lock lock(mutex_);
+  std::scoped_lock lock(runMutex_);
   if (impl_)
     return;
   if (config_.textModelPath.empty() || config_.mmprojPath.empty())
@@ -268,11 +270,13 @@ void WorldGround3DModel::load() {
   // Every check that reads metadata only runs before any weight is loaded.
   const HeadFile file(config_.modelPath);
   checkCompanionFiles(config_.textModelPath, config_.mmprojPath, file.config());
-  impl_ = std::make_unique<Impl>(config_, file);
+  auto loaded = std::make_unique<Impl>(config_, file);
+  std::scoped_lock statsLock(statsMutex_);
+  impl_ = std::move(loaded);
 }
 
 HeadConfig WorldGround3DModel::headConfig() const {
-  std::scoped_lock lock(mutex_);
+  std::scoped_lock lock(statsMutex_);
   if (!impl_)
     throw StatusError(
         InternalError, std::string(MODEL_NAME) + " is not loaded");
@@ -314,15 +318,16 @@ std::any WorldGround3DModel::process(const std::any& input, uint64_t id) {
 }
 
 std::any WorldGround3DModel::run(const std::any& input, uint64_t id) {
-  std::scoped_lock lock(mutex_);
+  std::scoped_lock lock(runMutex_);
   // Publishing an admitted ID again would undo a cancellation that
   // arrived between jobStarting() and process().
   if (admitted_.exchange(0) != id)
     cancellable_.store(id);
   struct Finished {
     std::atomic<uint64_t>& cancellable;
-    ~Finished() { cancellable.store(0); }
-  } finished{cancellable_};
+    uint64_t id;
+    ~Finished() { cancellable.compare_exchange_strong(id, 0); }
+  } finished{cancellable_, id};
   const CancelCheck cancelled = [this, id] {
     return cancellable_.load() != id;
   };
@@ -337,7 +342,19 @@ std::any WorldGround3DModel::run(const std::any& input, uint64_t id) {
     throw StatusError(
         InternalError, std::string(MODEL_NAME) + " is not loaded");
   const auto start = std::chrono::steady_clock::now();
-  auto output = impl_->detect(*job, cancelled);
+  DetectOutput output;
+  try {
+    output = impl_->detect(*job, cancelled);
+  } catch (...) {
+    // A cancelled encoder may have discarded the previous image.
+    std::scoped_lock statsLock(statsMutex_);
+    keptImageBytes_ = impl_->backbone.keptImageBytes();
+    throw;
+  }
+  std::scoped_lock statsLock(statsMutex_);
+  lastTokens_ = impl_->lastTokens;
+  lastReusedImage_ = impl_->lastReusedImage;
+  keptImageBytes_ = impl_->backbone.keptImageBytes();
   lastInferenceMs_ = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - start)
                          .count();
@@ -352,8 +369,17 @@ void WorldGround3DModel::cancelById(uint64_t id) const {
     cancellable_.compare_exchange_strong(id, 0);
 }
 
+void WorldGround3DModel::forgetImage() {
+  std::scoped_lock lock(runMutex_);
+  if (impl_) {
+    impl_->backbone.forgetImage();
+    std::scoped_lock statsLock(statsMutex_);
+    keptImageBytes_ = 0;
+  }
+}
+
 RuntimeStats WorldGround3DModel::runtimeStats() const {
-  std::scoped_lock lock(mutex_);
+  std::scoped_lock lock(statsMutex_);
   RuntimeStats stats{{"total_time_ms", lastInferenceMs_}};
   if (impl_) {
     stats.emplace_back(
@@ -362,13 +388,11 @@ RuntimeStats WorldGround3DModel::runtimeStats() const {
             backendId(ggml_backend_name(impl_->backends.device()))));
     stats.emplace_back(
         "head_weight_bytes", static_cast<int64_t>(impl_->head.bytes()));
+    stats.emplace_back("prompt_tokens", static_cast<int64_t>(lastTokens_));
     stats.emplace_back(
-        "prompt_tokens", static_cast<int64_t>(impl_->lastTokens));
+        "image_reused", static_cast<int64_t>(lastReusedImage_ ? 1 : 0));
     stats.emplace_back(
-        "image_reused", static_cast<int64_t>(impl_->lastReusedImage ? 1 : 0));
-    stats.emplace_back(
-        "kept_image_bytes",
-        static_cast<int64_t>(impl_->backbone.keptImageBytes()));
+        "kept_image_bytes", static_cast<int64_t>(keptImageBytes_));
   }
   return stats;
 }

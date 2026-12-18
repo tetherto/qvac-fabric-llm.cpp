@@ -16,11 +16,6 @@ namespace {
 
 using ErrorCode::InvalidArgument;
 
-// 3D regression outputs for the 6D rotation: centre offset (2), depth (1),
-// dimensions (3) and rotation (6).
-constexpr int64_t REG3D_OUTPUTS = 12;
-constexpr int64_t BOX2D_OUTPUTS = 4;
-constexpr int64_t CAMERA_OUTPUTS = 4;
 constexpr std::string_view SURFACE_PREFIX = "query_surface_xyz.";
 
 [[noreturn]] void fail(const std::string& file, const std::string& detail) {
@@ -85,16 +80,17 @@ public:
     if (gguf_get_kv_type(gguf_, id) != GGUF_TYPE_ARRAY)
       fail(file_, key + " must be an array");
     const auto type = gguf_get_arr_type(gguf_, id);
+    // gguf_get_arr_data asserts on string arrays.
+    if (type != GGUF_TYPE_INT32 && type != GGUF_TYPE_UINT32)
+      fail(file_, key + " must hold 32-bit integers");
     const size_t count = gguf_get_arr_n(gguf_, id);
     const void* data = gguf_get_arr_data(gguf_, id);
     std::vector<int64_t> values(count);
     for (size_t i = 0; i < count; ++i) {
       if (type == GGUF_TYPE_INT32)
         values[i] = static_cast<const int32_t*>(data)[i];
-      else if (type == GGUF_TYPE_UINT32)
-        values[i] = static_cast<const uint32_t*>(data)[i];
       else
-        fail(file_, key + " must hold 32-bit integers");
+        values[i] = static_cast<const uint32_t*>(data)[i];
     }
     return values;
   }
@@ -179,11 +175,14 @@ HeadConfig readHeadConfig(gguf_context* gguf, ggml_context* tensors) {
 
   HeadConfig config;
   config.bundleId = meta.str(key("bundle_id"));
-  if (config.bundleId.size() != 64 ||
+  if (config.bundleId.size() != BUNDLE_ID_HEX_DIGITS ||
       !std::ranges::all_of(config.bundleId, [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
       }))
-    fail("head", key("bundle_id") + " must be 64 lowercase hex digits");
+    fail(
+        "head",
+        key("bundle_id") + " must be " + std::to_string(BUNDLE_ID_HEX_DIGITS) +
+            " lowercase hex digits");
 
   for (const int64_t id : meta.integers(key("qwen.layer_inp_ids"))) {
     if (id <= 0 || id > MAX_LAYERS ||
@@ -200,10 +199,12 @@ HeadConfig readHeadConfig(gguf_context* gguf, ggml_context* tensors) {
   const auto canvas = meta.integers(key("image.canvas_size"));
   if (canvas.size() != 2 || canvas[0] <= 0 || canvas[1] <= 0 ||
       canvas[0] % TOKEN_PIXELS || canvas[1] % TOKEN_PIXELS ||
-      canvas[0] > 8192 || canvas[1] > 8192)
+      canvas[0] > MAX_CANVAS_SIDE || canvas[1] > MAX_CANVAS_SIDE)
     fail(
         "head",
-        key("image.canvas_size") + " must be two multiples of 32 up to 8192");
+        key("image.canvas_size") + " must be two multiples of " +
+            std::to_string(TOKEN_PIXELS) + " up to " +
+            std::to_string(MAX_CANVAS_SIDE));
   config.canvasWidth = static_cast<uint32_t>(canvas[0]);
   config.canvasHeight = static_cast<uint32_t>(canvas[1]);
   const auto pad = meta.integers(key("image.pad_rgb"));
@@ -216,6 +217,11 @@ HeadConfig readHeadConfig(gguf_context* gguf, ggml_context* tensors) {
   if (config.imageTokens != (config.canvasWidth / TOKEN_PIXELS) *
                                 (config.canvasHeight / TOKEN_PIXELS))
     fail("head", key("image.tokens") + " does not match the canvas size");
+
+  if (config.imageTokens >= CONTEXT_TOKENS)
+    fail(
+        "head",
+        key("image.tokens") + " must leave room for text in the context");
 
   config.promptPrefix = meta.str(key("prompt.prefix"));
   config.promptSuffix = meta.str(key("prompt.suffix"));
@@ -245,7 +251,7 @@ HeadConfig readHeadConfig(gguf_context* gguf, ggml_context* tensors) {
   config.ffnWidth = positive(meta, "decoder.ffn_width", 4 * MAX_WIDTH);
   config.queries = positive(meta, "decoder.queries", MAX_QUERIES);
   config.pointFrequencies = meta.u32(key("decoder.point_frequencies"));
-  if (config.pointFrequencies > 64)
+  if (config.pointFrequencies > MAX_POINT_FREQUENCIES)
     fail("head", key("decoder.point_frequencies") + " is out of range");
   config.rmsNormEps = positiveFloat(meta, "decoder.rms_norm_eps");
 
@@ -384,7 +390,7 @@ std::vector<HeadTensor> headTensors(const HeadConfig& config) {
           {"detr_query_builder.matching_point_projection.net.2.weight", w, w},
           {"detr_query_builder.matching_point_projection.net.2.bias", w, 0},
           {"detr_query_builder.matching_query_table", w, q},
-          {"detr_query_builder.matching_reference_logits", 2, q},
+          {"detr_query_builder.matching_reference_logits", REFERENCE_VALUES, q},
       });
   return tensors;
 }

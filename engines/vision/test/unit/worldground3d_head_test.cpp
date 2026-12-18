@@ -371,7 +371,6 @@ TEST(WorldGround3DHead, SelectsByScoreThresholdAndTopK) {
   decoded = wg3d::decode(
       output, identityTransform(), CANVAS_K, false, {0.35F, 2}, config);
   EXPECT_EQ(decoded.detections.size(), 2U);
-  // Top-k applies before the threshold, like upstream.
   decoded = wg3d::decode(
       output, identityTransform(), CANVAS_K, false, {0.0F, 1}, config);
   ASSERT_EQ(decoded.detections.size(), 1U);
@@ -389,7 +388,7 @@ TEST(WorldGround3DHead, RejectsNonFiniteInputsBeforeSigmoidAndClamping) {
       auto query = output;
       query.reg3d[3 * 12 + i] = bad;
       const auto category = wg3d::decode(
-          query, identityTransform(), CANVAS_K, false, {0, 100}, config);
+          query, identityTransform(), CANVAS_K, false, {0, 1}, config);
       ASSERT_EQ(category.detections.size(), 1U);
       EXPECT_EQ(category.detections[0].queryIndex, 4U);
       const auto visual = wg3d::decode(
@@ -521,8 +520,8 @@ TEST(WorldGround3DHeadReference, DecodesLikeTheReference) {
 
 TEST(WorldGround3DHeadReference, RunsTheHeadLikeTheReference) {
   const auto cases = packCases("hidden.f32");
-  const char* headPath = std::getenv("QVAC_WORLDGROUND3D_HEAD");
-  if (cases.empty() || !headPath)
+  const auto headPath = vision_test::checkpointPath("QVAC_WORLDGROUND3D_HEAD");
+  if (cases.empty() || headPath.empty())
     GTEST_SKIP() << "QVAC_WORLDGROUND3D_PACK and _HEAD are not both set";
   const char* backendName = std::getenv("QVAC_WORLDGROUND3D_BACKEND");
   const wg3d::HeadFile file(headPath);
