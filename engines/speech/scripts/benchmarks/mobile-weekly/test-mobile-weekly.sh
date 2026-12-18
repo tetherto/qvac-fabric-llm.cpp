@@ -32,13 +32,24 @@ readonly MOVED_TRIGGER_HOUR=10
 readonly TRIGGER_CRON_TAG="# speech-bench-mobile-weekly"
 readonly FILE_WAIT_ATTEMPTS=100
 readonly FILE_WAIT_SECONDS=0.1
+readonly SUNDAY=0
+readonly NEVER_A_PID=99999999
+readonly REFUSAL="another trigger.sh run holds"
+readonly FIXED_CLOCK="$SUPPORT/fixed-clock"
+readonly SCHEDULED_WEEKDAY=3
+readonly SCHEDULED_HOUR=4
+readonly SCHEDULED_MINUTE=5
+readonly MINUTE_PAST_THE_SCHEDULE=7
+readonly ANOTHER_WEEKDAY=5
+readonly SCHEDULED_DAY="2026-01-07"
+readonly BYSTANDER_SECONDS=60
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 
 check_scripts_parse() {
   local script
-  for script in "$HERE"/*.sh "$HERE"/devicefarm/*.sh "$SUPPORT"/* "$SUPPORT"/device-bin/*; do
+  for script in "$HERE"/*.sh "$HERE"/devicefarm/*.sh "$SUPPORT"/* "$SUPPORT"/device-bin/* "$FIXED_CLOCK"/*; do
     [ -d "$script" ] || bash -n "$script" || fail "$script does not parse"
   done
   sh -n "$HERE/device-run.sh" || fail "device-run.sh does not parse as a POSIX shell script"
@@ -538,9 +549,9 @@ check_trigger_retry_replaces_the_run() {
   ok "a retry with the same label replaces the run directory, so a phone that returns nothing inherits no device or source data"
 }
 
-with_fake_crontab() { PATH="$SUPPORT:$PATH" FAKE_CRONTAB="$TMP/crontab" "$@"; }
+with_fake_crontab() { PATH="$SUPPORT:$PATH" FAKE_CRONTAB="${FAKE_CRONTAB:-$TMP/crontab}" "$@"; }
 
-trigger_cron_line() { echo "0 $1 * * 0 MOBILE_HOME=$2 /bin/bash $2/tools/trigger.sh >> $2/cron.log 2>&1 $TRIGGER_CRON_TAG"; }
+trigger_cron_line() { echo "0 $1 * * ${3:-$SUNDAY} MOBILE_HOME=$2 /bin/bash $2/tools/trigger.sh >> $2/cron.log 2>&1 $TRIGGER_CRON_TAG"; }
 
 check_trigger_installs_like_a_desktop_machine() {
   local home="$TMP/trigger-home" desktop_home="$TMP/desktop-home" desktop_line tool
@@ -593,13 +604,88 @@ check_trigger_refuses_a_second_run() {
   ok "a second trigger for the same home stops before it starts a workflow"
 }
 
-wait_for_file() {
+printed_smoke_command() { sed -n 's/.*then try: \(.*\))$/\1/p' "$1"; }
+
+check_printed_smoke_command_runs_in_the_installed_home() {
+  local home="$TMP/custom-home" account="$TMP/account" command
+  mkdir -p "$account/speech-bench-mobile"
+  echo "GITHUB_REPO=default/repo" > "$account/speech-bench-mobile/config.env"
+  bash "$HERE/install-trigger.sh" --bench-home "$home" --no-cron > "$TMP/install-custom.log" 2>&1 || fail "install-trigger.sh into a custom home: $(cat "$TMP/install-custom.log")"
+  echo "GITHUB_REPO=custom/repo" >> "$home/config.env"
+  command="$(printed_smoke_command "$TMP/install-custom.log")"
+  [ "$command" = "MOBILE_HOME=$home $home/tools/trigger.sh --quick --no-mail" ] || fail "the printed smoke command: '$command'"
+  env -u MOBILE_HOME -u CONFIG_FILE HOME="$account" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh-custom.log" FAKE_GH_RESULTS="$TMP/gh-results" \
+    RUN_LOOKUP_SECONDS=0 bash -c "$command" > "$TMP/custom-trigger.log" 2>&1 || fail "the printed smoke command failed: $(cat "$TMP/custom-trigger.log")"
+  grep -q "^workflow run .* --repo custom/repo .* -f quick=true " "$TMP/gh-custom.log" ||
+    fail "the printed smoke command did not read the installed home's config: $(cat "$TMP/gh-custom.log")"
+  [ -f "$home/test-phone/runs/$(date +%F)-quick/DONE" ] || fail "the printed smoke command saved no run under $home"
+  ok "the smoke command the installer prints runs in the home it installed, not in the account's default one"
+}
+
+check_trigger_installs_from_a_relative_home() {
+  local elsewhere="$TMP/elsewhere"
+  mkdir -p "$elsewhere" "$TMP/account"
+  ( cd "$elsewhere" && HOME="$TMP/account" FAKE_CRONTAB="$TMP/crontab-relative" with_fake_crontab \
+      bash "$HERE/install-trigger.sh" --bench-home ./mobile --hour "$TRIGGER_HOUR" > "$TMP/install-relative.log" 2>&1 ) ||
+    fail "install-trigger.sh with a relative home: $(cat "$TMP/install-relative.log")"
+  [ "$(cat "$TMP/crontab-relative")" = "$(trigger_cron_line "$TRIGGER_HOUR" "$elsewhere/mobile")" ] ||
+    fail "the crontab line of a relative home: $(cat "$TMP/crontab-relative")"
+  [ -x "$elsewhere/mobile/tools/trigger.sh" ] && [ ! -e "$TMP/account/mobile" ] || fail "the relative home was not resolved against the working directory"
+  ( cd "$elsewhere" && MOBILE_HOME="from-env" bash "$HERE/install-trigger.sh" --no-cron > "$TMP/install-relative-env.log" 2>&1 ) ||
+    fail "install-trigger.sh with a relative MOBILE_HOME: $(cat "$TMP/install-relative-env.log")"
+  grep -q -F "then try: MOBILE_HOME=$elsewhere/from-env $elsewhere/from-env/tools/trigger.sh" "$TMP/install-relative-env.log" ||
+    fail "a relative MOBILE_HOME was not made absolute: $(cat "$TMP/install-relative-env.log")"
+  ok "a relative home is resolved against the working directory, so the crontab line holds absolute paths"
+}
+
+wait_for_content() {
   local attempt
   for (( attempt = 0; attempt < FILE_WAIT_ATTEMPTS; attempt++ )); do
-    if [ -e "$1" ]; then return 0; fi
+    if [ -s "$1" ]; then return 0; fi
     sleep "$FILE_WAIT_SECONDS"
   done
   return 1
+}
+
+wait_for_refusal() {
+  local attempt
+  for (( attempt = 0; attempt < FILE_WAIT_ATTEMPTS; attempt++ )); do
+    if grep -q -F "$REFUSAL" "$@"; then return 0; fi
+    sleep "$FILE_WAIT_SECONDS"
+  done
+  return 1
+}
+
+wait_until_gone() {
+  local attempt
+  for (( attempt = 0; attempt < FILE_WAIT_ATTEMPTS; attempt++ )); do
+    if ! kill -0 "$1" 2> /dev/null; then return 0; fi
+    sleep "$FILE_WAIT_SECONDS"
+  done
+  return 1
+}
+
+check_two_triggers_share_a_stale_lock() {
+  local home="$TMP/trigger-home" log="$TMP/gh-contest.log" hold="$TMP/gh-hold" first second first_code=0 second_code=0
+  mkdir "$home/run.lock"
+  echo "$NEVER_A_PID 2026-01-01T00:00:00Z" > "$home/run.lock/owner"
+  : > "$log"
+  touch "$hold"
+  FAKE_GH_HOLD="$hold" installed_trigger_for_test_phone "$log" > "$TMP/contest-first.log" 2>&1 &
+  first=$!
+  FAKE_GH_HOLD="$hold" installed_trigger_for_test_phone "$log" > "$TMP/contest-second.log" 2>&1 &
+  second=$!
+  wait_for_refusal "$TMP/contest-first.log" "$TMP/contest-second.log" || true
+  wait_for_content "$log" || true
+  rm -f "$hold"
+  wait "$first" || first_code=$?
+  wait "$second" || second_code=$?
+  [ "$(grep -c "^workflow run" "$log")" = 1 ] || fail "two triggers on one stale lock started $(grep -c "^workflow run" "$log") workflows"
+  [ "$first_code $second_code" = "0 1" ] || [ "$first_code $second_code" = "1 0" ] ||
+    fail "exit codes of two triggers on one stale lock: $first_code $second_code"
+  [ "$(cat "$TMP/contest-first.log" "$TMP/contest-second.log" | grep -c -F "$REFUSAL")" = 1 ] || fail "the trigger that lost the stale lock did not say so"
+  [ ! -e "$home/run.lock" ] || fail "the trigger that took the stale lock over left it behind"
+  ok "of two triggers that find the same stale lock, one takes it over and the other stops before it starts a workflow"
 }
 
 stop_scheduler_of() {
@@ -613,18 +699,61 @@ replace_installed_trigger_with_recorder() {
   printf '#!/bin/bash\necho "$MOBILE_HOME" > "%s"\n' "$2" > "$1/tools/trigger.sh"
 }
 
+with_fixed_clock() {
+  PATH="$FIXED_CLOCK:$PATH" FIXED_WEEKDAY="$SCHEDULED_WEEKDAY" FIXED_HOUR="$SCHEDULED_HOUR" FIXED_MINUTE="$MINUTE_PAST_THE_SCHEDULE" \
+    FIXED_DAY="$SCHEDULED_DAY" "$@"
+}
+
+install_trigger_without_cron() {
+  FAKE_CRONTAB_REFUSES=1 CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh-scheduled.log" with_fixed_clock with_fake_crontab \
+    bash "$1/tools/install-trigger.sh" --bench-home "$1" --weekday "$2" --hour "$SCHEDULED_HOUR" --minute "$SCHEDULED_MINUTE"
+}
+
 check_scheduler_runs_the_trigger_without_cron() {
   local home="$TMP/trigger-home" ran="$TMP/trigger-ran"
   replace_installed_trigger_with_recorder "$home" "$ran"
-  FAKE_CRONTAB_REFUSES=1 CONFIG_FILE="$TMP/none" EXTRA_PATH="$SUPPORT" FAKE_GH_LOG="$TMP/gh-scheduled.log" with_fake_crontab \
-    bash "$home/tools/install-trigger.sh" --bench-home "$home" --weekday "$(date +%w)" --hour "$(date +%-H)" --minute 0 \
-    > "$TMP/install-fallback.log" 2>&1 || fail "install-trigger.sh with a refused crontab: $(cat "$TMP/install-fallback.log")"
+  install_trigger_without_cron "$home" "$SCHEDULED_WEEKDAY" > "$TMP/install-fallback.log" 2>&1 ||
+    fail "install-trigger.sh with a refused crontab: $(cat "$TMP/install-fallback.log")"
   grep -q "scheduler.sh (pid $(cat "$home/scheduler.pid")) runs trigger.sh" "$TMP/install-fallback.log" ||
     fail "install-trigger.sh did not fall back to the scheduler: $(cat "$TMP/install-fallback.log")"
-  wait_for_file "$ran" || { stop_scheduler_of "$home"; fail "the scheduler did not run the trigger at its time"; }
+  wait_for_content "$ran" || { stop_scheduler_of "$home"; fail "the scheduler did not run the trigger at its time"; }
   stop_scheduler_of "$home"
   [ "$(cat "$ran")" = "$home" ] || fail "the scheduled trigger got MOBILE_HOME '$(cat "$ran")'"
   ok "without cron the scheduler runs the trigger at its time, in the home it was installed for"
+}
+
+wait_for_child() {
+  local attempt
+  for (( attempt = 0; attempt < FILE_WAIT_ATTEMPTS; attempt++ )); do
+    if pgrep -P "$1" -x "$2" > /dev/null; then return 0; fi
+    sleep "$FILE_WAIT_SECONDS"
+  done
+  return 1
+}
+
+start_bystander() { ( sleep "$BYSTANDER_SECONDS" > /dev/null 2>&1 & echo $! > "$1" ); }
+
+check_cron_replaces_the_fallback_scheduler() {
+  local home="$TMP/trigger-home" store="$TMP/crontab-later" scheduler sleeper bystander
+  install_trigger_without_cron "$home" "$ANOTHER_WEEKDAY" > "$TMP/install-before-cron.log" 2>&1 ||
+    fail "install-trigger.sh with a refused crontab: $(cat "$TMP/install-before-cron.log")"
+  scheduler="$(cat "$home/scheduler.pid")"
+  wait_for_child "$scheduler" sleep || fail "the fallback scheduler is not waiting for its time"
+  sleeper="$(pgrep -P "$scheduler" -x sleep)"
+  FAKE_CRONTAB="$store" with_fake_crontab bash "$home/tools/install-trigger.sh" --bench-home "$home" --weekday "$SCHEDULED_WEEKDAY" \
+    --hour "$TRIGGER_HOUR" > "$TMP/install-with-cron.log" 2>&1 || fail "install-trigger.sh once cron accepts the write: $(cat "$TMP/install-with-cron.log")"
+  kill "$sleeper" 2> /dev/null || true
+  wait_until_gone "$scheduler" || { kill "$scheduler"; fail "the fallback scheduler outlived a successful crontab install"; }
+  [ ! -e "$home/scheduler.pid" ] || fail "the stopped scheduler's pid file was kept"
+  [ "$(cat "$store")" = "$(trigger_cron_line "$TRIGGER_HOUR" "$home" "$SCHEDULED_WEEKDAY")" ] || fail "the crontab once cron accepts the write: $(cat "$store")"
+  start_bystander "$home/scheduler.pid"
+  bystander="$(cat "$home/scheduler.pid")"
+  FAKE_CRONTAB="$store" with_fake_crontab bash "$home/tools/install-trigger.sh" --bench-home "$home" --hour "$TRIGGER_HOUR" > /dev/null 2>&1 ||
+    fail "install-trigger.sh with a pid file that names another program"
+  kill "$bystander" 2> /dev/null || fail "the installer stopped a program that is not its scheduler"
+  wait_until_gone "$bystander" || fail "the bystander program is still running"
+  [ ! -e "$home/scheduler.pid" ] || fail "a pid file that names another program was kept"
+  ok "a crontab install stops the fallback scheduler of an earlier install, and only that program"
 }
 
 make_fake_ios_app() {
@@ -1010,7 +1139,11 @@ main() {
   check_trigger_installs_like_a_desktop_machine
   check_installed_trigger_saves_reports
   check_trigger_refuses_a_second_run
+  check_two_triggers_share_a_stale_lock
+  check_printed_smoke_command_runs_in_the_installed_home
+  check_trigger_installs_from_a_relative_home
   check_scheduler_runs_the_trigger_without_cron
+  check_cron_replaces_the_fallback_scheduler
   check_ios_wrapper_mirrors_paths
   check_ios_wrapper_accepts_darwin_time_flag
   check_ios_wrapper_resolves_linked_output_directory

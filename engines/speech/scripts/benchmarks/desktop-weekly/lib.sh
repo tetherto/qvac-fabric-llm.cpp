@@ -290,7 +290,7 @@ release_gpu_lock() {
 
 run_lock_dir() { echo "${BENCH_HOME:?}/run.lock"; }
 
-run_lock_holder() { cat "$(run_lock_dir)/owner" 2>/dev/null; }
+run_lock_holder() { cat "$(run_lock_owner_file)" 2>/dev/null; }
 
 release_run_lock() {
   if [ "$RUN_LOCK_HELD" = 1 ]; then rm -rf "${BENCH_HOME:?}/run.lock"; RUN_LOCK_HELD=0; fi
@@ -301,21 +301,36 @@ release_locks() {
   release_run_lock
 }
 
-run_lock_is_stale() {
+run_lock_owner_file() { echo "$(run_lock_dir)/owner"; }
+
+run_lock_claim_file() { echo "$(run_lock_dir)/owner.claim.$$"; }
+
+owner_is_dead() {
   local pid
-  pid="$(run_lock_holder | cut -d' ' -f1)"
+  pid="$(cut -d' ' -f1 "$1" 2>/dev/null)"
   [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null
 }
 
+run_lock_is_stale() { owner_is_dead "$(run_lock_owner_file)"; }
+
+write_run_lock_owner() { echo "$$ $(utc_now)" > "$(run_lock_owner_file)"; }
+
 try_take_run_lock() {
-  mkdir "$(run_lock_dir)" 2>/dev/null && echo "$$ $(utc_now)" > "$(run_lock_dir)/owner"
+  mkdir "$(run_lock_dir)" 2>/dev/null && write_run_lock_owner
+}
+
+return_claimed_owner() { mv "$(run_lock_claim_file)" "$(run_lock_owner_file)" 2>/dev/null; }
+
+take_over_stale_run_lock() {
+  mv "$(run_lock_owner_file)" "$(run_lock_claim_file)" 2>/dev/null || return 1
+  if ! owner_is_dead "$(run_lock_claim_file)"; then return_claimed_owner; return 1; fi
+  write_run_lock_owner && rm -f "$(run_lock_claim_file)"
 }
 
 take_run_lock() {
   if ! try_take_run_lock; then
     run_lock_is_stale || return 1
-    rm -rf "${BENCH_HOME:?}/run.lock"
-    try_take_run_lock || return 1
+    take_over_stale_run_lock || return 1
   fi
   RUN_LOCK_HELD=1
   trap release_locks EXIT

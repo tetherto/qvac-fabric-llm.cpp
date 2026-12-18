@@ -44,6 +44,13 @@ parse_args() {
 
 integer_within() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le "$2" ]; }
 
+absolute_path() {
+  case "$1" in
+    /*) echo "$1" ;;
+    *) echo "$PWD/${1#./}" ;;
+  esac
+}
+
 validate_schedule() {
   integer_within "$WEEKDAY" "$MAX_WEEKDAY" || { echo "weekday must be 0-6" >&2; exit 2; }
   integer_within "$HOUR" "$MAX_HOUR" || { echo "hour must be 0-23" >&2; exit 2; }
@@ -82,7 +89,7 @@ other_cron_lines() {
 scheduler_running() {
   local pid
   pid="$(cat "$BENCH_HOME/scheduler.pid" 2>/dev/null)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | grep -q -F "$BENCH_HOME/tools/scheduler.sh"
 }
 
 stop_scheduler() {
@@ -108,18 +115,19 @@ write_crontab() {
 
 install_cron() {
   [ "$CRON" = 1 ] || return 0
-  if command -v crontab > /dev/null && write_crontab; then echo "crontab: $(cron_line)"; return 0; fi
+  if command -v crontab > /dev/null && write_crontab; then stop_scheduler; echo "crontab: $(cron_line)"; return 0; fi
   echo "crontab is missing or refused the write on this host"
   start_scheduler
 }
 
 main() {
   parse_args "$@"
+  BENCH_HOME="$(absolute_path "$BENCH_HOME")"
   validate_schedule
   install_tools
   seed_config
   install_cron
-  echo "installed in $BENCH_HOME (edit $BENCH_HOME/config.env, then try: $BENCH_HOME/tools/$SCHEDULED_TOOL --quick --no-mail)"
+  echo "installed in $BENCH_HOME (edit $BENCH_HOME/config.env, then try: $HOME_VARIABLE=$BENCH_HOME $BENCH_HOME/tools/$SCHEDULED_TOOL --quick --no-mail)"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

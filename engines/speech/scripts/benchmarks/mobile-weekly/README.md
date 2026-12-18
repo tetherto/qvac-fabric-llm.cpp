@@ -188,13 +188,27 @@ install-trigger.sh --hour 11                               # --hour 10 on a UTC 
 ```
 
 `install-trigger.sh` copies the tools to `~/speech-bench-mobile/tools` (`MOBILE_HOME` or `--bench-home` name
-another place), seeds `~/speech-bench-mobile/config.env` with mode 0600 and installs its own crontab line, which
-logs to `~/speech-bench-mobile/cron.log`. A desktop benchmark's line on the same machine is kept. A host without
-cron gets `scheduler.sh` instead, which does not survive a reboot. Run it again after a source update to refresh
-the installed tools. `gh` must be signed in with permission to run workflows.
+another place; a relative one is taken from the directory the installer runs in), seeds
+`~/speech-bench-mobile/config.env` with mode 0600 and installs its own crontab line, which logs to
+`~/speech-bench-mobile/cron.log`. A desktop benchmark's line on the same machine is kept. A host without cron gets
+`scheduler.sh` instead, which does not survive a reboot; a later install that reaches cron stops it. Run the
+installer again after a source update to refresh the installed tools. `gh` must be signed in with permission to
+run workflows.
 
-One trigger runs at a time for a home: a second one stops before it starts a workflow. As on the desktop machines,
-e-mail is off unless `MAIL_TO` and the SMTP settings are in `config.env`.
+A machine set up by hand before `install-trigger.sh` existed has a crontab line that runs `trigger.sh` from the
+checkout. The installer only replaces the line it wrote itself, so remove that older line first (`crontab -e`),
+or the machine starts the workflow twice a week:
+
+```
+0 11 * * 0 /bin/bash <checkout>/engines/speech/scripts/benchmarks/mobile-weekly/trigger.sh >> ~/speech-bench-mobile/cron.log 2>&1
+```
+
+For a home other than the default, run the trigger with that home named, as the installer prints it:
+`MOBILE_HOME=<home> <home>/tools/trigger.sh --quick --no-mail`.
+
+One trigger runs at a time for a home: a second one stops before it starts a workflow, also when both find the
+lock of a run that died. As on the desktop machines, e-mail is off unless `MAIL_TO` and the SMTP settings are in
+`config.env`.
 
 ## What is verified
 
