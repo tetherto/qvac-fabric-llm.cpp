@@ -188,6 +188,30 @@ struct common_peg_recursion_error : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+// State kept across partial parses of an input that only grows at the end (streaming).
+// A scanner result that did not reach the end of the input stays valid when more input arrives.
+struct common_peg_scan_entry {
+    bool   settled = false; // result does not depend on more input
+    size_t resume  = 0;     // if not settled: scan again from here
+    common_peg_parse_result result;
+    std::vector<common_peg_invalid_utf8> invalid_utf8; // if not settled: invalid UTF-8 before resume
+};
+
+struct common_peg_scan_cache {
+    size_t input_size = 0; // a shorter input clears the cache
+    std::unordered_map<uint64_t, common_peg_scan_entry> entries; // key: parser id, start
+
+    // chat mappers: JSON escaping of a growing string value, key: node start
+    struct escaped_text {
+        std::string text;
+        std::string escaped;
+    };
+    std::unordered_map<size_t, escaped_text> escaped;
+
+    static uint64_t key(size_t parser_id, size_t start) { return (uint64_t(parser_id) << 40) ^ uint64_t(start); }
+    void clear() { entries.clear(); escaped.clear(); input_size = 0; }
+};
+
 struct common_peg_parse_context {
     std::string input;               // [h,   e,  l,  l,  o,  _,  w,  o,  r,  l,  d]
     std::vector<llama_token> tokens; // [id, -1, -1, -1, -1, id, -1, -1, -1, -1, -1]
@@ -196,6 +220,8 @@ struct common_peg_parse_context {
 
     int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
+
+    common_peg_scan_cache * scan_cache = nullptr;
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
         : flags(flags), parse_depth(0) {}
@@ -211,6 +237,11 @@ struct common_peg_parse_context {
     bool is_lenient() const { return flags & COMMON_PEG_PARSE_FLAG_LENIENT; }
     bool is_debug() const { return flags & COMMON_PEG_PARSE_FLAG_DEBUG; }
     bool is_complete() const { return flags & COMMON_PEG_PARSE_FLAG_COMPLETE; }
+
+    // results stay valid only for a lenient partial parse
+    common_peg_scan_cache * scans() const {
+        return scan_cache && flags == COMMON_PEG_PARSE_FLAG_LENIENT ? scan_cache : nullptr;
+    }
 };
 
 class common_peg_arena;

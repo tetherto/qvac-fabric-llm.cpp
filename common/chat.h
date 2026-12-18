@@ -400,16 +400,20 @@ struct common_chat_content_source {
     size_t last;
 };
 
+// scan_cache: optional, for partial parses of an input that only grows between calls
 common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params,
-                                  std::vector<common_chat_content_source> * content_source = nullptr);
+                                  std::vector<common_chat_content_source> * content_source = nullptr,
+                                  common_peg_scan_cache * scan_cache = nullptr);
 common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params,
-                                  std::vector<common_chat_content_source> * content_source = nullptr);
+                                  std::vector<common_chat_content_source> * content_source = nullptr,
+                                  common_peg_scan_cache * scan_cache = nullptr);
 
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
     bool require_complete_tool_calls = false; // reject partial tool calls at finish()
     bool track_content_source = false;
+    bool incremental = true; // feed() resumes the previous parse instead of parsing all input again
 };
 
 class common_chat_session {
@@ -462,7 +466,9 @@ class common_chat_session {
     common_chat_input          input;
     common_chat_msg            result;
     std::vector<common_chat_content_source> content_offsets;
+    common_peg_scan_cache      scan_cache;
     bool                       track_content_source = false;
+    bool                       incremental = true;
     bool                       require_complete_tool_calls = false;
     bool                       templated = false;
     bool                       finished  = false;
