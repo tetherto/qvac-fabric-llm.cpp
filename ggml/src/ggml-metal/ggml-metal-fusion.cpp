@@ -339,6 +339,198 @@ static bool ggml_metal_fusion_check_ssm_conv_state(
     return ggml_metal_fusion_ssm_conv_state_ok(nodes, gf, node_idxs, idx, mode);
 }
 
+// true if each element of the conv state [3, C, n_seqs] sits at the byte of its channel and sequence in rollback slot 0
+static bool ggml_metal_fusion_conv_verify_in_place(const ggml_tensor * st, const ggml_tensor * sr) {
+    return st->data == sr->data && st->nb[0] == sizeof(float) && sr->nb[0] == sizeof(float) &&
+        st->nb[1] == sr->nb[2] && st->nb[2] == sr->nb[3];
+}
+
+// most tokens of a fused verify conv: its kernel runs a channel's tokens in one thread, the batched SSM_CONV kernel a
+// thread per token. M5 Ultra, 8192 channels (Qwen4-35B-A3B), one sequence, us per conv: 32 tokens 25.3 vs 33.0
+// unfused, 64 40.8 vs 44.7, 128 69.5 vs 63.9, 512 222 vs 184
+static constexpr int64_t GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS = 64;
+
+// CONCAT + SET_ROWS + SSM_CONV + UNARY(silu): the conv of a verify batch as build_conv_state_store builds it when the
+// memory keeps rollback slots: the concat of the conv state and the n_t new columns feeds the conv and a SET_ROWS of
+// its 3-column windows into slot rows of the conv state cache. the kernel reads the state and the input directly and
+// the concat is elided (unsafe = true); the state may be slot 0 of its own cache row, which each thread reads before
+// it writes it
+static bool ggml_metal_fusion_check_ssm_conv_verify(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * cc   = nodes[0];
+    const ggml_tensor * sr   = nodes[1];
+    const ggml_tensor * conv = nodes[2];
+    const ggml_tensor * un   = nodes[3];
+    const ggml_tensor * st   = cc->src[0];
+    const ggml_tensor * x    = cc->src[1];
+    const ggml_tensor * w    = conv->src[1];
+    const ggml_tensor * win  = sr->src[0]; // ggml_set_rows: src[0] the rows, src[1] their indices, src[2] the destination
+    const ggml_tensor * ids  = sr->src[1];
+
+    const int64_t C      = st->ne[1];
+    const int64_t n_seqs = st->ne[2];
+    const int64_t n_t    = x->ne[0];
+
+    if (ggml_get_op_params_i32(cc, 0) != 0 || cc->type != GGML_TYPE_F32 || st->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        st->ne[0] != 3 || st->ne[3] != 1 || st->nb[0] != sizeof(float) ||
+        x->ne[1] != C || x->ne[2] != n_seqs || x->ne[3] != 1) {
+        return false;
+    }
+
+    // a single new token is left to the decode fusions, and above GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS the batched
+    // SSM_CONV kernel is faster. the graph optimizer still packs the group, so the node order does not depend on the
+    // ubatch size and the allocator can reuse the plan of the reserved graph
+    if (mode == GGML_METAL_FUSION_FULL && (n_t < 2 || n_t > GGML_METAL_SSM_CONV_VERIFY_MAX_TOKENS)) {
+        return false;
+    }
+
+    if (conv->src[0] != cc || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
+        return false;
+    }
+
+    if (un->src[0] != conv || un->src[1] || ggml_get_unary_op(un) != GGML_UNARY_OP_SILU ||
+        un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un)) {
+        return false;
+    }
+
+    // window i: the 3 columns of the concat rows from column off + i, written to slot ids[i] of each channel and sequence
+    if (sr->type != GGML_TYPE_F32 || sr->ne[0] != 3 || sr->ne[2] != C || sr->ne[3] != n_seqs || sr->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if (win->op != GGML_OP_VIEW || win->view_src != cc || win->type != GGML_TYPE_F32 ||
+        win->ne[0] != 3 || win->ne[2] != C || win->ne[3] != n_seqs ||
+        win->nb[0] != sizeof(float) || win->nb[1] != sizeof(float) || win->nb[2] != cc->nb[1] || win->nb[3] != cc->nb[2] ||
+        win->view_offs % sizeof(float) != 0 || (int64_t) (win->view_offs/sizeof(float)) + win->ne[1] + 2 > cc->ne[0]) {
+        return false;
+    }
+
+    if (ids->type != GGML_TYPE_I32 || ids->ne[0] != win->ne[1] || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    // the concat and the window view are elided: they may have no consumers outside the group
+    int raw_idxs[5] = { node_idxs[idx], -1, node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3] };
+    for (int i = raw_idxs[0] + 1; i < raw_idxs[2]; ++i) {
+        if (gf->nodes[i] == win) {
+            raw_idxs[1] = i;
+            break;
+        }
+    }
+    if (raw_idxs[1] < 0) {
+        return false;
+    }
+
+    static const ggml_op ops[5] = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+    const int outputs[2] = { raw_idxs[2], raw_idxs[4] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 5, ops, outputs, 2)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(st, sr) && !ggml_metal_fusion_conv_verify_in_place(st, sr)) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(un, st) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, sr) ||
+            ggml_metal_fusion_overlap(un, ids) || ggml_metal_fusion_overlap(un, w) || ggml_metal_fusion_overlap(sr, x) ||
+            ggml_metal_fusion_overlap(sr, w) ||
+            ggml_metal_fusion_overlap(sr, ids)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated): the tail of a hyper-connection mixer (qwen4exp build_hc_mix) of up
+// to GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens: the scaled down rows (an output: the injection reads their last rows), silu
+// of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
+// (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
+// 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection
+static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS = 8;
+
+static bool ggml_metal_fusion_check_hc_pre_mm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * sc  = nodes[0];
+    const ggml_tensor * un  = nodes[1];
+    const ggml_tensor * mm  = nodes[2];
+    const ggml_tensor * pre = nodes[3];
+    const ggml_tensor * r   = sc->src[0];
+    const ggml_tensor * lo  = un->src[0];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * x   = pre->src[0];
+    const ggml_tensor * g   = pre->src[1];
+
+    const int64_t nt     = r->ne[1];
+    const int64_t n_embd = pre->ne[0];
+    const int64_t hc     = x->ne[1];
+
+    if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
+        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1) {
+        return false;
+    }
+
+    // the kernel's limit is a FULL check only: the graph optimizer packs the group at any token count, so a graph
+    // reserved at the ubatch size orders its nodes as a decode graph does
+    if (mode == GGML_METAL_FUSION_FULL && nt > GGML_METAL_HC_PRE_MM_MAX_TOKENS) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un) ||
+        lo->op != GGML_OP_VIEW || lo->view_src != sc || lo->view_offs != 0 || lo->ne[0] != GGML_METAL_HC_PRE_MM_K || lo->ne[1] != nt ||
+        lo->nb[1] != sc->nb[1] || r->ne[0] < GGML_METAL_HC_PRE_MM_K) {
+        return false;
+    }
+
+    if (mm->src[1] != un || (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[0] != GGML_METAL_HC_PRE_MM_K ||
+        w->ne[1] != hc*n_embd || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(pre, 1) != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        x->ne[0] != n_embd || x->ne[2] != nt || hc < 1 || hc > 8 || n_embd % GGML_METAL_HC_PRE_MM_E != 0 ||
+        g->op != GGML_OP_RESHAPE || g->view_src != mm || g->ne[0] != n_embd || g->ne[1] != hc || g->ne[2] != nt ||
+        pre->ne[1] != nt || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    // the silu input view and the gate reshape sit between the nodes; the SCALE output stays an output
+    const int i0 = node_idxs[idx];
+    if (node_idxs[idx + 3] != i0 + 5 || gf->nodes[i0 + 1] != lo || gf->nodes[i0 + 4] != g) {
+        return false;
+    }
+    static const ggml_op ops[6] = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+    const int raw_idxs[6] = { i0, i0 + 1, i0 + 2, i0 + 3, i0 + 4, i0 + 5 };
+    const int outputs[2]  = { i0, i0 + 5 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 6, ops, outputs, 2)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(sc, r) || ggml_metal_fusion_overlap(sc, x) || ggml_metal_fusion_overlap(sc, w) ||
+            ggml_metal_fusion_overlap(pre, r) || ggml_metal_fusion_overlap(pre, x) || ggml_metal_fusion_overlap(pre, w) ||
+            ggml_metal_fusion_overlap(pre, sc)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // CONCAT + CPY + SSM_CONV + ADD + SCALE: the decode conv step of the Inkling short convs, scale*(x + conv(window)) with x
 // the new column; the ADD operand must be the tensor x is read from, so the kernel loads x once
 static bool ggml_metal_fusion_same_root_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -725,9 +917,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
-// ADD + UNARY(softplus) + MUL + UNARY(sigmoid) + GATED_DELTA_NET + CPY: the decode gates of a gated delta net layer,
+// ADD + UNARY(softplus) + MUL + UNARY(sigmoid) + GATED_DELTA_NET + CPY: the gates of a gated delta net layer,
 // g = softplus(alpha + dt)*a and beta = sigmoid(beta), feed only the gdn, which activates them itself from the raw
-// alpha and beta (one value per head), as in GDN_CACHE (unsafe = true)
+// alpha and beta (one value per head), as in GDN_CACHE (unsafe = true). the raw gates may be views with strided tokens
+// and sequences (the beta and alpha rows of one matmul); the heads of a token are adjacent
 static bool ggml_metal_fusion_check_gdn_gates(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -745,7 +938,9 @@ static bool ggml_metal_fusion_check_gdn_gates(
         return false;
     }
 
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || ggml_get_op_params_i32(gdn, 0) != 1) {
+    // any number of state snapshots (a speculative verify keeps one per token): the kernel writes them as without the
+    // raw gates
+    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
         return false;
     }
 
@@ -769,13 +964,22 @@ static bool ggml_metal_fusion_check_gdn_gates(
         return false;
     }
 
-    // contiguity only in FULL mode: with merged ssm_beta_alpha weights alpha and beta are strided views of the
-    // projection, contiguous only for one token, so checking it in STRUCTURAL mode would pack the group in decode
-    // graphs only, and the graph optimizer would then order them unlike the reserved prompt graph
-    for (const ggml_tensor * t : { alpha, dt, a, beta, (const ggml_tensor *) add, (const ggml_tensor *) mul, (const ggml_tensor *) sig }) {
-        if (t->type != GGML_TYPE_F32 || (mode == GGML_METAL_FUSION_FULL && !ggml_is_contiguous(t))) {
+    for (const ggml_tensor * t : { dt, a, (const ggml_tensor *) add, (const ggml_tensor *) mul, (const ggml_tensor *) sig }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
             return false;
         }
+    }
+
+    // raw alpha [H, T, S] and beta [1, H, T, S] or [H, T, S]: adjacent heads, any token and sequence strides
+    // (the kernel takes them in floats)
+    const int db = beta->ne[0] == 1 ? 1 : 0;
+    if (alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 || alpha->ne[3] != 1 || (db == 0 && beta->ne[3] != 1) ||
+        alpha->nb[0] != sizeof(float) || beta->nb[db] != sizeof(float) || beta->ne[db] != H ||
+        alpha->nb[1] % sizeof(float) != 0 || alpha->nb[2] % sizeof(float) != 0 ||
+        beta->nb[db + 1] % sizeof(float) != 0 || beta->nb[db + 2] % sizeof(float) != 0 ||
+        alpha->ne[1] != gdn->src[2]->ne[2] || alpha->ne[2] != gdn->src[2]->ne[3] ||
+        beta->ne[db + 1] != gdn->src[2]->ne[2] || beta->ne[db + 2] != gdn->src[2]->ne[3]) {
+        return false;
     }
 
     // per-head dt and a, broadcast over the tokens and sequences
@@ -803,8 +1007,9 @@ static bool ggml_metal_fusion_check_gdn_gates(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        // the sequential decode kernel (the chunked prefill kernel has no raw gates)
-        if (gdn->src[2]->ne[2] != 1) {
+        // the sequential kernel: decode and verify batches. the raw gates would also keep a prompt off the chunked
+        // kernel, which has none
+        if (gdn->src[2]->ne[2] >= GGML_METAL_GDN_C8_MIN_TOKENS) {
             return false;
         }
 
@@ -1638,6 +1843,14 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 
 // gate + up + SWIGLU: fuse only single-token decode, without storing the matmul outputs.
 // ignore row counts when packing to keep pp and tg node order stable and avoid graph reallocation.
+// a MUL_MAT_ID of several tokens that runs on the mat-vec kernel anyway (none of the batched, few-row MMA or grouped
+// matrix-unit paths of ggml_metal_op_mul_mat_id takes it, on any device) fuses with its pair and GLU as at one token: the
+// MTP verify batches of Qwen4-35B-A3B q8_0 (4 tokens of 8 of 256 experts)
+static bool ggml_metal_fusion_mul_mv_id_glu_tokens_ok(const ggml_tensor * mm) {
+    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) && !ggml_metal_op_mul_mat_id_use_mma(mm) &&
+        !ggml_metal_op_mul_mat_id_use_grp(mm) && !ggml_metal_op_mul_mat_id_use_srt(mm);
+}
+
 static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_metal_fusion_mode mode) {
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -1674,7 +1887,7 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] != 1) {
             return false;
         }
-        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1) {
+        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm)) {
             return false;
         }
     }
@@ -1736,6 +1949,10 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
         return false;
     }
 
+    if (up->op == GGML_OP_MUL_MAT_ID && !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
     const int outputs[1] = { node_idxs[idx + 2] };
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
@@ -1794,6 +2011,10 @@ static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
     }
 
     if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_mul_mv_glu_overlaps(glu, gate_up)) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(glu)) {
         return false;
     }
 
@@ -2184,6 +2405,15 @@ static const std::vector<ggml_op> ops_ssm_conv_state_resid = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_ssm_conv_state_resid_add = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+// the views are the windows of the concat and the slot rows of the cache; the slot view stays where it is when it is
+// not a node of the graph
+static const std::vector<ggml_op> ops_ssm_conv_verify = {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_ssm_conv_verify_nv = {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+// the view is the silu input (the down rows of the scaled output), the reshape the gates as [n_embd, hc, n_t]
+static const std::vector<ggml_op> ops_hc_pre_mm = {
+    GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_ssm_conv_state_norm = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE };
@@ -2352,6 +2582,52 @@ static bool ggml_metal_fusion_check_unary_mul(
     }
 
     return true;
+}
+
+// UNARY(sigmoid) + SCALE + DSV4_HC_POST: a hyper-connection combine of qwen4exp, whose scatter weights are
+// 2*sigmoid(inject). the combine kernel reads the raw [hc, T] weights (a strided view of the mixer matmul) and activates
+// them with the arithmetic of the SIGMOID and SCALE kernels; the sigmoid and the scale have no other readers. the
+// combine output [n_embd, hc, T] is not the shape of the weights, so the chain is checked here (unsafe = true)
+static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig   = nodes[0];
+    const ggml_tensor * scale = nodes[1];
+    const ggml_tensor * post  = nodes[2];
+    const ggml_tensor * w     = sig->src[0];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || scale->src[0] != sig || post->src[2] != scale ||
+        post->op != GGML_OP_DSV4_HC_POST) {
+        return false;
+    }
+
+    // the combine reads only the weights through the group
+    for (int i : { 0, 1, 3 }) {
+        if (post->src[i] == sig || post->src[i] == scale) {
+            return false;
+        }
+    }
+
+    if (!w || w->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(w, sig) || !ggml_are_same_shape(w, scale) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        w->nb[0] % sizeof(float) != 0 || w->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+
+    // the sigmoid and the scale are elided: only the combine may be read outside the group
+    const int raw_idxs[3] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2] };
+    const int outputs[1]  = { raw_idxs[2] };
+
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops_hc_post_gate.data(), outputs, 1);
 }
 
 // situ(gate, up) as build_moe_ffn emits it: the gate chain and its sigmoid product, the VIEW of the up half, the up
@@ -2763,6 +3039,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_STATE_NORM, ops_ssm_conv_state_norm, {1, 3, 5}, true, ggml_metal_fusion_check_ssm_conv_state_norm },
     { GGML_METAL_FUSION_SSM_CONV_STATE_RESID, ops_ssm_conv_state_resid,     {1}, true, ggml_metal_fusion_check_ssm_conv_state_resid },
     { GGML_METAL_FUSION_SSM_CONV_STATE_RESID, ops_ssm_conv_state_resid_add, {1}, true, ggml_metal_fusion_check_ssm_conv_state_resid },
+    { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify,    {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
+    { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify_nv, {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
+    { GGML_METAL_FUSION_HC_PRE_MM,       ops_hc_pre_mm,          {0}, true, ggml_metal_fusion_check_hc_pre_mm },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
@@ -2771,6 +3050,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu_stkd, {}, true, ggml_metal_fusion_check_mul_mv_glu_stacked },
     { GGML_METAL_FUSION_MUL_MV_ID_MUL, ops_mul_mv_id_mul,      {}, true, ggml_metal_fusion_check_mul_mv_id_mul },
     { GGML_METAL_FUSION_UNARY_MUL,     ops_unary_mul,          {}, false, ggml_metal_fusion_check_unary_mul },
+    { GGML_METAL_FUSION_HC_POST_GATE,  ops_hc_post_gate,       {}, true,  ggml_metal_fusion_check_hc_post_gate },
     { GGML_METAL_FUSION_FWHT_SIGNED,   ops_fwht_signed,        {}, true,  ggml_metal_fusion_check_fwht_signed },
     { GGML_METAL_FUSION_RMS_NORM_FWHT, ops_rms_norm_fwht,      {}, true,  ggml_metal_fusion_check_rms_norm_fwht },
     { GGML_METAL_FUSION_CONT_FWHT,     ops_cont_fwht,          {}, true,  ggml_metal_fusion_check_cont_fwht },
@@ -2958,6 +3238,117 @@ static void ggml_metal_fusion_sink_conv_copy(ggml_cgraph * gf, const ggml_metal_
     }
 }
 
+// the conv of a verify batch: the graph builder emits its concat and the SET_ROWS of its rollback slots before the
+// gather of the ssm states (and builds the slot order between them); they move down to the conv when the nodes they hop
+// over neither use them nor touch the concat inputs or the slot rows, so GGML_METAL_FUSION_SSM_CONV_VERIFY matches
+struct ggml_metal_conv_verify {
+    ggml_tensor * concat;
+    ggml_tensor * win;   // the windows of the concat that the SET_ROWS writes
+    ggml_tensor * slots; // the slot rows of the cache; null when the view is not a node before the SET_ROWS
+    ggml_tensor * sr;
+};
+
+static bool ggml_metal_conv_verify_has(const ggml_metal_conv_verify & v, const ggml_tensor * t) {
+    return t == v.concat || t == v.win || (v.slots && t == v.slots) || t == v.sr;
+}
+
+static bool ggml_metal_fusion_find_conv_verify(
+        const ggml_cgraph * gf, int conv_idx, ggml_metal_conv_verify * res, int * first_idx, int * cc_idx) {
+    if (conv_idx + 1 >= gf->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * conv = gf->nodes[conv_idx];
+    const ggml_tensor * un   = gf->nodes[conv_idx + 1];
+
+    ggml_tensor * cc = conv->src[0];
+    // no token count here: the sink has to give the same order for every ubatch size (see the fusion check)
+    if (cc->op != GGML_OP_CONCAT || un->op != GGML_OP_UNARY || un->src[0] != conv) {
+        return false;
+    }
+
+    const int idx_cc = ggml_metal_fusion_node_index(gf, cc, 0, conv_idx);
+    if (idx_cc < 0) {
+        return false;
+    }
+
+    for (int i = idx_cc + 1; i < conv_idx; ++i) {
+        ggml_tensor * n = gf->nodes[i];
+        // ggml_set_rows: src[0] the rows, src[1] their indices, src[2] the destination
+        if (n->op != GGML_OP_SET_ROWS || n->src[0]->op != GGML_OP_VIEW || n->src[0]->view_src != cc) {
+            continue;
+        }
+        if (ggml_metal_fusion_node_index(gf, n->src[0], idx_cc, i) < 0) {
+            return false;
+        }
+
+        ggml_tensor * slots = n->src[2];
+        const int idx_slots = slots->op == GGML_OP_VIEW ? ggml_metal_fusion_node_index(gf, slots, 0, i) : -1;
+
+        res->concat = cc;
+        res->win    = n->src[0];
+        res->slots  = idx_slots >= 0 ? slots : nullptr;
+        res->sr     = n;
+
+        *cc_idx    = idx_cc;
+        *first_idx = idx_slots >= 0 ? std::min(idx_cc, idx_slots) : idx_cc;
+        return true;
+    }
+
+    return false;
+}
+
+// true if the node h neither uses a moved node nor, when the concat or the SET_ROWS hops over it (from the concat on),
+// shares bytes with the concat inputs or the slot rows
+static bool ggml_metal_fusion_verify_hop_ok(const ggml_metal_conv_verify & v, const ggml_tensor * h, bool bytes) {
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (h->src[s] && ggml_metal_conv_verify_has(v, h->src[s])) {
+            return false;
+        }
+    }
+
+    if (!bytes || ggml_op_is_empty(h->op)) {
+        return true;
+    }
+
+    if (ggml_metal_fusion_ranges_overlap(h, v.concat->src[0]) || ggml_metal_fusion_ranges_overlap(h, v.concat->src[1]) ||
+        ggml_metal_fusion_ranges_overlap(h, v.sr)) {
+        return false;
+    }
+
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (h->src[s] && ggml_metal_fusion_ranges_overlap(h->src[s], v.sr)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// rewrite nodes [first_idx, conv_idx) with the concat, the views and the SET_ROWS last
+static void ggml_metal_fusion_sink_conv_verify(ggml_cgraph * gf, const ggml_metal_conv_verify & v, int first_idx, int conv_idx) {
+    std::vector<ggml_tensor *> kept;
+
+    for (int i = first_idx; i < conv_idx; ++i) {
+        if (!ggml_metal_conv_verify_has(v, gf->nodes[i])) {
+            kept.push_back(gf->nodes[i]);
+        }
+    }
+
+    int j = first_idx;
+    for (ggml_tensor * n : kept) {
+        gf->nodes[j++] = n;
+    }
+    gf->nodes[j++] = v.concat;
+    gf->nodes[j++] = v.win;
+    if (v.slots) {
+        gf->nodes[j++] = v.slots;
+    }
+    gf->nodes[j++] = v.sr;
+
+    GGML_ASSERT(j == conv_idx);
+}
+
 void ggml_metal_fusion_sink_conv_copies(ggml_cgraph * gf) {
     for (int i = 0; i < gf->n_nodes; ++i) {
         if (gf->nodes[i]->op != GGML_OP_SSM_CONV) {
@@ -2968,6 +3359,20 @@ void ggml_metal_fusion_sink_conv_copies(ggml_cgraph * gf) {
         int first_idx = 0;
         if (ggml_metal_fusion_find_conv_copy(gf, i, &c, &first_idx) && ggml_metal_fusion_hops_ok(gf, c, first_idx, i)) {
             ggml_metal_fusion_sink_conv_copy(gf, c, first_idx, i);
+            continue;
+        }
+
+        ggml_metal_conv_verify v = {};
+        int cc_idx = 0;
+        if (ggml_metal_fusion_find_conv_verify(gf, i, &v, &first_idx, &cc_idx)) {
+            bool ok = true;
+            for (int k = first_idx; k < i && ok; ++k) {
+                const ggml_tensor * h = gf->nodes[k];
+                ok = ggml_metal_conv_verify_has(v, h) || ggml_metal_fusion_verify_hop_ok(v, h, k > cc_idx);
+            }
+            if (ok) {
+                ggml_metal_fusion_sink_conv_verify(gf, v, first_idx, i);
+            }
         }
     }
 }
@@ -3015,6 +3420,22 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    // the fused convs (GGML_METAL_FUSION_SSM_CONV_STATE*, _VERIFY) read the conv state and the new input that their elided
+    // CONCAT reads until they write the silu output. the raw patterns below only match a consecutive run, and the reorder can
+    // interleave views and other nodes into it (seen with 4 sequences of one token on Qwen4-35B-A3B: 16 of 30 decode convs
+    // got their gathered state's memory reused for the output, and did not fuse), so these get their deps here too
+    for (int i = 0; i + 1 < gf->n_nodes; ++i) {
+        ggml_tensor * conv = gf->nodes[i];
+        ggml_tensor * un   = gf->nodes[i + 1];
+        if (conv->op != GGML_OP_SSM_CONV || conv->src[0]->op != GGML_OP_CONCAT ||
+            un->op != GGML_OP_UNARY || un->src[0] != conv) {
+            continue;
+        }
+        ggml_tensor * cc = conv->src[0];
+        add_alloc_dep(user_data, cc->src[0], un);
+        add_alloc_dep(user_data, cc->src[1], un);
+    }
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;
@@ -3279,7 +3700,8 @@ static bool ggml_metal_fusion_check_memory_ranges(
                         ((fusion->id == GGML_METAL_FUSION_SSM_CONV_STATE || fusion->id == GGML_METAL_FUSION_SSM_CONV_STATE_NORM) &&
                          ggml_metal_fusion_same_linear_layout(src, dst)) ||
                         (fusion->id == GGML_METAL_FUSION_SSM_CONV_STATE_RESID &&
-                         (ggml_metal_fusion_same_linear_layout(src, dst) || ggml_metal_fusion_conv_state_in_place(src, dst)));
+                         (ggml_metal_fusion_same_linear_layout(src, dst) || ggml_metal_fusion_conv_state_in_place(src, dst))) ||
+                        (fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY && ggml_metal_fusion_conv_verify_in_place(src, dst));
                     if (src->data == dst->data && inplace_ok) {
                         continue;
                     }

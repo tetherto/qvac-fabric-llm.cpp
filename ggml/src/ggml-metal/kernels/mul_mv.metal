@@ -1244,6 +1244,85 @@ kernel void kernel_mul_mv_q8_0_f32(
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// short rows (the 512-input expert down projections): kernel_mul_mv_q8_0_f32_impl splits K over the simdgroups, so at 16
+// blocks half of them idle and a threadgroup makes 2 rows. here each simdgroup takes NR0 rows over all of K, NQ values a
+// lane, and writes them without a threadgroup reduction: NSG*NR0 rows a threadgroup
+template<short NR0, short NQ, typename args_t>
+void kernel_mul_mv_q8_0_f32_rows_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NL = QK8_0/NQ;        // lanes per block
+    constexpr short NB = N_SIMDWIDTH/NL;  // blocks per step
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = (tgpig.x*NSG + sgitg)*NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    // the rows past ne01 read the last row and are not written
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int r = min(r0 + row, args.ne01 - 1);
+        const uint64_t offset0 = r*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/NL;
+    const short il = tiisg%NL;
+
+    float yl[NQ];
+
+    for (int ib = ix; ib < nb; ib += NB) {
+        device const float * yb = y + ib*QK8_0 + il*NQ;
+
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+
+        if (tiisg == 0 && r0 + row < args.ne01) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+
+    (void) shmem;
+}
+
 template<short NR0, typename args_t>
 void kernel_mul_mv_q8_0_f32_glu_impl(
         args_t args,
@@ -4866,10 +4945,15 @@ kernel void kernel_mul_mv_id(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort3 ntg [[threads_per_threadgroup]]) {
-    const int iid1 = tgpig.z/args.nei0;
-    const int idx  = tgpig.z%args.nei0;
+    // the (token, expert) pair is the fastest grid dimension and the row block the slowest: the tokens routed to one
+    // expert read its rows at about the same time, so a row is fetched from memory once and then hit in the cache
+    const uint pair = tgpig.x;
 
+    tgpig.x = tgpig.z;
     tgpig.z = 0;
+
+    const int iid1 = pair/args.nei0;
+    const int idx  = pair%args.nei0;
 
     const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
 
@@ -4967,6 +5051,7 @@ template [[host_name("kernel_mul_mv_id_bf16_f32_4")]]  kernel kernel_mul_mv_id_4
 #endif
 
 template [[host_name("kernel_mul_mv_id_q8_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0>>>;
+template [[host_name("kernel_mul_mv_id_q8_0_f32_rows")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q8_0_f32_rows_impl<N_R0_Q8_0_ROWS, N_Q_Q8_0_ROWS>>>;
 
 template [[host_name("kernel_mul_mv_id_q1_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0>>>;
 template [[host_name("kernel_mul_mv_id_q2_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0>>>;
@@ -5019,11 +5104,17 @@ kernel void kernel_mul_mv_id_glu(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    const int iid1 = tgpig.z/args.nei0;
-    const int idx  = tgpig.z%args.nei0;
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    // the (token, expert) pair is the fastest grid dimension and the row block the slowest: the tokens routed to one
+    // expert read its rows at about the same time, so a row is fetched from memory once and then hit in the cache
+    const uint pair = tgpig.x;
 
+    tgpig.x = tgpig.z;
     tgpig.z = 0;
+
+    const int iid1 = pair/args.nei0;
+    const int idx  = pair%args.nei0;
 
     const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
 
@@ -5032,6 +5123,16 @@ kernel void kernel_mul_mv_id_glu(
 
     const int64_t i1 = idx;
     const int64_t i2 = i12;
+
+    // a pair with id -1 writes zeros, as kernel_mul_mv_id
+    if (i02 < 0) {
+        device float * dst_f32 = (device float *) (dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float));
+        const ushort nth = ntg.x*ntg.y*ntg.z;
+        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+            dst_f32[i0] = 0.0f;
+        }
+        return;
+    }
 
     device const char * src0_cur      = src0s      + i02*args.nb02;
     device const char * src0_gate_cur = src0s_gate + i02*args.nb02;
@@ -5211,3 +5312,190 @@ kernel void kernel_mul_mat_id_back_b_q8_0(
         data_d[k + slot*args.d_nb1 + t*args.d_nb2] = acc;
     }
 }
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), the tail of the Qwen4 hyper-connection mixer: the raw down rows r
+// [n_li, n_t] are scaled (the SCALE output stays an output: its last rows are the injection), the first 256 of them
+// go through silu into the up projection [256 -> hc*n_embd], and the gate g of stream c and column e weighs the
+// normalized input: out[e, t] = p_scale * sum_c x[e, c, t] * sigmoid(g[e + c*n_embd, t]). a threadgroup takes
+// HC_PRE_MM_E columns of all streams, a simdgroup a weight row at a time with 8 inputs a lane, so it holds the silu
+// inputs of up to HC_PRE_MM_TC tokens in registers. the arithmetic of the SCALE, SILU and DSV4_HC_PRE kernels
+constant short FC_hc_pre_mm_nt [[function_constant(FC_HC_PRE_MM + 0)]];
+
+#define HC_PRE_MM_E   GGML_METAL_HC_PRE_MM_E
+#define HC_PRE_MM_NSG GGML_METAL_HC_PRE_MM_NSG
+#define HC_PRE_MM_TC  GGML_METAL_HC_PRE_MM_TC
+#define HC_PRE_MM_K   GGML_METAL_HC_PRE_MM_K
+
+static_assert(HC_PRE_MM_K == 32*8, "kernel_hc_pre_mm: a lane holds 8 of the silu inputs");
+static_assert(HC_PRE_MM_TC == 8, "kernel_hc_pre_mm: hc_pre_mm_reduce8 sums the rows of 8 tokens");
+
+#if defined(GGML_METAL_HAS_BF16)
+static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, bfloat) {
+    device const bfloat4 * p = (device const bfloat4 *) (w + l*16);
+    const float4 a = float4(p[0]);
+    const float4 b = float4(p[1]);
+    v[0] = a[0]; v[1] = a[1]; v[2] = a[2]; v[3] = a[3];
+    v[4] = b[0]; v[5] = b[1]; v[6] = b[2]; v[7] = b[3];
+}
+#endif
+
+static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, block_q8_0) {
+    device const block_q8_0 * bq = (device const block_q8_0 *) w + (l >> 2);
+    const float d = bq->d;
+    device const int8_t * q = bq->qs + (l & 3)*8;
+    for (short i = 0; i < 8; ++i) {
+        v[i] = d*q[i];
+    }
+}
+
+// the sums of 8 per-lane values over the simdgroup in 9 shuffles: lane l ends with the sum of value
+// 4*bit4(l) + 2*bit3(l) + bit2(l)
+static inline float hc_pre_mm_reduce8(thread const float * v, ushort l) {
+    const bool h16 = l & 16;
+    float u[4];
+    for (short i = 0; i < 4; ++i) {
+        u[i] = (h16 ? v[i + 4] : v[i]) + simd_shuffle_xor(h16 ? v[i] : v[i + 4], 16);
+    }
+    const bool h8 = l & 8;
+    float w[2];
+    for (short i = 0; i < 2; ++i) {
+        w[i] = (h8 ? u[i + 2] : u[i]) + simd_shuffle_xor(h8 ? u[i] : u[i + 2], 8);
+    }
+    const bool h4 = l & 4;
+    float s = (h4 ? w[1] : w[0]) + simd_shuffle_xor(h4 ? w[0] : w[1], 4);
+    s += simd_shuffle_xor(s, 2);
+    s += simd_shuffle_xor(s, 1);
+    return s;
+}
+
+// the weight row of gate row j (stream j / E, column e0 + j % E)
+static inline device const char * hc_pre_mm_row_ptr(device const char * src_w, constant ggml_metal_kargs_hc_pre_mm & args, int e0, int j) {
+    const int c  = j / HC_PRE_MM_E;
+    const int el = j % HC_PRE_MM_E;
+    return src_w + (uint64_t) (c*args.n_embd + e0 + el)*args.nb_w1;
+}
+
+template<typename T>
+kernel void kernel_hc_pre_mm(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_r,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst_s,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tgpg[[threadgroups_per_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short nt = FC_hc_pre_mm_nt;
+    const int   hc = args.hc;
+    const int   e0 = tgpig.x*HC_PRE_MM_E;
+    const short nth = 32*HC_PRE_MM_NSG;
+
+    // the SCALE output, a slice a threadgroup
+    for (int i = tgpig.x*nth + tiitg; i < args.n_li*nt; i += tgpg.x*nth) {
+        const int t = i / args.n_li;
+        const int k = i % args.n_li;
+        const float r = *(device const float *) (src_r + k*sizeof(float) + t*args.nb_r1);
+        *(device float *) (dst_s + k*sizeof(float) + t*args.nb_s1) = args.s_scale * r + args.s_bias;
+    }
+
+    const int n_rows = hc*HC_PRE_MM_E;
+
+    threadgroup float * gs  = shmem;                // [hc*E][nt] the activated gates
+    threadgroup float * sxs = shmem + n_rows*nt;    // [TC][HC_PRE_MM_K] the silu inputs of a token chunk
+
+    // the token of this lane's sum after hc_pre_mm_reduce8
+    const short tl = 4*((tiisg >> 4) & 1) + 2*((tiisg >> 3) & 1) + ((tiisg >> 2) & 1);
+
+    for (short t0 = 0; t0 < nt; t0 += HC_PRE_MM_TC) {
+        const short tc = min((short) HC_PRE_MM_TC, (short) (nt - t0));
+
+        for (int i = tiitg; i < tc*HC_PRE_MM_K; i += nth) {
+            const int t = i / HC_PRE_MM_K;
+            const int k = i % HC_PRE_MM_K;
+            const float x = args.s_scale * *(device const float *) (src_r + k*sizeof(float) + (t0 + t)*args.nb_r1) + args.s_bias;
+            sxs[i] = x / (1 + exp(-x));
+        }
+
+        // the first row's weights load while the silu inputs are written
+        float w[8];
+        if (sgitg < n_rows) {
+            hc_pre_mm_row(hc_pre_mm_row_ptr(src_w, args, e0, sgitg), tiisg, w, T());
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sx[HC_PRE_MM_TC][8];
+        for (short tt = 0; tt < HC_PRE_MM_TC; ++tt) {
+            for (short i = 0; i < 8; ++i) {
+                sx[tt][i] = tt < tc ? sxs[tt*HC_PRE_MM_K + tiisg*8 + i] : 0.0f;
+            }
+        }
+
+        for (int j = sgitg; j < n_rows; j += HC_PRE_MM_NSG) {
+            // the next row loads while this one is reduced
+            float wn[8];
+            if (j + HC_PRE_MM_NSG < n_rows) {
+                hc_pre_mm_row(hc_pre_mm_row_ptr(src_w, args, e0, j + HC_PRE_MM_NSG), tiisg, wn, T());
+            }
+
+            if (nt == 1) {
+                float acc = 0.0f;
+                for (short i = 0; i < 8; ++i) {
+                    acc += w[i]*sx[0][i];
+                }
+                acc = simd_sum(acc);
+                if (tiisg == 0) {
+                    gs[j] = 1.0f/(1.0f + exp(-acc));
+                }
+            } else {
+                float v[HC_PRE_MM_TC];
+                for (short tt = 0; tt < HC_PRE_MM_TC; ++tt) {
+                    float acc = 0.0f;
+                    for (short i = 0; i < 8; ++i) {
+                        acc += w[i]*sx[tt][i];
+                    }
+                    v[tt] = acc;
+                }
+
+                const float acc = hc_pre_mm_reduce8(v, tiisg);
+                if ((tiisg & 3) == 0 && tl < tc) {
+                    gs[j*nt + t0 + tl] = 1.0f/(1.0f + exp(-acc));
+                }
+            }
+
+            if (j + HC_PRE_MM_NSG < n_rows) {
+                for (short i = 0; i < 8; ++i) {
+                    w[i] = wn[i];
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int i = tiitg; i < HC_PRE_MM_E*nt; i += nth) {
+        const int el = i % HC_PRE_MM_E;
+        const int t  = i / HC_PRE_MM_E;
+
+        device const char * xb = src_x + (e0 + el)*sizeof(float) + t*args.nb_x2;
+        float result = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const float xv = *(device const float *) (xb + c*args.nb_x1);
+            result = fma(xv, gs[(c*HC_PRE_MM_E + el)*nt + t], result);
+        }
+
+        *(device float *) (dst + (e0 + el)*sizeof(float) + t*args.nb_d1) = args.p_scale*result;
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm<block_q8_0>) kernel_hc_pre_mm_t;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_hc_pre_mm_bf16")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<bfloat>;
+#endif
+template [[host_name("kernel_hc_pre_mm_q8_0")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<block_q8_0>;
+

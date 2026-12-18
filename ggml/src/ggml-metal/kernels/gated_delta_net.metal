@@ -64,8 +64,9 @@ kernel void kernel_gated_delta_net_impl(
     device const float * k_ptr = (device const float *) (k + ik3*args.nb13 + i11*args.nb11);
     device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
 
-    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
-    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
+    // the gates of a head are adjacent; the tokens and sequences may be strided (raw gates are views of one matmul)
+    device const float * b_ptr = (device const float *) (b) + i23*args.nbt2 + i21;
+    device const float * g_ptr = (device const float *) (g) + i23*args.ng2  + i21*G;
 
     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
@@ -110,8 +111,8 @@ kernel void kernel_gated_delta_net_impl(
         k_ptr += args.ns12;
         v_ptr += args.ns22;
 
-        b_ptr += args.ne21;
-        g_ptr += args.ne21*G;
+        b_ptr += args.nbt1;
+        g_ptr += args.ng1;
 
         if (K > 1) {
             const uint64_t ns_slot = args.nb_out > 0 ? args.nb_out : state_size_per_snap;

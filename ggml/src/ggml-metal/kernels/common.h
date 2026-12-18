@@ -155,3 +155,72 @@ static inline half fa_add_indexed_bias(
     }
     return m;
 }
+
+// MUL_MAT_ID grouped by expert, for a few (token, slot) pairs: threadgroup z is pair z of the ids in token-major order.
+// the pairs that selected an expert are split into groups of at most NC in pair order, and the threadgroup of the first
+// pair of a group computes the expert for all pairs of the group, so that each expert is read once per NC pairs; the
+// threadgroups of the other pairs exit. lane l looks at the pairs l + 32*h, so there are at most 32*MMID_GRP_H pairs
+#define MMID_GRP_H 8
+
+struct mmid_grp {
+    int  ex;    // the expert of pair z, -1 for a skipped pair
+    uint pm[MMID_GRP_H]; // the pairs of the group: bit l of pm[h] is pair l + 32*h
+    int  nc;    // the number of pairs of the group
+    bool first; // pair z is the first of its group
+};
+
+template<short NC>
+inline mmid_grp mmid_grp_init(device const char * ids, uint64_t nbi1, int nei0, int nei1, int z, ushort tiisg) {
+    mmid_grp g;
+    g.ex = ((device const int32_t *) (ids + (z/nei0)*nbi1))[z%nei0];
+
+    const int np = nei0*nei1;
+
+    // the pairs before z that selected the expert, and the ones from z on
+    int rank = 0;
+    FOR_UNROLL (short h = 0; h < MMID_GRP_H; ++h) {
+        const int  p   = tiisg + 32*h;
+        const bool sel = p < np && ((device const int32_t *) (ids + (p/nei0)*nbi1))[p%nei0] == g.ex;
+        const uint m   = simd_or(sel ? 1u << tiisg : 0u);
+
+        const int  zb     = z - 32*h;
+        const uint before = zb <= 0 ? 0u : zb >= 32 ? ~0u : (1u << zb) - 1;
+
+        rank   += popcount(m & before);
+        g.pm[h] = m & ~before;
+    }
+
+    // the group: the first NC of them
+    g.nc = 0;
+    FOR_UNROLL (short h = 0; h < MMID_GRP_H; ++h) {
+        uint m    = g.pm[h];
+        uint keep = 0;
+        while (m != 0 && g.nc < NC) {
+            keep |= m & (~m + 1);
+            m &= m - 1;
+            g.nc++;
+        }
+        g.pm[h] = keep;
+    }
+
+    g.first = g.ex >= 0 && rank % NC == 0;
+
+    return g;
+}
+
+// the j-th pair of the group, clamped to the last one
+inline int mmid_grp_pair(thread const mmid_grp & g, short j) {
+    j = min(j, (short) (g.nc - 1));
+    FOR_UNROLL (short h = 0; h < MMID_GRP_H; ++h) {
+        const short c = popcount(g.pm[h]);
+        if (j < c) {
+            uint m = g.pm[h];
+            for (short i = 0; i < j; ++i) {
+                m &= m - 1;
+            }
+            return 32*h + ctz(m);
+        }
+        j -= c;
+    }
+    return 0;
+}

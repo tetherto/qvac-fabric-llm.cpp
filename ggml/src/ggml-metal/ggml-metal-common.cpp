@@ -1,10 +1,12 @@
 #include "ggml-metal-common.h"
+#include "ggml-metal-impl.h"
 #include "ggml-metal-fusion.h"
 
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <atomic>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -50,16 +52,51 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// -1 until a device sets it, then 1 while every Metal device has has_tensor_mmid
+static std::atomic<int> g_ggml_metal_tensor_mmid{-1};
+
+void ggml_metal_set_tensor_mmid(bool ok) {
+    if (!ok) {
+        g_ggml_metal_tensor_mmid = 0;
+        return;
+    }
+    int expected = -1;
+    g_ggml_metal_tensor_mmid.compare_exchange_strong(expected, 1);
+}
+
+bool ggml_metal_has_tensor_mmid(void) {
+    return g_ggml_metal_tensor_mmid.load() == 1;
+}
+
+bool ggml_metal_mmid_map0_ok(int64_t ne20) {
+    // the instantiations of kernel_mul_mm_id_map0 in kernels/mul_mm.metal
+    switch (ne20) {
+        case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
+        case 14: case 16: case 17: case 22:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20);
 }
+
+// fewest tokens of q8_0 experts on the few-row MMA kernels
+static constexpr int64_t GGML_METAL_MMA_ID_Q8_0_MIN = 16;
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
+
+// MUL_MAT_ID on the few-row MMA kernels: the most (token, slot) pairs the kernels group by expert (32*MMID_GRP_H in
+// kernels/common.h)
+static constexpr int64_t GGML_METAL_MMA_ID_PAIRS_MAX = 256;
 
 // weights per K step of the q5_K, q6_K, pq2_0 and generic few-row MMA kernels, and of the iq4 kernel
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
@@ -166,6 +203,9 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 // the most src1 rows of the few-row MMA kernels; rows past the 16 of one threadgroup run as more threadgroups. Measured on
 // an M3 Ultra over the FFN mat-muls of Qwen3.8-27B (gate/up 17408x5120, down 5120x17408), where they beat mul_mm; Q6_K and
 // the types not measured keep 16
+// bf16: the narrow mat-muls of Qwen4-35B-A3B (hyper-connection mixers, GDN beta/alpha, attention gates) on an M5 Ultra at
+// 24..48 rows, where mul_mm runs one or two threadgroups: [2048 x 64] 16.1 -> 5.6 us at 32 rows, [8192 x 260] 28.0 -> 23.2,
+// [256 x 8192] 15.1 -> 10.7, [2048 x 512] 17.0 -> 8.0; at 64 rows the mixer shapes lose (29.8 -> 34.9, 17.0 -> 18.2)
 static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -174,6 +214,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
             return 64;
         case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
         case GGML_TYPE_Q5_K:
             return 48;
         default:
@@ -192,6 +233,111 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
         src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+}
+
+// groups of 8 pairs (one 8-column tile) at every batch size: the tokens of a batch rarely share an expert more than a few
+// times (Inkling 2 Mini, 128 experts, 8 used: ~2 pairs an expert at 8 to 24 tokens), so 16-column groups were mostly
+// padding. on an M5 Ultra 16-column groups ran a 12-token Inkling 2 Mini step in 43.3 ms against 34.1, a 24-token one in
+// 55.5 against 45.4; an expert that more pairs selected runs as several groups
+int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return 1;
+}
+
+// MUL_MAT_ID on the matrix units over the expert-sorted list of kernel_mul_mm_id_map0 (kernel_mul_mm_id_srt), on devices
+// with has_tensor_mmid: only the active (expert, 16-pair)
+// tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
+// expert to 32 tokens
+bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q8_0 ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (down: 512 inputs, q5_K/q6_K): an 8-token step 17.87 -> 16.95 ms, 6 tokens
+    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
+    // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
+    // 8 tokens it loses 4.6% at 8 and 1.5% at 10
+    const int64_t min_tokens =
+        src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
+        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
+
+    return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
+        src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= GGML_METAL_MMID_SRT_MAX &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
+// MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), on devices with has_tensor_mmid: iq4_nl, the
+// K-quants and iq4_xs, at most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
+bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne20 = ids->ne[0]; // n_expert_used
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    // an expert costs the same for 1 to 16 pairs, so this pays once the tokens share experts, from the same sharing as the
+    // grouped few-row MMA kernels (ggml_metal_op_mul_mat_id_use_mma): on an M5 Ultra with Inkling 2 Mini (128 experts, 8
+    // used) from 6 tokens
+    const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // iq4_nl, and the K-quants and iq4_xs (K steps of 32 inside 256-value super-blocks); q8_0 loads twice the quant bytes
+    // per value of a lane, which on an M5 Ultra made its experts slower than on the few-row MMA kernels
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    return ggml_metal_has_tensor_mmid() && type_ok &&
+        src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX && !ggml_metal_op_mul_mat_id_use_mm(op, true) &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
+// q8_0 experts of short rows on kernel_mul_mv_q8_0_f32_rows_impl (a simdgroup per row group over all of K) instead of the
+// K split over the simdgroups: on an M5 Ultra the 512-input down projections of Qwen4-35B-A3B ran at half the bandwidth
+// of the 2048-input gate and up ones (4 tokens: 470 -> 710 GB/s, 1024 inputs 760 -> 880); from 1536 inputs it loses at 1
+// and 2 tokens
+bool ggml_metal_mul_mv_id_q8_0_rows(const struct ggml_tensor * op) {
+    return op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= 128 && op->src[0]->ne[0] <= GGML_METAL_Q8_0_ROWS_MAX_K;
+}
+
+bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne20 = ids->ne[0]; // n_expert_used
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    const int64_t step = ggml_metal_mul_mv_mma_k_step(src0->type, ggml_metal_mul_mv_mma_id_rt(op));
+
+    // an expert costs the same whether one or eight tokens selected it, so this pays once the tokens share experts. on an
+    // M3 Ultra with Inkling 2 Mini (128 experts, 8 used) it does from 6 tokens (48 pairs), where the 64 pairs of an
+    // 8-token batch select ~30 experts; models with more experts per selected one need more tokens for the same sharing
+    const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // q8_0 experts of fewer tokens are faster on the mat-vec kernels (kernel_mul_mv_q8_0_f32_rows_impl, the fused gate/up):
+    // on an M5 Ultra with Qwen4-35B-A3B (256 experts, 8 used) a 12-token step 22.07 -> 21.56 ms, 14 tokens 23.05 -> 22.84
+    if (src0->type == GGML_TYPE_Q8_0 && ne21 < GGML_METAL_MMA_ID_Q8_0_MIN) {
+        return false;
+    }
+
+    return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type) &&
+        ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {

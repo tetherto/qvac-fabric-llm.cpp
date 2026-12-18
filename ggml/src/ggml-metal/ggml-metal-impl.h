@@ -57,6 +57,12 @@
 #define N_R0_Q8_0 2
 #define N_SG_Q8_0 4
 
+// kernel_mul_mv_q8_0_f32_rows_impl (short rows): rows per simdgroup, values per lane, and the largest ne00 it takes
+#define N_R0_Q8_0_ROWS 4
+#define N_Q_Q8_0_ROWS  8
+#define N_SG_Q8_0_ROWS 4
+#define GGML_METAL_Q8_0_ROWS_MAX_K 1024
+
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
 
@@ -107,6 +113,17 @@
 #define N_R0_IQ3_S_SPLIT 8
 
 #define N_R0_IQ4_NL 2
+// token range of the sorted grouped MUL_MAT_ID (ggml_metal_op_mul_mat_id_use_srt) and its entries per tile; experts with
+// at most GGML_METAL_MMID_SRT_SHORT_K inputs (a down projection) from GGML_METAL_MMID_SRT_MIN_SHORT tokens, where the
+// mat-vec of a pair has too few blocks per row to stream its weights
+#define GGML_METAL_MMID_SRT_MIN   16
+#define GGML_METAL_MMID_SRT_SHORT_K   512
+#define GGML_METAL_MMID_SRT_MIN_SHORT 6
+#define GGML_METAL_MMID_SRT_MAX   1024
+// q8_0 experts from GGML_METAL_MMID_SRT_MIN_Q8_0 tokens at every K: below it kernel_mul_mv_q8_0_f32_rows_impl and the
+// fused gate/up mat-vec are faster
+#define GGML_METAL_MMID_SRT_MIN_Q8_0 12
+#define GGML_METAL_MMID_SRT_NTILE 16
 #define N_SG_IQ4_NL 2
 
 #define N_R0_IQ4_XS 2
@@ -132,6 +149,10 @@
 #define FC_SUM_ROWS                    1400
 #define FC_UPSCALE                     1500
 #define FC_GATED_DELTA_NET             1600
+
+// tokens from which a gated delta net of 128-wide heads may run on the chunked kernel_gated_delta_net_mlx_c8; below it
+// the sequential kernel runs, which also takes the raw gates (GGML_METAL_FUSION_GDN_GATES)
+#define GGML_METAL_GDN_C8_MIN_TOKENS 16
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
@@ -144,6 +165,7 @@
 #define FC_GROUP_NORM                  2500
 #define FC_GATED_DELTA_NET_DEFERRED    2600
 #define FC_FLASH_ATTN_EXT_BACK_MMA     2700
+#define FC_HC_PRE_MM                   2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -777,6 +799,9 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int32_t  nei0; // MUL_MAT_ID with the MMA kernels: the ids in src2
+    int32_t  nei1;
+    uint64_t nbi1;
 } ggml_metal_kargs_mul_mv_ext;
 
 typedef struct {
@@ -1385,6 +1410,23 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv_state;
 
 typedef struct {
+    int32_t  C;     // channels
+    int32_t  n_t;   // new columns (tokens) per sequence
+    int32_t  kw;    // rollback windows written
+    int32_t  off;   // first column of window 0 in the concat [3 state columns, n_t new ones]
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb10;  // new input [n_t, C, n_seqs] strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;   // dst [C, n_t, n_seqs] token and seq strides
+    uint64_t nb2;
+    uint64_t nbs1;  // rollback slots [3, K, C, n_seqs] slot, channel and seq strides
+    uint64_t nbs2;
+    uint64_t nbs3;
+} ggml_metal_kargs_ssm_conv_verify;
+
+typedef struct {
     int32_t  hd;    // head size (channels per simdgroup), at most 128
     int32_t  n_q;   // leading heads L2-normalized into dst_q
     int32_t  n_k;   // next heads L2-normalized into dst_k
@@ -1490,6 +1532,10 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
+    int32_t  ng1;    // g: floats between the tokens, and between the sequences
+    int32_t  ng2;
+    int32_t  nbt1;   // b: floats between the tokens, and between the sequences
+    int32_t  nbt2;
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {
@@ -1582,6 +1628,7 @@ typedef struct {
 typedef struct {
     int32_t  nk0;
     int32_t  ne01;
+    int32_t  ne02;
     uint64_t nb01;
     uint64_t nb02;
     uint64_t nb03;
@@ -1910,6 +1957,29 @@ typedef struct {
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
 
+// kernel_hc_pre_mm: columns of a threadgroup, its simdgroups, tokens a chunk keeps in registers, and the silu width
+// (the up projection's inputs: a simdgroup's 32 lanes x 8)
+#define GGML_METAL_HC_PRE_MM_E   16
+#define GGML_METAL_HC_PRE_MM_NSG 8
+#define GGML_METAL_HC_PRE_MM_TC  8
+#define GGML_METAL_HC_PRE_MM_K   256
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), see GGML_METAL_FUSION_HC_PRE_MM
+typedef struct {
+    int32_t  n_embd;  // stream width
+    int32_t  hc;      // streams
+    int32_t  n_li;    // rows of the SCALE (the down rows, then the inject rows)
+    float    s_scale; // SCALE
+    float    s_bias;
+    float    p_scale; // DSV4_HC_PRE
+    uint64_t nb_r1;   // SCALE input token stride
+    uint64_t nb_s1;   // SCALE output token stride
+    uint64_t nb_w1;   // up weight row stride
+    uint64_t nb_x1;   // hc_pre x [n_embd, hc, n_t] strides
+    uint64_t nb_x2;
+    uint64_t nb_d1;   // hc_pre output token stride
+} ggml_metal_kargs_hc_pre_mm;
+
 typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
@@ -1926,6 +1996,9 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  act;    // 1: post holds the raw weights w, activated as ps*sigmoid(w) + pb (GGML_METAL_FUSION_HC_POST_GATE)
+    float    ps;
+    float    pb;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

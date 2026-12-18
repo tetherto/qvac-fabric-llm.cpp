@@ -1312,6 +1312,85 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     }
                 }
 
+                // kernel_mul_mm_id_grp writes and reads the elements of its 16 x 32 x 32 matmul cooperative tensors by the
+                // layout below, which is implementation defined: run a probe of it and use the kernel only if it matches
+                dev->props.has_tensor_mmid = false;
+                if (dev->props.has_tensor && getenv("GGML_METAL_TENSOR_MMID_DISABLE") == NULL) {
+                    const char * src_coop = "\n"
+                        "#include <metal_stdlib> \n"
+                        "#include <metal_tensor> \n"
+                        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h> \n"
+                        "using namespace metal; \n"
+                        "using namespace mpp::tensor_ops; \n"
+                        "template<typename CT> void probe_dump(thread CT & ct, device int * out, int w, ushort l) { \n"
+                        "    out[(w*32 + l)*65] = ct.get_capacity(); \n"
+                        "    for (short i = 0; i < ct.get_capacity() && i < 32; ++i) { \n"
+                        "        auto idx = ct.get_multidimensional_index(i); \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 0] = ct.is_valid_element(i) ? idx[0] : -1; \n"
+                        "        out[(w*32 + l)*65 + 1 + 2*i + 1] = ct.is_valid_element(i) ? idx[1] : -1; \n"
+                        "    } \n"
+                        "} \n"
+                        "kernel void probe_coop_layout(device int * out [[buffer(0)]], ushort l [[thread_index_in_simdgroup]]) { \n"
+                        "    matmul2d<matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm; \n"
+                        "    auto cL = mm.get_left_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cR = mm.get_right_input_cooperative_tensor<half, half, float>(); \n"
+                        "    auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>(); \n"
+                        "    probe_dump(cL, out, 0, l); \n"
+                        "    probe_dump(cR, out, 1, l); \n"
+                        "    probe_dump(cT, out, 2, l); \n"
+                        "}";
+
+                    ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_coop, false);
+                    if (lib != NULL) {
+                        struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "probe_coop_layout", "probe_coop_layout", nil);
+                        if (ppl.pipeline) {
+                            @autoreleasepool {
+                                const size_t n = 3*32*65;
+                                id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:n*sizeof(int32_t) options:MTLResourceStorageModeShared];
+                                id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+                                id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoder];
+                                [enc setComputePipelineState:ppl.pipeline->obj];
+                                [enc setBuffer:buf offset:0 atIndex:0];
+                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                [enc endEncoding];
+                                [cmd_buf commit];
+                                [cmd_buf waitUntilCompleted];
+
+                                const int32_t * out = (const int32_t *) buf.contents;
+
+                                // lane l: m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2); (K, column) of the left input,
+                                // (K, row) of the right input, (row, column) of the destination
+                                bool ok = cmd_buf.status == MTLCommandBufferStatusCompleted;
+                                for (int l = 0; ok && l < 32; ++l) {
+                                    const int m0 = (l%8)/2 + 4*(l/16);
+                                    const int kb = 4*(l%2) + 8*((l/8)%2);
+
+                                    const int32_t * L = out + (0*32 + l)*65;
+                                    const int32_t * R = out + (1*32 + l)*65;
+                                    const int32_t * D = out + (2*32 + l)*65;
+
+                                    ok = L[0] == 16 && R[0] == 32 && D[0] == 16;
+                                    for (int i = 0; ok && i < 16; ++i) {
+                                        ok = L[1 + 2*i] == kb + i%4 + 16*(i/8) && L[2 + 2*i] == m0 + 8*((i/4)%2) &&
+                                             D[1 + 2*i] == kb + i%4 + 16*(i/8) && D[2 + 2*i] == m0 + 8*((i/4)%2);
+                                    }
+                                    for (int i = 0; ok && i < 32; ++i) {
+                                        ok = R[1 + 2*i] == kb + i%4 + 16*(i/16) && R[2 + 2*i] == m0 + 8*((i/4)%4);
+                                    }
+                                }
+
+                                dev->props.has_tensor_mmid = ok;
+                                if (!ok) {
+                                    GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
+                                }
+
+                                [buf release];
+                            }
+                        }
+                        ggml_metal_library_free(lib);
+                    }
+                }
+
                 // try to compile a dummy kernel to determine if the tensor API is supported for bfloat
                 if (dev->props.has_tensor && dev->props.has_bfloat) {
                     const char * src_tensor_bf16 = "\n"
@@ -1466,6 +1545,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
             }
         }
     }
+
+    ggml_metal_set_tensor_mmid(dev->props.has_tensor_mmid);
 
     return dev;
 }
@@ -2463,7 +2544,10 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 }
 
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
-    dev->props.has_tensor = false;
+    dev->props.has_tensor      = false;
+    dev->props.has_tensor_mmid = false;
+
+    ggml_metal_set_tensor_mmid(false);
 }
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {

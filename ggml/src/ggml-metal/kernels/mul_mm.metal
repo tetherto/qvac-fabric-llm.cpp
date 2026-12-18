@@ -10,6 +10,10 @@ constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 constant short FC_mul_mm_nsplit [[function_constant(FC_MUL_MM + 8)]];
 
+// kernel_mul_mm_id_map0: entries per tile of the list (32 for kernel_mul_mm_id, 16 for the sorted grouped kernel)
+constant short FC_mul_mm_id_map0_ntile_v [[function_constant(FC_MUL_MM + 6)]];
+constant short FC_mul_mm_id_map0_ntile = is_function_constant_defined(FC_mul_mm_id_map0_ntile_v) ? FC_mul_mm_id_map0_ntile_v : 32;
+
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
 template<
@@ -421,38 +425,52 @@ kernel void kernel_mul_mm_id_map0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    cnt[ide] = n_all;
+    // exclusive prefix sums over the experts of the slice sizes and of the tile counts: the entries of this expert
+    // start at bas[ide] - every slice is padded by one entry for the uniform dummy store of pass 2 - and its tiles
+    // (expert, first entry, valid rows) of kernel_mul_mm_id at its tile offset, in expert order. cnt holds the totals
+    // of the simdgroups
+    {
+        const uint32_t NTILE = FC_mul_mm_id_map0_ntile; // NR1 of kernel_mul_mm_id, or NC of the sorted grouped kernel
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ushort nsgs = (ntg + 31)/32;
+        const ushort sg   = tpitg/32;
 
-    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
-    // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
-    if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+        const uint32_t na = n_all + 1;
+        const uint32_t nt = (n_all + NTILE - 1)/NTILE;
 
-        uint32_t base = 0;
-        uint32_t tile = 0;
+        const uint32_t pa = simd_prefix_exclusive_sum(na);
+        const uint32_t pt = simd_prefix_exclusive_sum(nt);
+
+        if (tpitg%32 == 31 || tpitg == ntg - 1) {
+            cnt[sg]        = pa + na;
+            cnt[nsgs + sg] = pt + nt;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t base = pa;
+        uint32_t tile = pt;
+
+        for (ushort s = 0; s < sg; ++s) {
+            base += cnt[s];
+            tile += cnt[nsgs + s];
+        }
+
+        bas[ide] = base;
 
         device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
 
-        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
-            const uint32_t n = cnt[e];
+        for (uint32_t k = 0; k < n_all; k += NTILE) {
+            tpe_u32[1 + 3*tile    ] = ide;
+            tpe_u32[1 + 3*tile + 1] = base + k;
+            tpe_u32[1 + 3*tile + 2] = n_all - k < NTILE ? n_all - k : NTILE;
 
-            bas[e] = base;
-
-            for (uint32_t k = 0; k < n; k += NTILE) {
-                tpe_u32[1 + 3*tile    ] = e;
-                tpe_u32[1 + 3*tile + 1] = base + k;
-                tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
-
-                tile++;
-            }
-
-            base += n + 1;
+            tile++;
         }
 
-        tpe_u32[0] = tile;
+        if (tpitg == ntg - 1) {
+            tpe_u32[0] = tile;
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -542,13 +560,19 @@ typedef decltype(kernel_mul_mm_id_map0<1>) kernel_mul_mm_id_map0_t;
 
 template [[host_name("kernel_mul_mm_id_map0_ne20_1" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<1>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_2" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<2>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_3" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<3>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_4" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<4>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_5" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<5>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_6" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<6>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_7" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<7>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_8" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<8>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_9" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<9>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_10")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<10>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_11")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<11>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_12")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<12>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_14")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<14>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_16")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<16>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_17")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<17>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_22")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<22>;
 
 // TODO: refactor into two seperate functions to avoid ifdef branching: with and without tensor support
@@ -1064,3 +1088,447 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  half, half2x4>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+// MUL_MAT_ID of a few tokens on the matrix units, grouped by expert (see mmid_grp): the threadgroup of the first pair of
+// a group computes 32 rows of the expert for the up to 16 pairs of the group with 16 x 32 x 32 simdgroup matmuls whose
+// inputs are both cooperative tensors, so the weights are decoded into registers and never staged.
+//
+// such a matmul gives lane l the src1 columns m0 and m0 + 8 and the src0 rows m0 + 8*t (t = 0..3), each at the K offsets
+// kb + 16*s + 0..3 (s = 0, 1), where m0 = (l%8)/2 + 4*(l/16) and kb = 4*(l%2) + 8*((l/8)%2), and the dst rows
+// kb + 16*h + 0..3 (h = 0, 1) of columns m0 and m0 + 8 (the layout is implementation defined: the device checks it at init,
+// see has_tensor_mmid). a K step is one block of 32. a sum over K does not depend on which K offset holds which of its
+// values, as long as both operands agree: a lane's 4-value groups go in the order 0, 2, 1, 3 (so that 4 quant bytes
+// become two half2 by masks), and with C8 the lane's offsets kb + 16*s + 0..3 hold the values 2*kb + 4*s + 0..3 (8
+// consecutive values, one 8-byte load of the quants), otherwise the values kb + 16*s + 0..3.
+// a unit of the K loop is NS blocks whose weights load together (one quant load for the low and high nibbles). the
+// simdgroups of a threadgroup split the units and sum their parts at the end
+
+// iq4_nl: the values kb + e and 16 + kb + e are the low and high nibbles of quant byte kb + e, one read of a byte-pair table.
+// load reads the bytes of a lane (the scale and quant bytes kb .. kb + 3), decode turns them into values
+struct mmid_mm_iq4_nl {
+    enum { block_bytes = 18 };
+    enum { lut = 1 };
+    enum { NS = 1 }; // blocks per unit
+    enum { C8 = 0 }; // 8 consecutive values per lane
+
+    struct raw {
+        half   d;
+        ushort q0;
+        ushort q1;
+    };
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 18*ib;
+        raw r;
+        r.d  = *((device const half   *) (blk));
+        r.q0 = *((device const ushort *) (blk + 2 + kb));
+        r.q1 = *((device const ushort *) (blk + 4 + kb));
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        const half2 v0 = r.d*tab[r.q0 & 0xFF];
+        const half2 v1 = r.d*tab[r.q0 >> 8];
+        const half2 v2 = r.d*tab[r.q1 & 0xFF];
+        const half2 v3 = r.d*tab[r.q1 >> 8];
+
+        lo = half4(v0.x, v2.x, v1.x, v3.x);
+        hi = half4(v0.y, v2.y, v1.y, v3.y);
+    }
+};
+
+// the K-quants and iq4_xs: a block is the 32 values of sub-block j of a 256-value super-block. load gives a lane the
+// scales of its values and their quants, one byte each, and decode turns them into halves: the quant bytes b0..b3 of a
+// 32-bit word are the halves 1024 + (b0, b2, b1, b3) once 0x6400 is in their high bits, 1024 off exactly
+
+static inline half4 mmid_mm_bytes_1024(uint q) {
+    return as_type<half4>(uint2((q & 0x00FF00FF) | 0x64006400, ((q >> 8) & 0x00FF00FF) | 0x64006400));
+}
+
+// byte k of the 12 scale bytes of a K-quant super-block whose first 16 bytes (d, dmin, scales) are h
+static inline uint mmid_mm_hb(uint4 h, short k) {
+    return ((k < 4 ? h.y : k < 8 ? h.z : h.w) >> 8*(k%4)) & 0xFF;
+}
+
+static inline uint2 mmid_mm_scale_min_h(uint4 h, short j) {
+    return j < 4 ? uint2(mmid_mm_hb(h, j) & 63, mmid_mm_hb(h, j + 4) & 63)
+                 : uint2((mmid_mm_hb(h, j + 4) & 0xF) | ((mmid_mm_hb(h, j - 4) >> 6) << 4),
+                         (mmid_mm_hb(h, j + 4) >> 4)  | ((mmid_mm_hb(h, j)     >> 6) << 4));
+}
+
+// q4_K: x = d*sc*q - dmin*m, sub-block j's 6-bit sc and m packed in scales[12]; its values are the nibbles j%2 of bytes
+// 32*(j/2) .. 32*(j/2) + 31 of qs. the 16-byte header (d, dmin, scales) is one load
+struct mmid_mm_q4_K {
+    enum { lut = 0 };
+    enum { NS = 2 };
+    enum { C8 = 1 };
+
+    // unit iu: sub-blocks 2*(iu%4) and 2*(iu%4) + 1 of super-block iu/4, the low and high nibbles of the 32 quant bytes
+    // 32*(iu%4) ..; a lane's values 2*kb .. 2*kb + 7 of each are the bytes 2*kb .. 2*kb + 7
+    struct raw {
+        half2 dl;
+        half2 ml;
+        uint2 q;
+    };
+
+    static raw load(device const uchar * row, int iu, short kb) {
+        device const uchar * blk = row + 144*(iu/4);
+        const short jp = iu%4;
+        const uint4 h = *((device const uint4 *) blk);
+        const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
+        const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
+        const float2 dd = (float2) as_type<half2>(h.x);
+        raw r;
+        r.dl = half2(dd.x*s0.x, dd.x*s1.x);
+        r.ml = half2(dd.y*s0.y, dd.y*s1.y);
+        r.q  = *((device const uint2 *) (blk + 16 + 32*jp + 2*kb));
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        const uint a = (r.q.x >> 4*s) & 0x0F0F0F0F;
+        const uint b = (r.q.y >> 4*s) & 0x0F0F0F0F;
+        lo = fma(mmid_mm_bytes_1024(a) - 1024.0h, half4(r.dl[s]), half4(-r.ml[s]));
+        hi = fma(mmid_mm_bytes_1024(b) - 1024.0h, half4(r.dl[s]), half4(-r.ml[s]));
+    }
+};
+
+// q5_K: as q4_K with a fifth bit, bit j of qh[32] byte i for value i of sub-block j
+struct mmid_mm_q5_K {
+    enum { lut = 0 };
+    enum { NS = 2 };
+    enum { C8 = 1 };
+
+    struct raw {
+        half2 dl;
+        half2 ml;
+        uint2 q;
+        uint2 qh;
+    };
+
+    static raw load(device const uchar * row, int iu, short kb) {
+        device const uchar * blk = row + 176*(iu/4);
+        const short jp = iu%4;
+        const uint4 h = *((device const uint4 *) blk);
+        const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
+        const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
+        const float2 dd = (float2) as_type<half2>(h.x);
+        raw r;
+        r.dl = half2(dd.x*s0.x, dd.x*s1.x);
+        r.ml = half2(dd.y*s0.y, dd.y*s1.y);
+        r.q  = *((device const uint2 *) (blk + 48 + 32*jp + 2*kb));
+        r.qh = *((device const uint2 *) (blk + 16 + 2*kb)) >> 2*jp;
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        const uint a = ((r.q.x >> 4*s) & 0x0F0F0F0F) | (((r.qh.x >> s) & 0x01010101) << 4);
+        const uint b = ((r.q.y >> 4*s) & 0x0F0F0F0F) | (((r.qh.y >> s) & 0x01010101) << 4);
+        lo = fma(mmid_mm_bytes_1024(a) - 1024.0h, half4(r.dl[s]), half4(-r.ml[s]));
+        hi = fma(mmid_mm_bytes_1024(b) - 1024.0h, half4(r.dl[s]), half4(-r.ml[s]));
+    }
+};
+
+// q6_K: x = d*sc*(q - 32), 16 int8 scales of 16 values; sub-block j = 4*n + i (n the 128-value half) takes ql bytes
+// 64*n + 32*(i%2) + l (nibble i/2), qh bytes 32*n + l (bits 2*i), and scales 8*n + 2*i (l < 16) and 8*n + 2*i + 1. A
+// block is 210 bytes, so the loads are 2-byte ones
+struct mmid_mm_q6_K {
+    enum { lut = 0 };
+    enum { NS = 1 };
+    enum { C8 = 0 };
+
+    struct raw {
+        half dlo;
+        half dhi;
+        uint qlo;
+        uint qhi;
+    };
+
+    static uint ld2x2(device const uchar * p) {
+        return (uint) *((device const ushort *) p) | ((uint) *((device const ushort *) (p + 2)) << 16);
+    }
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 210*(ib/8);
+        const short j = ib%8;
+        const short n = j/4;
+        const short i = j%4;
+        device const uchar * ql = blk + 64*n + 32*(i%2);
+        device const uchar * qh = blk + 128 + 32*n;
+        device const char  * sc = (device const char *) (blk + 192 + 8*n + 2*i);
+        const float d = (float) *((device const half *) (blk + 208));
+        const short sl = 4*(i/2);
+        const short sh = 2*i;
+        raw r;
+        r.dlo = (half) (d*sc[0]);
+        r.dhi = (half) (d*sc[1]);
+        r.qlo = ((ld2x2(ql + kb)      >> sl) & 0x0F0F0F0F) | (((ld2x2(qh + kb)      >> sh) & 0x03030303) << 4);
+        r.qhi = ((ld2x2(ql + 16 + kb) >> sl) & 0x0F0F0F0F) | (((ld2x2(qh + 16 + kb) >> sh) & 0x03030303) << 4);
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        lo = (mmid_mm_bytes_1024(r.qlo) - 1056.0h)*r.dlo;
+        hi = (mmid_mm_bytes_1024(r.qhi) - 1056.0h)*r.dhi;
+    }
+};
+
+// q8_0: x = d*q, the 32 int8 after the half d of a 34-byte block, so the loads are 2-byte ones. a lane's 8 consecutive
+// values 2*kb .. 2*kb + 7 are quant bytes 2*kb .., which with their sign bits flipped are the halves 1024 + 128 + q
+struct mmid_mm_q8_0 {
+    enum { lut = 0 };
+    enum { NS = 1 };
+    enum { C8 = 1 };
+
+    struct raw {
+        half  d;
+        uint2 q;
+    };
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 34*ib;
+        raw r;
+        r.d = *((device const half *) blk);
+        r.q = uint2(mmid_mm_q6_K::ld2x2(blk + 2 + 2*kb), mmid_mm_q6_K::ld2x2(blk + 6 + 2*kb)) ^ 0x80808080;
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        lo = (mmid_mm_bytes_1024(r.q.x) - 1152.0h)*r.d;
+        hi = (mmid_mm_bytes_1024(r.q.y) - 1152.0h)*r.d;
+    }
+};
+
+// iq4_xs: the iq4_nl values with the scale d*(ls - 32) of sub-block j (6 bits in scales_l and scales_h); value i and
+// 16 + i of sub-block j are the low and high nibbles of qs byte 16*j + i
+struct mmid_mm_iq4_xs {
+    enum { lut = 1 };
+    enum { NS = 1 };
+    enum { C8 = 0 };
+
+    using raw = mmid_mm_iq4_nl::raw;
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 136*(ib/8);
+        const short j = ib%8;
+        const ushort sh = *((device const ushort *) (blk + 2));
+        const int ls = ((blk[4 + j/2] >> 4*(j%2)) & 0xF) | (((sh >> 2*j) & 3) << 4);
+        device const uchar * qs = blk + 8 + 16*j + kb;
+        raw r;
+        r.d  = (half) ((float) *((device const half *) (blk))*(ls - 32));
+        r.q0 = *((device const ushort *) (qs));
+        r.q1 = *((device const ushort *) (qs + 2));
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        mmid_mm_iq4_nl::decode(r, tab, s, lo, hi);
+    }
+};
+
+template<typename Q, bool SORTED>
+kernel void kernel_mul_mm_id_grp(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        device const char * htpe,
+        device const char * hids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr short NC  = 16; // pairs per group, the src1 columns of a matmul
+    constexpr short NR0 = 32; // src0 rows per threadgroup
+    constexpr short NK  = 32; // K per matmul, one block
+
+    // SORTED: threadgroup z takes tile z of the kernel_mul_mm_id_map0 list (expert, first entry, up to NC entries); the
+    // others scan the ids for the group of pair z
+    mmid_grp g;
+    uint ent0 = 0;
+    device const int32_t * ents = (device const int32_t *) hids;
+    if (SORTED) {
+        device const uint32_t * tpe = (device const uint32_t *) htpe;
+        if (tgpig.z >= tpe[0]) {
+            return;
+        }
+        g.ex    = (int) tpe[1 + 3*tgpig.z];
+        ent0    = tpe[1 + 3*tgpig.z + 1];
+        g.nc    = (int) tpe[1 + 3*tgpig.z + 2];
+        g.first = true;
+    } else {
+        g = mmid_grp_init<NC>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
+    }
+
+    const int r0 = tgpig.x*NR0;
+
+    if (!g.first) {
+        // a pair with id -1 writes zeros to its rows
+        if (g.ex < 0 && sgitg == 0) {
+            device float * d = (device float *) dst + ((uint64_t) (tgpig.z/args.nei0)*args.ne1 + tgpig.z%args.nei0)*args.ne0;
+            for (int r = r0 + tiisg; r < min(r0 + NR0, args.ne01); r += 32) {
+                d[r] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup half2 * tab = (threadgroup half2 *) shmem;
+    if (Q::lut) {
+        for (short i = tiitg; i < 256; i += 32*nsg) {
+            tab[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NC, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto cL = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cR = mm.get_right_input_cooperative_tensor<half, half, float>();
+    auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>();
+
+    FOR_UNROLL (int16_t i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0.0f;
+    }
+
+    const short m0 = (tiisg%8)/2 + 4*(tiisg/16);
+    const short kb = 4*(tiisg%2) + 8*((tiisg/8)%2);
+
+    // src1 columns m0 and m0 + 8 of the group, zeros past it
+    bool bv[2];
+    device const float4 * y[2];
+    FOR_UNROLL (short c = 0; c < 2; ++c) {
+        bv[c] = m0 + 8*c < g.nc;
+        const int p = SORTED ? ents[ent0 + min(m0 + 8*c, g.nc - 1)] : mmid_grp_pair(g, m0 + 8*c);
+        y[c] = (device const float4 *) (src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12) + (Q::C8 ? 2*kb : kb)/4;
+    }
+
+    // src0 rows m0 + 8*t, clamped
+    device const uchar * x[4];
+    FOR_UNROLL (short t = 0; t < 4; ++t) {
+        const int row = min(r0 + m0 + 8*t, args.ne01 - 1);
+        x[t] = (device const uchar *) (src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) row*args.nb01);
+    }
+
+    const int n_blk = args.ne00/(NK*Q::NS);
+
+    // the weight bytes of the next unit of the simdgroup are loaded while the current unit is decoded and multiplied
+    typename Q::raw w[4];
+    if (sgitg < n_blk) {
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            w[t] = Q::load(x[t], sgitg, kb);
+        }
+    }
+
+    for (int ib = sgitg; ib < n_blk; ib += nsg) {
+        typename Q::raw wc[4];
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            wc[t] = w[t];
+        }
+
+        if (ib + nsg < n_blk) {
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                w[t] = Q::load(x[t], ib + nsg, kb);
+            }
+        }
+
+        FOR_UNROLL (short u = 0; u < Q::NS; ++u) {
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                half4 lo;
+                half4 hi;
+                Q::decode(wc[t], tab, u, lo, hi);
+
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cR[     4*t + e] = lo[e];
+                    cR[16 + 4*t + e] = hi[e];
+                }
+            }
+
+            FOR_UNROLL (short s = 0; s < 2; ++s) {
+                FOR_UNROLL (short c = 0; c < 2; ++c) {
+                    const half4 v = bv[c] ? (half4) y[c][(NK*(Q::NS*ib + u))/4 + (Q::C8 ? s : 4*s)].xzyw : half4(0.0h);
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        cL[8*s + 4*c + e] = v[e];
+                    }
+                }
+            }
+
+            mm.run(cL, cR, cT);
+        }
+    }
+
+    // simdgroup 0 sums the parts of K; the other parts reuse the table's threadgroup memory
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    if (sgitg > 0) {
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    red[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT[8*h + 4*c + e];
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg > 0) {
+        return;
+    }
+
+    FOR_UNROLL (short c = 0; c < 2; ++c) {
+        const short j = m0 + 8*c;
+        if (j >= g.nc) {
+            continue;
+        }
+
+        const int p = SORTED ? ents[ent0 + j] : mmid_grp_pair(g, j);
+        device float * dj = (device float *) dst + ((uint64_t) (p/args.nei0)*args.ne1 + p%args.nei0)*args.ne0 + r0;
+
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            float4 v;
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                float sum = cT[8*h + 4*c + e];
+                for (short sg = 1; sg < nsg; ++sg) {
+                    sum += red[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                }
+                v[e] = sum;
+            }
+
+            const short r = kb + 16*h;
+            if (r0 + r + 3 < args.ne01) {
+                *((device float4 *) (dj + r)) = v;
+            } else {
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    if (r0 + r + e < args.ne01) {
+                        dj[r + e] = v[e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>) mul_mm_id_grp_t;
+
+template [[host_name("kernel_mul_mm_id_grp_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>;
+template [[host_name("kernel_mul_mm_id_srt_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl, true >;
+template [[host_name("kernel_mul_mm_id_grp_iq4_xs_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, false>;
+template [[host_name("kernel_mul_mm_id_srt_iq4_xs_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, true >;
+template [[host_name("kernel_mul_mm_id_grp_q4_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q4_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;
+template [[host_name("kernel_mul_mm_id_srt_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true >;
+#endif // GGML_METAL_HAS_TENSOR
