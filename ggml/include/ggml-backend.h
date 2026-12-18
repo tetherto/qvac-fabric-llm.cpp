@@ -449,6 +449,11 @@ extern "C" {
     // are checked (GGML_SCHED_NO_REALLOC, GGML_SCHED_DEBUG_REALLOC)
     GGML_API void                 ggml_backend_sched_set_replan_shrink(ggml_backend_sched_t sched, bool enabled);
 
+    // The next graphs are of a kind that no ggml_backend_sched_reserve covers (e.g. graphs of embedding inputs, where the
+    // reserves take tokens): their plans are made on demand, and so are those of the graphs after them until the next
+    // reserve. Reallocations for these plans are expected: not reported as unexpected (GGML_SCHED_NO_REALLOC)
+    GGML_API void                 ggml_backend_sched_set_plan_on_demand(ggml_backend_sched_t sched);
+
     // Enable async weight prefetching to overlap CPU->GPU transfers with compute
     GGML_API void                 ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled);
     GGML_API void                 ggml_backend_sched_set_prefetch_weights_active(ggml_backend_sched_t sched, bool active);

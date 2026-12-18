@@ -2229,6 +2229,41 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
 
+// the weight types of the sorted MUL_MAT_ID passes (ggml_metal_op_mul_mat_id_use_srt), without the token counts they take
+static bool ggml_metal_fusion_moe_srt_type(const ggml_tensor * w) {
+    switch (w->type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q8_0:
+            return true;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            return w->ne[0] % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_metal_fusion_check_mul_mv_id_mul(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode);
+
+// a graph of one token (decode of one sequence): the token count of its first MUL_MAT_ID, as the last layer's count is the
+// ubatch's output count, which can be 0 or 1 in a graph of many tokens
+static bool ggml_metal_fusion_graph_one_token(const ggml_cgraph * gf) {
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+            return gf->nodes[i]->src[2]->ne[1] <= 1;
+        }
+    }
+    return true;
+}
+
 // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down): the MoE experts of several tokens on the sorted
 // matrix-unit kernels. The down projection reads the GLU output with the same ids, so it takes the tile list that the
 // gate/up pass sorted (after the GLU output) instead of sorting the pairs again
@@ -2241,6 +2276,8 @@ static bool ggml_metal_fusion_check_moe_srt(
               ggml_metal_fusion_mode   mode) {
     static const ggml_metal_fusion glu_fusion(GGML_METAL_FUSION_MUL_MV_GLU,
             { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {}, true, ggml_metal_fusion_check_mul_mv_glu);
+    static const ggml_metal_fusion id_mul_fusion(GGML_METAL_FUSION_MUL_MV_ID_MUL,
+            { GGML_OP_MUL_MAT_ID, GGML_OP_MUL }, {}, true, ggml_metal_fusion_check_mul_mv_id_mul);
 
     if (!ggml_metal_fusion_check_mul_mv_glu(&glu_fusion, nodes, gf, node_idxs, idx, mode)) {
         return false;
@@ -2253,9 +2290,38 @@ static bool ggml_metal_fusion_check_moe_srt(
     // the down pass reads the gate/up pass's tile list and grids at offsets sized by its own expert count
     // (ggml_metal_op_mul_mat_id_max_tiles): the weights must hold the same number of experts (TENSOR_PAD_EXPERT pads each
     // weight on its own buffer type, so the shared expert slot can be on gate/up and not on down)
-    if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
-        down->src[0]->ne[2] != gate->src[0]->ne[2] ||
-        !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
+    if (down->src[1] != glu || down->src[2] != gate->src[2] || down->ne[2] != gate->ne[2] ||
+        down->src[0]->ne[2] != gate->src[0]->ne[2]) {
+        return false;
+    }
+    // whether the sorted kernels take the group depends on the token count, and the last layer's token count is the
+    // ubatch's output count. the reorder packs the group without reading it, so that ubatches of any size and output
+    // count share the node order of the graph the scheduler reserved (a prompt ubatch with 1 output, planned against a
+    // reserve with outputs for all its tokens, was planned anew: GGML_SCHED_NO_REALLOC aborted)
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        // a one-token graph never takes the group, and packing it there cost 2.5% in tg128 (Qwen4-35B-A3B UD-Q4_K_M, M5
+        // Ultra): such graphs keep the packing they had
+        if (ggml_metal_fusion_graph_one_token(gf) || !ggml_metal_has_tensor_mmid() || !ggml_metal_fusion_moe_srt_type(gate->src[0]) ||
+            !ggml_metal_fusion_moe_srt_type(down->src[0])) {
+            return false;
+        }
+        // the gate/up/GLU pair chained with the down projection and its routing-weight MUL (GGML_METAL_FUSION_MUL_MV_GLU +
+        // GGML_METAL_FUSION_MUL_MV_ID_MUL) packs these nodes and the MUL as one unit, as for one token, where the
+        // MUL_MV_ID_MUL fusion needs the MUL right after the down projection: leave the group to that chain
+        const int i_down = node_idxs[idx + 3];
+        for (int i = i_down + 1; i < gf->n_nodes; ++i) {
+            if (ggml_op_is_empty(gf->nodes[i]->op)) {
+                continue;
+            }
+            const int           idxs_mul[2]  = { i_down, i };
+            const ggml_tensor * nodes_mul[2] = { down, gf->nodes[i] };
+            if (nodes_mul[1]->op == GGML_OP_MUL &&
+                ggml_metal_fusion_check_mul_mv_id_mul(&id_mul_fusion, nodes_mul, gf, idxs_mul, 0, GGML_METAL_FUSION_STRUCTURAL)) {
+                return false;
+            }
+            break;
+        }
+    } else if (gate->ne[2] <= 1 || !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
         return false;
     }
     // the down pass reads the gate/up pass's tile list: both weights in tiles or neither (a tiled q4_K gate with a q6_K
