@@ -63,8 +63,10 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    // a tree draft (LLAMA_SPEC_TREE_N nodes) can be longer than the chain drafts: need_n_rs_seq() is the longest draft
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel,
+            std::max<int32_t>(common_speculative_n_max(&params.speculative), (int32_t) params.speculative.need_n_rs_seq()));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -5176,6 +5178,13 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                // n-auto's per-position acceptance counts a chain: a tree that branches has siblings at one depth and
+                // stops its walk at a depth whose other nodes were drafted, so only a tree shaped as a chain counts
+                bool spec_chain = true;
+                for (size_t j = 0; j < slot.spec_draft_parents.size(); ++j) {
+                    spec_chain = spec_chain && slot.spec_draft_parents[j] == (int32_t) j - 1;
+                }
+
                 std::vector<llama_token> accepted;
                 if (!slot.spec_draft_parents.empty()) {
                     // walk the tree: sample at the current node, go to the child that drafted the sampled token
@@ -5202,12 +5211,12 @@ private:
                     }
 
                     // keep the cells and the recurrent state of the path, before seq_rm ends the rollback below
-                    std::vector<char> keep(n_draft + 1, 0);
+                    std::unique_ptr<bool[]> keep(new bool[n_draft + 1]());
                     for (const int32_t e : path) {
-                        keep[e] = 1;
+                        keep[e] = true;
                     }
                     const llama_pos pos_last = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1 + (llama_pos) path.size() - 1;
-                    if (!llama_memory_tree_accept(llama_get_memory(slot.ctx_tgt), slot.id, (const bool *) keep.data(), (int32_t) keep.size(), pos_last)) {
+                    if (!llama_memory_tree_accept(llama_get_memory(slot.ctx_tgt), slot.id, keep.get(), (int32_t) n_draft + 1, pos_last)) {
                         GGML_ABORT("tree accept failed");
                     }
 
@@ -5243,7 +5252,7 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 // a replay is not a new draft
-                if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay) {
+                if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay && spec_chain) {
                     spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
                 }
 

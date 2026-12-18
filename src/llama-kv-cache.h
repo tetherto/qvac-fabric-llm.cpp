@@ -146,6 +146,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
+    bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override { return true; }
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;

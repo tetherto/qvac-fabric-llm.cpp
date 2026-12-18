@@ -198,6 +198,9 @@ public:
 
     const llama_batch & get_batch() const;
 
+    // the batch has tree parents (llama_batch_ext_set_tree_parent)
+    bool is_tree() const { return !tree_parent.empty(); }
+
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;

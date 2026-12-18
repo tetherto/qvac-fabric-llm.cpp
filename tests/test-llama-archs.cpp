@@ -3447,6 +3447,214 @@ static int test_layer_inp_mix() {
     return 0;
 }
 
+static llama_context_ptr tree_test_ctx(llama_model * model, uint32_t n_rs_seq, uint32_t n_ubatch, uint32_t n_seq_max = 1) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 0;
+    cparams.n_threads       = 4;
+    cparams.n_threads_batch = 4;
+    cparams.n_ubatch        = n_ubatch;
+    cparams.n_rs_seq        = n_rs_seq;
+    cparams.n_seq_max       = n_seq_max;
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    return ctx;
+}
+
+// a tree batch that the context cannot verify as one tree fails to decode (-1), without an abort and without a change to
+// the memory: a valid tree decodes after it. (A tree within the rollback slots also fits in one ubatch: the recurrent
+// split needs n_ubatch > n_rs_seq + 1)
+static int test_tree_verify_batches() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+    const auto tokens = get_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+
+    // entry: token index, position, sequence, tree parent (-2: none)
+    struct entry { int tok; llama_pos pos; llama_seq_id seq; int32_t parent; };
+    struct test_case {
+        const char *       name;
+        uint32_t           n_rs_seq;
+        uint32_t           n_ubatch;
+        std::vector<entry> entries;
+    };
+    const test_case cases[] = {
+        { "more tokens than rollback slots + 1", 2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 5, 0, 0 }, { 7, 6, 0, 1 } } },
+        { "an entry without a parent",           2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 6, 0, -2 } } },
+        { "two sequences",                       2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 4, 1, -1 } } },
+        { "a child not one past its parent",     2, 64, { { 4, 4, 0, -1 }, { 5, 6, 0, 0 } } },
+        { "roots at two positions",              2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, -1 } } },
+    };
+
+    int n_fail = 0;
+    for (const test_case & tc : cases) {
+        llama_context_ptr ctx = tree_test_ctx(model.get(), tc.n_rs_seq, tc.n_ubatch, 2);
+        GGML_ASSERT(llama_tree_verify_supported(ctx.get()));
+
+        common_batch batch(ctx.get());
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            for (llama_pos p = 0; p < 4; ++p) {
+                batch.add(tokens[p], p, s, false);
+            }
+        }
+        const bool prompt_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        batch.clear();
+        for (const entry & e : tc.entries) {
+            batch.add(tokens[e.tok], e.pos, e.seq, true);
+            batch.tokens.back().tree_parent = e.parent;
+        }
+        const int32_t ret = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+        // the memory is as before: the valid tree of the support test decodes and is accepted
+        batch.clear();
+        batch.add(tokens[4], 4, 0, true);
+        batch.tokens.back().tree_parent = -1;
+        batch.add(tokens[5], 5, 0, true);
+        batch.tokens.back().tree_parent = 0;
+        const bool next_ok = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 5;
+
+        const bool ok = prompt_ok && ret == -1 && next_ok;
+        printf("%s: tree batch with %s: decode returned %d (expected -1), valid tree after it %s\n", ok ? "ok" : "FAIL",
+               tc.name, ret, next_ok ? "ok" : "failed");
+        n_fail += ok ? 0 : 1;
+    }
+
+    if (n_fail > 0) {
+        printf("FAIL: invalid tree batches, %d of %zu cases\n", n_fail, sizeof(cases) / sizeof(cases[0]));
+        return 1;
+    }
+    printf("invalid tree batch test passed\n");
+    return 0;
+}
+
+// a tree whose accepted path is not the first branch, then a few tokens: the logits and the recurrent state equal those of
+// the path decoded as a chain. The tree: root r (pos 4) with children a and b (pos 5), a child c of b and a child d of a
+// (pos 6), in the batch order r a b c d. The accepted path r b c leaves a and d, the last of them after the path's end
+static int test_tree_verify_path() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    llama_model_ptr model = get_model(metadata.get(), nullptr, seed, 0.1f, { cpu });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(12, n_vocab, seed);
+
+    // tokens: 0-3 prompt, r = 4, a = 5, b = 6, c = 7, d = 8, then 9-11
+    const int path[3] = { 4, 6, 7 };
+
+    llama_context_ptr ctx_tree  = tree_test_ctx(model.get(), 4, 64);
+    llama_context_ptr ctx_chain = tree_test_ctx(model.get(), 4, 64);
+
+    bool ok = true;
+    for (llama_context * ctx : { ctx_tree.get(), ctx_chain.get() }) {
+        common_batch batch(ctx);
+        for (llama_pos p = 0; p < 4; ++p) {
+            batch.add(tokens[p], p, 0, false);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+        batch.clear();
+        if (ctx == ctx_tree.get()) {
+            const struct { int tok; llama_pos pos; int32_t parent; } tree[5] = {
+                { 4, 4, -1 }, { 5, 5, 0 }, { 6, 5, 0 }, { 7, 6, 2 }, { 8, 6, 1 },
+            };
+            for (const auto & e : tree) {
+                batch.add(tokens[e.tok], e.pos, 0, true);
+                batch.tokens.back().tree_parent = e.parent;
+            }
+            ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+
+            llama_memory_t mem = llama_get_memory(ctx);
+            const bool keep[5] = { true, false, true, true, false };
+            ok = ok && llama_memory_tree_accept(mem, 0, keep, 5, 6) && llama_memory_seq_rm(mem, 0, 7, -1);
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                batch.add(tokens[path[k]], 4 + k, 0, true);
+            }
+            ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        }
+    }
+    if (!ok) {
+        printf("FAIL: tree verify path: the tree or the chain did not decode\n");
+        return 1;
+    }
+
+    // one token at a time after the path, as decode steps run
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_context * ctx = i == 0 ? ctx_tree.get() : ctx_chain.get();
+        common_batch batch(ctx);
+        for (int k = 0; k < 3 && ok; ++k) {
+            batch.clear();
+            batch.add(tokens[9 + k], 7 + k, 0, true);
+            ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            const float * l = ok ? llama_get_logits_ith(ctx, 0) : nullptr;
+            ok = ok && l != nullptr;
+            if (ok) {
+                logits[i].insert(logits[i].end(), l, l + n_vocab);
+            }
+        }
+    }
+    if (!ok) {
+        printf("FAIL: tree verify path: a token after the path did not decode\n");
+        return 1;
+    }
+
+    // the recurrent states (PARTIAL_ONLY: the KV cells, whose order differs, are left out)
+    std::vector<uint8_t> state[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_context * ctx = i == 0 ? ctx_tree.get() : ctx_chain.get();
+        state[i].resize(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        state[i].resize(llama_state_seq_get_data_ext(ctx, state[i].data(), state[i].size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    }
+
+    // the last position of the sequence in each part of the memory
+    llama_memory_t mem_tree  = llama_get_memory(ctx_tree.get());
+    llama_memory_t mem_chain = llama_get_memory(ctx_chain.get());
+    const double err       = nmse(logits[1], logits[0]);
+    const bool   same_pos  = llama_memory_seq_pos_max(mem_tree, 0) == llama_memory_seq_pos_max(mem_chain, 0) &&
+                             llama_memory_seq_pos_min(mem_tree, 0) == llama_memory_seq_pos_min(mem_chain, 0) &&
+                             llama_memory_seq_pos_max(mem_tree, 0) == 9;
+    // the state blobs: the same header, then f32 states. The tree kernel may sum in another order than the chain one (it
+    // does on ARM CPUs), so the states compare by nmse, read as f32 words (equal words, the header among them, add 0)
+    double rs_err = state[0].size() == state[1].size() && !state[0].empty() ? 0.0 : INFINITY;
+    if (std::isfinite(rs_err)) {
+        const size_t n = state[0].size() / sizeof(float);
+        std::vector<float> a(n), b(n);
+        memcpy(a.data(), state[1].data(), n*sizeof(float));
+        memcpy(b.data(), state[0].data(), n*sizeof(float));
+        double sum_d = 0.0, sum_a = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (memcmp(&a[i], &b[i], sizeof(float)) == 0) {
+                continue;
+            }
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                sum_d = INFINITY;
+                break;
+            }
+            sum_d += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+            sum_a += (double) a[i] * a[i];
+        }
+        rs_err = sum_d == 0.0 ? 0.0 : sum_d / std::max(sum_a, 1e-30);
+    }
+    if (!(err < 1e-10) || !same_pos || !(rs_err < 1e-10)) {
+        printf("FAIL: tree verify path: logits after the path nmse %g, positions %s, recurrent state nmse %g (%zu vs %zu bytes)\n",
+               err, same_pos ? "ok" : "differ", rs_err, state[0].size(), state[1].size());
+        return 1;
+    }
+    printf("tree verify path test passed (logits nmse %.3g, recurrent state nmse %.3g)\n", err, rs_err);
+    return 0;
+}
+
 // tree verify where llama_tree_verify_supported(): qwen4exp with rollback slots. There a tree decodes and its accepted path
 // is kept; on any other context a batch with tree parents fails to decode, without an abort, and the next decode works
 static int test_tree_verify_support() {
@@ -3529,7 +3737,8 @@ static int test_tree_verify_support() {
         return 1;
     }
     printf("tree verify support test passed\n");
-    return 0;
+
+    return test_tree_verify_batches() + test_tree_verify_path();
 }
 
 // removes the files on every return from the test

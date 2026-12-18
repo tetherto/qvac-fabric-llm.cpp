@@ -271,6 +271,29 @@ bool llama_batch_allocr::init(
             tree_parent[i] = p;
         }
     }
+
+    // a tree is one sequence, verified in one ubatch (llama_context::decode checks the size): every entry has a parent
+    // (-1 for a root, which follows the last token of the sequence), the entries share one sequence, the roots share a
+    // position and a child is one position after its parent
+    if (!tree_parent.empty()) {
+        for (int32_t i = 0; i < n_tok; ++i) {
+            if (batch_inp.tokens[i].tree_parent == -2) {
+                LLAMA_LOG_ERROR("%s: entry %d has no tree parent, but other entries do: a tree batch holds only the tree\n", __func__, i);
+                return false;
+            }
+            if (n_seq_id[i] != 1 || seq_id[i][0] != seq_id[0][0]) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch is not of the one sequence %d of the tree\n", __func__, i, seq_id[0][0]);
+                return false;
+            }
+            const int32_t   p    = tree_parent[i];
+            const llama_pos want = p >= 0 ? pos[p] + 1 : pos[0];
+            if (pos[i] != want) {
+                LLAMA_LOG_ERROR("%s: entry %d of a tree batch has position %d, expected %d (%s)\n", __func__, i, pos[i], want,
+                        p >= 0 ? "its parent's + 1" : "the roots share the position of entry 0");
+                return false;
+            }
+        }
+    }
     for (int32_t i = 0; i < n_tok; ++i) {
         if (batch_inp.tokens[i].decision_order != 0) {
             decision_order.resize(n_tok, 0);
@@ -1140,7 +1163,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
 
         if (!tree_parent.empty()) {
-            // the parent's index in this ubatch, -1 if it is not in it
+            // the parent's index in this ubatch, -1 for a root
             const int32_t p = tree_parent[idxs[i]];
             int32_t local = -1;
             for (size_t j = 0; p >= 0 && j < i; ++j) {
@@ -1149,6 +1172,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
                     break;
                 }
             }
+            GGML_ASSERT((p < 0 || local >= 0) && "a tree batch was split across ubatches (llama_context::decode keeps it in one)");
             udata->tree_parent[i] = local;
         }
 

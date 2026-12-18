@@ -228,15 +228,22 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_hybrid_idx::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+    return get_mem_recr()->tree_accept_check(seq_id, keep, pos_last) &&
+        (!mem_idx || mem_idx->tree_accept_check(seq_id, keep, pos_last)) &&
+        get_mem_attn()->tree_accept_check(seq_id, keep, pos_last);
+}
+
 bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
-    if (!get_mem_recr()->tree_accept(seq_id, keep, pos_last)) {
+    // every part is checked first, so that a failure leaves the memory as it was
+    if (!tree_accept_check(seq_id, keep, pos_last)) {
         return false;
     }
 
+    GGML_ASSERT(get_mem_recr()->tree_accept(seq_id, keep, pos_last));
+
     if (mem_idx) {
-        if (!mem_idx->tree_accept(seq_id, keep, pos_last)) {
-            return false;
-        }
+        GGML_ASSERT(mem_idx->tree_accept(seq_id, keep, pos_last));
         // the tree pooled along its paths, the layout groups the accepted path from its root on again
         int32_t n_keep = 0;
         for (const bool k : keep) {
@@ -246,7 +253,8 @@ bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const std::vector
         mem_idx_stale_set(seq_id, mem_idx_stale_pos(seq_id, pos_root));
     }
 
-    return get_mem_attn()->tree_accept(seq_id, keep, pos_last);
+    GGML_ASSERT(get_mem_attn()->tree_accept(seq_id, keep, pos_last));
+    return true;
 }
 
 bool llama_memory_hybrid_idx::can_tree_accept() const {

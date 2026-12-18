@@ -164,7 +164,7 @@ struct server_spec_n_auto {
 
         // steps in the same row tiles cost about the same, do not flip between them on noise
         int32_t & k_prev = k_last[n_gen - 1];
-        if (k_prev >= 0 && k_prev != k_best && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
+        if (k_prev >= 0 && k_prev != k_best && allowed(k_prev) && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
             k_best = k_prev;
         }
         if (k_best != k_prev) {

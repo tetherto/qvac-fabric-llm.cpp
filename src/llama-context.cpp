@@ -708,16 +708,23 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_auto);
         }
 
-        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream
+        // DFlash drafts run their embd graphs on a second stream of the GPU, see graph_stream. Only Metal so far: it is
+        // the backend the stream was measured and tested on
         if (model.arch == LLM_ARCH_DFLASH && !cparams.pipeline_parallel && !cparams.training && !moe_cache) {
-            int n_gpu = 0;
+            int  n_gpu = 0;
+            bool metal = false;
             for (ggml_backend_t backend : backend_ptrs) {
-                const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend));
-                n_gpu += type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                const auto type = ggml_backend_dev_type(dev);
+                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    n_gpu++;
+                    metal = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+                }
             }
 
             const char * LLAMA_GRAPH_STREAM_DISABLE = getenv("LLAMA_GRAPH_STREAM_DISABLE");
-            embd_stream_enabled = n_gpu == 1 && !(LLAMA_GRAPH_STREAM_DISABLE && atoi(LLAMA_GRAPH_STREAM_DISABLE) != 0);
+            embd_stream_enabled = n_gpu == 1 && metal && !(LLAMA_GRAPH_STREAM_DISABLE && atoi(LLAMA_GRAPH_STREAM_DISABLE) != 0);
         }
 
         sched_reserve();
@@ -1270,9 +1277,15 @@ bool llama_context::memory_update(bool optimize) {
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         graph_res_prev_reset();
 
+        // the update (a K-shift) computes on the main scheduler: after the embd stream's pending graphs, and before its
+        // next ones
+        embd_stream_order(false);
+
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
         }
+
+        embd_stream_mark(false);
     }
 
     // if the memory module did any computation, we have to reserve a new worst-case graph
@@ -2725,6 +2738,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    // a tree is verified in one ubatch (its parents index that ubatch); recurrent states (n_rs_seq > 0, which their tree
+    // verify needs, see llama_tree_verify_supported) take a rollback slot per token after the first
+    if (balloc->is_tree()) {
+        if (n_tokens_all > cparams.n_ubatch) {
+            LLAMA_LOG_ERROR("%s: a tree of %u tokens does not fit in one ubatch (n_ubatch = %u)\n", __func__, n_tokens_all, cparams.n_ubatch);
+            return -1;
+        }
+        if (cparams.n_rs_seq > 0 && n_tokens_all > cparams.n_rs_seq + 1) {
+            LLAMA_LOG_ERROR("%s: a tree of %u tokens needs %u rollback slots (n_rs_seq = %u)\n", __func__, n_tokens_all,
+                    n_tokens_all - 1, cparams.n_rs_seq);
+            return -1;
+        }
+    }
 
     if (output_all) {
         // require that all tokens are output

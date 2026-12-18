@@ -3571,7 +3571,7 @@ struct test_argmax : public test_case {
     }
 };
 
-// GGML_OP_ARGMAX on the rows that decide its tie and NaN rules, which only the CPU and Vulkan backends share
+// GGML_OP_ARGMAX on the rows that decide its tie and NaN rules, which the CPU, Vulkan and Metal backends share
 struct test_argmax_special : public test_case {
     enum row_kind { ROW_TIE, ROW_ALL_NEG_INF, ROW_NAN_RESTART, ROW_ALL_NAN, ROW_KIND_COUNT };
 
@@ -3599,7 +3599,7 @@ struct test_argmax_special : public test_case {
 
     bool skip_backend(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(name, "Vulkan") != 0;
+        return strcmp(name, "Vulkan") != 0 && strcmp(name, "MTL") != 0;
     }
 
     // the CPU keeps the last of equal maxima; a NaN restarts its running maximum, so i_hi after the NaN wins

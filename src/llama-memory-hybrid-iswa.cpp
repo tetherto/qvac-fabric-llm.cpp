@@ -156,10 +156,16 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 bool llama_memory_hybrid_iswa::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
-    if (!mem_recr->tree_accept(seq_id, keep, pos_last)) {
+    if (!tree_accept_check(seq_id, keep, pos_last)) {
         return false;
     }
-    return mem_attn->tree_accept(seq_id, keep, pos_last);
+    GGML_ASSERT(mem_recr->tree_accept(seq_id, keep, pos_last));
+    GGML_ASSERT(mem_attn->tree_accept(seq_id, keep, pos_last));
+    return true;
+}
+
+bool llama_memory_hybrid_iswa::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+    return mem_recr->tree_accept_check(seq_id, keep, pos_last) && mem_attn->tree_accept_check(seq_id, keep, pos_last);
 }
 
 bool llama_memory_hybrid_iswa::can_tree_accept() const {

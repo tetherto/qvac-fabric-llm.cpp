@@ -148,7 +148,15 @@ struct llama_memory_i {
     // tree verify (see llama_batch_ext_set_tree_parent): after the last ubatch, a tree of seq_id, keep[i] tells whether its
     // token i was accepted, pos_last is the position of the last accepted token. The memory drops the other tokens of the
     // tree and moves its recurrent state to the last accepted one; seq_rm(seq_id, pos_last + 1, -1) then ends the rollback
+    // Fails without changing the memory (see tree_accept_check)
     virtual bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+        GGML_UNUSED(seq_id); GGML_UNUSED(keep); GGML_UNUSED(pos_last);
+        return false;
+    }
+
+    // whether tree_accept() with these arguments succeeds; changes nothing. Memories made of parts check every part
+    // before tree_accept() changes any
+    virtual bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
         GGML_UNUSED(seq_id); GGML_UNUSED(keep); GGML_UNUSED(pos_last);
         return false;
     }

@@ -338,7 +338,18 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rec_rows.begin(), rec_rows.end(), 0);
 }
 
-bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+// the tokens after the last accepted one, which seq_rm rolls back
+static int32_t tree_accept_rollback(const std::vector<bool> & keep) {
+    int32_t b = (int32_t) keep.size() - 1;
+    while (b > 0 && !keep[b]) {
+        --b;
+    }
+    return (int32_t) keep.size() - 1 - b;
+}
+
+bool llama_memory_recurrent::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+    GGML_UNUSED(pos_last);
+
     if (seq_id < 0 || seq_id >= (int64_t) size || keep.empty() || !keep[0]) {
         return false;
     }
@@ -346,21 +357,25 @@ bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<
     if (tail_id < 0) {
         return false;
     }
-    auto & cell = cells[tail_id];
+    const auto & cell = cells[tail_id];
 
-    // the last accepted token
-    int32_t b = (int32_t) keep.size() - 1;
-    while (b > 0 && !keep[b]) {
-        --b;
-    }
-    const int32_t rollback = (int32_t) keep.size() - 1 - b;
+    const int32_t rollback = tree_accept_rollback(keep);
     if (rollback > (int32_t) n_rs_seq || (!gdn_deferred && rollback > (int32_t) cell.rs_max)) {
-        LLAMA_LOG_ERROR("%s: no rollback slot for token %d of a tree of %zu\n", __func__, b, keep.size());
+        LLAMA_LOG_ERROR("%s: no rollback slot for token %d of a tree of %zu\n", __func__,
+                (int32_t) keep.size() - 1 - rollback, keep.size());
         return false;
     }
 
-    // seq_rm(seq_id, pos_last + 1, -1) rolls back cell.pos - pos_last tokens, which reads the slot of token b
-    cell.pos = pos_last + rollback;
+    return true;
+}
+
+bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+    if (!tree_accept_check(seq_id, keep, pos_last)) {
+        return false;
+    }
+
+    // seq_rm(seq_id, pos_last + 1, -1) rolls back cell.pos - pos_last tokens, which reads the slot of the last accepted token
+    cells[cells[seq_id].tail].pos = pos_last + tree_accept_rollback(keep);
 
     return true;
 }

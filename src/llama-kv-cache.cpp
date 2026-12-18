@@ -547,7 +547,8 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
-bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+bool llama_kv_cache::tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const {
+    GGML_UNUSED(seq_id);
     GGML_UNUSED(pos_last);
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -557,6 +558,18 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
     if (tree_cells.size() != keep.size()) {
         LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens\n", __func__, keep.size());
         return false;
+    }
+    return true;
+}
+
+bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+    if (!tree_accept_check(seq_id, keep, pos_last)) {
+        return false;
+    }
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return true;
     }
 
     auto & cells = v_cells[tree_strm];
