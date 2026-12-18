@@ -1486,7 +1486,13 @@ struct ggml_hexagon_opbatch {
     std::vector<htp_tensor>          h_tens;    // htp tensor descriptors
     std::vector<htp_op_desc>         h_ops;     // htp op descriptors
 
-    std::unordered_map<uint64_t, int> t_map; // tensor hash to index
+    // Reuse the index across the many small op batches in a decode graph.
+    struct tensor_slot {
+        uint16_t generation;
+        uint16_t index;
+    };
+    std::vector<tensor_slot> t_map;
+    uint16_t generation = 0;
 
     unsigned int n_bufs;     // num buffers in the batch
     unsigned int n_tens;     // num tensors ...
@@ -1504,7 +1510,10 @@ struct ggml_hexagon_opbatch {
         n_ops  = 0;
         b_vmem = 0;
 
-        t_map.clear();
+        if (++generation == 0) {
+            std::fill(t_map.begin(), t_map.end(), tensor_slot{});
+            generation = 1;
+        }
         ops.resize(n_ops_max);
     }
 
@@ -1523,7 +1532,12 @@ struct ggml_hexagon_opbatch {
         h_tens.resize(n_tens_max);
         h_ops.resize(n_ops_max);
 
-        t_map.reserve(n_tens_max);
+        // Linear probing always finds an unused slot, even for a full batch.
+        size_t slots = 1;
+        while (slots < 2 * n_tens_max) {
+            slots *= 2;
+        }
+        t_map.resize(slots);
 
         GGML_LOG_INFO("ggml-hex: %s op batching: n-bufs %u n-tensors %u n-ops %u vmem %zu\n",
                 sess->c_name(), n_bufs_max, n_tens_max, n_ops_max, b_vmem_max);
@@ -1625,15 +1639,29 @@ struct ggml_hexagon_opbatch {
         return hash;
     }
 
+    size_t tensor_slot_for(const ggml_tensor * t, const htp_tensor & shape) const {
+        const size_t mask = t_map.size() - 1;
+        size_t slot = hash_tensor(t, shape) & mask;
+        while (t_map[slot].generation == generation) {
+            const auto & h = h_tens[t_map[slot].index];
+            if (h_bufs[h.bi].base + h.data == (uintptr_t) t->data &&
+                h.type == shape.type && h.size == shape.size && h.flags == shape.flags &&
+                memcmp(h.ne, shape.ne, sizeof(h.ne)) == 0 && memcmp(h.nb, shape.nb, sizeof(h.nb)) == 0) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return slot;
+    }
+
     // add tensor and return its index
     int add_tensor(const ggml_tensor * t) {
         htp_tensor shape {};
         init_tensor_shape(shape, t);
 
-        const uint64_t hash = hash_tensor(t, shape);
-        auto it = t_map.find(hash);
-        if (it != t_map.end()) {
-            return it->second;
+        auto & slot = t_map[tensor_slot_for(t, shape)];
+        if (slot.generation == generation) {
+            return slot.index;
         }
 
         auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
@@ -1642,7 +1670,7 @@ struct ggml_hexagon_opbatch {
         int ti = n_tens++;
         GGML_ASSERT(n_tens <= n_tens_max);
 
-        t_map[hash] = ti;
+        slot = { generation, (uint16_t) ti };
 
         uint64_t t_offset = (uint8_t *) t->data - sbuf->base();
 
@@ -1676,7 +1704,7 @@ struct ggml_hexagon_opbatch {
             if (check_tens) {
                 htp_tensor shape {};
                 init_tensor_shape(shape, t);
-                if (t_map.count(hash_tensor(t, shape))) return;
+                if (t_map[tensor_slot_for(t, shape)].generation == generation) return;
                 extra_tens++;
             }
 
@@ -1736,6 +1764,13 @@ struct ggml_hexagon_opbatch {
 
         ops[n] = node;
         h_ops[n].flags = 0;
+
+        // Single-token expert routing often needs a host lookup before the
+        // next submission. Only extend explicit completion polling in burst mode.
+        if (opt_oppoll && opt_arch == 79 && opt_power_mode == HTP_POWER_MODE_BURST &&
+                (node.opcode == HTP_OP_ARGSORT || node.opcode == HTP_OP_TOP_K) && ggml_nrows(node.node) == 1) {
+            h_ops[n].flags |= HTP_OPFLAGS_POLL_NEXT;
+        }
 
         ggml_hexagon_dump_op_exec(sess->c_name(), ops[n], h_ops[n].flags);
         sync_op_desc(n);
@@ -3859,7 +3894,7 @@ static void ggml_hexagon_count_session(htp_memory_count & host, htp_memory_count
     host.array(batch.h_bufs.capacity(), sizeof(htp_buf_desc));
     host.array(batch.h_tens.capacity(), sizeof(htp_tensor));
     host.array(batch.h_ops.capacity(), sizeof(htp_op_desc));
-    htp_runtime_count_hash(host, batch.t_map);
+    host.array(batch.t_map.capacity(), sizeof(ggml_hexagon_opbatch::tensor_slot));
 
     const auto & queue = *sess.op_queue;
     host.add(sizeof(queue));

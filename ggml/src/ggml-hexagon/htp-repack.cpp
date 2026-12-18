@@ -1755,6 +1755,38 @@ static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offs
         const char * value = std::getenv("GGML_HEXAGON_IQ2_TILE_MAJOR");
         return value && std::strcmp(value, "1") == 0;
     }();
+    // Every byte in a complete 32-row tile is written. Transpose two rows
+    // at once, emitting one contiguous pair of 8-byte quants per K tile.
+    const int64_t groups = ggml_nrows(t) / 32;
+    if (!tile_major && offset == 0 && t->ne[1] % 32 == 0 && t->ne[0] % QK_K == 0 &&
+            groups > 0 && groups <= std::numeric_limits<int>::max()) {
+        constexpr size_t stride = HTP_TENSOR_TILE_SIZE_IQ2_XXS;
+        static_assert(stride * 8 == 32 * sizeof(block_iq2_xxs), "unexpected IQ2_XXS tile layout");
+        const int64_t blocks = t->ne[0] / QK_K;
+        const auto * src = static_cast<const block_iq2_xxs *>(data);
+        auto * dst = static_cast<uint8_t *>(t->data);
+        repack_parallel_for_ct(size, (int) groups, [&](int first, int end) {
+            for (int group = first; group < end; ++group) {
+                for (int64_t k = 0; k < blocks; ++k) {
+                    const auto * rows = src + group * 32LL * blocks + k;
+                    auto * tiles = dst + (group * blocks + k) * 8 * stride;
+                    for (int row = 0; row < 32; row += 2) {
+                        const auto & a = rows[row * blocks];
+                        const auto & b = rows[(row + 1) * blocks];
+                        for (int kt = 0; kt < 8; ++kt) {
+                            auto * pair = tiles + kt * stride + row * 8;
+                            memcpy(pair,     a.qs + kt * IQ2_XXS_QS_PER_KT, 8);
+                            memcpy(pair + 8, b.qs + kt * IQ2_XXS_QS_PER_KT, 8);
+                        }
+                        auto * scales = tiles + (row / 4) * stride + IQ2_XXS_QS_PL_BYTES + (row % 4) * sizeof(ggml_half);
+                        memcpy(scales, &a.d, sizeof(a.d));
+                        memcpy(scales + sizeof(a.d), &b.d, sizeof(b.d));
+                    }
+                }
+            }
+        });
+        return;
+    }
     const auto pack_tile = [](uint8_t * tile, const block_iq2_xxs * b, int row, int kt_local) {
         ggml_half * dd_pl = (ggml_half *) (tile + IQ2_XXS_QS_PL_BYTES);
         memcpy(tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT, &b->qs[kt_local * IQ2_XXS_QS_PER_KT],

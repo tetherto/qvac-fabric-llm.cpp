@@ -1311,7 +1311,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     return octx->status;
 }
 
-static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
+static bool process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
@@ -1327,7 +1327,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     if (dbuf->size < b_size + t_size + o_size + p_size + tr_size) {
         FARF(ERROR, "invalid opbatch memory block size %u (req %u)", dbuf->size, b_size + t_size + o_size + p_size + tr_size);
-        return;
+        return false;
     }
 
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
@@ -1378,6 +1378,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         hmx_queue_wakeup(ctx->hmx_queue);
     }
 
+    bool poll_next = false;
     int op_status = HTP_STATUS_OK;
     octx->status  = HTP_STATUS_OK;
     for (uint32_t i = 0; i < n_ops; i++) {
@@ -1385,6 +1386,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
         profile_start(ctx->profiler, &prof);
 
+        poll_next |= (ops[i].flags & HTP_OPFLAGS_POLL_NEXT) != 0;
         op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
 
         profile_stop(ctx->profiler, &prof);
@@ -1441,17 +1443,20 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     if (err != 0) {
         FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
     }
+    return poll_next && err == 0 && rsp.status == HTP_STATUS_OK;
 }
 
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
+#define DSPQUEUE_SPIN_USEC         180
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+    uint64_t spin_until = 0;
 
     vtcm_acquire(ctx);
 
@@ -1465,6 +1470,12 @@ static void process_ops(struct htp_context * ctx) {
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
         if (err == AEE_EWOULDBLOCK) {
+            // Decode can submit the next split just after the response. Keep
+            // checking for a bounded interval before falling back to sleep.
+            if (spin_until && HAP_perf_get_time_us() < spin_until) {
+                continue;
+            }
+            spin_until = 0;
             if (--poll_count) {
                 qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
                 continue;
@@ -1485,7 +1496,8 @@ static void process_ops(struct htp_context * ctx) {
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
 
-        process_opbatch(ctx, &req, &dbuf);
+        const bool poll_next = process_opbatch(ctx, &req, &dbuf);
+        spin_until = poll_next ? HAP_perf_get_time_us() + DSPQUEUE_SPIN_USEC : 0;
     }
 
     vtcm_release(ctx);
