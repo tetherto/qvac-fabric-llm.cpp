@@ -33,8 +33,7 @@ std::unique_ptr<SfxDitSidecar> open_sfx_dit_sidecar(const std::string & model_pa
                                                     const CoremlPolicy & policy);
 std::unique_ptr<SfxVaeSidecar> open_sfx_vae_sidecar(const std::string & model_path, const SfxConfig & config,
                                                     const CoremlPolicy & policy);
-// The VAE decoder of one acquired Core ML model (a request holds it for its
-// whole decode). A failed prediction retires the model.
+// The VAE decoder of one acquired Core ML model (held for a whole decode). A failed prediction retires the model.
 std::unique_ptr<SfxVaeSidecar> sfx_vae_sidecar(std::shared_ptr<StageModel> model);
 
 class SfxDitRunner {

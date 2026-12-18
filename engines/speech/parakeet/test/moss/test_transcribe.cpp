@@ -949,6 +949,7 @@ void test_engine_reports_ggml_encoder() {
     request.max_new_tokens = 1;
     const auto result = engine.transcribe(audio.data(), audio.size(), SAMPLE_RATE, request);
     check(!engine.encoder_on_coreml(), "an engine without a sidecar encodes on ggml");
+    check(!engine.encoder_coreml_pending(), "an engine without a sidecar has no Core ML encoder pending");
     check(result.encoder_backend == GGML_ENCODER_BACKEND && !result.coreml_pending,
           "the result reports the ggml encoder, with nothing pending");
     check(engine.coreml_wait(0), "an engine with nothing to prepare is ready at once");

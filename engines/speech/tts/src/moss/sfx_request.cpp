@@ -7,7 +7,6 @@ namespace tts_cpp::moss::detail {
 namespace {
 constexpr float MAX_GUIDANCE = 50.0f;
 constexpr float MAX_SHIFT = 100.0f;
-constexpr float UNGUIDED = 1.0f;
 constexpr int TENTHS_PER_SECOND = 10;
 constexpr size_t MAX_PROMPT_BYTES = 8192;
 
@@ -52,7 +51,7 @@ void validate(const SfxConfig & config, const ResolvedRequest & request) {
     if (request.steps > SFX_MAX_STEPS) {
         fail("steps must be 1.." + std::to_string(SFX_MAX_STEPS));
     }
-    if (request.guidance < UNGUIDED || request.guidance > MAX_GUIDANCE) {
+    if (request.guidance < SFX_UNGUIDED || request.guidance > MAX_GUIDANCE) {
         fail("guidance must be in [1, " + std::to_string((int) MAX_GUIDANCE) + "]");
     }
     if (request.shift > MAX_SHIFT) {
