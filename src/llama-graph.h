@@ -85,6 +85,16 @@ enum llm_norm_type {
 
 // TODO: tmp - need something better to pass the data from the encoder to the decoder
 struct llama_cross {
+    struct projections {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buffer;
+        std::vector<ggml_tensor *> keys;
+        std::vector<ggml_tensor *> values;
+    };
+
+    std::unique_ptr<projections> kv;
+    void allocate_cohere_kv(const llama_model & model, uint32_t frames);
+
     // the output embeddings from the encoder as a ggml tensor
     // TODO: this needs more work to be correct, for now copy the embeddings data to host memory
     //       ref: https://github.com/ggml-org/llama.cpp/pull/11213#discussion_r1969892524

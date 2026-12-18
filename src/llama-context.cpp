@@ -2798,6 +2798,31 @@ bool llama_context::encode_coreml(const llama_ubatch &) {
 }
 #endif
 
+void llama_context::reset_cohere_kv() {
+    synchronize();
+    graph_res_prev_reset();
+    cross.kv.reset();
+}
+
+void llama_context::prepare_cohere_kv(uint32_t frames) {
+    const bool enabled = loras->empty() && !cparams.cb_eval;
+    const bool had_cache = cross.kv != nullptr;
+    if (had_cache) {
+        if (enabled && cross.kv->keys.front()->ne[2] == frames) {
+            synchronize();
+            return;
+        }
+        reset_cohere_kv();
+    }
+    if (enabled) {
+        cross.allocate_cohere_kv(model, frames);
+        if (!had_cache && cross.kv) {
+            synchronize();
+            graph_res_prev_reset();
+        }
+    }
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2877,12 +2902,19 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     //       ref: https://github.com/ggml-org/llama.cpp/pull/12181#issuecomment-2730451223
     cparams.causal_attn = false;
 
+    if (model.arch == LLM_ARCH_COHERE_ASR_V2) {
+        prepare_cohere_kv(n_tokens);
+    }
+
     ggml_status status;
     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
 
     cparams.causal_attn = causal_attn_org;
 
     if (!res) {
+        if (model.arch == LLM_ARCH_COHERE_ASR_V2) {
+            reset_cohere_kv();
+        }
         switch (status) {
             case GGML_STATUS_ABORTED:      return  2;
             case GGML_STATUS_ALLOC_FAILED: return -2;

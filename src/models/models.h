@@ -1861,6 +1861,7 @@ struct llama_model_cohere_asr_v2 : public llama_model_base {
     template <bool is_enc>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        std::pair<ggml_tensor *, ggml_tensor *> project_audio(ggml_tensor * audio, int il) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

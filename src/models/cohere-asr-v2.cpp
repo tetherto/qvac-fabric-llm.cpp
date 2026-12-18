@@ -1,5 +1,43 @@
 #include "models.h"
 
+#include <string_view>
+#include <tuple>
+
+void llama_cross::allocate_cohere_kv(const llama_model & model, uint32_t frames) {
+    GGML_ASSERT(!kv);
+
+    const auto & hp = model.hparams;
+    if (hp.n_layer() == 0) {
+        return;
+    }
+    const auto device = model.dev_layer(0);
+    if (!device) {
+        return;
+    }
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    const std::string_view backend = reg ? ggml_backend_reg_name(reg) : "";
+    if (backend != "CUDA" && backend != "Vulkan") {
+        return;
+    }
+
+    auto cache = std::make_unique<projections>();
+    cache->ctx.reset(ggml_init({2 * hp.n_layer() * ggml_tensor_overhead(), nullptr, true}));
+    if (!cache->ctx) {
+        return;
+    }
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (model.dev_layer(il) != device) {
+            return;
+        }
+        cache->keys.push_back(ggml_new_tensor_3d(cache->ctx.get(), GGML_TYPE_F32, hp.n_embd_head_k(), hp.n_head(), frames));
+        cache->values.push_back(ggml_dup_tensor(cache->ctx.get(), cache->keys.back()));
+    }
+    cache->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(cache->ctx.get(), ggml_backend_dev_buffer_type(device)));
+    if (cache->buffer) {
+        kv = std::move(cache);
+    }
+}
+
 // decoder of Cohere Transcribe 2, the audio encoder lives in mtmd
 // llama_encode() takes the mtmd embeddings and keeps them for the cross attention
 
@@ -49,6 +87,18 @@ void llama_model_cohere_asr_v2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+template <bool is_enc>
+std::pair<ggml_tensor *, ggml_tensor *> llama_model_cohere_asr_v2::graph<is_enc>::project_audio(
+        ggml_tensor * audio, int il) const {
+    const auto & layer = model.layers[il];
+    auto * k = build_lora_mm(layer.wk_cross, audio);
+    auto * v = build_lora_mm(layer.wv_cross, audio);
+    k = ggml_reshape_3d(ctx0, k, n_embd_head_k, n_head, audio->ne[1]);
+    v = ggml_reshape_3d(ctx0, v, n_embd_head_v, n_head, audio->ne[1]);
+    k = build_norm(k, layer.attn_k_norm_cross, nullptr, LLM_NORM_RMS, il);
+    return {k, v};
+}
+
 // decoder
 template <>
 llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) : llm_graph_context(params) {
@@ -60,8 +110,8 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
     ggml_tensor * cur;
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
 
-    ggml_tensor * embd_enc = build_inp_cross_embd();
-    const int64_t n_enc    = embd_enc->ne[1];
+    const auto * cache = cross && (!loras || loras->empty()) ? cross->kv.get() : nullptr;
+    ggml_tensor * embd_enc = cache ? nullptr : build_inp_cross_embd();
 
     ggml_tensor * inp_pos = build_inp_pos();
 
@@ -96,15 +146,17 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
         cb(cur, "attn_norm_cross", il);
         {
             ggml_tensor * Qcur = build_lora_mm(layer.wq_cross, cur);
-            ggml_tensor * Kcur = build_lora_mm(layer.wk_cross, embd_enc);
-            ggml_tensor * Vcur = build_lora_mm(layer.wv_cross, embd_enc);
-
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head, n_enc);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head, n_enc);
-
             Qcur = build_norm(Qcur, layer.attn_q_norm_cross, NULL, LLM_NORM_RMS, il);
-            Kcur = build_norm(Kcur, layer.attn_k_norm_cross, NULL, LLM_NORM_RMS, il);
+
+            ggml_tensor * Kcur;
+            ggml_tensor * Vcur;
+            if (cache) {
+                Kcur = cache->keys[il];
+                Vcur = cache->values[il];
+            } else {
+                std::tie(Kcur, Vcur) = project_audio(embd_enc, il);
+            }
             cb(Qcur, "Qcur_cross", il);
             cb(Kcur, "Kcur_cross", il);
 
@@ -153,6 +205,14 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
 template <>
 llama_model_cohere_asr_v2::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
+
+    if (cross && cross->kv) {
+        for (int il = 0; il < n_layer; ++il) {
+            auto [k, v] = project_audio(cur, il);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, k, cross->kv->keys[il]));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, v, cross->kv->values[il]));
+        }
+    }
 
     // copy, so the output is a graph node and not an input
     cur = ggml_cont(ctx0, cur);
