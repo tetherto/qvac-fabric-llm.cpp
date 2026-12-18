@@ -3,6 +3,8 @@
 #include "depth-mix.cuh"
 #include "bias-table.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "moe-grouped.cuh"
+#include "topk-moe.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
 
@@ -276,6 +278,24 @@ struct nf_graph {
         for (int i = 0; i < n; ++i) {
             ggml_cuda_l2_clip_match m;
             if (ggml_cuda_match_l2_clip(g, i, m)) {
+                for (int k = 0; k < m.n_nodes; ++k) {
+                    kind[i + k] = NF_NONE;
+                }
+                i += m.n_nodes - 1;
+            }
+        }
+        // a top-k router is one kernel: the generated kernels leave its gating activation and normalization alone
+        for (int i = 0; i < n; ++i) {
+            const int n_router = ggml_cuda_topk_moe_node_count(g, i);
+            for (int k = 0; k < n_router; ++k) {
+                kind[i + k] = NF_NONE;
+            }
+            i += n_router > 0 ? n_router - 1 : 0;
+        }
+        // the expert block of grouped NVFP4 experts is a kernel sequence of its own
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_moe_grouped_match m;
+            if (ggml_cuda_match_moe_grouped(g, i, m)) {
                 for (int k = 0; k < m.n_nodes; ++k) {
                     kind[i + k] = NF_NONE;
                 }

@@ -2,6 +2,7 @@
 #include "fp8.cuh"
 
 #include <climits>
+#include <cstring>
 
 static_assert(ggml_cuda_cutlass_result_can_fallback(ggml_cuda_cutlass_result::fallback));
 static_assert(!ggml_cuda_cutlass_result_can_fallback(ggml_cuda_cutlass_result::success));
@@ -39,6 +40,7 @@ bool ggml_cuda_repacked_mul_mat_supported(
 #    include "cutlass/epilogue/collective/collective_builder.hpp"
 #    include "cutlass/gemm/collective/collective_builder.hpp"
 #    include "cutlass/gemm/device/gemm_universal_adapter.h"
+#    include "cutlass/gemm/group_array_problem_shape.hpp"
 #    include "cutlass/gemm/kernel/gemm_universal.hpp"
 #    include "cutlass/util/packed_stride.hpp"
 
@@ -490,10 +492,221 @@ static ggml_cuda_cutlass_result dispatch_dense_gemm(
     return ggml_cuda_cutlass_result::fallback;
 }
 
+// Grouped GEMM: one launch for many (activation rows, weight matrix) pairs of different row counts, as the experts of a
+// MoE layer are. The kernel moves between the groups on the device.
+struct grouped_nvfp4_kernel_traits {
+    using Format       = nvfp4_format_traits;
+    using Output       = cutlass::bfloat16_t;
+    using ElementA     = Format::Activation;
+    using ElementB     = Format::Weight;
+    using LayoutA      = cutlass::layout::RowMajor;
+    using LayoutB      = cutlass::layout::ColumnMajor;
+    using LayoutD      = cutlass::layout::RowMajor;
+    using TileShape    = Shape<_128, _128, _128>;
+    using ClusterShape = Shape<_1, _1, _1>;
+
+    static constexpr int alignment_a = Format::alignment<ElementA>;
+    static constexpr int alignment_b = Format::alignment<ElementB>;
+    static constexpr int alignment_d = 128 / cutlass::sizeof_bits<Output>::value;
+
+    // one pointer to the row scales per group
+    using Fusion = cutlass::epilogue::fusion::Sm90EVT<
+        cutlass::epilogue::fusion::Sm90Compute<cutlass::multiplies, Output, float, cutlass::FloatRoundStyle::round_to_nearest>,
+        cutlass::epilogue::fusion::Sm90ColBroadcast<0, TileShape, float *>,
+        cutlass::epilogue::fusion::Sm90AccFetch>;
+
+    using CollectiveEpilogue = cutlass::epilogue::collective::CollectiveBuilder<
+        cutlass::arch::Sm120,
+        cutlass::arch::OpClassBlockScaledTensorOp,
+        TileShape,
+        ClusterShape,
+        cutlass::epilogue::collective::EpilogueTileAuto,
+        float,
+        float,
+        void,
+        LayoutD *,
+        alignment_d,
+        Output,
+        LayoutD *,
+        alignment_d,
+        cutlass::epilogue::collective::EpilogueScheduleAuto, Fusion>::CollectiveOp;
+    using StageCount = cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+        sizeof(typename CollectiveEpilogue::SharedStorage))>;
+    using CollectiveMainloop = cutlass::gemm::collective::CollectiveBuilder<
+        cutlass::arch::Sm120,
+        cutlass::arch::OpClassBlockScaledTensorOp,
+        ElementA,
+        LayoutA *,
+        alignment_a,
+        ElementB,
+        LayoutB *,
+        alignment_b,
+        float,
+        TileShape,
+        ClusterShape,
+        StageCount,
+        cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
+    using ProblemShape = cutlass::gemm::GroupProblemShape<Shape<int, int, int>>;
+    using GemmKernel   = cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue>;
+    using Gemm         = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+    using StrideA      = typename GemmKernel::InternalStrideA;
+    using StrideB      = typename GemmKernel::InternalStrideB;
+    using StrideD      = typename GemmKernel::InternalStrideD;
+    using LayoutSFA    = typename CollectiveMainloop::InternalLayoutSFA;
+    using LayoutSFB    = typename CollectiveMainloop::InternalLayoutSFB;
+    using Scale        = Format::Scale;
+    using BlockScaleConfig = typename CollectiveMainloop::Sm1xxBlkScaledConfig;
+    using Problem      = typename ProblemShape::UnderlyingProblemShape;
+};
+
+// the per-group arguments of the kernel, built on the host
+struct grouped_gemm_host_args {
+    using Traits = grouped_nvfp4_kernel_traits;
+
+    std::vector<Traits::Problem>                       problems;
+    std::vector<const Traits::Gemm::ElementA *>        ptr_a;
+    std::vector<const Traits::Gemm::ElementB *>        ptr_b;
+    std::vector<const Traits::Scale *>                 ptr_sfa;
+    std::vector<const Traits::Scale *>                 ptr_sfb;
+    std::vector<Traits::Output *>                      ptr_d;
+    std::vector<const float *>                         ptr_rows;
+    std::vector<Traits::StrideA>                       stride_a;
+    std::vector<Traits::StrideB>                       stride_b;
+    std::vector<Traits::StrideD>                       stride_d;
+    std::vector<Traits::LayoutSFA>                     layout_sfa;
+    std::vector<Traits::LayoutSFB>                     layout_sfb;
+
+    void add(const ggml_cuda_cutlass_group & group, const int n, const int k) {
+        const auto shape = make_shape(group.m, n, k, 1);
+        problems.push_back({ group.m, n, k });
+        ptr_a.push_back(reinterpret_cast<const Traits::Gemm::ElementA *>(group.activation));
+        ptr_b.push_back(reinterpret_cast<const Traits::Gemm::ElementB *>(group.weight));
+        ptr_sfa.push_back(reinterpret_cast<const Traits::Scale *>(group.activation_scales));
+        ptr_sfb.push_back(reinterpret_cast<const Traits::Scale *>(group.weight_scales));
+        ptr_d.push_back(reinterpret_cast<Traits::Output *>(group.dst));
+        ptr_rows.push_back(group.row_scales);
+        stride_a.push_back(cutlass::make_cute_packed_stride(Traits::StrideA{}, { group.m, k, 1 }));
+        stride_b.push_back(cutlass::make_cute_packed_stride(Traits::StrideB{}, { n, k, 1 }));
+        stride_d.push_back(cutlass::make_cute_packed_stride(Traits::StrideD{}, { group.m, n, 1 }));
+        layout_sfa.push_back(Traits::BlockScaleConfig::tile_atom_to_shape_SFA(shape));
+        layout_sfb.push_back(Traits::BlockScaleConfig::tile_atom_to_shape_SFB(shape));
+    }
+};
+
+static constexpr size_t GROUPED_GEMM_ARRAY_ALIGN = 16;
+
+template <typename T> static size_t grouped_gemm_array_size(const std::vector<T> & host) {
+    return GGML_PAD(host.size() * sizeof(T), GROUPED_GEMM_ARRAY_ALIGN);
+}
+
+static size_t grouped_gemm_upload_size(const grouped_gemm_host_args & host) {
+    return grouped_gemm_array_size(host.problems) + grouped_gemm_array_size(host.ptr_a) + grouped_gemm_array_size(host.ptr_b) +
+           grouped_gemm_array_size(host.ptr_sfa) + grouped_gemm_array_size(host.ptr_sfb) + grouped_gemm_array_size(host.ptr_d) +
+           grouped_gemm_array_size(host.ptr_rows) + grouped_gemm_array_size(host.stride_a) + grouped_gemm_array_size(host.stride_b) +
+           grouped_gemm_array_size(host.stride_d) + grouped_gemm_array_size(host.layout_sfa) + grouped_gemm_array_size(host.layout_sfb);
+}
+
+// the host arrays one after another in one device buffer, which a single copy fills
+struct grouped_gemm_upload {
+    std::vector<char> staged;
+    char *            device;
+
+    template <typename T> T * put(const std::vector<T> & host) {
+        const size_t offset = staged.size();
+        staged.resize(offset + grouped_gemm_array_size(host));
+        memcpy(staged.data() + offset, host.data(), host.size() * sizeof(T));
+        return reinterpret_cast<T *>(device + offset);
+    }
+
+    void copy(cudaStream_t stream) const {
+        CUDA_CHECK(cudaMemcpyAsync(device, staged.data(), staged.size(), cudaMemcpyHostToDevice, stream));
+    }
+};
+
+static ggml_cuda_cutlass_result run_grouped_gemm(
+        ggml_backend_cuda_context & ctx, const grouped_gemm_host_args & host, cudaStream_t stream) {
+    using Traits = grouped_nvfp4_kernel_traits;
+    using Gemm   = Traits::Gemm;
+
+    ggml_cuda_pool_alloc<char> storage(ctx.pool(), grouped_gemm_upload_size(host));
+    grouped_gemm_upload        upload = { {}, storage.get() };
+    const auto device = [&](const auto & array) { return upload.put(array); };
+
+    cutlass::KernelHardwareInfo hw_info;
+    hw_info.device_id = ctx.device;
+    hw_info.sm_count  = ggml_cuda_info().devices[ctx.device].nsm;
+
+    typename Gemm::Arguments arguments;
+    decltype(arguments.epilogue.thread) fusion = { { device(host.ptr_rows) }, {}, {} };
+    arguments = typename Gemm::Arguments{
+        cutlass::gemm::GemmUniversalMode::kGrouped,
+        { (int) host.problems.size(), device(host.problems), host.problems.data() },
+        { device(host.ptr_a), device(host.stride_a), device(host.ptr_b), device(host.stride_b),
+          device(host.ptr_sfa), device(host.layout_sfa), device(host.ptr_sfb), device(host.layout_sfb) },
+        { fusion, nullptr, nullptr, device(host.ptr_d), device(host.stride_d) },
+        hw_info,
+        {},
+    };
+
+    Gemm gemm;
+    const cutlass::Status can_implement = gemm.can_implement(arguments);
+    if (can_implement != cutlass::Status::kSuccess) {
+        GGML_LOG_WARN("%s: can_implement failed: %s\n", __func__, cutlassGetStatusString(can_implement));
+        return ggml_cuda_cutlass_result::fallback;
+    }
+    upload.copy(stream);
+
+    const size_t workspace_size = Gemm::get_workspace_size(arguments);
+    ggml_cuda_pool_alloc<char> workspace(ctx.pool());
+    if (workspace_size != 0) {
+        workspace.alloc(workspace_size);
+    }
+    const cutlass::Status initialize = gemm.initialize(arguments, workspace.get(), stream);
+    if (initialize != cutlass::Status::kSuccess) {
+        GGML_LOG_WARN("%s: initialize failed: %s\n", __func__, cutlassGetStatusString(initialize));
+        return ggml_cuda_cutlass_result::fallback;
+    }
+
+    const cutlass::Status run = gemm.run(stream);
+    if (run != cutlass::Status::kSuccess) {
+        GGML_LOG_ERROR("%s: run failed: %s\n", __func__, cutlassGetStatusString(run));
+        return ggml_cuda_cutlass_result::failure;
+    }
+    return ggml_cuda_cutlass_result::success;
+}
+
+static grouped_gemm_host_args grouped_gemm_collect(const std::vector<ggml_cuda_cutlass_group> & groups, const int n, const int k) {
+    grouped_gemm_host_args host;
+    for (const ggml_cuda_cutlass_group & group : groups) {
+        host.add(group, n, k);
+    }
+    return host;
+}
+
 } // namespace ggml_cutlass_sm120
 
 bool ggml_cuda_cutlass_compiled() {
     return true;
+}
+
+bool ggml_cuda_cutlass_nvfp4_rows_size(const int64_t n_rows, const int64_t k, size_t & size_values, size_t & size_scales) {
+    return cutlass_activation_size(GGML_TYPE_NVFP4, n_rows, k, size_values) &&
+           cutlass_scale_size(GGML_TYPE_NVFP4, n_rows, k, size_scales);
+}
+
+size_t ggml_cuda_cutlass_scale_tile_size(const int64_t k) {
+    static constexpr int64_t rows_per_tile = 128;
+    return (size_t) ggml_cuda_cutlass_blockscaled_scale_offset(rows_per_tile, 0, k / QK_NVFP4_SUB);
+}
+
+ggml_cuda_cutlass_result ggml_cuda_cutlass_grouped_gemm(
+        ggml_backend_cuda_context & ctx, const std::vector<ggml_cuda_cutlass_group> & groups, const int n, const int k) {
+    using namespace ggml_cutlass_sm120;
+
+    if (groups.empty() || n <= 0 || k <= 0 || k % 128 != 0 || !blackwell_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        return ggml_cuda_cutlass_result::fallback;
+    }
+    return run_grouped_gemm(ctx, grouped_gemm_collect(groups, n, k), ctx.stream());
 }
 
 ggml_cuda_cutlass_result ggml_cuda_cutlass_mul_mat_prequantized(ggml_backend_cuda_context &          ctx,
@@ -610,6 +823,22 @@ ggml_cuda_cutlass_result ggml_cuda_cutlass_mul_mat(
         const ggml_tensor * src1,
         ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    return ggml_cuda_cutlass_result::fallback;
+}
+
+bool ggml_cuda_cutlass_nvfp4_rows_size(const int64_t n_rows, const int64_t k, size_t & size_values, size_t & size_scales) {
+    GGML_UNUSED_VARS(n_rows, k, size_values, size_scales);
+    return false;
+}
+
+size_t ggml_cuda_cutlass_scale_tile_size(const int64_t k) {
+    GGML_UNUSED(k);
+    return 0;
+}
+
+ggml_cuda_cutlass_result ggml_cuda_cutlass_grouped_gemm(
+        ggml_backend_cuda_context & ctx, const std::vector<ggml_cuda_cutlass_group> & groups, const int n, const int k) {
+    GGML_UNUSED_VARS(ctx, groups, n, k);
     return ggml_cuda_cutlass_result::fallback;
 }
 
