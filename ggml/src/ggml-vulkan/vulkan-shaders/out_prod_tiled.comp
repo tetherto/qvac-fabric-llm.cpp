@@ -1,15 +1,33 @@
 #version 450
 
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "types.glsl"
 #include "generic_binary_head.glsl"
+
+#if defined(QUANT_K) && QUANT_K > 1
+#include "dequant_funcs.glsl"
+
+FLOAT_TYPE load_a(uint a_base, uint i0, uint i1) {
+    // dequantize() returns the pair (iqs, iqs + 1) when QUANT_R == 1, (iqs, iqs + QUANT_K / 2) when QUANT_R == 2
+    const uint ib   = a_base + src0_idx(i0 / QUANT_K, i1, 0, 0);
+    const uint e    = i0 % QUANT_K;
+    const uint iqs  = QUANT_R == 1 ? e & ~1u : e % (QUANT_K / 2);
+    const uint lane = QUANT_R == 1 ? e & 1u  : e / (QUANT_K / 2);
+    const vec2 dm   = get_dm(ib, 0);
+    return FLOAT_TYPE((dequantize(ib, iqs, 0) * dm.x + dm.y)[lane]);
+}
+#else
+FLOAT_TYPE load_a(uint a_base, uint i0, uint i1) {
+    return FLOAT_TYPE(data_a[a_base + src0_idx(i0, i1, 0, 0)]);
+}
+#endif
 
 #define TILE 32
 
 layout(local_size_x = TILE, local_size_y = TILE, local_size_z = 1) in;
 
-#define A(i0,i1,i2,i3) data_a[aoffset + src0_idx(i0, i1, i2, i3)]
 #define B(i0,i1,i2,i3) data_b[boffset + src1_idx(i0, i1, i2, i3)]
 #define D(i0,i1,i2,i3) data_d[doffset + dst_idx(i0, i1, i2, i3)]
 
@@ -18,6 +36,11 @@ shared FLOAT_TYPE Bsub[TILE][TILE];
 
 void main()
 {
+#ifdef NEEDS_INIT_IQ_SHMEM
+    // init_iq_shmem strides by wgsize.x over gl_LocalInvocationIndex, so it takes the flattened size
+    init_iq_shmem(uvec3(TILE * TILE, 1, 1));
+#endif
+
     const uint col = gl_GlobalInvocationID.x;
     const uint row = gl_GlobalInvocationID.y + floatBitsToUint(p.param1);
     const uint rest = gl_GlobalInvocationID.z;
@@ -30,7 +53,7 @@ void main()
     const uint i3 = rest / p.ne22;
     const uint i2b = i2 / broadcast2;
     const uint i3b = i3 / broadcast3;
-    const uint aoffset = get_aoffset();
+    const uint a_base = get_aoffset() + src0_idx(0, 0, i2b, i3b);
     const uint boffset = get_boffset();
     const uint doffset = get_doffset();
     FLOAT_TYPE acc = 0.0;
@@ -40,8 +63,11 @@ void main()
         uint a_k = t * TILE + gl_LocalInvocationID.y;
         uint b_k = t * TILE + gl_LocalInvocationID.x;
 
-        Asub[gl_LocalInvocationID.y][gl_LocalInvocationID.x] =
-            (col < M && a_k < K) ? A(col, a_k, i2b, i3b) : 0.0;
+        if (col < M && a_k < K) {
+            Asub[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = load_a(a_base, col, a_k);
+        } else {
+            Asub[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = 0.0;
+        }
 
         Bsub[gl_LocalInvocationID.x][gl_LocalInvocationID.y] =
             (row < N && b_k < K) ? B(row, b_k, i2, i3) : 0.0;

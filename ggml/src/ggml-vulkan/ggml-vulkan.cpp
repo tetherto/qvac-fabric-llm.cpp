@@ -4740,6 +4740,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
     }
+
+#define CREATE_OUT_PROD_QUANT(TYPE, tname) \
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod[TYPE],       "out_prod_" #tname,       out_prod_ ## tname ## _len,       out_prod_ ## tname ## _data,       "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1, true); \
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled[TYPE], "out_prod_tiled_" #tname, out_prod_tiled_ ## tname ## _len, out_prod_tiled_ ## tname ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {  1, 1, 1}, {}, 1, true);
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q1_0,  q1_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q2_0,  q2_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q4_0,  q4_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q4_1,  q4_1)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q5_0,  q5_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q5_1,  q5_1)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q8_0,  q8_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q2_K,  q2_k)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q3_K,  q3_k)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q4_K,  q4_k)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q5_K,  q5_k)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_Q6_K,  q6_k)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_TQ1_0, tq1_0)
+    CREATE_OUT_PROD_QUANT(GGML_TYPE_TQ2_0, tq2_0)
+    FOR_EACH_LUT_TYPE(CREATE_OUT_PROD_QUANT)
+    FOR_EACH_BONSAI_TYPE(CREATE_OUT_PROD_QUANT)
+#undef CREATE_OUT_PROD_QUANT
+
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_LUT_FP4_TYPE
@@ -5778,17 +5800,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rope_neox_bf16_f16, "rope_neox_bf16_f16", rope_neox_bf16_f16_len, rope_neox_bf16_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rope_multi_bf16_f16, "rope_multi_bf16_f16", rope_multi_bf16_f16_len, rope_multi_bf16_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_f32, "out_prod_f32", out_prod_f32_len, out_prod_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_q4_0, "out_prod_q4_0", out_prod_q4_0_len, out_prod_q4_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_q8_0, "out_prod_q8_0", out_prod_q8_0_len, out_prod_q8_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tq2_0, "out_prod_tq2_0", out_prod_tq2_0_len, out_prod_tq2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_f16_f32, "out_prod_f16_f32", out_prod_f16_f32_len, out_prod_f16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod[GGML_TYPE_F32], "out_prod_f32", out_prod_f32_len, out_prod_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod[GGML_TYPE_F16], "out_prod_f16_f32", out_prod_f16_f32_len, out_prod_f16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled_f32, "out_prod_tiled_f32", out_prod_tiled_f32_len, out_prod_tiled_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled_f16_f32, "out_prod_tiled_f16_f32", out_prod_tiled_f16_f32_len, out_prod_tiled_f16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled_q4_0, "out_prod_tiled_q4_0", out_prod_tiled_q4_0_len, out_prod_tiled_q4_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled_q8_0, "out_prod_tiled_q8_0", out_prod_tiled_q8_0_len, out_prod_tiled_q8_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled_tq2_0, "out_prod_tiled_tq2_0", out_prod_tiled_tq2_0_len, out_prod_tiled_tq2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled[GGML_TYPE_F32], "out_prod_tiled_f32", out_prod_tiled_f32_len, out_prod_tiled_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_out_prod_tiled[GGML_TYPE_F16], "out_prod_tiled_f16_f32", out_prod_tiled_f16_f32_len, out_prod_tiled_f16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_back_a_f32, "mul_mat_id_back_a_f32", mul_mat_id_back_a_f32_len, mul_mat_id_back_a_f32_data, "main", 4, sizeof(vk_op_mul_mat_id_back_a_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_id_back_b_f32, "mul_mat_id_back_b_f32", mul_mat_id_back_b_f32_len, mul_mat_id_back_b_f32_data, "main", 4, sizeof(vk_op_mul_mat_id_back_b_push_constants), {1, 1, 1}, {}, 1);
@@ -14660,30 +14676,20 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return nullptr;
         }
     case GGML_OP_OUT_PROD:
+        if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+            return nullptr;
+        }
         // Use a tiled shader for AMD RADV on embedded GPUs to avoid VK_ERROR_DEVICE_LOST due to slow threads.
         if (ctx->device->uma &&
             (ctx->device->driver_id == vk::DriverId::eMesaRadv ||
              ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) &&
-            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ctx->device->properties.limits.maxComputeWorkGroupInvocations >= 32 * 32 &&
             CEIL_DIV(dst->ne[0], 32) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
             CEIL_DIV(dst->ne[1], 32) <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
             dst->ne[2] * dst->ne[3] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
-            if (src0->type == GGML_TYPE_F32) return ctx->device->pipeline_out_prod_tiled_f32;
-            if (src0->type == GGML_TYPE_F16) return ctx->device->pipeline_out_prod_tiled_f16_f32;
-            if (src0->type == GGML_TYPE_Q4_0) return ctx->device->pipeline_out_prod_tiled_q4_0;
-            if (src0->type == GGML_TYPE_Q8_0) return ctx->device->pipeline_out_prod_tiled_q8_0;
-            if (src0->type == GGML_TYPE_TQ2_0) return ctx->device->pipeline_out_prod_tiled_tq2_0;
+            return ctx->device->pipeline_out_prod_tiled[src0->type];
         }
-        if (dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
-            if (src0->type == GGML_TYPE_F32) return ctx->device->pipeline_out_prod_f32;
-            if (src0->type == GGML_TYPE_Q4_0) return ctx->device->pipeline_out_prod_q4_0;
-            if (src0->type == GGML_TYPE_Q8_0) return ctx->device->pipeline_out_prod_q8_0;
-            if (src0->type == GGML_TYPE_TQ2_0) return ctx->device->pipeline_out_prod_tq2_0;
-        }
-        if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_out_prod_f16_f32;
-        }
-        return nullptr;
+        return ctx->device->pipeline_out_prod[src0->type];
     case GGML_OP_MUL_MAT_ID_BACK_A:
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
             src2->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32) {
@@ -15246,12 +15252,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         GGML_ABORT("fatal error");
     }
 
-    const bool split_out_prod = op == GGML_OP_OUT_PROD &&
-        (pipeline == ctx->device->pipeline_out_prod_tiled_f32 ||
-         pipeline == ctx->device->pipeline_out_prod_tiled_f16_f32 ||
-         pipeline == ctx->device->pipeline_out_prod_tiled_q4_0 ||
-         pipeline == ctx->device->pipeline_out_prod_tiled_q8_0 ||
-         pipeline == ctx->device->pipeline_out_prod_tiled_tq2_0) &&
+    const bool out_prod_tiled = op == GGML_OP_OUT_PROD && pipeline == ctx->device->pipeline_out_prod_tiled[src0->type];
+    const bool split_out_prod = out_prod_tiled &&
         ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
         ne01 >= 65536 && dst->ne[1] > 32 && dst->ne[2] == 1 && dst->ne[3] == 1;
     const uint32_t out_prod_chunks = split_out_prod ? CEIL_DIV(dst->ne[1], 32) : 1;
@@ -15600,11 +15602,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
             } else if (pipeline == ctx->device->pipeline_cpy_transpose_32 ||
                 pipeline == ctx->device->pipeline_cpy_transpose_16 ||
-                pipeline == ctx->device->pipeline_out_prod_tiled_f32 ||
-                pipeline == ctx->device->pipeline_out_prod_tiled_f16_f32 ||
-                pipeline == ctx->device->pipeline_out_prod_tiled_q4_0 ||
-                pipeline == ctx->device->pipeline_out_prod_tiled_q8_0 ||
-                pipeline == ctx->device->pipeline_out_prod_tiled_tq2_0) {
+                out_prod_tiled) {
                 // 32x32 tiles
                 elements[0] = (uint32_t)CEIL_DIV(dst->ne[0], 32);
                 elements[1] = (uint32_t)CEIL_DIV(dst->ne[1], 32);
@@ -26906,22 +26904,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_RMS_NORM:
             return ggml_vk_is_float_elementwise(op) && op->type != GGML_TYPE_F16;
         case GGML_OP_OUT_PROD: {
-            const ggml_type t0 = op->src[0]->type;
-            const ggml_type t1 = op->src[1]->type;
-            const ggml_type td = op->type;
-            if (td != GGML_TYPE_F32 || t1 != GGML_TYPE_F32) {
+            const ggml_tensor * a = op->src[0];
+            if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 || device->pipeline_out_prod[a->type] == nullptr) {
                 return false;
             }
-            switch (t0) {
-                case GGML_TYPE_F32:
-                case GGML_TYPE_F16:
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_TQ2_0:
-                    return true;
-                default:
+            // src0 strides must be whole elements or quantization blocks
+            const size_t type_size = ggml_type_size(a->type);
+            for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+                if (a->ne[i] > 1 && a->nb[i] % type_size != 0) {
                     return false;
+                }
             }
+            return true;
         }
         case GGML_OP_ADD:
         case GGML_OP_SUB:

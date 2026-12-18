@@ -1239,16 +1239,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
-    vk_pipeline pipeline_out_prod_f32;
-    vk_pipeline pipeline_out_prod_f16_f32;
-    vk_pipeline pipeline_out_prod_q4_0;
-    vk_pipeline pipeline_out_prod_q8_0;
-    vk_pipeline pipeline_out_prod_tq2_0;
-    vk_pipeline pipeline_out_prod_tiled_f32;
-    vk_pipeline pipeline_out_prod_tiled_f16_f32;
-    vk_pipeline pipeline_out_prod_tiled_q4_0;
-    vk_pipeline pipeline_out_prod_tiled_q8_0;
-    vk_pipeline pipeline_out_prod_tiled_tq2_0;
+    vk_pipeline pipeline_out_prod[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_out_prod_tiled[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mul_mat_id_back_a_f32;
     vk_pipeline pipeline_mul_mat_id_back_b_f32;
     vk_pipeline pipeline_mul_mat_id_back_b_q8_0;

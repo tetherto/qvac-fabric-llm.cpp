@@ -1,13 +1,18 @@
 #version 450
 
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
-#include "generic_binary_head.glsl"
 #include "types.glsl"
+#include "generic_binary_head.glsl"
 
 const uint num_threads = 256;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(QUANT_K) && QUANT_K > 1
+#include "out_prod_quant.glsl"
+#endif
 
 void get_dst_indices(uint idx, out uint i20, out uint i21, out uint i22, out uint i23) {
     i23 = fastdiv_small(idx, (p.ne22*p.ne21*p.ne20));
@@ -19,6 +24,9 @@ void get_dst_indices(uint idx, out uint i20, out uint i21, out uint i22, out uin
 }
 
 void main() {
+#if defined(QUANT_K) && QUANT_K > 1
+    out_prod_quant();
+#else
     // num_threads * num_iter must equal 512 to match the wg_denoms and get_idx
     const uint num_iter = 2;
 
@@ -52,5 +60,6 @@ void main() {
 
         idx += num_threads;
     }
+#endif
 }
 
