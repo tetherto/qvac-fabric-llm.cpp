@@ -218,18 +218,18 @@ static inline void hvx_copy_f16_f32_uu(uint8_t * restrict dst, const uint8_t * r
         }                                                                           \
                                                                                     \
         if (nloe) {                                                                 \
-            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-                                                                                    \
+            /* Convert both halves before selecting the tail. LLVM 24 can */        \
+            /* mistake a qfloat live across the branch for IEEE FP32. */            \
+            HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);                         \
             HVX_Vector vd = Q6_V_lo_W(p);                                           \
             i = 2 * i;                                                              \
                                                                                     \
             if (nloe >= 32) {                                                       \
-                vdst[i] = Q6_Vsf_equals_Vqf32(vd);                                  \
+                vdst[i] = vd;                                                       \
                 nloe -= 32; ++i; vd = Q6_V_hi_W(p);                                 \
             }                                                                       \
                                                                                     \
             if (nloe) {                                                             \
-                vd = Q6_Vsf_equals_Vqf32(vd);                                       \
                 hvx_vec_store_u(&vdst[i], nloe * sizeof(float), vd);                \
             }                                                                       \
         }                                                                           \

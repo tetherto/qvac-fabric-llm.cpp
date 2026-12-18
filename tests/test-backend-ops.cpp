@@ -21505,6 +21505,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {1, 0, 2, 3})); // cpy not-contiguous
         }
     }
+    // Parakeet depthwise filters and FP16 rows ending in either half of a 64-lane HVX vector.
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F32, {3, 3, 1, 256}));
+    for (int width : {31, 32, 33, 63, 64, 65, 97}) {
+        test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F32, {width, 7, 1, 1}));
+    }
+
     // f32 <-> f16 conversions of a permuted source whose rows are not packed (the speech encoders cast
     // permuted attention operands this way; the second shape also writes a permuted destination). The
     // large shapes stay above the Hexagon scheduler threshold for this copy, the small ones below it.
