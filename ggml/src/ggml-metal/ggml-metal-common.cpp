@@ -169,7 +169,11 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20);
+    // repacked weights: kernel_mul_mm_id decodes Q8_0 tiles only (the k-quant tiles run on the sorted kernel at any token
+    // count, see ggml_metal_op_mul_mat_id_use_srt, else on the tile mat-vec)
+    const bool r32_ok = !ggml_metal_tensor_is_r32(op->src[0]) || op->src[0]->type == GGML_TYPE_Q8_0;
+
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mmid_map0_ok(ne20) && r32_ok;
 }
 
 // fewest tokens of q8_0 experts on the few-row MMA kernels
@@ -378,9 +382,12 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
 
     const int64_t min_tokens = ggml_metal_mmid_vsrt_type(src0, ne21) ? 2 : ggml_metal_mmid_srt_min_tokens(src0);
 
+    // k-quant tiles have no mul_mm_id kernel (it decodes Q8_0 tiles only): no upper bound for them
+    const bool max_ok = ne21 <= srt_max || (ggml_metal_tensor_is_r32(src0) && src0->type != GGML_TYPE_Q8_0);
+
     return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
-        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= srt_max &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && max_ok &&
         ids->nb[0] == sizeof(int32_t) &&
         src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
@@ -427,7 +434,8 @@ bool ggml_metal_mul_mv_id_q8_0_rows(const struct ggml_tensor * op) {
 // split a row's super-blocks over 4 lane groups, so half of them idle; with 2 row groups a simdgroup each group of lanes
 // takes its own rows (kernel_mul_mv_*_rg_impl). 1 = the plain kernel
 int ggml_metal_mul_mv_id_kq_rg(const struct ggml_tensor * op) {
-    if (getenv("GGML_METAL_KQ_RG_OFF")) {
+    static const bool rg_off = getenv("GGML_METAL_KQ_RG_OFF") != nullptr;
+    if (rg_off) {
         return 1;
     }
     switch (op->src[0]->type) {

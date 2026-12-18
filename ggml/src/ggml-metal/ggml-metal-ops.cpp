@@ -6502,7 +6502,7 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles + 6);
 }
 
-// a broadcast src1 (one row a token) of a repacked q8_0 expert: its rows as half, 16-byte aligned after the tile list
+// a broadcast src1 (one row a token) of a repacked expert (any tile type): its rows as half, 16-byte aligned after the tile list
 size_t ggml_metal_op_mul_mat_id_extra_in_half(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 

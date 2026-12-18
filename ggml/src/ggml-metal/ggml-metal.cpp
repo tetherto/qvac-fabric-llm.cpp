@@ -613,16 +613,18 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int devi
     return &bufts[device];
 }
 
-// REPACK buffer type: Q8_0 MUL_MAT_ID weights (MoE experts) in the tile layout of the matrix-unit kernels
-// (GGML_METAL_R32_TILE_Q8_0): a lane of kernel_mul_mm_id_grp reads its quant bytes and scales of a block (4 rows) with three
-// loads from one 1088-byte tile per 32 rows and block, instead of 20 two-byte reads spread over 4 rows of 34-byte blocks,
-// and the mat-vec kernels read whole 16-byte words. The tile holds the same bytes as the 32 rows' blocks, so the sizes and
-// the offsets of rows groups and experts do not change. A shared Metal buffer whose tensor reads and writes convert between
-// the file layout and the tiles on the CPU, so the kernels bind it like any Metal buffer. Only Q8_0 MUL_MAT_ID weights of a
-// tile shape are repacked and usable by kernels in it; other tensors (the loader can place a weight without a test op here)
-// are stored as they are and only copied out (see ggml_backend_metal_device_supports_op)
+// REPACK buffer type: MUL_MAT_ID weights (MoE experts) of the types of ggml_metal_r32_supported (q8_0, q4_K, q5_K, q6_K,
+// iq4_xs) in the tile layouts of the matrix-unit kernels (GGML_METAL_R32_TILE_*). For q8_0 a lane of kernel_mul_mm_id_grp
+// reads its quant bytes and scales of a block (4 rows) with three loads from one 1088-byte tile per 32 rows and block,
+// instead of 20 two-byte reads spread over 4 rows of 34-byte blocks, and the mat-vec kernels read whole 16-byte words. A
+// tile holds the same bytes as the 32 rows' blocks, so the sizes and the offsets of rows groups and experts do not change.
+// A shared Metal buffer whose tensor reads and writes convert between the file layout and the tiles on the CPU, so the
+// kernels bind it like any Metal buffer. Only MUL_MAT_ID weights of those types and a tile shape are repacked and usable
+// by kernels in it; other tensors (the loader can place a weight without a test op here) are stored as they are and only
+// copied out (see ggml_backend_metal_device_supports_op)
 
-// rows of whole blocks, tiles of 32 rows that do not cross an expert. q4_K/q5_K experts too (GGML_METAL_R32_KQ=0: only q8_0)
+// rows of whole blocks, tiles of 32 rows that do not cross an expert. q4_K, q5_K, q6_K and iq4_xs experts too
+// (GGML_METAL_R32_KQ=0: only q8_0)
 static bool ggml_metal_r32_kq_enabled() {
     static const bool res = getenv("GGML_METAL_R32_KQ") == nullptr || atoi(getenv("GGML_METAL_R32_KQ")) != 0;
     return res;
@@ -662,6 +664,17 @@ static inline size_t ggml_metal_r32_oct_offs(int r, int k) {
     return 32*ggml_metal_r32_lane(r%8, 4*k) + 8*(r/8);
 }
 
+// the areas of the k-quant tiles (ggml-metal-impl.h) end to end, and a tile holds the bytes of 32 rows' blocks
+static_assert(GGML_METAL_R32_Q4_K_HEAD == 4*GGML_METAL_R32_KQ_UNIT && GGML_METAL_R32_TILE_Q4_K == GGML_METAL_R32_Q4_K_HEAD + 16*GGML_METAL_R32_ROWS &&
+              GGML_METAL_R32_TILE_Q4_K == GGML_METAL_R32_ROWS*144, "q4_K tile layout");
+static_assert(GGML_METAL_R32_KQ_QH == 4*GGML_METAL_R32_KQ_UNIT && GGML_METAL_R32_Q5_K_HEAD == GGML_METAL_R32_KQ_QH + 32*32 &&
+              GGML_METAL_R32_TILE_Q5_K == GGML_METAL_R32_Q5_K_HEAD + 16*GGML_METAL_R32_ROWS && GGML_METAL_R32_TILE_Q5_K == GGML_METAL_R32_ROWS*176, "q5_K tile layout");
+static_assert(GGML_METAL_R32_Q6_K_QH == 4*GGML_METAL_R32_KQ_UNIT && GGML_METAL_R32_Q6_K_SC == GGML_METAL_R32_Q6_K_QH + 2*GGML_METAL_R32_KQ_UNIT &&
+              GGML_METAL_R32_Q6_K_D == GGML_METAL_R32_Q6_K_SC + 16*GGML_METAL_R32_ROWS && GGML_METAL_R32_TILE_Q6_K == GGML_METAL_R32_Q6_K_D + 2*GGML_METAL_R32_ROWS &&
+              GGML_METAL_R32_TILE_Q6_K == GGML_METAL_R32_ROWS*210, "q6_K tile layout");
+static_assert(GGML_METAL_R32_IQ4_XS_HEAD == 8*GGML_METAL_R32_IQ4_XS_SUB && GGML_METAL_R32_TILE_IQ4_XS == GGML_METAL_R32_IQ4_XS_HEAD + 8*GGML_METAL_R32_ROWS &&
+              GGML_METAL_R32_TILE_IQ4_XS == GGML_METAL_R32_ROWS*136, "iq4_xs tile layout");
+
 // the offset in its tile of byte b of the block of tile row r
 static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
     switch (type) {
@@ -671,7 +684,7 @@ static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
         case GGML_TYPE_Q5_K:
             {
                 const int qs   = type == GGML_TYPE_Q4_K ? 16 : 48; // the quant bytes of the block
-                const int head = type == GGML_TYPE_Q4_K ? 4096 : 5120;
+                const int head = type == GGML_TYPE_Q4_K ? GGML_METAL_R32_Q4_K_HEAD : GGML_METAL_R32_Q5_K_HEAD;
                 if (b < 16) {
                     return head + 16*r + b;
                 }
@@ -680,7 +693,7 @@ static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
                     return GGML_METAL_R32_KQ_QH + ggml_metal_r32_oct_offs(r, h/8) + h%8;
                 }
                 const int q = b - qs;
-                return 1024*(q/32) + ggml_metal_r32_oct_offs(r, (q%32)/8) + q%8;
+                return GGML_METAL_R32_KQ_UNIT*(q/32) + ggml_metal_r32_oct_offs(r, (q%32)/8) + q%8;
             }
         case GGML_TYPE_Q6_K:
             {
@@ -690,26 +703,26 @@ static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
                     return (size_t) area + 32*ggml_metal_r32_lane(r%8, 4*((b32%16)/4)) + 8*(r/8) + 4*(b32/16) + b32%4;
                 };
                 if (b < 128) {
-                    return quad(1024*(b/32), b%32);
+                    return quad(GGML_METAL_R32_KQ_UNIT*(b/32), b%32);
                 }
                 if (b < 192) {
-                    return quad(4096 + 1024*((b - 128)/32), (b - 128)%32);
+                    return quad(GGML_METAL_R32_Q6_K_QH + GGML_METAL_R32_KQ_UNIT*((b - 128)/32), (b - 128)%32);
                 }
                 if (b < 208) {
-                    return 6144 + 16*r + (b - 192);
+                    return GGML_METAL_R32_Q6_K_SC + 16*r + (b - 192);
                 }
-                return 6656 + 2*r + (b - 208);
+                return GGML_METAL_R32_Q6_K_D + 2*r + (b - 208);
             }
         case GGML_TYPE_IQ4_XS:
             {
                 // d, scales_h, scales_l (8 bytes), then qs (128): qs bytes 16*j + kb .. kb + 3 of a lane
                 if (b < 8) {
-                    return 4096 + 8*r + b;
+                    return GGML_METAL_R32_IQ4_XS_HEAD + 8*r + b;
                 }
                 const int q = b - 8;
                 const int j = q/16;
                 const int c = q%16;
-                return 512*j + 16*ggml_metal_r32_lane(r%8, 4*(c/4)) + 4*(r/8) + c%4;
+                return GGML_METAL_R32_IQ4_XS_SUB*j + 16*ggml_metal_r32_lane(r%8, 4*(c/4)) + 4*(r/8) + c%4;
             }
         default:
             GGML_ABORT("unsupported repack type");
@@ -740,22 +753,27 @@ static void ggml_metal_r32_groups(ggml_type type, uint8_t * tiles, uint8_t * fil
     const size_t tb   = ggml_metal_r32_tile_bytes(type);
 
     // the runs of a block: (block offset, length)
-    int runs[72][2];
+    int runs[GGML_METAL_R32_RUNS_MAX][2];
     int nr = 0;
+    const auto run = [&](int b, int n) {
+        GGML_ASSERT(nr < GGML_METAL_R32_RUNS_MAX);
+        runs[nr][0] = b;
+        runs[nr][1] = n;
+        nr++;
+    };
     if (type == GGML_TYPE_Q8_0) {
-        runs[nr][0] = 0; runs[nr][1] = 2; nr++;
-        for (int b = 2; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
+        run(0, 2);
+        for (int b = 2; b < (int) bs; b += 8) { run(b, 8); }
     } else if (type == GGML_TYPE_Q6_K) {
-        for (int b = 0; b < 192; b += 4) { runs[nr][0] = b; runs[nr][1] = 4; nr++; }
-        runs[nr][0] = 192; runs[nr][1] = 16; nr++;
-        runs[nr][0] = 208; runs[nr][1] = 2; nr++;
+        for (int b = 0; b < 192; b += 4) { run(b, 4); }
+        run(192, 16);
+        run(208, 2);
     } else if (type == GGML_TYPE_IQ4_XS) {
-        runs[nr][0] = 0; runs[nr][1] = 8; nr++;
-        for (int b = 8; b < (int) bs; b += 4) { runs[nr][0] = b; runs[nr][1] = 4; nr++; }
+        run(0, 8);
+        for (int b = 8; b < (int) bs; b += 4) { run(b, 4); }
     } else {
-        for (int b = 0; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
+        for (int b = 0; b < (int) bs; b += 8) { run(b, 8); }
     }
-    GGML_ASSERT(nr <= 72);
 
     for (size_t g = g0; g < g1; ++g) {
         const size_t base = g*GGML_METAL_R32_ROWS*nb01;
@@ -1434,9 +1452,9 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
         return false;
     }
 
-    // a tensor in the REPACK buffer can only be the repacked weights of a Q8_0 MUL_MAT_ID: the tile mat-vec kernels (also
-    // fused with the GLU or the routing weights), the sorted matrix-unit kernel and mul_mm_id read the tiles, no other
-    // kernel does
+    // a tensor in the REPACK buffer can only be the repacked weights of a MUL_MAT_ID (the types of ggml_metal_r32_supported):
+    // the tile mat-vec kernels (also fused with the GLU or the routing weights), the grouped and sorted matrix-unit kernels
+    // and, for q8_0 only, mul_mm_id read the tiles, no other kernel does
     // (the scheduler asks about the weights themselves too, as NONE ops that run nothing)
     if (op->op == GGML_OP_NONE) {
         return true;
@@ -1755,7 +1773,7 @@ static bool ggml_backend_metal_enable_conv_1d_mm(ggml_backend_t backend, ggml_te
     return true;
 }
 
-// the REPACK buffer type comes before the default one, so the loader puts the Q8_0 MUL_MAT_ID weights in it; only on
+// the REPACK buffer type comes before the default one, so the loader puts the MUL_MAT_ID weights of the tile types in it; only on
 // devices with the matrix-unit MUL_MAT_ID (has_tensor_mmid), whose lane layout the tiles follow, and by default not on iOS
 // (use_repack, set at device init: GGML_METAL_REPACK_DISABLE keeps the weights in their file layout,
 // GGML_METAL_REPACK_ENABLE opts in on iOS)

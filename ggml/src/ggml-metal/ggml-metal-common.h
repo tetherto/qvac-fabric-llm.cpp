@@ -81,7 +81,8 @@ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);
 
-// true if the tensor lives in the REPACK buffer type: Q8_0 MUL_MAT_ID weights in tiles (GGML_METAL_R32_TILE_Q8_0)
+// true if the tensor lives in the REPACK buffer type: MUL_MAT_ID weights of the types of ggml_metal_r32_supported (q8_0,
+// q4_K, q5_K, q6_K, iq4_xs) in tiles of 32 rows (GGML_METAL_R32_TILE_*)
 bool ggml_metal_tensor_is_r32(const struct ggml_tensor * t);
 bool ggml_metal_mul_mv_id_q8_0_rows   (const struct ggml_tensor * op);
 int  ggml_metal_mul_mv_id_kq_rg      (const struct ggml_tensor * op);

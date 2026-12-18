@@ -73,18 +73,28 @@
 // blocks): for each unit u of 64 values (sub-blocks 2*u and 2*u + 1, the low and high nibbles of quant bytes 32*u ..)
 // 1024 bytes, 32 for each lane l (the quant bytes 2*kb .. 2*kb + 7 of the unit for its rows m0 + 8*t, t = 0..3 in order,
 // m0 and kb as above), then for q5_K the high bits, 32 bytes a lane (qh bytes 2*kb .. 2*kb + 7 of its 4 rows), then the
-// 16-byte heads of the 32 rows (d, dmin and the 12 scale bytes), row r at 16*r
+// 16-byte heads of the 32 rows (d, dmin and the 12 scale bytes), row r at HEAD + 16*r
 #define GGML_METAL_R32_TILE_Q4_K 4608
 #define GGML_METAL_R32_TILE_Q5_K 5632
-#define GGML_METAL_R32_KQ_QH     4096
+#define GGML_METAL_R32_KQ_UNIT   1024 // the bytes of a 64-value unit (q4_K/q5_K) or a 32-byte ql/qh group (q6_K)
+#define GGML_METAL_R32_KQ_QH     4096 // q5_K: the high bits
+#define GGML_METAL_R32_Q4_K_HEAD 4096 // the 16-byte row heads
+#define GGML_METAL_R32_Q5_K_HEAD 5120
 // q6_K: for each of the 4 groups g of 32 ql bytes (ql bytes 32*g .., sub-blocks i and i + 2 of half g/2) 1024 bytes, 32
 // a lane (bytes kb .. kb + 3 and 16 + kb .. 19 + kb of its 4 rows), then for each half the same of its 32 qh bytes, then
-// the 16 scales of each row (row r at 6144 + 16*r) and the d of each (6656 + 2*r)
+// the 16 scales of each row (row r at SC + 16*r) and the d of each (D + 2*r)
 #define GGML_METAL_R32_TILE_Q6_K 6720
+#define GGML_METAL_R32_Q6_K_QH   4096
+#define GGML_METAL_R32_Q6_K_SC   6144
+#define GGML_METAL_R32_Q6_K_D    6656
 // iq4_xs: for each sub-block j 512 bytes, 16 a lane (qs bytes 16*j + kb .. kb + 3 of its 4 rows), then the 8-byte heads
-// (d, scales_h, scales_l) of the rows, row r at 4096 + 8*r
+// (d, scales_h, scales_l) of the rows, row r at HEAD + 8*r
 #define GGML_METAL_R32_TILE_IQ4_XS 4352
+#define GGML_METAL_R32_IQ4_XS_SUB  512
+#define GGML_METAL_R32_IQ4_XS_HEAD 4096
 #define GGML_METAL_R32_ROWS 32
+// the most byte runs of a block that the CPU repack copies (q6_K: 48 of ql/qh, the scales and d)
+#define GGML_METAL_R32_RUNS_MAX 72
 
 // the int8 prompt kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0): tiles of up to NP tokens or (token, slot) pairs, a
 // double-buffered stage of the tile's int8 activations [NP][32], the 4 simdgroups' int8 weights [4][32][32], the
@@ -98,7 +108,7 @@
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4
 #define N_SG_Q8_0_R32_GLU 8
-// the q4_K/q5_K tile mat-vec: simdgroups splitting the 64-value units of K
+// the k-quant tile mat-vecs: simdgroups splitting the units of K (GGML_METAL_KQ_R32_NSG: a divisor of 32)
 #define N_SG_KQ_R32     4
 #define N_SG_KQ_R32_GLU 8
 
@@ -119,13 +129,13 @@
 #define N_R0_Q3_K 2
 #define N_SG_Q3_K 2
 
-#define N_R0_Q4_K 4
+#define N_R0_Q4_K 1
 #define N_SG_Q4_K 2
 
-#define N_R0_Q5_K 4
+#define N_R0_Q5_K 1
 #define N_SG_Q5_K 2
 
-#define N_R0_Q6_K 4
+#define N_R0_Q6_K 2
 #define N_SG_Q6_K 2
 
 #define N_R0_IQ1_S 4
@@ -172,8 +182,17 @@
 #define GGML_METAL_MMID_SRT_NTILE 16
 #define N_SG_IQ4_NL 2
 
-#define N_R0_IQ4_XS 4
+#define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
+
+// the MUL_MAT_ID mat-vec of k-quant experts in the file layout (kernel_mul_mv_id_*, also fused with the GLU): rows per
+// simdgroup. M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (256 experts, 8 used): q5_K down [512 -> 2048] at 1/2/4 tokens 16.1/28.8/
+// 54.2 -> 8.9/13.9/23.8 us, q6_K down 13.0/22.7/42.2 -> 9.1/14.9/26.4, q4_K gate [2048 -> 512] at 4 tokens 20.6 -> 16.2,
+// iq4_xs 25.5 -> 17.6. The dense mat-vec keeps N_R0_* above
+#define N_R0_Q4_K_ID   4
+#define N_R0_Q5_K_ID   4
+#define N_R0_Q6_K_ID   4
+#define N_R0_IQ4_XS_ID 4
 
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2

@@ -449,7 +449,7 @@ struct ggml_metal_device_props {
     bool has_tensor_i8;   // the same layout for the int32 destination of an int8 matmul (kernel_moe_i8, checked at init)
     bool use_residency_sets;
     bool use_shared_buffers;
-    bool use_repack; // the REPACK buffer type for Q8_0 MUL_MAT_ID weights (see ggml_backend_metal_device_get_preferred_bufts)
+    bool use_repack; // the REPACK buffer type for MUL_MAT_ID weights in tiles (q8_0, q4_K, q5_K, q6_K, iq4_xs; see ggml_backend_metal_device_get_preferred_bufts)
 
     enum ggml_metal_device_id device_id;
     int gpu_family;

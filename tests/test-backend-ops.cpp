@@ -13196,14 +13196,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const bool skew; // glu_split_down: router-like popularity of the experts, the last one always picked (a shared expert)
     const int64_t b_offs; // b a view this many floats into a larger tensor (an offset not 16-byte aligned for 1-3)
     const bool edge;      // b rows of zeros, tiny values and outliers (init_mul_mat_edge_rows)
+    const float b_scale;  // b times this (activations past the half range of a dot of 4 quants)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
                                  mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false,
-                                 ggml_type type = GGML_TYPE_Q8_0, int64_t b_offs = 0, bool edge = false) :
+                                 ggml_type type = GGML_TYPE_Q8_0, int64_t b_offs = 0, bool edge = false, float b_scale = 1.0f) :
         test_mul_mat_id(type, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
-        b_offs(b_offs), edge(edge) {}
+        b_offs(b_offs), edge(edge), b_scale(b_scale) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -13212,7 +13213,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
     std::string vars() override {
         return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "") +
-            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "");
+            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "") +
+            (b_scale != 1.0f ? ",b_scale=" + std::to_string((int) b_scale) : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13382,6 +13384,16 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         // b is in the compute context, not the weight one
         if (edge && ggml_get_tensor(ctx, "b") != nullptr) {
             init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
+        if (b_scale != 1.0f && ggml_get_tensor(ctx, "b") != nullptr) {
+            ggml_tensor * t = ggml_get_tensor(ctx, "b");
+            GGML_ASSERT(ggml_is_contiguous(t));
+            std::vector<float> v(ggml_nelements(t));
+            ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+            for (float & x : v) {
+                x *= b_scale;
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
         }
 
         // the extra slot is the last expert
@@ -23584,6 +23596,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, true, t));
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, true, t));
         }
+        // activations of up to 2000 (the GLU outputs that feed the down projections reach such outliers): the tile
+        // mat-vec and its GLU, whose dots of 4 quants overflowed in half from a few hundred
+        for (int64_t n : { 1, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 4, false, 64, n, 512, mmid_repack_variant::plain,     false, false, t, 0, false, 2000.0f));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 4, true,  64, n, 256, mmid_repack_variant::glu_split, false, false, t, 0, false, 2000.0f));
+        }
+        // more tokens than GGML_METAL_MMID_SRT_MAX (8192): k-quant tiles stay on the sorted kernels (kernel_mul_mm_id
+        // decodes q8_0 tiles only)
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, 8200, 256, mmid_repack_variant::plain,          false, false, t));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 256, 8200, 256, mmid_repack_variant::glu_split_down, false, false, t));
     }
     // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
     // several 128-row tiles, an odd number of blocks never reaches it (k = 96)

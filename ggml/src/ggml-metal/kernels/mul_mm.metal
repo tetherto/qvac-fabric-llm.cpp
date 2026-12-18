@@ -1543,11 +1543,11 @@ struct mmid_mm_r32<mmid_mm_q4_K, true> {
     static void load_u(device const char * tile0, int iu, ushort l, short m0, thread mmid_mm_q4_K::raw * w) {
         device const char * tile = tile0 + (uint64_t) (iu/4)*GGML_METAL_R32_TILE_Q4_K;
         const short jp = iu%4;
-        const uint4 a = *((device const uint4 *) (tile + 1024*jp + 32*l));
-        const uint4 b = *((device const uint4 *) (tile + 1024*jp + 32*l + 16));
+        const uint4 a = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*jp + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*jp + 32*l + 16));
         const uint2 q[4] = { a.xy, a.zw, b.xy, b.zw };
         FOR_UNROLL (short t = 0; t < 4; ++t) {
-            const uint4 h = *((device const uint4 *) (tile + 4096 + 16*(m0 + 8*t)));
+            const uint4 h = *((device const uint4 *) (tile + GGML_METAL_R32_Q4_K_HEAD + 16*(m0 + 8*t)));
             const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
             const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
             const float2 dd = (float2) as_type<half2>(h.x);
@@ -1563,14 +1563,14 @@ struct mmid_mm_r32<mmid_mm_q5_K, true> {
     static void load_u(device const char * tile0, int iu, ushort l, short m0, thread mmid_mm_q5_K::raw * w) {
         device const char * tile = tile0 + (uint64_t) (iu/4)*GGML_METAL_R32_TILE_Q5_K;
         const short jp = iu%4;
-        const uint4 a = *((device const uint4 *) (tile + 1024*jp + 32*l));
-        const uint4 b = *((device const uint4 *) (tile + 1024*jp + 32*l + 16));
+        const uint4 a = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*jp + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*jp + 32*l + 16));
         const uint4 c = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*l));
         const uint4 e = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*l + 16));
         const uint2 q[4]  = { a.xy, a.zw, b.xy, b.zw };
         const uint2 qh[4] = { c.xy, c.zw, e.xy, e.zw };
         FOR_UNROLL (short t = 0; t < 4; ++t) {
-            const uint4 h = *((device const uint4 *) (tile + 5120 + 16*(m0 + 8*t)));
+            const uint4 h = *((device const uint4 *) (tile + GGML_METAL_R32_Q5_K_HEAD + 16*(m0 + 8*t)));
             const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
             const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
             const float2 dd = (float2) as_type<half2>(h.x);
@@ -1620,16 +1620,16 @@ struct mmid_mm_r32<mmid_mm_q6_K, true> {
         const short i = j%4;
         const short sl = 4*(i/2);
         const short sh = 2*i;
-        const uint4 a = *((device const uint4 *) (tile + 1024*(2*n + i%2) + 32*l));
-        const uint4 b = *((device const uint4 *) (tile + 1024*(2*n + i%2) + 32*l + 16));
-        const uint4 c = *((device const uint4 *) (tile + 4096 + 1024*n + 32*l));
-        const uint4 e = *((device const uint4 *) (tile + 4096 + 1024*n + 32*l + 16));
+        const uint4 a = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(2*n + i%2) + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(2*n + i%2) + 32*l + 16));
+        const uint4 c = *((device const uint4 *) (tile + GGML_METAL_R32_Q6_K_QH + GGML_METAL_R32_KQ_UNIT*n + 32*l));
+        const uint4 e = *((device const uint4 *) (tile + GGML_METAL_R32_Q6_K_QH + GGML_METAL_R32_KQ_UNIT*n + 32*l + 16));
         const uint2 ql[4] = { a.xy, a.zw, b.xy, b.zw };
         const uint2 qh[4] = { c.xy, c.zw, e.xy, e.zw };
         FOR_UNROLL (short t = 0; t < 4; ++t) {
             const short r = m0 + 8*t;
-            device const char * sc = (device const char *) (tile + 6144 + 16*r + 8*n + 2*i);
-            const float d = (float) *((device const half *) (tile + 6656 + 2*r));
+            device const char * sc = (device const char *) (tile + GGML_METAL_R32_Q6_K_SC + 16*r + 8*n + 2*i);
+            const float d = (float) *((device const half *) (tile + GGML_METAL_R32_Q6_K_D + 2*r));
             w[t].dlo = (half) (d*sc[0]);
             w[t].dhi = (half) (d*sc[1]);
             w[t].qlo = ((ql[t].x >> sl) & 0x0F0F0F0F) | (((qh[t].x >> sh) & 0x03030303) << 4);
@@ -1645,10 +1645,10 @@ struct mmid_mm_r32<mmid_mm_iq4_xs, true> {
     static void load_u(device const char * tile0, int ib, ushort l, short m0, thread mmid_mm_iq4_xs::raw * w) {
         device const char * tile = tile0 + (uint64_t) (ib/8)*GGML_METAL_R32_TILE_IQ4_XS;
         const short j = ib%8;
-        const uint4 a = *((device const uint4 *) (tile + 512*j + 16*l));
+        const uint4 a = *((device const uint4 *) (tile + GGML_METAL_R32_IQ4_XS_SUB*j + 16*l));
         const uint q[4] = { a.x, a.y, a.z, a.w };
         FOR_UNROLL (short t = 0; t < 4; ++t) {
-            const uint2 h = *((device const uint2 *) (tile + 4096 + 8*(m0 + 8*t)));
+            const uint2 h = *((device const uint2 *) (tile + GGML_METAL_R32_IQ4_XS_HEAD + 8*(m0 + 8*t)));
             const uint sh = h.x >> 16;
             const int ls = ((h.y >> 4*j) & 0xF) | (((sh >> 2*j) & 3) << 4);
             w[t].d  = (half) ((float) as_type<half2>(h.x).x*(ls - 32));
@@ -2293,7 +2293,7 @@ kernel void kernel_mul_mm_id_vcol(
         ushort nsg  [[simdgroups_per_threadgroup]]) {
     constexpr short NC = 16;
     constexpr int   TB = Q5 ? GGML_METAL_R32_TILE_Q5_K : GGML_METAL_R32_TILE_Q4_K;
-    constexpr int   HD = Q5 ? 5120 : 4096;
+    constexpr int   HD = Q5 ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
 
     device const uint32_t * tpe  = (device const uint32_t *) htpe;
     device const int32_t  * ents = (device const int32_t  *) hids;
@@ -2355,7 +2355,7 @@ kernel void kernel_mul_mm_id_vcol(
         uint q[8];
         uint qh[8];
         FOR_UNROLL (short o = 0; o < 4; ++o) {
-            const uint2 v = *((device const uint2 *) (tile + 1024*uu + oo[o]));
+            const uint2 v = *((device const uint2 *) (tile + GGML_METAL_R32_KQ_UNIT*uu + oo[o]));
             q[2*o] = v.x; q[2*o + 1] = v.y;
             if (Q5) {
                 const uint2 h = *((device const uint2 *) (tile + GGML_METAL_R32_KQ_QH + oo[o]));
@@ -2463,7 +2463,7 @@ static inline void vmv_pass(
         int r0, short m0, short kb, ushort tiisg, ushort sgitg, ushort nsg, bool hin) {
     constexpr short NP   = GLU ? 2 : 1;
     constexpr int   TB   = Q5 ? GGML_METAL_R32_TILE_Q5_K : GGML_METAL_R32_TILE_Q4_K;
-    constexpr int   HEAD = Q5 ? 5120 : 4096;
+    constexpr int   HEAD = Q5 ? GGML_METAL_R32_Q5_K_HEAD : GGML_METAL_R32_Q4_K_HEAD;
 
     device const char * tile0[NP];
     tile0[0] = tile0g;
@@ -2494,8 +2494,8 @@ static inline void vmv_pass(
     if (u0 < u1) {
         FOR_UNROLL (short p = 0; p < NP; ++p) {
             device const char * tile = tile0[p] + (uint64_t) (u0/4)*TB;
-            qa[p] = *((device const uint4 *) (tile + 1024*(u0%4) + 32*tiisg));
-            qb[p] = *((device const uint4 *) (tile + 1024*(u0%4) + 32*tiisg + 16));
+            qa[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(u0%4) + 32*tiisg));
+            qb[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(u0%4) + 32*tiisg + 16));
             if (Q5) {
                 ha[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*tiisg));
                 hb[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*tiisg + 16));
@@ -2521,8 +2521,8 @@ static inline void vmv_pass(
         if (iun < u1) {
             FOR_UNROLL (short p = 0; p < NP; ++p) {
                 device const char * tile = tile0[p] + (uint64_t) (iun/4)*TB;
-                qa[p] = *((device const uint4 *) (tile + 1024*(iun%4) + 32*tiisg));
-                qb[p] = *((device const uint4 *) (tile + 1024*(iun%4) + 32*tiisg + 16));
+                qa[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(iun%4) + 32*tiisg));
+                qb[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_UNIT*(iun%4) + 32*tiisg + 16));
                 if (Q5 && iun/4 != iu/4) {
                     ha[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*tiisg));
                     hb[p] = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*tiisg + 16));
