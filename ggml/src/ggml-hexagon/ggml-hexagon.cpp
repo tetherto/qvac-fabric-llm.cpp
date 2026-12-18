@@ -345,6 +345,7 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_req_seq{0};
     uint64_t summary_graphs = 0;
     uint64_t summary_syncs = 0;
+    uint64_t summary_empty_syncs = 0;
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
 
@@ -386,8 +387,8 @@ struct ggml_hexagon_session {
 
     void start_batch();
     void flush_sync(bool all = true);
-    void flush_async();
-    void flush_batch(size_t min_ops = 1);
+    void flush_async(const char * reason = "async");
+    void flush_batch(const char * reason);
     void flush_peers();
     void flush_pending(bool all = true);
 
@@ -1685,7 +1686,7 @@ struct ggml_hexagon_opbatch {
         return ti;
     }
 
-    bool fit_tensors(const htp_opnode & node) const {
+    bool fit_tensors(const htp_opnode & node, const char ** reason = nullptr) const {
         // check how much extras we will need
         size_t extra_bufs = 0;
         size_t extra_vmem = 0;
@@ -1729,11 +1730,11 @@ struct ggml_hexagon_opbatch {
             fit_tensor(output);
         }
 
-        if ((extra_bufs + n_bufs) > n_bufs_max) return false;
-        if (check_tens && (extra_tens + n_tens) > n_tens_max) return false;
-        if ((extra_vmem + b_vmem) > b_vmem_max) return false;
-
-        return true;
+        const char * limit = (extra_bufs + n_bufs) > n_bufs_max ? "buffers" :
+                check_tens && (extra_tens + n_tens) > n_tens_max ? "tensors" :
+                (extra_vmem + b_vmem) > b_vmem_max ? "vmem" : nullptr;
+        if (reason && limit) *reason = limit;
+        return !limit;
     }
 
     void sync_op_desc(unsigned int n) {
@@ -1864,6 +1865,13 @@ struct ggml_hexagon_opqueue {
     using opvec = std::vector<htp_opnode>;
 
     std::vector<opvec>          op_cache;       // per batch op cache
+    struct submission {
+        const char * reason;
+        size_t vmem;
+        uint64_t graphs, syncs, empty;
+    };
+    std::vector<submission> submissions;
+    uint64_t last_end_us = 0;
 
     static size_t size_of(size_t batch_size, size_t n_threads, size_t depth = 1) {
         size_t n_bufs    = HTP_OP_MAX_BUFS;
@@ -1889,6 +1897,7 @@ struct ggml_hexagon_opqueue {
           slot_size(size_of(batch_size, shm_buf->sess->n_threads)),
           depth(depth) {
         op_cache.resize(depth);
+        if (opt_profile == HTP_PROF_SUMMARY) submissions.resize(depth);
 
         if (opt_verbose) {
             GGML_LOG_INFO("ggml-hex: %s allocated opqueue : batch-size %zu depth %zu shm-size %zu slot-size %zu\n",
@@ -1969,7 +1978,7 @@ struct ggml_hexagon_opqueue {
         return true;
     }
 
-    void pop(htp_opbatch_rsp rsp, dspqueue_buffer dbuf) {
+    void pop(htp_opbatch_rsp rsp, dspqueue_buffer dbuf, int64_t read_us) {
         const uint32_t slot = (uint32_t) ((rsp.seq - 1) % depth);
 
         const size_t b_size = sizeof(htp_buf_desc)  * rsp.n_bufs;
@@ -2014,11 +2023,19 @@ struct ggml_hexagon_opqueue {
             }
             // Sequence, cumulative graphs and syncs, batch us/cycles, operator
             // us, routed us, NX count, HMX and three HVX worker-cycle sums.
+            const auto & s = submissions[slot];
+            uint64_t start_us;
+            memcpy(&start_us, &rsp.n_traces[8], sizeof(start_us));
+            const uint64_t gap = last_end_us && start_us > last_end_us ? start_us - last_end_us : 0;
+            last_end_us = start_us + rsp.usecs;
             fprintf(stderr, "HTP_BATCH %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %" PRIu64
-                    " %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                    " %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n"
+                    "HTP_QUEUE %" PRIu64 " %s %u %zu %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRId64 "\n",
                     rsp.seq, sess->summary_graphs, sess->summary_syncs, rsp.usecs,
                     rsp.cycles_stop - rsp.cycles_start, op_us, routed_us, nx,
-                    totals[0], totals[1], totals[2], totals[3]);
+                    totals[0], totals[1], totals[2], totals[3],
+                    rsp.seq, s.reason, rsp.n_ops, s.vmem, s.graphs, s.syncs, s.empty,
+                    gap, read_us);
             return;
         }
         if (rsp.n_ops > 0 && opt_profile) {
@@ -2061,10 +2078,10 @@ void ggml_hexagon_session::flush_peers() {
     }
 }
 
-void ggml_hexagon_session::flush_async() {
+void ggml_hexagon_session::flush_async(const char * reason) {
     htp_runtime_activity activity;
-    flush_peers();
-    flush_batch();
+    if (!virt_peers.empty() || !phys_peers.empty() || !mdev.sessions.empty()) flush_peers();
+    flush_batch(reason);
 }
 
 void ggml_hexagon_session::flush_pending(bool all) {
@@ -2076,6 +2093,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         }
     }
 
+    int64_t read_start = 0;
     while (this->batch_rsp_seq < this->batch_req_seq) {
         struct htp_opbatch_rsp rsp;
         uint32_t               rsp_size;
@@ -2087,6 +2105,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         // Read response packet from queue
         const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
 
+        if (opt_profile == HTP_PROF_SUMMARY && !read_start) read_start = ggml_time_us();
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
             continue;
@@ -2109,7 +2128,8 @@ void ggml_hexagon_session::flush_pending(bool all) {
             }
         }
 
-        op_queue->pop(rsp, dbuf);
+        op_queue->pop(rsp, dbuf, read_start ? ggml_time_us() - read_start : 0);
+        read_start = 0;
 
         GGML_ASSERT(rsp.seq == this->batch_rsp_seq + 1);
         this->batch_rsp_seq = rsp.seq;
@@ -2121,7 +2141,12 @@ void ggml_hexagon_session::flush_pending(bool all) {
 void ggml_hexagon_session::flush_sync(bool all) {
     if (opt_profile == HTP_PROF_SUMMARY) ++summary_syncs;
     htp_runtime_activity activity;
-    flush_async();
+    if (mdev.sessions.empty() && virt_peers.empty() && phys_peers.empty() &&
+            op_batch->empty() && batch_req_seq == batch_rsp_seq) {
+        if (opt_profile == HTP_PROF_SUMMARY) ++summary_empty_syncs;
+        return;
+    }
+    flush_async("sync");
     flush_pending(all);
 }
 
@@ -2132,9 +2157,9 @@ void ggml_hexagon_session::start_batch() {
     }
 }
 
-void ggml_hexagon_session::flush_batch(size_t min_ops) {
+void ggml_hexagon_session::flush_batch(const char * reason) {
     htp_runtime_activity activity;
-    if (op_batch->n_ops < min_ops) { return; }
+    if (op_batch->empty()) { return; }
 
     op_batch->sort_buffers();
     this->mmap_buffers();
@@ -2173,6 +2198,14 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", this->c_name(), dbuf.ptr, dbuf.size);
 
+    if (opt_profile == HTP_PROF_SUMMARY) {
+        op_queue->submissions[(seq - 1) % op_queue->depth] =
+                {reason, op_batch->b_vmem, summary_graphs, summary_syncs, summary_empty_syncs};
+        for (auto & sub : mdev.sessions) {
+            sub->op_queue->submissions[(seq - 1) % sub->op_queue->depth] =
+                    {reason, op_batch->b_vmem, sub->summary_graphs, sub->summary_syncs, sub->summary_empty_syncs};
+        }
+    }
     int err = dspqueue_write(this->queue, 0, 1, &dbuf, sizeof(req), (const uint8_t*) &req, DSPQUEUE_TIMEOUT);
     if (err != 0) {
         GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
@@ -2208,7 +2241,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         register_tensor(dst);
     }
 
-    const bool fits_tensors = op_batch->fit_tensors(node);
+    const char * reason = "ops";
+    const bool fits_tensors = op_batch->fit_tensors(node, &reason);
     if (opt_opfusion && fits_tensors && op_batch->try_fuse(node)) {
         return;
     }
@@ -2219,7 +2253,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     }
 
     if (op_batch->full() || !fits_tensors) {
-        flush_async();
+        flush_async(reason);
     }
 
     if (op_batch->empty()) {
@@ -4030,7 +4064,7 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_hexagon_stream_submit_v1") == 0) {
         static const auto submit = +[](ggml_backend_t backend) {
             htp_runtime_activity activity;
-            static_cast<ggml_hexagon_session *>(backend->context)->flush_async();
+            static_cast<ggml_hexagon_session *>(backend->context)->flush_async("stream");
         };
         return (void *) submit;
     }

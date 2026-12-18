@@ -242,3 +242,26 @@ Set `GGML_HEXAGON_PROFILE=4` to report per-batch worker counters and routed
 operator summaries without collecting a full event trace. Worker-cycle
 sums can include parallel work. They are unsuitable for estimating wall
 time by addition. Use a matching host and DSP build when profiling.
+
+## Diagnosing queue boundaries
+
+Summary profiling emits an `HTP_QUEUE` record beside each `HTP_BATCH`.
+Join them by sequence number. The fields after the record name are
+
+```text
+sequence reason operators mapped_bytes graphs sync_calls empty_syncs gap_us host_read_us
+```
+
+The graph and synchronization counters are cumulative at submission.
+An empty sync found no pending operators, outstanding responses, peers
+or subdevices to drain. The reason identifies the trigger for sending
+the batch. `stream` is an explicit streaming submission, `sync` flushes
+pending work, and `vmem`, `ops`, `buffers` and `tensors` identify capacity
+limits. Other asynchronous submissions use `async`.
+
+The DSP gap precedes the reported batch. It covers the interval from the
+previous batch's estimated end to this batch's start, including any host
+dependencies, transport delays and dispatch. The first gap is zero.
+Host response-read time can overlap DSP execution. Avoid summing it with
+operator times. Set `GGML_HEXAGON_STREAM_TRACE=1` for direct control-call
+records and reader intervals. Queue submissions use a separate interface.

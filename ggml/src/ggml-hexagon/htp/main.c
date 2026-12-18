@@ -1369,6 +1369,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     struct profile_data batch_prof;
     profile_start(HTP_PROF_BASIC, &batch_prof);
+    const uint64_t batch_start = batch_prof.usecs;
 
     memset(ctx->trace, 0, sizeof(ctx->trace));
     if (ctx->profiler == HTP_PROF_SUMMARY) {
@@ -1483,6 +1484,10 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             for (unsigned j = 0; j < 4; ++j) totals[j] += ctx->trace[t].elapsed[j];
         }
         memcpy(rsp.n_traces, totals, sizeof(totals));
+        // The last two trace words are unused in summary mode.
+        _Static_assert(sizeof(totals) + sizeof(uint64_t) <= sizeof(rsp.n_traces), "queue timestamp");
+        const uint64_t start_us = HAP_perf_qtimer_count_to_us(batch_start);
+        memcpy(&rsp.n_traces[8], &start_us, sizeof(start_us));
     }
 
     if (ctx->profiler == HTP_PROF_TRACE) {
