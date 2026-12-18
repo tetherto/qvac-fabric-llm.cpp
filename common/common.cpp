@@ -2425,7 +2425,7 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
 int32_t common_spec_lookup_n() {
     static const int32_t n = [] {
         const char * s = getenv("LLAMA_SPEC_LOOKUP_N");
-        return s ? std::max(0, std::min(atoi(s), 16)) : 0;
+        return s ? std::max(0, std::min(atoi(s), COMMON_SPEC_LOOKUP_N_MAX)) : 0;
     }();
     return n;
 }

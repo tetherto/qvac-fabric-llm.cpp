@@ -422,8 +422,9 @@ struct common_spec_tree_env {
 
 const common_spec_tree_env & common_spec_tree_env_get();
 
-// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none): the tokens
-// after the latest earlier occurrence of the last 3 or more tokens of the sequence
+// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none, at most
+// COMMON_SPEC_LOOKUP_N_MAX): the tokens after the latest earlier occurrence of the last 3 or more tokens of the sequence
+#define COMMON_SPEC_LOOKUP_N_MAX 16
 int32_t common_spec_lookup_n();
 
 struct common_params_speculative {
