@@ -173,8 +173,9 @@ struct common_speculative_draft_params {
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
-// optionally call once at the beginning of a new generation
-void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+// optionally call once at the beginning of a new generation; prompt_copy is false for a request that cannot draft
+// from its prompt, so ngram-copy does not index it
+void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt, bool prompt_copy = true);
 
 // optionally call before a prompt is processed: pos_end is the position right after the prompt, the first draft's
 // anchor. Implementations may skip prompt rows no draft can attend.

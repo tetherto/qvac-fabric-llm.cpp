@@ -39,8 +39,8 @@ struct fixture {
         GGML_ASSERT(common_speculative_n_max(spec.get(), false) == (fallback ? fallback_m : 0));
     }
 
-    void begin() {
-        common_speculative_begin(spec.get(), 0, prompt);
+    void begin(bool prompt_copy = true) {
+        common_speculative_begin(spec.get(), 0, prompt, prompt_copy);
     }
 
     llama_tokens draft(llama_token last, size_t matched, int32_t copy_cap = max_draft, float temp = 0.0f, int32_t ordinary_cap = -1) {
@@ -82,6 +82,16 @@ static void test_lookup() {
     GGML_ASSERT(f.draft(139, copy::resume_match).empty());
     GGML_ASSERT(f.draft(353, copy::low_trust_match).empty()); // only two source tokens left
     GGML_ASSERT(f.draft(999, copy::low_trust_match).empty());
+}
+
+static void test_request_that_cannot_copy_is_not_indexed() {
+    fixture f;
+    f.begin(false);
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    GGML_ASSERT(f.draft(131, copy::min_match).empty());
+    f.begin();
+    GGML_ASSERT(f.draft(131, copy::min_match).empty()); // the first lookup after begin is skipped
+    GGML_ASSERT(f.draft(131, copy::min_match) == range(first_draft, 132));
 }
 
 static void test_miss_forgets_resume() {
@@ -197,6 +207,7 @@ static void test_stateful_drafters() {
 int main() {
     test_last_type_is_safe();
     test_lookup();
+    test_request_that_cannot_copy_is_not_indexed();
     test_miss_forgets_resume();
     test_miss_resets_growth();
     test_begin_rebuilds_the_index();

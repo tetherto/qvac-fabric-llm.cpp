@@ -214,6 +214,11 @@ struct common_speculative_impl {
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
+    // prompt_copy is false when the request can never draft from its prompt
+    virtual void begin_request(llama_seq_id seq_id, const llama_tokens & prompt, bool /*prompt_copy*/) {
+        begin(seq_id, prompt);
+    }
+
     virtual bool process(const common_batch & batch) = 0;
 
     // set by common_speculative_process_rows: the target row of batch entry i is (*rows_map)[i]
@@ -3195,6 +3200,10 @@ struct common_speculative_impl_ngram_copy final : common_speculative_impl {
         lookups[seq_id].begin(prompt);
     }
 
+    void begin_request(llama_seq_id seq_id, const llama_tokens & prompt, bool prompt_copy) override {
+        lookups[seq_id].begin(prompt_copy ? prompt : llama_tokens());
+    }
+
     bool process(const common_batch &) override { return true; }
 
     void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
@@ -4699,14 +4708,14 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     return spec->dparams[seq_id];
 }
 
-void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
+void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt, bool prompt_copy) {
     if (spec == nullptr) {
         return;
     }
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
-        impl->begin(seq_id, prompt);
+        impl->begin_request(seq_id, prompt, prompt_copy);
         impl->n_call_begin++;
     }
 }
