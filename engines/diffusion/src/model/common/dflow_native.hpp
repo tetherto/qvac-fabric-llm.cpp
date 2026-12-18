@@ -154,7 +154,7 @@ namespace DFlowNative {
             inputs.emplace_back(t, values);
             return t;
         }
-        std::vector<float> compute(ggml_backend_t backend, ggml_tensor* out) {
+        std::vector<float> compute(ggml_backend_t backend, ggml_tensor* out, const std::function<void(ggml_cgraph*)>& execute = {}) {
             require(out->type == GGML_TYPE_F32, "output must be F32");
             ggml_set_output(out);
             graph = ggml_new_graph_custom(c, 32768, false);
@@ -167,7 +167,10 @@ namespace DFlowNative {
             require(allocation && ggml_gallocr_alloc_graph(allocation, graph), "graph allocation failed");
             for (const auto& in : inputs)
                 ggml_backend_tensor_set(in.first, in.second, 0, ggml_nbytes(in.first));
-            require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "graph execution failed");
+            if (execute)
+                execute(graph);
+            else
+                require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "graph execution failed");
             ggml_backend_synchronize(backend);
             std::vector<float> result(ggml_nelements(out));
             ggml_backend_tensor_get(out, result.data(), 0, result.size() * sizeof(float));

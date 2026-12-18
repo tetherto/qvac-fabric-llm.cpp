@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 #include "model/common/ggml_block.hpp"
 #include "model/common/rope.hpp"
 
@@ -178,7 +179,7 @@ namespace DFlow {
             blocks["mlp.down"]      = std::make_shared<Projection>(4 * config.width, config.width);
         }
 
-        ggml_tensor* forward(ggml_context* c, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* modulation = nullptr, float query_scale = 1.f, ggml_tensor* attention_mask = nullptr) {
+        ggml_tensor* forward(ggml_context* c, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* modulation = nullptr, float query_scale = 1.f, ggml_tensor* attention_mask = nullptr, std::vector<ggml_tensor*>* external_mlps = nullptr) {
             GGML_ASSERT(x->ne[0] == config_.width && x->ne[2] == 1 && x->ne[3] == 1);
             const bool image = modulation != nullptr;
             auto modulate    = [&](ggml_tensor* y, int index) {
@@ -226,8 +227,15 @@ namespace DFlow {
             y = project(c, "attn.proj_out", ggml_reshape_2d(c, y, config_.width, x->ne[1]));
             x = residual(x, norm(c, "attn_norm2", y), 1);
             y = modulate(norm(c, "mlp_norm1", x, image), 2);
-            y = round_bf16(c, ggml_gelu_erf(c, project(c, "mlp.up", y)));
-            y = norm(c, "mlp_norm2", project(c, "mlp.down", y));
+            if (external_mlps) {
+                // Reserve a graph edge for the external MLP and let the allocator track both lifetimes.
+                y = ggml_dup(c, y);
+                external_mlps->push_back(y);
+            } else {
+                y = round_bf16(c, ggml_gelu_erf(c, project(c, "mlp.up", y)));
+                y = project(c, "mlp.down", y);
+            }
+            y = norm(c, "mlp_norm2", y);
             return residual(x, y, 3);
         }
     };
@@ -248,11 +256,11 @@ namespace DFlow {
             return std::static_pointer_cast<Projection>(blocks.at(name))->forward(c, x, backend_);
         }
 
-        ggml_tensor* layers(ggml_context* c, const std::string& stack, int64_t count, ggml_tensor* x, ggml_tensor* time_act, ggml_tensor* pe, float query_scale, ggml_tensor* mask) {
+        ggml_tensor* layers(ggml_context* c, const std::string& stack, int64_t count, ggml_tensor* x, ggml_tensor* time_act, ggml_tensor* pe, float query_scale, ggml_tensor* mask, std::vector<ggml_tensor*>* external_mlps = nullptr) {
             for (int64_t i = 0; i < count; ++i) {
                 auto suffix = std::to_string(i);
                 auto mod    = project(c, stack + "_adaln." + suffix, time_act);
-                x           = std::static_pointer_cast<TransformerBlock>(blocks.at(stack + "_layers." + suffix))->forward(c, x, pe, mod, query_scale, mask);
+                x           = std::static_pointer_cast<TransformerBlock>(blocks.at(stack + "_layers." + suffix))->forward(c, x, pe, mod, query_scale, mask, external_mlps);
             }
             return x;
         }
@@ -289,7 +297,7 @@ namespace DFlow {
         // Latents are channel-contiguous [96, H*W], prepared text is [2304,L].
         // The caller supplies the sinusoidal timestep features and centred PE.
         // Prompt emphasis and stochastic THREE_QUARTER routing are not exposed.
-        ggml_tensor* forward(ggml_context* c, ggml_tensor* latents, ggml_tensor* prepared, ggml_tensor* time_features, ggml_tensor* pe, Path path, float query_scale = 1.f, ggml_tensor* suffix_mask = nullptr, ggml_tensor* base_mask = nullptr) {
+        ggml_tensor* forward(ggml_context* c, ggml_tensor* latents, ggml_tensor* prepared, ggml_tensor* time_features, ggml_tensor* pe, Path path, float query_scale = 1.f, ggml_tensor* suffix_mask = nullptr, ggml_tensor* base_mask = nullptr, std::vector<ggml_tensor*>* prefix_mlps = nullptr) {
             GGML_ASSERT(latents->ne[0] == config_.channels && prepared->ne[0] == config_.width);
             GGML_ASSERT(latents->ne[2] == 1 && prepared->ne[2] == 1);
             const auto length = latents->ne[1] + prepared->ne[1];
@@ -303,7 +311,7 @@ namespace DFlow {
             auto time           = project(c, "time_embed.proj_in", time_features);
             time                = project(c, "time_embed.proj_out", round_bf16(c, ggml_silu(c, time)));
             time                = round_bf16(c, ggml_silu(c, time));
-            auto prefix         = layers(c, "prefix", config_.prefix_depth, x, time, pe, query_scale, base_mask);
+            auto prefix         = layers(c, "prefix", config_.prefix_depth, x, time, pe, query_scale, base_mask, prefix_mlps);
             ggml_tensor* middle = nullptr;
             switch (path) {
                 case Path::Full:

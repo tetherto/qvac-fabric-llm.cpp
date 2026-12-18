@@ -494,7 +494,7 @@ ArgOptions SDContextParams::get_options() {
          &taesd_path},
         {"",
          "--coreml-diffusion",
-         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein) or on Core ML's GPU (Qwen-Image-2.1: every step, or the steps after the first for a --no-prefix export; SD_COREML builds)",
+         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein, DFlow prefix MLPs) or on Core ML's GPU (Qwen-Image-2.1: every step, or the steps after the first for a --no-prefix export; SD_COREML builds)",
          0,
          &coreml_diffusion_path},
         {"",

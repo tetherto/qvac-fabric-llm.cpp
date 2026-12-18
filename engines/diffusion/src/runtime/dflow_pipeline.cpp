@@ -30,7 +30,10 @@ namespace DFlowNative {
         return false;
     }
     Pipeline::Pipeline(const sd_ctx_params_t& p)
-        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), tokenizer_path_(text(p.tokenizer)), vae_path_(text(p.vae_path)) {
+        : model_path_(denoiser_path(p)), encoder_path_(text(p.llm_path)), tokenizer_path_(text(p.tokenizer)), vae_path_(text(p.vae_path)), coreml_path_(text(p.coreml_diffusion_path)) {
+#ifndef SD_USE_COREML
+        require(coreml_path_.empty(), "Core ML prefix models require an SD_COREML build");
+#endif
         require(!encoder_path_.empty() && !tokenizer_path_.empty() && !vae_path_.empty(),
                 "supply --llm TEXT_ENCODER.safetensors, --tokenizer tokenizer.json and --vae DINAC3.safetensors");
         for (const auto& path : {model_path_, encoder_path_, tokenizer_path_, vae_path_})
@@ -129,6 +132,10 @@ namespace DFlowNative {
             conditioning         = denoiser.prepare(conditioning);
             const int length     = conditioning.size() / 2304;
             const auto rotations = position_matrices(width, height, length);
+#ifdef SD_USE_COREML
+            if (!coreml_path_.empty())
+                denoiser.enable_coreml(coreml_path_, tokens + length);
+#endif
             std::vector<ggml_fp16_t> register_bias(tokens + length, ggml_fp32_to_fp16(0.f)), empty_bias;
             std::fill(register_bias.end() - 3, register_bias.end(), ggml_fp32_to_fp16(-3.f));
             const int register_stop      = int(std::floor(.3 * double(s.sample_steps - 1) + .5));

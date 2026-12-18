@@ -2,6 +2,9 @@
 #define __SD_MODEL_DIFFUSION_DFLOW_NATIVE_HPP__
 #include "model/common/dflow_native.hpp"
 #include "model/diffusion/dflow.hpp"
+#ifdef SD_USE_COREML
+#include "dflow_coreml.h"
+#endif
 
 namespace DFlowNative {
     inline std::vector<float> position_matrices(int width, int height, int text_length) {
@@ -32,6 +35,9 @@ namespace DFlowNative {
     class Denoiser {
         Weights weights_;
         std::unique_ptr<DFlow::Model> model_;
+#ifdef SD_USE_COREML
+        std::shared_ptr<CoreMLPrefix> prefix_;
+#endif
 
     public:
         Denoiser(ggml_backend_t backend, const std::string& path) : weights_(backend) {
@@ -41,6 +47,11 @@ namespace DFlowNative {
                 model_->get_param_tensors(parameters, "denoiser");
             });
         }
+#ifdef SD_USE_COREML
+        void enable_coreml(const std::string& path, int64_t tokens) {
+            prefix_ = load_prefix(path, weights_.backend, tokens);
+        }
+#endif
         std::vector<float> prepare(const std::vector<float>& text) {
             require(text.size() % 2304 == 0 && !text.empty() && text.size() / 2304 < 8191, "invalid conditioning dimensions");
             const int64_t length = text.size() / 2304;
@@ -75,8 +86,17 @@ namespace DFlowNative {
                 auto row = graph.input({image + length}, register_bias.data(), GGML_TYPE_F16);
                 mask = ggml_repeat_4d(c, row, image + length, padded, 1, 1);
             }
-            auto out  = model_->forward(c, x, tx, t, pe, drop ? DFlow::Path::Drop : DFlow::Path::Full, query_scale, nullptr, mask);
-            return graph.compute(weights_.backend, out);
+            const auto path = drop ? DFlow::Path::Drop : DFlow::Path::Full;
+#ifdef SD_USE_COREML
+            if (prefix_) {
+                std::vector<ggml_tensor*> mlps;
+                auto out = model_->forward(c, x, tx, t, pe, path, query_scale, nullptr, mask, &mlps);
+                return graph.compute(weights_.backend, out, [&](ggml_cgraph* g) {
+                    compute_prefix(*prefix_, weights_.backend, g, mlps);
+                });
+            }
+#endif
+            return graph.compute(weights_.backend, model_->forward(c, x, tx, t, pe, path, query_scale, nullptr, mask));
         }
     };
 }

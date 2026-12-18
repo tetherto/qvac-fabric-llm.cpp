@@ -12,7 +12,7 @@ class StableDiffusionGGML;
 
 namespace DFlowNative {
     class Pipeline {
-        std::string model_path_, encoder_path_, tokenizer_path_, vae_path_;
+        std::string model_path_, encoder_path_, tokenizer_path_, vae_path_, coreml_path_;
 
     public:
         static bool matches(const sd_ctx_params_t& params);
