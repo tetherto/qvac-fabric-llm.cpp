@@ -45,6 +45,42 @@ static std::vector<int32_t> sample_greedy(mtmd_context * ctx, uint32_t seed, std
     return {out.codes, out.codes + out.n_codes};
 }
 
+static bool test_cdf_draw(ggml_backend_dev_t device) {
+    constexpr int capacity = 16;
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
+    if (!backend) {
+        return false;
+    }
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * capacity + ggml_graph_overhead_custom(capacity, false),
+                                    nullptr, true}));
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    const std::array<float, 5> probs = {0.0f, 0.25f, 0.0f, 0.5f, 0.25f};
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, probs.size());
+    auto * draw = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+    auto * diff = ggml_sub(ctx.get(), ggml_cumsum(ctx.get(), input), draw);
+    auto * above = ggml_sum(ctx.get(), ggml_step(ctx.get(), diff));
+    auto * scaled = ggml_scale_bias(ctx.get(), above, -1.0f, (float) probs.size());
+    auto * index = ggml_cast(ctx.get(), ggml_clamp(ctx.get(), scaled, 0.0f, (float) probs.size() - 1), GGML_TYPE_I32);
+    ggml_build_forward_expand(graph, index);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_tensor_set(input, probs.data(), 0, sizeof(probs));
+    for (const float value : {0.0f, 0.125f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+        ggml_backend_tensor_set(draw, &value, 0, sizeof(value));
+        if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        int32_t result = -1;
+        ggml_backend_tensor_get(index, &result, 0, sizeof(result));
+        if (result != (value < 0.25f ? 1 : value < 0.75f ? 3 : 4)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_greedy_sampling(mtmd_context * ctx, int n_embd) {
     std::vector<float> hidden(n_embd, 0.125f);
     const auto codes = sample_greedy(ctx, 17, hidden);
@@ -342,6 +378,14 @@ int main() {
 
     ggml_backend_load_all();
     llama_backend_init();
+    if (const auto * name = std::getenv("QWEN3_TTS_TEST_DEVICE")) {
+        auto * device = ggml_backend_dev_by_name(name);
+        if (device && std::string_view(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device))) == "CUDA" &&
+                !test_cdf_draw(device)) {
+            std::fprintf(stderr, "Qwen3-TTS CUDA sampling chose the wrong CDF interval\n");
+            return 1;
+        }
+    }
     if (!test_memory_estimate(mmproj_path)) {
         std::fprintf(stderr, "Qwen3-TTS memory estimate did not cover the shared peak and cached predictor\n");
         return 1;

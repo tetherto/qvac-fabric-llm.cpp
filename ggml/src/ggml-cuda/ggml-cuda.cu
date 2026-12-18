@@ -5972,6 +5972,39 @@ static int ggml_cuda_try_fuse_mlp_bf16(ggml_backend_cuda_context *         cuda_
                                        ggml_cuda_cutlass_activation_plan & activation_plan);
 
 // try and fuse nodes and return the number of nodes to skip
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int cdf_block_size = 256;
+static constexpr int cdf_draw_ops = 6;
+
+static __global__ void cdf_draw(const float * cdf, const float * draw, int n, int32_t * index) {
+    // The barrier also protects inputs whose storage the allocator reuses for the index.
+    const int i = threadIdx.x;
+    const int above = __syncthreads_count(i < n && cdf[i] - draw[0] > 0.0f);
+    if (i == 0) {
+        index[0] = min(n - above, n - 1);
+    }
+}
+
+static bool ggml_cuda_match_cdf_draw(const ggml_cgraph * graph, int i) {
+    if (!ggml_can_fuse_subgraph(graph, i, { GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_SUM,
+                                            GGML_OP_SCALE, GGML_OP_CLAMP, GGML_OP_CPY }, { i + cdf_draw_ops - 1 }) ||
+        !ggml_check_edges(graph, i, { {1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4} })) {
+        return false;
+    }
+    const auto nodes = graph->nodes + i;
+    const auto * cdf = nodes[0]->src[0];
+    const auto * draw = nodes[0]->src[1];
+    const auto * index = nodes[5];
+    const int64_t n = ggml_nelements(cdf);
+    return n > 0 && n <= cdf_block_size && cdf->op == GGML_OP_CUMSUM && ggml_is_vector(cdf) &&
+           ggml_is_contiguous(cdf) && cdf->type == GGML_TYPE_F32 && ggml_is_scalar(draw) &&
+           draw->type == GGML_TYPE_F32 && ggml_get_unary_op(nodes[1]) == GGML_UNARY_OP_STEP &&
+           ggml_get_op_params_f32(nodes[3], 0) == -1.0f && ggml_get_op_params_f32(nodes[3], 1) == (float) n &&
+           ggml_get_op_params_f32(nodes[4], 0) == 0.0f && ggml_get_op_params_f32(nodes[4], 1) == (float) (n - 1) &&
+           index->type == GGML_TYPE_I32 && index->src[1] == index;
+}
+#endif
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                               ggml_cgraph *                       cgraph,
                               int                                 i,
@@ -5988,6 +6021,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
         if (skipped) {
             return skipped;
         }
+    }
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_SUB && ggml_cuda_match_cdf_draw(cgraph, i)) {
+        const auto * cdf = node->src[0];
+        auto * index = cgraph->nodes[i + cdf_draw_ops - 1];
+        cdf_draw<<<1, cdf_block_size, 0, cuda_ctx->stream()>>>(
+            (const float *) cdf->data, (const float *) node->src[1]->data, (int) ggml_nelements(cdf), (int32_t *) index->data);
+        return cdf_draw_ops - 1;
     }
 #endif
 
