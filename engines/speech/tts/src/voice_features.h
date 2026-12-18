@@ -102,12 +102,15 @@ public:
     int  target_rate() const { return target_sr_; }   // resolved (== native when passthrough)
 
 private:
+    std::vector<float> emit_until(std::size_t end);
+
     int                native_sr_;
     int                target_sr_;
     bool               passthrough_;
     int                taps_half_;   // mirrors resample_sinc's window half-width
     std::vector<float> native_;      // every native sample seen so far
     std::size_t        emitted_ = 0; // output samples already returned
+    std::vector<std::vector<float>> rows_; // resampling coefficients, one row per fraction
 };
 
 // -----------------------------------------------------------------------------
