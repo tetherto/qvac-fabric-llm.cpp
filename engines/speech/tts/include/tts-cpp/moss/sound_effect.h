@@ -45,7 +45,7 @@ struct SoundEffectResult {
     std::string dit_backend;
     std::string vae_backend;
     // The VAE decoded on ggml only because its Core ML model was not ready
-    // when the request started.
+    // when the decode started.
     bool coreml_pending = false;
 };
 

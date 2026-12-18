@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace parakeet::moss {
@@ -178,6 +179,22 @@ bool apply_coreml(FitResult & result, const TranscribeOptions & options, const d
     return true;
 }
 
+// The memory budget the host assessed fit with: a Core ML option, so only a
+// Core ML build on a device that shares host memory applies it. It caps the
+// free memory both verdicts compare with and never raises it.
+std::optional<uint64_t> coreml_budget(const TranscribeOptions & options, const FitResult & result) {
+#ifdef PARAKEET_USE_COREML
+    if (options.coreml.memory_budget_bytes.has_value() && *options.coreml.memory_budget_bytes >= 0 &&
+        result.device_shares_host_memory) {
+        return (uint64_t) *options.coreml.memory_budget_bytes;
+    }
+#else
+    (void) options;
+    (void) result;
+#endif
+    return std::nullopt;
+}
+
 } // namespace
 
 FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest & request,
@@ -217,16 +234,12 @@ FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest 
         }
         result = model.measure_weights();
         result.model_type = "moss-transcribe";
-        // A budget the host assessed fit with replaces the device's free
-        // memory reading in both verdicts, as the engine's memory-degrade
-        // compares against it.
-        const bool budgeted = options.coreml.memory_budget_bytes.has_value() &&
-            *options.coreml.memory_budget_bytes >= 0;
-        if (budgeted) result.device_free_bytes = (uint64_t) *options.coreml.memory_budget_bytes;
+        const std::optional<uint64_t> budget = coreml_budget(options, result);
+        if (budget) result.device_free_bytes = std::min(result.device_free_bytes, *budget);
         measure_workload(result, model, tokenizer, workload);
         const uint64_t ggml_host_bytes = result.host_bytes;
         if (!apply_coreml(result, options, model)) return result;
-        detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes, budgeted);
+        detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes, budget);
     } catch (const std::exception & error) {
         const std::string message = error.what();
         result.reason = message.find("no compute backend") != std::string::npos ? "no-backend-device"

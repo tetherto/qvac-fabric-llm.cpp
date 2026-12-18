@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -221,9 +222,6 @@ static ggml_type cosyvoice_cpu_weight_type(const ggml_tensor * tensor, ggml_back
     return tensor->type;
 }
 
-// Shared body of cosyvoice_load_gguf and cosyvoice_load_gguf_metadata_only.
-// When `measure` is non-null the load is metadata-only: the buffers the real
-// path allocates are sized instead, and no tensor data leaves the disk.
 // One open of a GGUF for a load (POSIX): the metadata, the mapping and the
 // streamed weights read through this descriptor. Empty path (measure mode)
 // or a failed open: every read goes by path, as before.
@@ -245,18 +243,27 @@ struct cosyvoice_gguf_file {
     cosyvoice_gguf_file(const cosyvoice_gguf_file &) = delete;
     cosyvoice_gguf_file & operator=(const cosyvoice_gguf_file &) = delete;
 
+    // A failure to reach the open descriptor throws with its cause; nullptr
+    // means the file could not be parsed as a GGUF.
     gguf_context * init(const std::string & path, gguf_init_params gp) const {
 #ifndef _WIN32
         if (fd >= 0) {
+            const auto unreadable = [&](const char * call) {
+                return std::runtime_error("cosyvoice: cannot read " + path + " through its open descriptor (" + call +
+                                          ": " + std::strerror(errno) + ")");
+            };
             const int d = ::dup(fd);
-            FILE * f = d >= 0 ? ::fdopen(d, "rb") : nullptr;
+            if (d < 0) throw unreadable("dup");
+            FILE * f = ::fdopen(d, "rb");
             if (!f) {
-                if (d >= 0) ::close(d);
-                return nullptr;
+                const auto error = unreadable("fdopen");
+                ::close(d);
+                throw error;
             }
             if (std::fseek(f, 0, SEEK_SET) != 0) {
+                const auto error = unreadable("fseek");
                 std::fclose(f);
-                return nullptr;
+                throw error;
             }
             gguf_context * g = gguf_init_from_file_ptr(f, gp);
             std::fclose(f);
@@ -283,6 +290,9 @@ struct cosyvoice_gguf_file {
 };
 }  // namespace
 
+// Shared body of cosyvoice_load_gguf and cosyvoice_load_gguf_metadata_only.
+// When `measure` is non-null the load is metadata-only: the buffers the real
+// path allocates are sized instead, and no tensor data leaves the disk.
 static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend_t backend,
                                           cosyvoice_fit_load_measure * measure,
                                           const std::function<void(int fd)> & on_open = {}) {

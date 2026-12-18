@@ -88,10 +88,12 @@ void report_timings(const TranscribeResult & result, size_t samples, int sample_
         result.coreml_pending ? ", Core ML encoder still loading" : "", result.prefill_ms, result.decode_ms);
 }
 
-// Where the encoder runs when the model has loaded. The Core ML sidecar
-// loads in the background, so the first windows can run on ggml.
+// Where the encoder runs when the model has loaded. A Core ML sidecar that is
+// still generated or loaded in the background leaves the first windows on
+// ggml; without one every window stays there.
 const char * encoder_placement(const TranscribeEngine & engine) {
-    return engine.encoder_on_coreml() ? "Core ML sidecar" : "ggml (until a Core ML sidecar is ready)";
+    if (engine.encoder_on_coreml()) return "Core ML sidecar";
+    return engine.encoder_coreml_pending() ? "ggml (until a Core ML sidecar is ready)" : "ggml";
 }
 
 bool write_status(const std::string & path, const std::string & json) {
