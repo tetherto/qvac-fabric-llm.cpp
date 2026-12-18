@@ -5575,6 +5575,53 @@ struct test_rms_norm_mul_gate : public test_case {
     }
 };
 
+// the gated norm silu(z)*(norm(x)*w) with the weight or the gate taken from the chain itself: the fused kernel reads w
+// and z from memory but never writes the norm or the weighted norm, so it must not take these graphs
+struct test_rms_norm_mul_gate_self : public test_case {
+    enum alias_t { W_NORM, Z_NORM, Z_MUL, N_ALIAS };
+
+    const std::array<int64_t, 4> ne;
+    const int alias;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_GATE_SELF";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, alias);
+    }
+
+    test_rms_norm_mul_gate_self(std::array<int64_t, 4> ne = {128, 48, 1, 1}, int alias = Z_NORM)
+        : ne(ne), alias(alias) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x");
+
+        ggml_tensor * n = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * w = n;
+        if (alias != W_NORM) {
+            w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+            ggml_set_name(w, "w");
+        }
+
+        ggml_tensor * y = ggml_mul(ctx, n, w);
+        ggml_tensor * z = alias == Z_MUL ? y : n;
+        if (alias == W_NORM) {
+            z = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+            ggml_set_name(z, "z");
+        }
+
+        ggml_tensor * out = ggml_mul(ctx, y, ggml_silu(ctx, z));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -5673,6 +5720,39 @@ struct test_add_add_alias : public test_add_add {
     }
 
     bool expect_fusion() override { return metal_label; }
+};
+
+// ADD chain whose second ADD reads the first ADD as both operands: y = x + b, out = (y + y) + c. the fused chain
+// reads every src1 from memory but never writes y, so it must not take the first ADD
+struct test_add_chain_self : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_CHAIN_SELF";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VAR_TO_STR(ne);
+    }
+
+    test_add_chain_self(std::array<int64_t, 4> ne = {64, 5, 4, 3})
+        : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // full-shape addends, so that every src1 of the chain has the same layout
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * c = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x"); ggml_set_name(b, "b"); ggml_set_name(c, "c");
+
+        ggml_tensor * y   = ggml_add(ctx, x, b);
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, y, y), c);
+        ggml_set_name(out, "out");
+        return out;
+    }
 };
 
 // GGML_OP_ADD + GGML_OP_RMS_NORM (fused operation)
@@ -20417,7 +20497,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (uint32_t n : { 64, 1025 }) {
             test_cases.emplace_back(new test_ada_layer_norm({ n, 5, 4, 3 }, 1e-5f, rms));
         }
-        // a wide row and an odd row count, closer to a DiT block than the small cases
+        // 64 and 1536 are multiples of 4 (float4 kernel), 1025 is not (scalar kernel); 1536 x 41 adds a wide row and an
+        // odd row count, closer to a DiT block than the small cases
         test_cases.emplace_back(new test_ada_layer_norm({ 1536, 41, 1, 1 }, 1e-6f, rms));
     }
     for (bool bias : { false, true }) {
@@ -20509,6 +20590,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_add_add_alias({ n, 5, 4, 3 }, alias_input));
         }
     }
+    test_cases.emplace_back(new test_add_chain_self());
 
     for (std::array<int64_t, 4> ne : std::vector<std::array<int64_t, 4>>{ { 128, 16, 1, 1 }, { 128, 16, 7, 1 }, { 1025, 5, 4, 3 } }) {
         test_cases.emplace_back(new test_rms_norm_scale(ne, 1e-6f/ne[0], 1.0f/sqrtf((float) ne[0])));
@@ -20521,6 +20603,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, true));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, false, 1, 0));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 2, 1 }, false, 0, 1));
+    for (int alias = 0; alias < test_rms_norm_mul_gate_self::N_ALIAS; alias++) {
+        test_cases.emplace_back(new test_rms_norm_mul_gate_self({ 128, 48, 1, 1 }, alias));
+    }
 
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));
