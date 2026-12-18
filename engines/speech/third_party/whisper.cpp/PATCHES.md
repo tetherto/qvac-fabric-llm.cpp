@@ -85,3 +85,4 @@ See `docs/UPSTREAM-SYNC.md`. Short version: `git subtree pull
 (expected only in the files above), re-verify this manifest, run the full CI
 matrix. If a repository squash merge removed the subtree ancestry, use the
 runbook's release-to-release three-way patch fallback (used for v1.9.4).
+| `src/whisper.cpp` | check the scheduler before use | the fabric `ggml_backend_sched_new` returns NULL when its host arrays cannot be allocated (it aborted inside `ggml_init` before); `whisper_sched_graph_init` and `whisper_sched_graph_measure` now log and return false, which their callers already handle as a failed init or measurement |
