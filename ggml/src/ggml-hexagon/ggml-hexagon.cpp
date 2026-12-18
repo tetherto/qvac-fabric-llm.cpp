@@ -830,6 +830,28 @@ static void ggml_hexagon_pack_streamed_expert(ggml_tensor * tensor, const void *
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
 
+static bool ggml_backend_hexagon_stream_pack_range_v1(
+        ggml_backend_t backend, const ggml_tensor * op, const ggml_tensor * src, ggml_tensor * dst,
+        size_t offset, size_t size) {
+    if (!dst || !src->data || !dst->data || !dst->buffer || ggml_is_view(dst) ||
+            !ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) ||
+            !ggml_backend_buffer_is_hexagon(dst->buffer) || ggml_backend_buft_is_host(dst->buffer->buft) ||
+            ggml_backend_buffer_get_usage(dst->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !ggml_are_same_layout(src, dst) || ggml_is_view(src) || !ggml_hexagon_is_streamable_expert(src) ||
+            !htp_can_store_tiled(src) || htp_needs_canonical_tail(src->type) ||
+            size == 0 || offset > ggml_nbytes(src) || size > ggml_nbytes(src) - offset ||
+            !ggml_hexagon_is_expert_slice(dst, offset, size)) {
+        return false;
+    }
+    // The reader publishes complete expert matrices in order. Only publish
+    // the tiled flag after the last range, before the next graph submission.
+    ggml_hexagon_set_tiled(dst, static_cast<const uint8_t *>(src->data) + offset, offset, size);
+    if (offset + size == ggml_nbytes(src)) {
+        ggml_hexagon_tensor_set_flags(dst, HTP_TENSOR_TILED);
+    }
+    return true;
+}
+
 static bool ggml_backend_hexagon_stream_pack_v1(
         ggml_backend_t backend, const ggml_tensor * op, const ggml_tensor * src, ggml_tensor * dst) {
     if (!ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) || ggml_is_view(src) ||
@@ -3970,6 +3992,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
         const char * enabled = getenv("GGML_HEXAGON_STREAM_OVERLAP");
         return opt_stream_experts_min_tokens > 0 && opt_rt_repack != 0 && enabled && strcmp(enabled, "1") == 0
             ? (void *) ggml_backend_hexagon_stream_pack_v1 : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_stream_pack_range_v1") == 0) {
+        return (void *) ggml_backend_hexagon_stream_pack_range_v1;
     }
     if (strcmp(name, "ggml_backend_hexagon_stream_submit_v1") == 0) {
         static const auto submit = +[](ggml_backend_t backend) {

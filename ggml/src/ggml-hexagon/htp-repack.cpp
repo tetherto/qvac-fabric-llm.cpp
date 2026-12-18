@@ -1750,6 +1750,45 @@ static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset,
 #define IQ2_XXS_QS_PL_BYTES 256
 #define IQ2_XXS_D_PER_KT    4
 
+// Each 32 x 256 block has eight 264-byte tiles. Move four full
+// rows at once and store the scales as one group of four.
+#if defined(__aarch64__)
+static void iq2_stream_tiles(ggml_tensor * t, const void * data, size_t size) {
+    constexpr int stride = HTP_TENSOR_TILE_SIZE_IQ2_XXS;
+    static_assert(sizeof(block_iq2_xxs) == 66 && stride == 264, "unexpected IQ2 layout");
+    const int blocks = t->ne[0] / QK_K;
+    const int count = int((t->ne[1] / 32) * t->ne[2] * t->ne[3]);
+    repack_parallel_for_ct(size, count, [&](int first, int end) {
+        for (int ct = first; ct < end; ++ct) {
+            for (int b = 0; b < blocks; ++b) {
+                const auto * src = (const block_iq2_xxs *)data + (size_t)ct * 32 * blocks + b;
+                auto * dst = (uint8_t *) t->data + ((size_t)ct * blocks + b) * 8 * stride;
+                for (int r = 0; r < 32; r += 4) {
+                    const auto * a = src + r * blocks;
+                    const auto * c = a + blocks;
+                    const auto * e = c + blocks;
+                    const auto * f = e + blocks;
+                    const uint16_t scale[4] = {a->d,c->d,e->d,f->d};
+                    memcpy(dst + (r/4)*stride + 256,scale,sizeof(scale));
+                    #pragma clang loop unroll(full)
+                    for (int k = 0; k < 8; k += 2) {
+                        auto x0 = vld1q_u16(a->qs + 4*k);
+                        auto x1 = vld1q_u16(c->qs + 4*k);
+                        auto x2 = vld1q_u16(e->qs + 4*k);
+                        auto x3 = vld1q_u16(f->qs + 4*k);
+                        auto * out = dst + k*stride + 8*r;
+                        vst1q_u16((uint16_t *) out, vcombine_u16(vget_low_u16(x0),vget_low_u16(x1)));
+                        vst1q_u16((uint16_t *)(out+16), vcombine_u16(vget_low_u16(x2),vget_low_u16(x3)));
+                        vst1q_u16((uint16_t *)(out+stride), vcombine_u16(vget_high_u16(x0),vget_high_u16(x1)));
+                        vst1q_u16((uint16_t *)(out+stride+16), vcombine_u16(vget_high_u16(x2),vget_high_u16(x3)));
+                    }
+                }
+            }
+        }
+    });
+}
+#endif
+
 static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     static const bool tile_major = [] {
         const char * value = std::getenv("GGML_HEXAGON_IQ2_TILE_MAJOR");
@@ -1764,6 +1803,15 @@ static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offs
         }
     };
     if (tile_major) {
+#if defined(__aarch64__)
+        if (offset==0 && t->ne[0]%QK_K==0 && t->ne[1]%32==0 &&
+            t->ne[2]>1 && t->ne[3]==1 && size==ggml_nbytes(t) &&
+            (uint64_t)t->ne[2] <= INT32_MAX && t->ne[1]/32 <= INT32_MAX/t->ne[2] &&
+            (t->ne[0]==512 || t->ne[0]==2048)) {
+            iq2_stream_tiles(t,data,size);
+            return;
+        }
+#endif
         repack_kquant_to_tiled_grid<block_iq2_xxs, true>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS, pack_tile);
     } else {
         repack_kquant_to_tiled_grid<block_iq2_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS, pack_tile);

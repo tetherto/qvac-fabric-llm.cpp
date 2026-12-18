@@ -1019,7 +1019,7 @@ void llama_context::sched_new(const sched_params & params) {
     }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-    ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache);
+    ggml_backend_sched_set_stream_pack(sched.get(), !moe_cache || std::getenv("GGML_HEXAGON_STREAM_FILE"));
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_weights(sched.get(), cparams.prefetch_weights);
 
