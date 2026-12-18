@@ -1273,6 +1273,8 @@ protected:
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
+        // a hyper-connected target's streams as the draft was trained on them (stream mean or the next layer's mix)
+        llama_set_embeddings_layer_inp_mix(ctx_tgt, llama_model_target_hidden_next_mix(model_dft));
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             set_prompt_end(seq_id, -1);
         }

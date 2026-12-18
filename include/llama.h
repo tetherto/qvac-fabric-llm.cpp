@@ -707,6 +707,10 @@ extern "C" {
     // returns the number of extracted layers from target model
     LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
 
+    // a DFlash draft of a hyper-connected target (qwen4exp) that reads at each target layer id the mix of the streams
+    // that layer's mixer reads, instead of the mean of the streams (see llama_set_embeddings_layer_inp_mix)
+    LLAMA_API bool llama_model_target_hidden_next_mix(const struct llama_model * model);
+
     //
     // Adapters
     //
@@ -1210,6 +1214,10 @@ extern "C" {
 
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+    // Hyper-connected models (qwen4exp): output as a layer's input the mix of the residual streams its mixer reads
+    // (true) instead of the mean of the streams (false, default)
+    LLAMA_API void llama_set_embeddings_layer_inp_mix(struct llama_context * ctx, bool value);
 
     // Output the layer input rows of each ubatch only from its first row at a position >= pos_min of the row's sequence (-1 = all rows)
     // The skipped rows keep stale data and must not be read

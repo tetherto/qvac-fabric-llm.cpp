@@ -6,6 +6,7 @@ import gguf
 import pytest
 import torch
 
+from conversion.base import ModelBase
 from conversion.qwen import DFlashModel, DSparkModel, Qwen3Model
 
 
@@ -57,11 +58,61 @@ def test_dflash_target_mrope_sections(tmp_path, monkeypatch, target_config, uses
     model: Any = object.__new__(DFlashModel)
     model.target_model_dir = tmp_path
     model.hparams = {"head_dim": 8}
+    model.rope_parameters = {}  # set_gguf_parameters reads it since upstream #29650
     model.gguf_writer = Writer()
 
     model.set_gguf_parameters()
 
     assert model.gguf_writer.sections == ([[4, 0, 0, 0]] if uses_mrope else [])
+
+
+@pytest.mark.parametrize("dflash_config, target_arch, expected", (
+    ({}, "Qwen4MoeForCausalLM", "next_layer_mix"),
+    ({}, "Qwen4ForConditionalGeneration", "next_layer_mix"),
+    ({"target_hidden_reduction": "stream_mean"}, "Qwen4MoeForCausalLM", "stream_mean"),
+    ({"target_hidden_reduction": "next_layer_mix"}, "Qwen3ForCausalLM", "next_layer_mix"),
+    ({}, "Qwen3ForCausalLM", None),
+    ({"target_hidden_reduction": "none"}, "Qwen3ForCausalLM", ValueError),
+))
+def test_dflash_target_hidden_reduction(tmp_path, monkeypatch, dflash_config, target_arch, expected):
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [target_arch]}), encoding="utf-8")
+    monkeypatch.setattr(Qwen3Model, "set_gguf_parameters", lambda _self: None)
+    loads = []
+    load_hparams = ModelBase.load_hparams
+
+    def counted_load_hparams(*args, **kwargs):
+        loads.append(args)
+        return load_hparams(*args, **kwargs)
+
+    monkeypatch.setattr(ModelBase, "load_hparams", staticmethod(counted_load_hparams))
+
+    class Writer:
+        def __init__(self):
+            self.reductions = []
+
+        def add_block_size(self, _size):
+            pass
+
+        def add_rope_dimension_sections(self, _sections):
+            pass
+
+        def add_target_hidden_reduction(self, value):
+            self.reductions.append(value)
+
+    model: Any = object.__new__(DFlashModel)
+    model.target_model_dir = tmp_path
+    model.hparams = {"head_dim": 8, "dflash_config": dflash_config}
+    model.rope_parameters = {}
+    model.gguf_writer = Writer()
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="target_hidden_reduction"):
+            model.set_gguf_parameters()
+    else:
+        model.set_gguf_parameters()
+        assert model.gguf_writer.reductions == ([expected] if expected else [])
+    # the target's config is read once, for the embedding scale and the reduction
+    assert len(loads) == 1
 
 
 DSPINE_LAYERS = 5

@@ -142,7 +142,8 @@ static void add_d2t(ggml_context * ctx, gguf_context * gguf, bool tensor_backed)
     gguf_add_tensor(gguf, d2t);
 }
 
-static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_target_layers = 1) {
+static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_target_layers = 1,
+        const char * target_hidden_reduction = nullptr) {
     std::vector<tensor_info> tensors(std::begin(BASE_TENSORS), std::end(BASE_TENSORS));
     if (kind == case_type::dspark) {
         tensors.insert(tensors.end(), std::begin(DSPARK_TENSORS), std::end(DSPARK_TENSORS));
@@ -183,6 +184,9 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
     gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), n_target_layers);
 
     gguf_set_val_u32(gguf, "dflash.block_size", 4);
+    if (target_hidden_reduction != nullptr) {
+        gguf_set_val_str(gguf, "dflash.target_hidden_reduction", target_hidden_reduction);
+    }
     if (kind == case_type::sliding_window || kind == case_type::full_attention_window) {
         const bool is_swa = kind == case_type::sliding_window;
         gguf_set_val_u32(gguf, "dflash.attention.sliding_window", N_SWA);
@@ -553,6 +557,39 @@ static bool check_rejected_draft_vocab() {
     return ok;
 }
 
+// dflash.target_hidden_reduction picks the rows of a hyper-connected target the draft reads: next_layer_mix the mix of
+// the streams each tapped layer's mixer reads, stream_mean and a draft without the key their mean; other values reject
+static bool check_target_hidden_reduction() {
+    const struct {
+        const char * value; // nullptr: no key
+        bool         loads;
+        bool         next_mix;
+    } cases[] = {
+        { "next_layer_mix", true,  true  },
+        { "stream_mean",    true,  false },
+        { nullptr,          true,  false },
+        { "none",           false, false },
+    };
+    bool ok = true;
+    for (const auto & test : cases) {
+        if (!write_model(case_type::legacy, false, 1, test.value)) {
+            return false;
+        }
+        llama_model_params params = llama_model_default_params();
+        params.no_alloc = true;
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model * model = llama_model_load_from_file(PATH, params);
+        const bool next_mix = model && llama_model_target_hidden_next_mix(model);
+        if ((model != nullptr) != test.loads || next_mix != test.next_mix) {
+            fprintf(stderr, "  target_hidden_reduction %s: %s\n", test.value ? test.value : "(no key)",
+                    !model ? "rejected" : next_mix ? "loaded, next layer mix" : "loaded, stream mean");
+            ok = false;
+        }
+        llama_model_free(model);
+    }
+    return ok;
+}
+
 int main() {
     llama_backend_init();
     const struct {
@@ -620,6 +657,11 @@ int main() {
     }
     if (!check_fused_encoder()) {
         fprintf(stderr, "FAIL: an injection batch at the encoder input width was not encoded by fc and the encoder norm\n");
+        ++failures;
+    }
+    if (!check_target_hidden_reduction()) {
+        fprintf(stderr, "FAIL: dflash.target_hidden_reduction: next_layer_mix must read the next layer's stream mix, "
+                "stream_mean and no key the stream mean, and any other value must reject the draft\n");
         ++failures;
     }
     std::remove(PATH);

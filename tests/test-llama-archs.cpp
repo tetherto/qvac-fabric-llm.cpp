@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <regex>
@@ -210,6 +211,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
+    LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
@@ -1076,6 +1078,58 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
+// speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
+// the logits of the token must match a decode without drafts
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens    = tokens.size();
+    const uint32_t n_draft_max = 2;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_rs_seq        = n_draft_max;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    common_batch batch(lctx.get());
+    for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+        batch.add(tokens[pos], pos, 0, false);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+
+    std::vector<float> logits;
+    std::vector<float> ref;
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+        batch.clear();
+        batch.add(tokens[pos], pos, 0, true);
+        const uint32_t n_draft = pos % (n_draft_max + 1);
+        for (uint32_t i = 1; i <= n_draft; i++) {
+            batch.add((tokens[pos] + i) % n_vocab, pos + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+            throw std::runtime_error("failed to reject the drafts");
+        }
+    }
+
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1849,6 +1903,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        // the k-pool layout is updated in place when drafts are rejected
+                        // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_rollback <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
                         }
                     }
 
@@ -3122,6 +3188,82 @@ static int test_glm5_kpool_sequences() {
         }
     }
 
+    // Prefix reuse vs a full rebuild: a context that keeps its k-pool layout across an edit (kpool 4 here) must decode
+    // like a fresh context restored from its state, which groups every sequence again and re-pools every row. The
+    // recurrent state refuses suffix edits past its rollback depth: check_draft_rollback covers the suffix ones
+    {
+        struct edit_case {
+            const char * name;
+            std::function<void(llama_memory_t)> edit;
+            std::vector<test_token> next; // one token per sequence, decoded after the edit
+        };
+        const llama_pos n_prefix = 37;
+        const llama_pos n_shared = 16;
+        const std::vector<edit_case> cases = {
+            { "interior from a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 24, 26)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior across a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 15, 18)); },
+              { { 90, n_prefix, {0} } } },
+            { "interior up to a pool boundary", [](llama_memory_t mem) { GGML_ASSERT(llama_memory_seq_rm(mem, 0, 26, 28)); },
+              { { 90, n_prefix, {0} } } },
+            { "shift up", [](llama_memory_t mem) { llama_memory_seq_add(mem, 0, 21, -1, 3); },
+              { { 90, n_prefix + 3, {0} } } },
+            { "shift down", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 0, 10, 14));
+                  llama_memory_seq_add(mem, 0, 14, -1, -4);
+              }, { { 90, n_prefix - 4, {0} } } },
+            { "three sequences", [](llama_memory_t mem) {
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 1, 22, 27));
+                  llama_memory_seq_add(mem, 1, 27, -1, -2);
+                  GGML_ASSERT(llama_memory_seq_rm(mem, 2, 29, 31));
+              }, { { 90, n_prefix, {0} }, { 91, n_prefix - 2, {1} }, { 92, n_prefix, {2} } } },
+        };
+
+        // logits of every token of the batch
+        auto decode_all = [n_vocab](llama_context * ctx, const std::vector<test_token> & entries) {
+            common_batch batch(ctx);
+            for (const auto & e : entries) {
+                batch.add(e.token, e.pos, e.seq_ids, true);
+            }
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            std::vector<float> res;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const float * logits = llama_get_logits_ith(ctx, (int32_t) i);
+                res.insert(res.end(), logits, logits + n_vocab);
+            }
+            return res;
+        };
+
+        for (const auto & c : cases) {
+            auto ctx = new_ctx(3);
+            run(ctx.get(), 0, n_shared, {0, 1, 2}, 10);
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                run(ctx.get(), n_shared, n_prefix, {s}, 20 + 10*s);
+            }
+            c.edit(llama_get_memory(ctx.get()));
+
+            std::vector<uint8_t> state(llama_state_get_size(ctx.get()));
+            GGML_ASSERT(llama_state_get_data(ctx.get(), state.data(), state.size()) == state.size());
+            auto ref = new_ctx(3);
+            GGML_ASSERT(llama_state_set_data(ref.get(), state.data(), state.size()) == state.size());
+
+            std::string what = std::string("prefix reuse, ") + c.name;
+            const auto logits = decode_all(ctx.get(), c.next);
+            const auto scores = visible_scores();
+            ok &= check_close(decode_all(ref.get(), c.next), logits, (what + ": logits").c_str());
+            ok &= check(visible_scores().size() == scores.size() && nmse(visible_scores(), scores) < 1e-6, (what + ": scores").c_str());
+
+            // and the append after it
+            std::vector<test_token> next2 = c.next;
+            for (auto & e : next2) {
+                e.token += 5;
+                e.pos   += 1;
+            }
+            const auto logits2 = decode_all(ctx.get(), next2);
+            ok &= check_close(decode_all(ref.get(), next2), logits2, (what + ": next logits").c_str());
+        }
+    }
+
     if (!ok) {
         return 1;
     }
@@ -3165,19 +3307,25 @@ static constexpr llama_pos LAYER_INP_POS_MIN   = 80;  // skips the first ubatch 
 static constexpr float     LAYER_INP_STALE     = 1.0e30f;
 static constexpr float     LAYER_INP_TOLERANCE = 1.0e-4f;
 
-static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats) {
-    std::fill_n(llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID), n_floats, LAYER_INP_STALE);
+static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats, uint32_t lid = LAYER_INP_LID) {
+    std::fill_n(llama_get_embeddings_layer_inp(ctx, lid), n_floats, LAYER_INP_STALE);
 }
 
-static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats) {
+// decodes the tokens from an empty memory, the last one the only output
+static void decode_layer_inp_tokens(llama_context * ctx, const std::vector<llama_token> & tokens) {
     llama_memory_clear(llama_get_memory(ctx), true);
     common_batch batch(ctx);
     for (size_t i = 0; i < tokens.size(); ++i) {
         batch.add(tokens[i], i, 0, i + 1 == tokens.size());
     }
     GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
 
-    const float * rows = llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID);
+static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats,
+        uint32_t lid = LAYER_INP_LID) {
+    decode_layer_inp_tokens(ctx, tokens);
+
+    const float * rows = llama_get_embeddings_layer_inp(ctx, lid);
     return std::vector<float>(rows, rows + n_floats);
 }
 
@@ -3228,6 +3376,74 @@ static int test_layer_inp_pos_min() {
         printf("layer input pos_min tests passed\n");
     }
     return ok ? 0 : 1;
+}
+
+// qwen4exp hands a DFlash draft the mix of the residual streams each tapped layer's mixer reads
+// (llama_set_embeddings_layer_inp_mix, for drafts with dflash.target_hidden_reduction next_layer_mix) instead of their
+// mean: a row of n_embd per batch token, on the host and on the device path. The tap is on the last layer, which crops
+// its rows to the outputs, and only the last token is an output, so a tap moved below the crop fails here.
+static int test_layer_inp_mix() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+
+    // a model and context per configuration, set before the first decode as the DFlash setup does; same weights
+    auto mean_mc = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto mix_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto dev_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    llama_model * model = mean_mc.first.get();
+
+    const uint32_t lid      = llama_model_n_layer(model) - 1;
+    const size_t   n_embd   = llama_model_n_embd(model);
+    const size_t   n_floats = n_embd * LAYER_INP_N_TOKENS;
+    const auto     tokens   = get_tokens(LAYER_INP_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+
+    // the host rows of every batch token, stale until the decode writes them
+    const auto host_rows = [&](llama_context * ctx) {
+        decode_layer_inp_tokens(ctx, tokens); // allocates the host rows
+        fill_layer_inp_stale(ctx, n_floats, lid);
+        return decode_layer_inp(ctx, tokens, n_floats, lid);
+    };
+    const auto written = [](const std::vector<float> & rows) {
+        return std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v) && v != LAYER_INP_STALE; });
+    };
+
+    llama_set_embeddings_layer_inp(mean_mc.second.get(), lid, true);
+    const std::vector<float> mean = host_rows(mean_mc.second.get());
+
+    llama_set_embeddings_layer_inp(mix_mc.second.get(), lid, true);
+    llama_set_embeddings_layer_inp_mix(mix_mc.second.get(), true);
+    const std::vector<float> mix = host_rows(mix_mc.second.get());
+
+    bool differs = false;
+    for (size_t i = 0; i < n_floats && !differs; ++i) {
+        differs = std::fabs(mix[i] - mean[i]) > LAYER_INP_TOLERANCE * std::max(1.0f, std::fabs(mean[i]));
+    }
+
+    // the device path writes the same rows to the device buffer, one row of n_embd per tapped layer at its batch index
+    llama_context * ctx_dev = dev_mc.second.get();
+    llama_set_embeddings_layer_inp(ctx_dev, lid, true);
+    llama_set_embeddings_layer_inp_mix(ctx_dev, true);
+    llama_set_embeddings_layer_inp_dev(ctx_dev, true);
+    const ggml_tensor * dev = ctx_dev->get_layer_inp_dev();
+    const bool dev_ok = dev != nullptr && dev->ne[0] == (int64_t) n_embd && dev->ne[1] >= (int64_t) LAYER_INP_N_TOKENS;
+    std::vector<float> mix_dev(n_floats, LAYER_INP_STALE);
+    if (dev_ok) {
+        decode_layer_inp_tokens(ctx_dev, tokens);
+        llama_synchronize(ctx_dev);
+        ggml_backend_tensor_get(dev, mix_dev.data(), 0, n_floats * sizeof(float));
+    }
+    const bool same = dev_ok && layer_inp_rows_match(mix_dev, mix, n_embd, 0);
+
+    const bool ok = written(mean) && written(mix) && differs && same;
+    if (!ok) {
+        printf("FAIL: qwen4exp layer %u input rows (stream mean written: %s, stream mix written: %s, mix differs from the "
+               "mean: %s, device rows: %s)\n", lid, written(mean) ? "yes" : "no", written(mix) ? "yes" : "no",
+               differs ? "yes" : "no", !dev_ok ? "no buffer of n_embd" : same ? "same" : "differ");
+        return 1;
+    }
+    printf("layer input stream-mix test passed\n");
+    return 0;
 }
 
 // removes the files on every return from the test
@@ -3740,6 +3956,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-pos-min") == 0) {
         return test_layer_inp_pos_min();
+    }
+    if (argc == 2 && strcmp(argv[1], "--layer-inp-mix") == 0) {
+        return test_layer_inp_mix();
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
