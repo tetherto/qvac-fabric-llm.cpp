@@ -567,6 +567,8 @@ llama_build_and_test(test-speculative-draft-mismatch.cpp LABEL behavior)
 llama_build_and_test(test-speculative-rs-budget.cpp LABEL behavior)
 llama_build_and_test(test-ngram-simple.cpp LABEL behavior)
 llama_build_and_test(test-spec-draft-rate.cpp LABEL behavior)
+llama_build_and_test(test-radv-gfx1151.cpp LABEL behavior)
+set_tests_properties(test-radv-gfx1151 PROPERTIES SKIP_RETURN_CODE 77)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-mmap-direct-io test-mmap-direct-io.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)

@@ -4573,6 +4573,9 @@ static bool common_speculative_has_dflash_config(const std::vector<common_specul
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
     common_speculative_apply_draft_vocab(params);
+    if (!params.radv_gfx1151.has_value()) {
+        params.radv_gfx1151 = params.draft.ctx_tgt != nullptr && common_model_is_radv_gfx1151(llama_get_model(params.draft.ctx_tgt));
+    }
 
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try

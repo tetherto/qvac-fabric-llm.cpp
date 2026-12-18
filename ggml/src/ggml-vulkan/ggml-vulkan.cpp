@@ -33642,6 +33642,11 @@ static size_t ggml_backend_vk_binding_alignment(ggml_backend_t backend) {
     return static_cast<const ggml_backend_vk_context *>(backend->context)->device->properties.limits.minStorageBufferOffsetAlignment;
 }
 
+static bool ggml_backend_vk_device_is_radv_gfx1151(ggml_backend_dev_t dev) {
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    return ggml_vk_is_gfx1151(ggml_vk_get_device(ctx->device));
+}
+
 static bool ggml_backend_vk_glue_fusions_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_glue_fusions_enabled(static_cast<const ggml_backend_vk_context *>(backend->context)->device);
@@ -34579,6 +34584,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_binding_alignment") == 0) {
         return (void *) ggml_backend_vk_binding_alignment;
+    }
+    if (strcmp(name, "ggml_backend_vk_device_is_radv_gfx1151") == 0) {
+        return (void *) ggml_backend_vk_device_is_radv_gfx1151;
     }
     if (strcmp(name, "ggml_backend_vk_glue_fusions_supported") == 0) {
         return (void *) ggml_backend_vk_glue_fusions_supported;

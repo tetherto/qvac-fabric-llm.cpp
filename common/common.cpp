@@ -1783,6 +1783,30 @@ std::string common_get_model_endpoint() {
     return endpoint;
 }
 
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    using is_radv_gfx1151_t = bool (*)(ggml_backend_dev_t);
+    auto fn = (is_radv_gfx1151_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_device_is_radv_gfx1151");
+    return fn != nullptr && fn(dev);
+}
+
+static bool common_model_devices_are_radv_gfx1151(const llama_model * model, int32_t n_devices) {
+    for (int32_t i = 0; i < n_devices; ++i) {
+        if (!common_device_is_radv_gfx1151(llama_model_get_device(model, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_model_is_radv_gfx1151(const llama_model * model) {
+    const int32_t n_devices = model != nullptr ? llama_model_n_devices(model) : 0;
+    return n_devices > 0 && common_model_devices_are_radv_gfx1151(model, n_devices);
+}
+
 char * common_get_model_or_exit(int argc, char * argv[]) {
     if (argc > 1) {
         return argv[1];
