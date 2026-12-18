@@ -488,6 +488,7 @@ static bool htp_is_cast_of(const ggml_tensor * cast, ggml_type src_type, ggml_ty
 static bool fuse_cpy_round_bf16(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_CPY || !prev.fused.empty() || !prev.node || !cur.node) return false;
     if (!htp_is_cast_of(prev.node, GGML_TYPE_F32, GGML_TYPE_BF16) || !htp_is_cast_of(cur.node, GGML_TYPE_BF16, GGML_TYPE_F32)) return false;
+    if (cur.src0() != prev.dst()) return false;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
 
     const ggml_tensor * src = prev.src0();

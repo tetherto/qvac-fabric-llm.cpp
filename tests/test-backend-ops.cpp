@@ -10912,23 +10912,31 @@ struct test_rope_flux_qkv_view : public test_case {
 
 struct test_round_bf16 : public test_case {
     const std::array<int64_t, 4> ne;
+    const bool permute_source;
+    const bool permute_stored;
 
     std::string vars() override {
-        return VARS_TO_STR1(ne);
+        return VARS_TO_STR3(ne, permute_source, permute_stored);
     }
 
-    test_round_bf16(std::array<int64_t, 4> ne = {2304, 67, 1, 1})
-        : ne(ne) {}
+    bool run_whole_graph() override { return true; }
+
+    test_round_bf16(std::array<int64_t, 4> ne = {2304, 67, 1, 1}, bool permute_source = false, bool permute_stored = false)
+        : ne(ne), permute_source(permute_source), permute_stored(permute_stored) {}
+
+    ggml_tensor * swap_row_axes(ggml_context * ctx, ggml_tensor * t, bool swap) {
+        return swap ? ggml_permute(ctx, t, 0, 2, 1, 3) : t;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         ggml_set_param(a);
         ggml_set_name(a, "a");
 
-        ggml_tensor * stored = ggml_cast(ctx, a, GGML_TYPE_BF16);
+        ggml_tensor * stored = ggml_cast(ctx, swap_row_axes(ctx, a, permute_source), GGML_TYPE_BF16);
         ggml_set_name(stored, "stored");
 
-        ggml_tensor * out = ggml_cast(ctx, stored, GGML_TYPE_F32);
+        ggml_tensor * out = ggml_cast(ctx, swap_row_axes(ctx, stored, permute_stored), GGML_TYPE_F32);
         ggml_set_name(out, "out");
         return out;
     }
@@ -20700,6 +20708,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (std::array<int64_t, 4> ne : {std::array<int64_t, 4>{2304, 67, 1, 1}, {128, 18, 33, 1}, {1, 40, 40, 1}, {96, 1, 1, 1}, {7, 5, 3, 2}}) {
         test_cases.emplace_back(new test_round_bf16(ne));
+    }
+    for (bool permute_source : {false, true}) {
+        for (bool permute_stored : {false, true}) {
+            test_cases.emplace_back(new test_round_bf16({64, 2, 2, 1}, permute_source, permute_stored));
+            test_cases.emplace_back(new test_round_bf16({256, 5, 3, 2}, permute_source, permute_stored));
+        }
     }
 
     // FWHT tests
