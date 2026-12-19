@@ -1061,7 +1061,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
 
         // One encoder route per top-level call, shared by the plan
         // and every encoder dispatch of this run.
-        const EncoderRoute route = acquire_encoder_route(model);
+        const EncoderRoute route = acquire_encoder_route_for_input(model, mel.data(), n_frames);
         EncoderOutputs enc_out;
         const bool precise_continuity = needs_precise_eu_continuity(
             model.model_variant == "transcribepsy-250m-eu",
@@ -1566,13 +1566,15 @@ static int parakeet_cli_run(int argc, char ** argv) {
                 sopts.chunk_ms = StreamingOptions::automatic_chunk_ms;
             }
             int segment_count = 0;
-            bool all_coreml = true;
+            // Where the segments' encoder windows actually ran (the ready
+            // sidecar's label is only a readiness query).
+            EncoderBackendTally segment_backends;
             std::unique_ptr<StreamSession> sess;
             try {
                 sess = engine.stream_start(sopts,
                     [&](const StreamingSegment & seg) {
                         emit_segment(seg, emit_fmt);
-                        all_coreml = all_coreml && seg.encoder_used_coreml;
+                        segment_backends.add(seg.encoder_used_coreml, std::string());
                         ++segment_count;
                     });
             } catch (const std::exception & error) {
@@ -1601,8 +1603,9 @@ static int parakeet_cli_run(int argc, char ** argv) {
                     segment_count, stream_ms, stream_ms / audio_ms);
             }
             PARAKEET_LOG_INFO("[stream-duplex] encoder_backend=%s decoder_backend=native\n",
-                              engine.encoder_backend().c_str());
-            return extra.require_coreml && !all_coreml ? 31 : 0;
+                              stream_segments_backend(segment_backends, engine.encoder_backend()).c_str());
+            // No segment is not a Core ML run: the exit code agrees with the line.
+            return extra.require_coreml && !segment_backends.all_coreml() ? 31 : 0;
         }
 
         auto result = engine.transcribe_samples_stream(
@@ -1610,8 +1613,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
             [&](const StreamingSegment & seg) {
                 emit_segment(seg, emit_fmt);
             });
-        PARAKEET_LOG_INFO("[stream] encoder_backend=%s decoder_backend=native\n",
-                          engine.encoder_backend().c_str());
+        PARAKEET_LOG_INFO("[stream] encoder_backend=%s decoder_backend=native\n", result.encoder_backend.c_str());
         if (extra.require_coreml && !result.encoder_used_coreml) return 31;
 
         const double stream_ms = ms_since(t_stream);

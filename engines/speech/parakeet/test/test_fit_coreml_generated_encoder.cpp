@@ -1,11 +1,12 @@
 // fit_params on a GGUF whose encoder the engine generates (no encoder bundle
-// beside it; EOU 120M, TDT 0.6B) charges the generated encoder's Core ML envelope and
-// reports the generate route, and the charge never depends on the cache:
-// an empty cache, a cache holding the generated encoder, and that encoder's
+// beside it; EOU 120M, TDT 0.6B, CTC 0.6B, Unified RNN-T 0.6B) charges the
+// generated encoder's Core ML envelope and reports the generate route, and
+// the charge never depends on the cache: an empty cache, a cache holding the
+// generated encoder, and that encoder's
 // warm hint fresh or stale all give the same Core ML bytes, validation and
 // verdicts at free-memory readings at the Core ML-inclusive total and one
 // byte under it. The charge is exactly the template's envelope under its
-// default units (`all` for EOU, `cpu_and_ane` for TDT 0.6B),
+// default units (`all` for EOU, `cpu_and_ane` for the 0.6B encoders),
 // recomputed here from template.json. With a bundle beside the GGUF (the
 // same file under another name, next to an empty `-encoder.mlmodelc`) no
 // generated encoder is charged.

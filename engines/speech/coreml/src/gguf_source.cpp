@@ -28,7 +28,8 @@ static_assert(GGML_TYPE_F32 == 0 && GGML_TYPE_F16 == 1 && GGML_TYPE_Q4_0 == 2 &&
                   GGML_TYPE_Q6_K == 14 && GGML_TYPE_Q8_K == 15 && GGML_TYPE_IQ2_XXS == 16 &&
                   GGML_TYPE_IQ2_XS == 17 && GGML_TYPE_IQ3_XXS == 18 && GGML_TYPE_IQ1_S == 19 &&
                   GGML_TYPE_IQ4_NL == 20 && GGML_TYPE_IQ3_S == 21 && GGML_TYPE_IQ2_S == 22 &&
-                  GGML_TYPE_IQ4_XS == 23 && GGML_TYPE_F64 == 28 && GGML_TYPE_IQ1_M == 29 && GGML_TYPE_BF16 == 30,
+                  GGML_TYPE_IQ4_XS == 23 && GGML_TYPE_F64 == 28 && GGML_TYPE_IQ1_M == 29 && GGML_TYPE_BF16 == 30 &&
+                  GGML_TYPE_TQ1_0 == 34 && GGML_TYPE_TQ2_0 == 35,
               "ggml_type ABI changed: update recipe.cpp kGgmlTypes");
 static_assert(+GGUF_TYPE_UINT32 == +recipe::GGUF_U32 && GGUF_TYPE_INT32 == +recipe::GGUF_I32 &&
                   GGUF_TYPE_FLOAT32 == +recipe::GGUF_F32 && GGUF_TYPE_BOOL == +recipe::GGUF_BOOL &&

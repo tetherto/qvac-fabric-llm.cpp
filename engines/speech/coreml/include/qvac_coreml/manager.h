@@ -77,6 +77,7 @@ struct PlanInput {
     bool prebuilt_present = false;    // adjacent <stem><suffix>.mlmodelc by today's path rules
     bool template_available = false;  // the library embeds a template for this stage
     bool template_matched = false;    // template.json.match accepted the GGUF
+    std::string template_reason;      // why it did not (generation::Candidate::reason), for no_template
     bool multifunction_ane = false;   // template needs macOS 15.7 (F11)
     bool device_excluded = false;     // template prefer_ggml_on matched this device
     std::vector<ComputeUnits> validated_units;  // template.json memory.validated_for units

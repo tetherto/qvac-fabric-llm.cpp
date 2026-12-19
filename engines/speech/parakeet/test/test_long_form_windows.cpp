@@ -312,11 +312,15 @@ void check_encoder_template_families() {
            "encoder templates: EOU generates its encoder");
     expect(coreml_encoder_template_family(ParakeetModelType::TDT, ""),
            "encoder templates: TDT generates its encoder");
+    expect(coreml_encoder_template_family(ParakeetModelType::CTC, ""),
+           "encoder templates: CTC generates its encoder");
+    expect(coreml_encoder_template_family(ParakeetModelType::RNNT, ""),
+           "encoder templates: Unified RNN-T generates its encoder");
     expect(!coreml_encoder_template_family(ParakeetModelType::TDT, parakeet::kTranscribePsyEuVariant),
            "encoder templates: TranscribePsy EU gets no generated encoder");
     const ParakeetModelType prebuilt_only[] = {
-        ParakeetModelType::CTC,        ParakeetModelType::RNNT,
-        ParakeetModelType::NEMOTRON,   ParakeetModelType::SORTFORMER,
+        ParakeetModelType::NEMOTRON,
+        ParakeetModelType::SORTFORMER,
         ParakeetModelType::NEMOTRON_DIARIZATION,
     };
     for (const ParakeetModelType type : prebuilt_only) {
