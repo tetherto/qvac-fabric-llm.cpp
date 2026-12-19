@@ -4867,12 +4867,32 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // while slots generate, a step takes at most LLAMA_SRV_PP_CHUNK prompt tokens, and a step with prompt tokens
+        // comes at most every LLAMA_SRV_PP_GAP_MS after the last one ended: the generating requests then decode between
+        // the chunks instead of waiting a whole n_batch chunk for each step. 0 (the default) for either: as before
+        static const int32_t pp_chunk  = getenv("LLAMA_SRV_PP_CHUNK")  ? atoi(getenv("LLAMA_SRV_PP_CHUNK"))  : 0;
+        static const int64_t pp_gap_us = getenv("LLAMA_SRV_PP_GAP_MS") ? 1000*atoll(getenv("LLAMA_SRV_PP_GAP_MS")) : 0;
+        static bool    pp_prev   = false; // the last step took prompt tokens
+        static int64_t pp_end_us = 0;     // when the last step with prompt tokens ended (the start of the next update)
+
+        const bool    pp_gen     = batch.size() > 0;
+        const int32_t n_batch_pp = pp_gen && pp_chunk > 0 ? std::min(n_batch, batch.size() + pp_chunk) : n_batch;
+        {
+            const int64_t t_now_us = ggml_time_us();
+            if (pp_prev) {
+                pp_end_us = t_now_us;
+                pp_prev   = false;
+            }
+        }
+        const bool pp_ok = !pp_gen || pp_gap_us <= 0 || ggml_time_us() - pp_end_us >= pp_gap_us;
+        const int32_t n_batch_gen = batch.size();
+
         // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        if (pp_ok && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_pp) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5331,7 +5351,9 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // the cap only splits what may be split anywhere
+                    const int32_t n_batch_lim = slot.can_split() && n_decision_first < 0 ? n_batch_pp : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_lim) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5463,6 +5485,7 @@ private:
                 }
             });
         }
+        pp_prev = batch.size() > n_batch_gen;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
