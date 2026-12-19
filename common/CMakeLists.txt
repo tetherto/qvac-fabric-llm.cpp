@@ -80,6 +80,7 @@ set(${TARGET}_HEADERS
     laya.h
     log.h
     ngram-cache.h
+    ngram-copy.h
     ngram-map.h
     ngram-mod.h
     peg-parser.h

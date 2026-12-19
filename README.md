@@ -92,6 +92,12 @@ The LLM engine is llama.cpp plus qvac-fabric's own additions. Any GGUF model tha
 ./build/bin/llama-server -m model.gguf -ngl 99
 ```
 
+### Prompt-copy speculative decoding
+
+For greedy rewrites, use `llama-server -m TARGET.gguf -md DRAFT.gguf -np 1 --temp 0 --spec-type ngram-copy,draft-dflash`.
+The target verifies continuations copied from the original prompt. When no copy qualifies, DFlash drafts as usual.
+Copy is opt-in and disabled with a target backend sampler. See [speculative decoding](docs/speculative.md#prompt-copy-ngram-copy) for eligibility and limits.
+
 ---
 
 ## Speech and Audio Engine

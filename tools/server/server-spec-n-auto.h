@@ -69,7 +69,7 @@ struct server_spec_n_auto {
 
     void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_) {
         const int32_t model_max = common_speculative_n_max_mixed_model(spec);
-        init(n_seq_, model_max >= 0 ? model_max : common_speculative_n_max(spec), n_min_);
+        init(n_seq_, model_max >= 0 ? model_max : common_speculative_n_max(spec, false), n_min_);
         model_only = model_max >= 0;
     }
 
