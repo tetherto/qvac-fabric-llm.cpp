@@ -336,31 +336,6 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
 // with has_tensor_mmid: only the active (expert, 16-pair)
 // tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
 // expert to 32 tokens
-// the matrix-unit sorted minimum of a type (tokens)
-static int64_t ggml_metal_mmid_srt_min_tokens(const ggml_tensor * src0) {
-    // GGML_METAL_MMID_SRT_MIN_KQ / _KQ_SHORT: the k-quant minimums (long and short rows)
-    static const int64_t min_kq  = getenv("GGML_METAL_MMID_SRT_MIN_KQ")       ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ"))       : GGML_METAL_MMID_SRT_MIN;
-    static const int64_t min_kqs = getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT") ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT")) : GGML_METAL_MMID_SRT_MIN_SHORT;
-
-    return src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
-        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? min_kqs : min_kq;
-}
-
-// k-quant tiles from GGML_METAL_MMID_VSRT_MIN tokens (default 0 = off) to the sorted minimum. Off: in the server (real routing,
-// DFlash2 trees) 5-7-node verify steps took 14.1-15.8 ms against 12.2-13.7 with the mat-vec. llama-bench (synthetic tokens,
-// few distinct experts) showed a win: M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M,
-// llama-bench forward ms by tokens 4/6/8/12/15: 10.60/12.10/13.04/15.30/15.97 -> 10.61/11.00/11.86/14.11/15.44; 2-3 tokens lose
-static bool ggml_metal_mmid_vsrt_type(const ggml_tensor * src0, int64_t n_tokens) {
-    static const int64_t vmin = getenv("GGML_METAL_MMID_VSRT_MIN") ? atoi(getenv("GGML_METAL_MMID_VSRT_MIN")) : 0;
-    return vmin > 0 && n_tokens >= vmin && n_tokens < ggml_metal_mmid_srt_min_tokens(src0) &&
-        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS) &&
-        ggml_metal_tensor_is_r32(src0);
-}
-
-bool ggml_metal_op_mul_mat_id_use_vsrt(const struct ggml_tensor * op) {
-    return ggml_metal_op_mul_mat_id_use_srt(op) && ggml_metal_mmid_vsrt_type(op->src[0], op->src[2]->ne[1]);
-}
-
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -380,7 +355,13 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     // drops from 2240 to 2217 t/s on Qwen4-35B-A3B Q8_0)
     static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
 
-    const int64_t min_tokens = ggml_metal_mmid_vsrt_type(src0, ne21) ? 2 : ggml_metal_mmid_srt_min_tokens(src0);
+    // GGML_METAL_MMID_SRT_MIN_KQ / _KQ_SHORT: the k-quant minimums (long and short rows)
+    static const int64_t min_kq  = getenv("GGML_METAL_MMID_SRT_MIN_KQ")       ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ"))       : GGML_METAL_MMID_SRT_MIN;
+    static const int64_t min_kqs = getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT") ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT")) : GGML_METAL_MMID_SRT_MIN_SHORT;
+
+    const int64_t min_tokens =
+        src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
+        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? min_kqs : min_kq;
 
     // k-quant tiles have no mul_mm_id kernel (it decodes Q8_0 tiles only): no upper bound for them
     const bool max_ok = ne21 <= srt_max || (ggml_metal_tensor_is_r32(src0) && src0->type != GGML_TYPE_Q8_0);
