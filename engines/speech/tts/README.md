@@ -199,6 +199,15 @@ its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
 refused when options are resolved) and the decoder on `cpu_and_ane`. See
 [Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
 
+Chatterbox's S3Gen encoder, CFM estimator and HiFT decoder (Turbo and
+Multilingual, every quantisation tier) are generated the same way from the
+S3Gen GGUF, on macOS 15.7 or later: five templates (`chatterbox-enc`,
+`chatterbox-cfm-b1` and `-b2`, `chatterbox-hift-w128` and
+`chatterbox-mtl-hift-w128`) with the exporter's seven encoder and CFM widths,
+one slot per width, all on `cpu_and_ane`. Every stage runs on ggml until its
+function is ready. See
+[Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars).
+
 Audio8 uses the same background loader and holds the selected codec backend
 for the entire synthesis or stream. Its embedded 64-frame generation template
 is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
@@ -232,8 +241,8 @@ stage runs on ggml until its sidecar is ready, and a stage whose prediction
 fails is retired and redone on ggml. See
 [CosyVoice3 generated sidecars](docs/cosyvoice3.md#generated-sidecars-and-background-loading).
 
-CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
-Pocket TTS, prebuilt CosyVoice3 or prebuilt Parler-TTS sidecars present, `fit_params` returns `Error` with
+CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled prebuilt Chatterbox,
+CosyVoice3, Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 Generated CosyVoice3 stages are projected: fit adds their templates' Core ML
 envelope (see the CosyVoice3 guide).
@@ -247,7 +256,13 @@ CI runners ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-
 
 Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
 1148 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runners, rounded up to 8 MiB); see
-[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
+[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+Generated Chatterbox S3Gen sidecars are projected the same way: every stage's resident part (CFM
+three weight copies, seven with `prewarm: all`) plus the largest transient, 1054 MiB for Turbo and
+1079 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
+the M4 Max CI runner, rounded up to 8 MiB); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). With a
+memory budget (`coreml.memory_budget_bytes`, `tts-cli --coreml-memory-budget-mib`) that only the ggml
+projection fits, the `Engine` and `tts-cli` (also on `--tokens-file` alone) run every S3Gen stage on ggml. `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).

@@ -45,10 +45,9 @@ struct CoremlOptions {
     Use use = Use::unset;
     // background: with a cache directory and no prebuilt sidecar next to the
     // GGUF, build the sidecar from the GGUF in the background (on a supported
-    // OS) and run the stage on ggml until it is ready (Parler). never: no
-    // generation; prebuilt sidecars still load. Chatterbox loads only the
-    // prebuilt sidecars next to its S3Gen GGUF today, so this has no effect
-    // there yet.
+    // OS: macOS 15, and 15.7 for Chatterbox's multi-function encoder and CFM)
+    // and run the stage on ggml until it is ready. never: no generation;
+    // prebuilt sidecars still load.
     Generate generate = Generate::unset;
     // none: never block, apart from a short bounded wait for a load this host
     //       finished quickly before (a warm hint), and only while it fits the
@@ -66,7 +65,7 @@ struct CoremlOptions {
     // Chatterbox's widths for its sentences); or all (every function). See
     // the engine's documentation.
     Prewarm prewarm = Prewarm::unset;
-    // Where generated sidecars (Parler) and warm hints are kept. Unset ->
+    // Where generated sidecars and warm hints are kept. Unset ->
     // QVAC_COREML_CACHE_DIR -> "" (no generation, no hints, so no bounded
     // wait).
     std::optional<std::string> cache_dir;
@@ -76,6 +75,11 @@ struct CoremlOptions {
     std::optional<int64_t> strict_wait_ms;
     // Bytes fit was assessed against; unset -> no memory-degrade.
     std::optional<int64_t> memory_budget_bytes;
+    // Development, Chatterbox only: plan every S3Gen stage as if no prebuilt
+    // sidecar sat next to the GGUF (the generated route), in fit and in
+    // synthesis, so a benchmark measures generated sidecars beside the
+    // exporter's. Only the options that set it are affected.
+    bool ignore_prebuilt = false;
 };
 
 }  // namespace tts_cpp

@@ -1,0 +1,512 @@
+mlrecipe 1
+template chatterbox-enc
+spec_sha256 b774f6cc3dc80584f988129fc3710ceccc08740104a410b6e078ef4b723519e6
+weight_bin_size 165867520
+blobs 268
+
+# Chatterbox S3Gen conformer encoder (tts/scripts/export-chatterbox-coreml.py --stage encoder, fp16),
+# one function per token width tokens_T (T = 256, 320, 384, 448, 512, 640, 768); the functions share every
+# weight but the relative-position projections. Each attention block projects the sinusoidal table
+# of its length (T for block0..5, 2T for up_block0..3) through its linear_pos weight; the program
+# holds the projection [2L - 1, 512] reshaped to heads and permuted to [8, 64, 2L - 1]. A table row
+# depends only on its relative position, so every width's table is a row slice of the widest
+# (1536 positions, provided("chatterbox.relpos") of shape [3071, 512]), and each block projects
+# the widest rows it needs once (matmul, accumulated in f64).
+source "flow/encoder/embed/linear/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/embed/linear/b" f32,f16 [512]
+source "flow/encoder/embed/norm/w" f32,f16 [512]
+source "flow/encoder/embed/norm/b" f32,f16 [512]
+source "flow/encoder/pre_lookahead/conv1/w" f32,f16 [512,512,4]
+source "flow/encoder/pre_lookahead/conv1/b" f32,f16 [512]
+source "flow/encoder/pre_lookahead/conv2/w" f32,f16 [512,512,3]
+source "flow/encoder/pre_lookahead/conv2/b" f32,f16 [512]
+source "flow/encoder/block0/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block0/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block0/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block0/attn/q/b" f32,f16 [512]
+source "flow/encoder/block0/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block0/attn/k/b" f32,f16 [512]
+source "flow/encoder/block0/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block0/attn/v/b" f32,f16 [512]
+source "flow/encoder/block0/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block0/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block0/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block0/attn/o/b" f32,f16 [512]
+source "flow/encoder/block0/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block0/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block0/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block0/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block0/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block0/ff/w2/b" f32,f16 [512]
+source "flow/encoder/block1/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block1/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block1/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block1/attn/q/b" f32,f16 [512]
+source "flow/encoder/block1/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block1/attn/k/b" f32,f16 [512]
+source "flow/encoder/block1/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block1/attn/v/b" f32,f16 [512]
+source "flow/encoder/block1/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block1/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block1/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block1/attn/o/b" f32,f16 [512]
+source "flow/encoder/block1/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block1/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block1/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block1/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block1/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block1/ff/w2/b" f32,f16 [512]
+source "flow/encoder/block2/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block2/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block2/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block2/attn/q/b" f32,f16 [512]
+source "flow/encoder/block2/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block2/attn/k/b" f32,f16 [512]
+source "flow/encoder/block2/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block2/attn/v/b" f32,f16 [512]
+source "flow/encoder/block2/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block2/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block2/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block2/attn/o/b" f32,f16 [512]
+source "flow/encoder/block2/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block2/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block2/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block2/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block2/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block2/ff/w2/b" f32,f16 [512]
+source "flow/encoder/block3/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block3/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block3/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block3/attn/q/b" f32,f16 [512]
+source "flow/encoder/block3/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block3/attn/k/b" f32,f16 [512]
+source "flow/encoder/block3/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block3/attn/v/b" f32,f16 [512]
+source "flow/encoder/block3/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block3/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block3/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block3/attn/o/b" f32,f16 [512]
+source "flow/encoder/block3/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block3/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block3/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block3/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block3/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block3/ff/w2/b" f32,f16 [512]
+source "flow/encoder/block4/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block4/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block4/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block4/attn/q/b" f32,f16 [512]
+source "flow/encoder/block4/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block4/attn/k/b" f32,f16 [512]
+source "flow/encoder/block4/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block4/attn/v/b" f32,f16 [512]
+source "flow/encoder/block4/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block4/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block4/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block4/attn/o/b" f32,f16 [512]
+source "flow/encoder/block4/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block4/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block4/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block4/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block4/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block4/ff/w2/b" f32,f16 [512]
+source "flow/encoder/block5/norm_mha/w" f32,f16 [512]
+source "flow/encoder/block5/norm_mha/b" f32,f16 [512]
+source "flow/encoder/block5/attn/q/w" f32,f16 [512,512]
+source "flow/encoder/block5/attn/q/b" f32,f16 [512]
+source "flow/encoder/block5/attn/k/w" f32,f16 [512,512]
+source "flow/encoder/block5/attn/k/b" f32,f16 [512]
+source "flow/encoder/block5/attn/v/w" f32,f16 [512,512]
+source "flow/encoder/block5/attn/v/b" f32,f16 [512]
+source "flow/encoder/block5/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/block5/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/block5/attn/o/w" f32,f16 [512,512]
+source "flow/encoder/block5/attn/o/b" f32,f16 [512]
+source "flow/encoder/block5/norm_ff/w" f32,f16 [512]
+source "flow/encoder/block5/norm_ff/b" f32,f16 [512]
+source "flow/encoder/block5/ff/w1/w" f32,f16 [2048,512]
+source "flow/encoder/block5/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/block5/ff/w2/w" f32,f16 [512,2048]
+source "flow/encoder/block5/ff/w2/b" f32,f16 [512]
+source "flow/encoder/up_layer/conv/w" f32,f16 [512,512,5]
+source "flow/encoder/up_layer/conv/b" f32,f16 [512]
+source "flow/encoder/up_embed/linear/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_embed/linear/b" f32,f16 [512]
+source "flow/encoder/up_embed/norm/w" f32,f16 [512]
+source "flow/encoder/up_embed/norm/b" f32,f16 [512]
+source "flow/encoder/up_block0/norm_mha/w" f32,f16 [512]
+source "flow/encoder/up_block0/norm_mha/b" f32,f16 [512]
+source "flow/encoder/up_block0/attn/q/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block0/attn/q/b" f32,f16 [512]
+source "flow/encoder/up_block0/attn/k/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block0/attn/k/b" f32,f16 [512]
+source "flow/encoder/up_block0/attn/v/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block0/attn/v/b" f32,f16 [512]
+source "flow/encoder/up_block0/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/up_block0/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/up_block0/attn/o/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block0/attn/o/b" f32,f16 [512]
+source "flow/encoder/up_block0/norm_ff/w" f32,f16 [512]
+source "flow/encoder/up_block0/norm_ff/b" f32,f16 [512]
+source "flow/encoder/up_block0/ff/w1/w" f32,f16,q8_0,q5_0,q4_0 [2048,512]
+source "flow/encoder/up_block0/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/up_block0/ff/w2/w" f32,f16,q8_0,q5_0,q4_0 [512,2048]
+source "flow/encoder/up_block0/ff/w2/b" f32,f16 [512]
+source "flow/encoder/up_block1/norm_mha/w" f32,f16 [512]
+source "flow/encoder/up_block1/norm_mha/b" f32,f16 [512]
+source "flow/encoder/up_block1/attn/q/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block1/attn/q/b" f32,f16 [512]
+source "flow/encoder/up_block1/attn/k/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block1/attn/k/b" f32,f16 [512]
+source "flow/encoder/up_block1/attn/v/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block1/attn/v/b" f32,f16 [512]
+source "flow/encoder/up_block1/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/up_block1/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/up_block1/attn/o/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block1/attn/o/b" f32,f16 [512]
+source "flow/encoder/up_block1/norm_ff/w" f32,f16 [512]
+source "flow/encoder/up_block1/norm_ff/b" f32,f16 [512]
+source "flow/encoder/up_block1/ff/w1/w" f32,f16,q8_0,q5_0,q4_0 [2048,512]
+source "flow/encoder/up_block1/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/up_block1/ff/w2/w" f32,f16,q8_0,q5_0,q4_0 [512,2048]
+source "flow/encoder/up_block1/ff/w2/b" f32,f16 [512]
+source "flow/encoder/up_block2/norm_mha/w" f32,f16 [512]
+source "flow/encoder/up_block2/norm_mha/b" f32,f16 [512]
+source "flow/encoder/up_block2/attn/q/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block2/attn/q/b" f32,f16 [512]
+source "flow/encoder/up_block2/attn/k/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block2/attn/k/b" f32,f16 [512]
+source "flow/encoder/up_block2/attn/v/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block2/attn/v/b" f32,f16 [512]
+source "flow/encoder/up_block2/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/up_block2/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/up_block2/attn/o/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block2/attn/o/b" f32,f16 [512]
+source "flow/encoder/up_block2/norm_ff/w" f32,f16 [512]
+source "flow/encoder/up_block2/norm_ff/b" f32,f16 [512]
+source "flow/encoder/up_block2/ff/w1/w" f32,f16,q8_0,q5_0,q4_0 [2048,512]
+source "flow/encoder/up_block2/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/up_block2/ff/w2/w" f32,f16,q8_0,q5_0,q4_0 [512,2048]
+source "flow/encoder/up_block2/ff/w2/b" f32,f16 [512]
+source "flow/encoder/up_block3/norm_mha/w" f32,f16 [512]
+source "flow/encoder/up_block3/norm_mha/b" f32,f16 [512]
+source "flow/encoder/up_block3/attn/q/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block3/attn/q/b" f32,f16 [512]
+source "flow/encoder/up_block3/attn/k/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block3/attn/k/b" f32,f16 [512]
+source "flow/encoder/up_block3/attn/v/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block3/attn/v/b" f32,f16 [512]
+source "flow/encoder/up_block3/attn/pos_bias_u" f32,f16 [8,64]
+source "flow/encoder/up_block3/attn/pos_bias_v" f32,f16 [8,64]
+source "flow/encoder/up_block3/attn/o/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block3/attn/o/b" f32,f16 [512]
+source "flow/encoder/up_block3/norm_ff/w" f32,f16 [512]
+source "flow/encoder/up_block3/norm_ff/b" f32,f16 [512]
+source "flow/encoder/up_block3/ff/w1/w" f32,f16,q8_0,q5_0,q4_0 [2048,512]
+source "flow/encoder/up_block3/ff/w1/b" f32,f16 [2048]
+source "flow/encoder/up_block3/ff/w2/w" f32,f16,q8_0,q5_0,q4_0 [512,2048]
+source "flow/encoder/up_block3/ff/w2/b" f32,f16 [512]
+source "flow/encoder/after_norm/w" f32,f16 [512]
+source "flow/encoder/after_norm/b" f32,f16 [512]
+source "flow/encoder_proj/w" f32,f16,q8_0,q5_0,q4_0 [80,512]
+source "flow/encoder_proj/b" f32,f16 [80]
+source "flow/encoder/block0/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/block1/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/block2/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/block3/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/block4/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/block5/attn/pos/w" f32,f16 [512,512]
+source "flow/encoder/up_block0/attn/pos/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block1/attn/pos/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block2/attn/pos/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+source "flow/encoder/up_block3/attn/pos/w" f32,f16,q8_0,q5_0,q4_0 [512,512]
+let relpos = provided("chatterbox.relpos", [])
+blob 64 fp16 262144 f16(t("flow/encoder/embed/linear/w"))
+blob 524416 fp16 512 f16(t("flow/encoder/embed/linear/b"))
+blob 525504 fp16 512 f16(t("flow/encoder/embed/norm/w"))
+blob 526592 fp16 512 f16(t("flow/encoder/embed/norm/b"))
+blob 527680 fp16 1048576 f16(t("flow/encoder/pre_lookahead/conv1/w"))
+blob 2624896 fp16 512 f16(t("flow/encoder/pre_lookahead/conv1/b"))
+blob 2625984 fp16 786432 f16(t("flow/encoder/pre_lookahead/conv2/w"))
+blob 4198912 fp16 512 f16(t("flow/encoder/pre_lookahead/conv2/b"))
+blob 4200000 fp16 512 f16(t("flow/encoder/block0/norm_mha/w"))
+blob 4201088 fp16 512 f16(t("flow/encoder/block0/norm_mha/b"))
+blob 4202176 fp16 262144 f16(t("flow/encoder/block0/attn/q/w"))
+blob 4726528 fp16 512 f16(t("flow/encoder/block0/attn/q/b"))
+blob 4727616 fp16 262144 f16(t("flow/encoder/block0/attn/k/w"))
+blob 5251968 fp16 512 f16(t("flow/encoder/block0/attn/k/b"))
+blob 5253056 fp16 262144 f16(t("flow/encoder/block0/attn/v/w"))
+blob 5777408 fp16 512 f16(t("flow/encoder/block0/attn/v/b"))
+blob 5778496 fp16 512 f16(t("flow/encoder/block0/attn/pos_bias_u"))
+blob 5779584 fp16 512 f16(t("flow/encoder/block0/attn/pos_bias_v"))
+let proj_block0 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block0/attn/pos/w"), [1, 0]))
+blob 5780672 fp16 261632 f16(permute(reshape(slice(proj_block0, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 6304000 fp16 262144 f16(t("flow/encoder/block0/attn/o/w"))
+blob 6828352 fp16 512 f16(t("flow/encoder/block0/attn/o/b"))
+blob 6829440 fp16 512 f16(t("flow/encoder/block0/norm_ff/w"))
+blob 6830528 fp16 512 f16(t("flow/encoder/block0/norm_ff/b"))
+blob 6831616 fp16 1048576 f16(t("flow/encoder/block0/ff/w1/w"))
+blob 8928832 fp16 2048 f16(t("flow/encoder/block0/ff/w1/b"))
+blob 8932992 fp16 1048576 f16(t("flow/encoder/block0/ff/w2/w"))
+blob 11030208 fp16 512 f16(t("flow/encoder/block0/ff/w2/b"))
+blob 11031296 fp16 512 f16(t("flow/encoder/block1/norm_mha/w"))
+blob 11032384 fp16 512 f16(t("flow/encoder/block1/norm_mha/b"))
+blob 11033472 fp16 262144 f16(t("flow/encoder/block1/attn/q/w"))
+blob 11557824 fp16 512 f16(t("flow/encoder/block1/attn/q/b"))
+blob 11558912 fp16 262144 f16(t("flow/encoder/block1/attn/k/w"))
+blob 12083264 fp16 512 f16(t("flow/encoder/block1/attn/k/b"))
+blob 12084352 fp16 262144 f16(t("flow/encoder/block1/attn/v/w"))
+blob 12608704 fp16 512 f16(t("flow/encoder/block1/attn/v/b"))
+blob 12609792 fp16 512 f16(t("flow/encoder/block1/attn/pos_bias_u"))
+blob 12610880 fp16 512 f16(t("flow/encoder/block1/attn/pos_bias_v"))
+let proj_block1 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block1/attn/pos/w"), [1, 0]))
+blob 12611968 fp16 261632 f16(permute(reshape(slice(proj_block1, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 13135296 fp16 262144 f16(t("flow/encoder/block1/attn/o/w"))
+blob 13659648 fp16 512 f16(t("flow/encoder/block1/attn/o/b"))
+blob 13660736 fp16 512 f16(t("flow/encoder/block1/norm_ff/w"))
+blob 13661824 fp16 512 f16(t("flow/encoder/block1/norm_ff/b"))
+blob 13662912 fp16 1048576 f16(t("flow/encoder/block1/ff/w1/w"))
+blob 15760128 fp16 2048 f16(t("flow/encoder/block1/ff/w1/b"))
+blob 15764288 fp16 1048576 f16(t("flow/encoder/block1/ff/w2/w"))
+blob 17861504 fp16 512 f16(t("flow/encoder/block1/ff/w2/b"))
+blob 17862592 fp16 512 f16(t("flow/encoder/block2/norm_mha/w"))
+blob 17863680 fp16 512 f16(t("flow/encoder/block2/norm_mha/b"))
+blob 17864768 fp16 262144 f16(t("flow/encoder/block2/attn/q/w"))
+blob 18389120 fp16 512 f16(t("flow/encoder/block2/attn/q/b"))
+blob 18390208 fp16 262144 f16(t("flow/encoder/block2/attn/k/w"))
+blob 18914560 fp16 512 f16(t("flow/encoder/block2/attn/k/b"))
+blob 18915648 fp16 262144 f16(t("flow/encoder/block2/attn/v/w"))
+blob 19440000 fp16 512 f16(t("flow/encoder/block2/attn/v/b"))
+blob 19441088 fp16 512 f16(t("flow/encoder/block2/attn/pos_bias_u"))
+blob 19442176 fp16 512 f16(t("flow/encoder/block2/attn/pos_bias_v"))
+let proj_block2 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block2/attn/pos/w"), [1, 0]))
+blob 19443264 fp16 261632 f16(permute(reshape(slice(proj_block2, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 19966592 fp16 262144 f16(t("flow/encoder/block2/attn/o/w"))
+blob 20490944 fp16 512 f16(t("flow/encoder/block2/attn/o/b"))
+blob 20492032 fp16 512 f16(t("flow/encoder/block2/norm_ff/w"))
+blob 20493120 fp16 512 f16(t("flow/encoder/block2/norm_ff/b"))
+blob 20494208 fp16 1048576 f16(t("flow/encoder/block2/ff/w1/w"))
+blob 22591424 fp16 2048 f16(t("flow/encoder/block2/ff/w1/b"))
+blob 22595584 fp16 1048576 f16(t("flow/encoder/block2/ff/w2/w"))
+blob 24692800 fp16 512 f16(t("flow/encoder/block2/ff/w2/b"))
+blob 24693888 fp16 512 f16(t("flow/encoder/block3/norm_mha/w"))
+blob 24694976 fp16 512 f16(t("flow/encoder/block3/norm_mha/b"))
+blob 24696064 fp16 262144 f16(t("flow/encoder/block3/attn/q/w"))
+blob 25220416 fp16 512 f16(t("flow/encoder/block3/attn/q/b"))
+blob 25221504 fp16 262144 f16(t("flow/encoder/block3/attn/k/w"))
+blob 25745856 fp16 512 f16(t("flow/encoder/block3/attn/k/b"))
+blob 25746944 fp16 262144 f16(t("flow/encoder/block3/attn/v/w"))
+blob 26271296 fp16 512 f16(t("flow/encoder/block3/attn/v/b"))
+blob 26272384 fp16 512 f16(t("flow/encoder/block3/attn/pos_bias_u"))
+blob 26273472 fp16 512 f16(t("flow/encoder/block3/attn/pos_bias_v"))
+let proj_block3 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block3/attn/pos/w"), [1, 0]))
+blob 26274560 fp16 261632 f16(permute(reshape(slice(proj_block3, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 26797888 fp16 262144 f16(t("flow/encoder/block3/attn/o/w"))
+blob 27322240 fp16 512 f16(t("flow/encoder/block3/attn/o/b"))
+blob 27323328 fp16 512 f16(t("flow/encoder/block3/norm_ff/w"))
+blob 27324416 fp16 512 f16(t("flow/encoder/block3/norm_ff/b"))
+blob 27325504 fp16 1048576 f16(t("flow/encoder/block3/ff/w1/w"))
+blob 29422720 fp16 2048 f16(t("flow/encoder/block3/ff/w1/b"))
+blob 29426880 fp16 1048576 f16(t("flow/encoder/block3/ff/w2/w"))
+blob 31524096 fp16 512 f16(t("flow/encoder/block3/ff/w2/b"))
+blob 31525184 fp16 512 f16(t("flow/encoder/block4/norm_mha/w"))
+blob 31526272 fp16 512 f16(t("flow/encoder/block4/norm_mha/b"))
+blob 31527360 fp16 262144 f16(t("flow/encoder/block4/attn/q/w"))
+blob 32051712 fp16 512 f16(t("flow/encoder/block4/attn/q/b"))
+blob 32052800 fp16 262144 f16(t("flow/encoder/block4/attn/k/w"))
+blob 32577152 fp16 512 f16(t("flow/encoder/block4/attn/k/b"))
+blob 32578240 fp16 262144 f16(t("flow/encoder/block4/attn/v/w"))
+blob 33102592 fp16 512 f16(t("flow/encoder/block4/attn/v/b"))
+blob 33103680 fp16 512 f16(t("flow/encoder/block4/attn/pos_bias_u"))
+blob 33104768 fp16 512 f16(t("flow/encoder/block4/attn/pos_bias_v"))
+let proj_block4 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block4/attn/pos/w"), [1, 0]))
+blob 33105856 fp16 261632 f16(permute(reshape(slice(proj_block4, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 33629184 fp16 262144 f16(t("flow/encoder/block4/attn/o/w"))
+blob 34153536 fp16 512 f16(t("flow/encoder/block4/attn/o/b"))
+blob 34154624 fp16 512 f16(t("flow/encoder/block4/norm_ff/w"))
+blob 34155712 fp16 512 f16(t("flow/encoder/block4/norm_ff/b"))
+blob 34156800 fp16 1048576 f16(t("flow/encoder/block4/ff/w1/w"))
+blob 36254016 fp16 2048 f16(t("flow/encoder/block4/ff/w1/b"))
+blob 36258176 fp16 1048576 f16(t("flow/encoder/block4/ff/w2/w"))
+blob 38355392 fp16 512 f16(t("flow/encoder/block4/ff/w2/b"))
+blob 38356480 fp16 512 f16(t("flow/encoder/block5/norm_mha/w"))
+blob 38357568 fp16 512 f16(t("flow/encoder/block5/norm_mha/b"))
+blob 38358656 fp16 262144 f16(t("flow/encoder/block5/attn/q/w"))
+blob 38883008 fp16 512 f16(t("flow/encoder/block5/attn/q/b"))
+blob 38884096 fp16 262144 f16(t("flow/encoder/block5/attn/k/w"))
+blob 39408448 fp16 512 f16(t("flow/encoder/block5/attn/k/b"))
+blob 39409536 fp16 262144 f16(t("flow/encoder/block5/attn/v/w"))
+blob 39933888 fp16 512 f16(t("flow/encoder/block5/attn/v/b"))
+blob 39934976 fp16 512 f16(t("flow/encoder/block5/attn/pos_bias_u"))
+blob 39936064 fp16 512 f16(t("flow/encoder/block5/attn/pos_bias_v"))
+let proj_block5 = matmul(slice(relpos, 0, 768, 2303),
+  permute(t("flow/encoder/block5/attn/pos/w"), [1, 0]))
+blob 39937152 fp16 261632 f16(permute(reshape(slice(proj_block5, 0, 512, 1023), [511, 8, 64]), [1, 2, 0]))
+blob 40460480 fp16 262144 f16(t("flow/encoder/block5/attn/o/w"))
+blob 40984832 fp16 512 f16(t("flow/encoder/block5/attn/o/b"))
+blob 40985920 fp16 512 f16(t("flow/encoder/block5/norm_ff/w"))
+blob 40987008 fp16 512 f16(t("flow/encoder/block5/norm_ff/b"))
+blob 40988096 fp16 1048576 f16(t("flow/encoder/block5/ff/w1/w"))
+blob 43085312 fp16 2048 f16(t("flow/encoder/block5/ff/w1/b"))
+blob 43089472 fp16 1048576 f16(t("flow/encoder/block5/ff/w2/w"))
+blob 45186688 fp16 512 f16(t("flow/encoder/block5/ff/w2/b"))
+blob 45187776 fp16 1310720 f16(t("flow/encoder/up_layer/conv/w"))
+blob 47809280 fp16 512 f16(t("flow/encoder/up_layer/conv/b"))
+blob 47810368 fp16 262144 f16(t("flow/encoder/up_embed/linear/w"))
+blob 48334720 fp16 512 f16(t("flow/encoder/up_embed/linear/b"))
+blob 48335808 fp16 512 f16(t("flow/encoder/up_embed/norm/w"))
+blob 48336896 fp16 512 f16(t("flow/encoder/up_embed/norm/b"))
+blob 48337984 fp16 512 f16(t("flow/encoder/up_block0/norm_mha/w"))
+blob 48339072 fp16 512 f16(t("flow/encoder/up_block0/norm_mha/b"))
+blob 48340160 fp16 262144 f16(t("flow/encoder/up_block0/attn/q/w"))
+blob 48864512 fp16 512 f16(t("flow/encoder/up_block0/attn/q/b"))
+blob 48865600 fp16 262144 f16(t("flow/encoder/up_block0/attn/k/w"))
+blob 49389952 fp16 512 f16(t("flow/encoder/up_block0/attn/k/b"))
+blob 49391040 fp16 262144 f16(t("flow/encoder/up_block0/attn/v/w"))
+blob 49915392 fp16 512 f16(t("flow/encoder/up_block0/attn/v/b"))
+blob 49916480 fp16 512 f16(t("flow/encoder/up_block0/attn/pos_bias_u"))
+blob 49917568 fp16 512 f16(t("flow/encoder/up_block0/attn/pos_bias_v"))
+let proj_up_block0 = matmul(slice(relpos, 0, 0, 3071),
+  permute(t("flow/encoder/up_block0/attn/pos/w"), [1, 0]))
+blob 49918656 fp16 523776 f16(permute(reshape(slice(proj_up_block0, 0, 1024, 2047), [1023, 8, 64]), [1, 2, 0]))
+blob 50966272 fp16 262144 f16(t("flow/encoder/up_block0/attn/o/w"))
+blob 51490624 fp16 512 f16(t("flow/encoder/up_block0/attn/o/b"))
+blob 51491712 fp16 512 f16(t("flow/encoder/up_block0/norm_ff/w"))
+blob 51492800 fp16 512 f16(t("flow/encoder/up_block0/norm_ff/b"))
+blob 51493888 fp16 1048576 f16(t("flow/encoder/up_block0/ff/w1/w"))
+blob 53591104 fp16 2048 f16(t("flow/encoder/up_block0/ff/w1/b"))
+blob 53595264 fp16 1048576 f16(t("flow/encoder/up_block0/ff/w2/w"))
+blob 55692480 fp16 512 f16(t("flow/encoder/up_block0/ff/w2/b"))
+blob 55693568 fp16 512 f16(t("flow/encoder/up_block1/norm_mha/w"))
+blob 55694656 fp16 512 f16(t("flow/encoder/up_block1/norm_mha/b"))
+blob 55695744 fp16 262144 f16(t("flow/encoder/up_block1/attn/q/w"))
+blob 56220096 fp16 512 f16(t("flow/encoder/up_block1/attn/q/b"))
+blob 56221184 fp16 262144 f16(t("flow/encoder/up_block1/attn/k/w"))
+blob 56745536 fp16 512 f16(t("flow/encoder/up_block1/attn/k/b"))
+blob 56746624 fp16 262144 f16(t("flow/encoder/up_block1/attn/v/w"))
+blob 57270976 fp16 512 f16(t("flow/encoder/up_block1/attn/v/b"))
+blob 57272064 fp16 512 f16(t("flow/encoder/up_block1/attn/pos_bias_u"))
+blob 57273152 fp16 512 f16(t("flow/encoder/up_block1/attn/pos_bias_v"))
+let proj_up_block1 = matmul(slice(relpos, 0, 0, 3071),
+  permute(t("flow/encoder/up_block1/attn/pos/w"), [1, 0]))
+blob 57274240 fp16 523776 f16(permute(reshape(slice(proj_up_block1, 0, 1024, 2047), [1023, 8, 64]), [1, 2, 0]))
+blob 58321856 fp16 262144 f16(t("flow/encoder/up_block1/attn/o/w"))
+blob 58846208 fp16 512 f16(t("flow/encoder/up_block1/attn/o/b"))
+blob 58847296 fp16 512 f16(t("flow/encoder/up_block1/norm_ff/w"))
+blob 58848384 fp16 512 f16(t("flow/encoder/up_block1/norm_ff/b"))
+blob 58849472 fp16 1048576 f16(t("flow/encoder/up_block1/ff/w1/w"))
+blob 60946688 fp16 2048 f16(t("flow/encoder/up_block1/ff/w1/b"))
+blob 60950848 fp16 1048576 f16(t("flow/encoder/up_block1/ff/w2/w"))
+blob 63048064 fp16 512 f16(t("flow/encoder/up_block1/ff/w2/b"))
+blob 63049152 fp16 512 f16(t("flow/encoder/up_block2/norm_mha/w"))
+blob 63050240 fp16 512 f16(t("flow/encoder/up_block2/norm_mha/b"))
+blob 63051328 fp16 262144 f16(t("flow/encoder/up_block2/attn/q/w"))
+blob 63575680 fp16 512 f16(t("flow/encoder/up_block2/attn/q/b"))
+blob 63576768 fp16 262144 f16(t("flow/encoder/up_block2/attn/k/w"))
+blob 64101120 fp16 512 f16(t("flow/encoder/up_block2/attn/k/b"))
+blob 64102208 fp16 262144 f16(t("flow/encoder/up_block2/attn/v/w"))
+blob 64626560 fp16 512 f16(t("flow/encoder/up_block2/attn/v/b"))
+blob 64627648 fp16 512 f16(t("flow/encoder/up_block2/attn/pos_bias_u"))
+blob 64628736 fp16 512 f16(t("flow/encoder/up_block2/attn/pos_bias_v"))
+let proj_up_block2 = matmul(slice(relpos, 0, 0, 3071),
+  permute(t("flow/encoder/up_block2/attn/pos/w"), [1, 0]))
+blob 64629824 fp16 523776 f16(permute(reshape(slice(proj_up_block2, 0, 1024, 2047), [1023, 8, 64]), [1, 2, 0]))
+blob 65677440 fp16 262144 f16(t("flow/encoder/up_block2/attn/o/w"))
+blob 66201792 fp16 512 f16(t("flow/encoder/up_block2/attn/o/b"))
+blob 66202880 fp16 512 f16(t("flow/encoder/up_block2/norm_ff/w"))
+blob 66203968 fp16 512 f16(t("flow/encoder/up_block2/norm_ff/b"))
+blob 66205056 fp16 1048576 f16(t("flow/encoder/up_block2/ff/w1/w"))
+blob 68302272 fp16 2048 f16(t("flow/encoder/up_block2/ff/w1/b"))
+blob 68306432 fp16 1048576 f16(t("flow/encoder/up_block2/ff/w2/w"))
+blob 70403648 fp16 512 f16(t("flow/encoder/up_block2/ff/w2/b"))
+blob 70404736 fp16 512 f16(t("flow/encoder/up_block3/norm_mha/w"))
+blob 70405824 fp16 512 f16(t("flow/encoder/up_block3/norm_mha/b"))
+blob 70406912 fp16 262144 f16(t("flow/encoder/up_block3/attn/q/w"))
+blob 70931264 fp16 512 f16(t("flow/encoder/up_block3/attn/q/b"))
+blob 70932352 fp16 262144 f16(t("flow/encoder/up_block3/attn/k/w"))
+blob 71456704 fp16 512 f16(t("flow/encoder/up_block3/attn/k/b"))
+blob 71457792 fp16 262144 f16(t("flow/encoder/up_block3/attn/v/w"))
+blob 71982144 fp16 512 f16(t("flow/encoder/up_block3/attn/v/b"))
+blob 71983232 fp16 512 f16(t("flow/encoder/up_block3/attn/pos_bias_u"))
+blob 71984320 fp16 512 f16(t("flow/encoder/up_block3/attn/pos_bias_v"))
+let proj_up_block3 = matmul(slice(relpos, 0, 0, 3071),
+  permute(t("flow/encoder/up_block3/attn/pos/w"), [1, 0]))
+blob 71985408 fp16 523776 f16(permute(reshape(slice(proj_up_block3, 0, 1024, 2047), [1023, 8, 64]), [1, 2, 0]))
+blob 73033024 fp16 262144 f16(t("flow/encoder/up_block3/attn/o/w"))
+blob 73557376 fp16 512 f16(t("flow/encoder/up_block3/attn/o/b"))
+blob 73558464 fp16 512 f16(t("flow/encoder/up_block3/norm_ff/w"))
+blob 73559552 fp16 512 f16(t("flow/encoder/up_block3/norm_ff/b"))
+blob 73560640 fp16 1048576 f16(t("flow/encoder/up_block3/ff/w1/w"))
+blob 75657856 fp16 2048 f16(t("flow/encoder/up_block3/ff/w1/b"))
+blob 75662016 fp16 1048576 f16(t("flow/encoder/up_block3/ff/w2/w"))
+blob 77759232 fp16 512 f16(t("flow/encoder/up_block3/ff/w2/b"))
+blob 77760320 fp16 512 f16(t("flow/encoder/after_norm/w"))
+blob 77761408 fp16 512 f16(t("flow/encoder/after_norm/b"))
+blob 77762496 fp16 40960 f16(t("flow/encoder_proj/w"))
+blob 77844480 fp16 80 f16(t("flow/encoder_proj/b"))
+blob 77844736 fp16 327168 f16(permute(reshape(slice(proj_block0, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 78499136 fp16 327168 f16(permute(reshape(slice(proj_block1, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 79153536 fp16 327168 f16(permute(reshape(slice(proj_block2, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 79807936 fp16 327168 f16(permute(reshape(slice(proj_block3, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 80462336 fp16 327168 f16(permute(reshape(slice(proj_block4, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 81116736 fp16 327168 f16(permute(reshape(slice(proj_block5, 0, 448, 1087), [639, 8, 64]), [1, 2, 0]))
+blob 81771136 fp16 654848 f16(permute(reshape(slice(proj_up_block0, 0, 896, 2175), [1279, 8, 64]), [1, 2, 0]))
+blob 83080896 fp16 654848 f16(permute(reshape(slice(proj_up_block1, 0, 896, 2175), [1279, 8, 64]), [1, 2, 0]))
+blob 84390656 fp16 654848 f16(permute(reshape(slice(proj_up_block2, 0, 896, 2175), [1279, 8, 64]), [1, 2, 0]))
+blob 85700416 fp16 654848 f16(permute(reshape(slice(proj_up_block3, 0, 896, 2175), [1279, 8, 64]), [1, 2, 0]))
+blob 87010176 fp16 392704 f16(permute(reshape(slice(proj_block0, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 87795648 fp16 392704 f16(permute(reshape(slice(proj_block1, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 88581120 fp16 392704 f16(permute(reshape(slice(proj_block2, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 89366592 fp16 392704 f16(permute(reshape(slice(proj_block3, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 90152064 fp16 392704 f16(permute(reshape(slice(proj_block4, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 90937536 fp16 392704 f16(permute(reshape(slice(proj_block5, 0, 384, 1151), [767, 8, 64]), [1, 2, 0]))
+blob 91723008 fp16 785920 f16(permute(reshape(slice(proj_up_block0, 0, 768, 2303), [1535, 8, 64]), [1, 2, 0]))
+blob 93294912 fp16 785920 f16(permute(reshape(slice(proj_up_block1, 0, 768, 2303), [1535, 8, 64]), [1, 2, 0]))
+blob 94866816 fp16 785920 f16(permute(reshape(slice(proj_up_block2, 0, 768, 2303), [1535, 8, 64]), [1, 2, 0]))
+blob 96438720 fp16 785920 f16(permute(reshape(slice(proj_up_block3, 0, 768, 2303), [1535, 8, 64]), [1, 2, 0]))
+blob 98010624 fp16 458240 f16(permute(reshape(slice(proj_block0, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 98927168 fp16 458240 f16(permute(reshape(slice(proj_block1, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 99843712 fp16 458240 f16(permute(reshape(slice(proj_block2, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 100760256 fp16 458240 f16(permute(reshape(slice(proj_block3, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 101676800 fp16 458240 f16(permute(reshape(slice(proj_block4, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 102593344 fp16 458240 f16(permute(reshape(slice(proj_block5, 0, 320, 1215), [895, 8, 64]), [1, 2, 0]))
+blob 103509888 fp16 916992 f16(permute(reshape(slice(proj_up_block0, 0, 640, 2431), [1791, 8, 64]), [1, 2, 0]))
+blob 105343936 fp16 916992 f16(permute(reshape(slice(proj_up_block1, 0, 640, 2431), [1791, 8, 64]), [1, 2, 0]))
+blob 107177984 fp16 916992 f16(permute(reshape(slice(proj_up_block2, 0, 640, 2431), [1791, 8, 64]), [1, 2, 0]))
+blob 109012032 fp16 916992 f16(permute(reshape(slice(proj_up_block3, 0, 640, 2431), [1791, 8, 64]), [1, 2, 0]))
+blob 110846080 fp16 523776 f16(permute(reshape(slice(proj_block0, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 111893696 fp16 523776 f16(permute(reshape(slice(proj_block1, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 112941312 fp16 523776 f16(permute(reshape(slice(proj_block2, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 113988928 fp16 523776 f16(permute(reshape(slice(proj_block3, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 115036544 fp16 523776 f16(permute(reshape(slice(proj_block4, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 116084160 fp16 523776 f16(permute(reshape(slice(proj_block5, 0, 256, 1279), [1023, 8, 64]), [1, 2, 0]))
+blob 117131776 fp16 1048064 f16(permute(reshape(slice(proj_up_block0, 0, 512, 2559), [2047, 8, 64]), [1, 2, 0]))
+blob 119227968 fp16 1048064 f16(permute(reshape(slice(proj_up_block1, 0, 512, 2559), [2047, 8, 64]), [1, 2, 0]))
+blob 121324160 fp16 1048064 f16(permute(reshape(slice(proj_up_block2, 0, 512, 2559), [2047, 8, 64]), [1, 2, 0]))
+blob 123420352 fp16 1048064 f16(permute(reshape(slice(proj_up_block3, 0, 512, 2559), [2047, 8, 64]), [1, 2, 0]))
+blob 125516544 fp16 654848 f16(permute(reshape(slice(proj_block0, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 126826304 fp16 654848 f16(permute(reshape(slice(proj_block1, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 128136064 fp16 654848 f16(permute(reshape(slice(proj_block2, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 129445824 fp16 654848 f16(permute(reshape(slice(proj_block3, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 130755584 fp16 654848 f16(permute(reshape(slice(proj_block4, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 132065344 fp16 654848 f16(permute(reshape(slice(proj_block5, 0, 128, 1407), [1279, 8, 64]), [1, 2, 0]))
+blob 133375104 fp16 1310208 f16(permute(reshape(slice(proj_up_block0, 0, 256, 2815), [2559, 8, 64]), [1, 2, 0]))
+blob 135995584 fp16 1310208 f16(permute(reshape(slice(proj_up_block1, 0, 256, 2815), [2559, 8, 64]), [1, 2, 0]))
+blob 138616064 fp16 1310208 f16(permute(reshape(slice(proj_up_block2, 0, 256, 2815), [2559, 8, 64]), [1, 2, 0]))
+blob 141236544 fp16 1310208 f16(permute(reshape(slice(proj_up_block3, 0, 256, 2815), [2559, 8, 64]), [1, 2, 0]))
+blob 143857024 fp16 785920 f16(permute(reshape(slice(proj_block0, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 145428928 fp16 785920 f16(permute(reshape(slice(proj_block1, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 147000832 fp16 785920 f16(permute(reshape(slice(proj_block2, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 148572736 fp16 785920 f16(permute(reshape(slice(proj_block3, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 150144640 fp16 785920 f16(permute(reshape(slice(proj_block4, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 151716544 fp16 785920 f16(permute(reshape(slice(proj_block5, 0, 0, 1535), [1535, 8, 64]), [1, 2, 0]))
+blob 153288448 fp16 1572352 f16(permute(reshape(slice(proj_up_block0, 0, 0, 3071), [3071, 8, 64]), [1, 2, 0]))
+blob 156433216 fp16 1572352 f16(permute(reshape(slice(proj_up_block1, 0, 0, 3071), [3071, 8, 64]), [1, 2, 0]))
+blob 159577984 fp16 1572352 f16(permute(reshape(slice(proj_up_block2, 0, 0, 3071), [3071, 8, 64]), [1, 2, 0]))
+blob 162722752 fp16 1572352 f16(permute(reshape(slice(proj_up_block3, 0, 0, 3071), [3071, 8, 64]), [1, 2, 0]))
+end

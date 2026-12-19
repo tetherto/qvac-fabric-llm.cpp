@@ -185,13 +185,15 @@ route `generate`:
    allowed type, shape) and `match.absent_tensors`, the optional weights the
    traced graph folded to a constant (a bias the exported model never had),
    none of which the GGUF may hold. It reads the GGUF's header only, never the cache. A
-   `Candidate` carries the template, its match result and its `memory` section.
+   `Candidate` carries the template, its match result, its `memory` section,
+   its function names (`functions`, one slot each for a multi-function
+   template such as Chatterbox's encoder and CFM) and `multifunction_ane`.
 2. `plan()` gets `generation_built`, `template_available`,
-   `template_matched` and the template's `validated_for` units in its
-   `PlanInput`. With no adjacent prebuilt it returns `generate` when the
-   build has the generator, the GGUF matches, a cache directory is set,
-   `generate` is not `never`, the OS is macOS 15 or later and the resolved
-   units are validated.
+   `template_matched`, `multifunction_ane` and the template's `validated_for`
+   units in its `PlanInput`. With no adjacent prebuilt it returns `generate`
+   when the build has the generator, the GGUF matches, a cache directory is
+   set, `generate` is not `never`, the OS is macOS 15 or later (15.7 for a
+   `multifunction_ane` template) and the resolved units are validated.
 3. The slot's `SlotSpec` gets `prepare = generation::prepare_request(...)`
    (the template, the identity of the GGUF the engine loaded its weights
    from, the cache directory), `prepare_fn = generation::prepare` (the cache
@@ -574,7 +576,7 @@ and `lut_values` (below the table), and:
 | `provided("key", [deps...])` | an f32 array of the shape `template.json` `provided` declares for `key` (`{"key", "shape"}`), computed by the C++ function the engine registered under `key` (`recipe::register_provided`). `deps` lists what it reads, each `t("name")`, `meta_f("key")` or `meta_s("key")` of a declared `source` or `meta` line, so the source digest covers it; the function sees only those. A blob that uses it is `ulp` |
 | `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
 | `exp(x)`, `sin(x)`, `cos(x)` | the function computed in f64 by libm, element-wise, rounded to `x`'s dtype |
-| `matmul(a, b)` | the product of a 2-D `[m, k]` and `[k, n]` array: each output the sum over `k` in order of the products, both in f64, rounded once to the promoted dtype |
+| `matmul(a, b)` | the matrix product of a `[M, K]` and a `[K, N]` array, `[M, N]` in the promoted dtype; each output sums its `K` products in f64, `k` ascending, and is rounded once (a projection `x·Wᵀ` is `matmul(x, permute(w, [1, 0]))`) |
 | `i32(x)` | only the whole expression of an `int32` blob: `x`'s values as little-endian int32; a value that is not an integer in range is a deterministic failure |
 | `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
 

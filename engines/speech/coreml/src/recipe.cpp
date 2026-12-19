@@ -939,9 +939,11 @@ private:
             array(*e.args[1], "matmul");
             const std::vector<int64_t> & a = e.args[0]->shape;
             const std::vector<int64_t> & b = e.args[1]->shape;
-            if (a.size() != 2 || b.size() != 2) throw RecipeError(e.line, "matmul() takes two 2-D arrays");
+            if (a.size() != 2 || b.size() != 2) {
+                throw RecipeError(e.line, "matmul() takes two 2-D arrays, got " + shape_str(a) + " and " + shape_str(b));
+            }
             if (a[1] != b[0]) {
-                throw RecipeError(e.line, "matmul() " + shape_str(a) + " x " + shape_str(b) + ": inner dims differ");
+                throw RecipeError(e.line, "matmul() inner dimensions differ: " + shape_str(a) + " and " + shape_str(b));
             }
             e.dtype = promote(e.args[0]->dtype, e.args[1]->dtype);
             e.shape = {a[0], b[1]};

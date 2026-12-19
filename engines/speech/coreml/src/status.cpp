@@ -96,6 +96,10 @@ nlohmann::json slot_json(const SlotStatus & s) {
     j["function"] = s.function;
     j["state"] = state_label(s.state, s.reason);
     j["route"] = to_string(s.route);
+    // A stage that runs on no Core ML route says why (the plan's reason:
+    // "generate=never", "use=off", "memory", "no_cache_dir", ...), also when
+    // its state label carries no reason (disabled, absent, no_template).
+    if (s.route == StatusRoute::none && !s.reason.empty()) j["reason"] = s.reason;
     j["compute_units"] = s.compute_units;
     j["label"] = s.label;
     j["artifact_key"] = str_or_null(s.artifact_key);

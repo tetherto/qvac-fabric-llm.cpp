@@ -7,6 +7,7 @@
 
 #include "tts-cpp/chatterbox/fit.h"
 
+#include "chatterbox_cli_coreml.h"
 #include "fit_util.h"
 
 #include <cinttypes>
@@ -49,8 +50,12 @@ void print_usage(const char * argv0) {
         "  --margin-mib MIB        free-memory headroom to require (default 256)\n"
         "  --backends-dir DIR      directory scanned for dynamically-loaded ggml backends\n"
         "  --json                  emit the projection as JSON on stdout\n"
-        "  --help                  this text\n",
+        "  --help                  this text\n"
+        "\n"
+        "S3Gen Core ML sidecars: the route tts-cli takes for the same options and\n"
+        "environment (the same defaults, cache directory included):\n",
         argv0);
+    std::printf("%s", tts_cpp::chatterbox::detail::cli_coreml_usage());
 }
 
 void print_json(const tts_cpp::FitResult & r, uint64_t margin_bytes) {
@@ -72,7 +77,16 @@ void print_json(const tts_cpp::FitResult & r, uint64_t margin_bytes) {
     std::printf("  \"codecComputeBytes\": %" PRIu64 ",\n", r.device.codec_compute_bytes);
     std::printf("  \"deviceProjectedBytes\": %" PRIu64 ",\n", r.device.total_bytes);
     std::printf("  \"hostBytes\": %" PRIu64 ",\n", r.host_bytes);
-    std::printf("  \"marginBytes\": %" PRIu64 "\n", margin_bytes);
+    std::printf("  \"marginBytes\": %" PRIu64 ",\n", margin_bytes);
+    // The Core ML-inclusive verdict and today's ggml-only one. An error
+    // (status 2) assessed neither: both are null, never a default.
+    const bool assessed = r.status != tts_cpp::FitStatus::Error;
+    auto verdict = [&](bool v) { return assessed ? b(v) : "null"; };
+    std::printf("  \"coreml\": {\"route\": \"%s\", \"fits\": %s, \"bytes\": %" PRIu64
+                ", \"validated\": %s, \"disabledReason\": %s},\n",
+                json_escape(r.coreml.route).c_str(), verdict(r.coreml.fits), r.coreml.bytes, b(r.coreml.validated),
+                r.coreml.disabled_reason.empty() ? "null" : ("\"" + json_escape(r.coreml.disabled_reason) + "\"").c_str());
+    std::printf("  \"ggmlOnly\": {\"fits\": %s}\n", verdict(r.coreml.ggml_only_fits));
     std::printf("}\n");
 }
 
@@ -128,6 +142,9 @@ extern "C" int chatterbox_fit_cli_main(int argc, char ** argv) {
             opts.backends_dir = argv[++i];
         } else if (a == "--json") {
             json = true;
+        } else if (const int coreml = tts_cpp::chatterbox::detail::parse_cli_coreml_option(argc, argv, i, opts.coreml);
+                   coreml != 0) {
+            if (coreml < 0) return (int) tts_cpp::FitStatus::Error;
         } else {
             std::fprintf(stderr, "unknown or incomplete argument: %s\n\n", a.c_str());
             print_usage(argv[0]);
@@ -141,6 +158,7 @@ extern "C" int chatterbox_fit_cli_main(int argc, char ** argv) {
         return (int) tts_cpp::FitStatus::Error;
     }
 
+    tts_cpp::chatterbox::detail::apply_cli_coreml_defaults(opts.coreml);
     const tts_cpp::FitResult r = tts_cpp::chatterbox::fit_params(opts);
 
     if (json) {

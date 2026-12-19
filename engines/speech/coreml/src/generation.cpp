@@ -169,6 +169,14 @@ std::map<std::string, int64_t> expected_warm_of(const recipe::Template & t) {
     return out;
 }
 
+bool multifunction_ane_of(const recipe::Template & t) {
+    const recipe::TemplateFile * f = t.file("template.json");
+    const json j = json::parse(std::string(reinterpret_cast<const char *>(f->data), f->size), nullptr, false);
+    if (!j.is_object()) return false;
+    auto m = j.find("multifunction_ane");
+    return m != j.end() && m->is_boolean() && m->get<bool>();
+}
+
 std::vector<std::string> prefer_ggml_on_of(const recipe::Template & t) {
     std::vector<std::string> out;
     const recipe::TemplateFile * f = t.file("template.json");
@@ -281,6 +289,8 @@ std::vector<Candidate> probe(const std::vector<std::string> & template_ids, cons
         c.memory = memory_of(*t);
         c.prefer_ggml_on = prefer_ggml_on_of(*t);
         c.expected_warm_load_ms = expected_warm_of(*t);
+        c.functions = t->info().functions;
+        c.multifunction_ane = multifunction_ane_of(*t);
         if (!opened) {
             src = GgufSource::open(gguf_path, open_error);
             opened = true;

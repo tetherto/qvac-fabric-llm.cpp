@@ -67,6 +67,7 @@ the [Supertonic vocoder](supertonic.md#generated-vocoder-sidecar) (Supertonic
 [Pocket TTS FlowLM step and Mimi decoder](pocket-tts.md#generated-sidecars-and-background-loading),
 the [MOSS speech tokenizer and SoundEffect VAE](moss.md#moss-on-device-generation),
 the [CosyVoice3 flow front-end, F0 predictor and HiFT decoder](cosyvoice3.md#generated-sidecars-and-background-loading),
-and the [Audio8 codec](audio8.md#generated-sidecar-and-background-loading)
-can generate under their validated policies. Audio8 generation is gated on
-memory validation.
+the [Audio8 codec](audio8.md#generated-sidecar-and-background-loading)
+and the [Chatterbox S3Gen encoder, CFM estimator and HiFT decoder](chatterbox.md#generated-sidecars)
+(macOS 15.7 or later) can generate under their validated policies. Audio8
+generation is gated on memory validation.

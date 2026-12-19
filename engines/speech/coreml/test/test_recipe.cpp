@@ -1832,7 +1832,8 @@ void case_op_matmul() {
                           {blob("fp32", 1, "f32(matmul(t(\"a\"), t(\"b\")))")}),
               big);
     CHECK(out.size() == 1 && f32s(out[0])[0] == 1.0f);
-    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(t(\"a\"), t(\"a\")))\nend\n", "inner dims differ");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(t(\"a\"), t(\"a\")))\nend\n",
+                 "inner dimensions differ");
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(reshape(t(\"a\"), [6]), t(\"a\")))\nend\n",
                  "two 2-D arrays");
     const recipe::Recipe r = recipe::parse(
@@ -1907,6 +1908,74 @@ void case_op_l2norm() {
     // A reduction is ulp.
     const recipe::Recipe r = recipe::parse(recipe_text(
         "t", zeros64(), kSrcA, {blob("fp16", 6, "f16(div(t(\"a\"), l2norm(t(\"a\"), [1])))")}));
+    for (const recipe::Item & it : r.items) CHECK(it.ulp);
+}
+
+// ---- matmul -----------------------------------------------------------------------------------
+
+void case_op_matmul_accumulation() {
+    // [2,3]·[3,2] on hand-computed values, then the same with the right
+    // operand transposed in the recipe (a projection x·Wᵀ, as a recipe writes
+    // a torch Linear applied to a constant table).
+    MemSource s({TT{"a", T_F32, {2, 3}, {1, 2, 3, 4, 5, 6}}, TT{"b", T_F32, {3, 2}, {7, 8, 9, 10, 11, 12}},
+                 TT{"w", T_F32, {2, 3}, {7, 9, 11, 8, 10, 12}}},
+                {});
+    const std::string d = "source \"a\" f32 [2,3]\nsource \"b\" f32 [3,2]\nsource \"w\" f32 [2,3]\n";
+    auto out = run(recipe_text("t", zeros64(), d,
+                               {blob("fp32", 4, "f32(matmul(t(\"a\"), t(\"b\")))"),
+                                blob("fp32", 4, "f32(matmul(t(\"a\"), permute(t(\"w\"), [1, 0])))"),
+                                blob("fp32", 9, "f32(matmul(t(\"b\"), t(\"a\")))"),
+                                blob("fp32", 4, "f32(matmul(f64(t(\"a\")), t(\"b\")))"),
+                                blob("fp16", 2, "f16(matmul(slice(t(\"a\"), 0, 1, 2), t(\"b\")))")}),
+                   s);
+    CHECK(out.size() == 5);
+    if (out.size() != 5) return;
+    CHECK(f32s(out[0]) == std::vector<float>({58, 64, 139, 154}));
+    CHECK(f32s(out[1]) == f32s(out[0]));
+    CHECK(f32s(out[2]) == std::vector<float>({39, 54, 69, 49, 68, 87, 59, 82, 105}));
+    CHECK(f32s(out[3]) == f32s(out[0]));
+    CHECK(f16s(out[4]) == std::vector<uint16_t>({recipe::f32_to_f16(139.0f), recipe::f32_to_f16(154.0f)}));
+
+    // f64 accumulation over k ascending, one rounding: 1 + 4096 products of
+    // 2^-24 each, which an f32 running sum rounds away every time (giving
+    // exactly 1), add up to 1 + 2^-12 in f64.
+    const size_t k = 4097;
+    std::vector<float> row(k, std::ldexp(1.0f, -12)), col(k, std::ldexp(1.0f, -12));
+    row[0] = 1.0f;
+    col[0] = 1.0f;
+    MemSource sp({TT{"r", T_F32, {1, static_cast<int64_t>(k)}, row}, TT{"c", T_F32, {static_cast<int64_t>(k), 1}, col}},
+                 {});
+    auto acc = run(recipe_text("t", zeros64(), "source \"r\" f32 [1,4097]\nsource \"c\" f32 [4097,1]\n",
+                               {blob("fp32", 1, "f32(matmul(t(\"r\"), t(\"c\")))")}),
+                   sp);
+    CHECK(acc.size() == 1);
+    if (acc.size() == 1) {
+        const float want = static_cast<float>(1.0 + 4096.0 * std::ldexp(1.0, -24));
+        CHECK(want > 1.0f);
+        CHECK(bits(f32s(acc[0])[0]) == bits(want));
+    }
+
+    // Order: k ascending. 2^53 + 1 - 2^53 is 0 in f64 when summed in that
+    // order and 1 when the large terms cancel first.
+    MemSource so({TT{"r", T_F32, {1, 3}, {1, 1, 1}}, TT{"c", T_F32, {3, 1}, {std::ldexp(1.0f, 53), 1.0f, -std::ldexp(1.0f, 53)}}},
+                 {});
+    auto ord = run(recipe_text("t", zeros64(), "source \"r\" f32 [1,3]\nsource \"c\" f32 [3,1]\n",
+                               {blob("fp32", 1, "f32(matmul(t(\"r\"), t(\"c\")))")}),
+                   so);
+    CHECK(ord.size() == 1);
+    if (ord.size() == 1) CHECK(f32s(ord[0])[0] == 0.0f);
+
+    const std::string b = "\nend\n";
+    const std::string d2 = "source \"a\" f32 [2,3]\nsource \"v\" f32 [3]\n";
+    expect_error(hdr(192, 1) + d2 + "blob 64 fp16 4 f16(matmul(t(\"a\"), t(\"a\")))" + b, "inner dimensions differ");
+    expect_error(hdr(192, 1) + d2 + "blob 64 fp16 2 f16(matmul(t(\"a\"), t(\"v\")))" + b, "two 2-D arrays");
+    expect_error(hdr(192, 1) + d2 + "blob 64 fp16 4 f16(matmul(t(\"a\")))" + b, "takes 2 argument");
+    expect_error(hdr(192, 1) + d2 + "blob 64 fp16 4 f16(matmul(2, t(\"a\")))" + b, "needs an array");
+    expect_error(hdr(192, 1) + d2 + "blob 64 fp16 6 f16(matmul(t(\"a\"), permute(t(\"a\"), [1, 0])))" + b,
+                 "expression has 4 [2,2]");
+    // A reduction is ulp.
+    const recipe::Recipe r = recipe::parse(
+        recipe_text("t", zeros64(), d, {blob("fp16", 4, "f16(matmul(t(\"a\"), t(\"b\")))")}));
     for (const recipe::Item & it : r.items) CHECK(it.ulp);
 }
 
@@ -3102,6 +3171,7 @@ int main(int argc, char ** argv) {
                          {"op-exp", case_op_exp},
                          {"op-sin-cos", case_op_sin_cos},
                          {"op-matmul", case_op_matmul},
+                         {"op-matmul-accumulation", case_op_matmul_accumulation},
                          {"op-l2norm", case_op_l2norm},
                          {"op-lut", case_op_lut},
                          {"op-lut-small-groups", case_op_lut_small_groups},
