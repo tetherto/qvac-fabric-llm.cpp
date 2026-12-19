@@ -1017,6 +1017,18 @@ typedef struct {
     uint64_t nb02;
 } ggml_metal_kargs_moe_i8;
 
+// kernel_moe_sp: ne00 inputs, ne0 outputs of the pass, ne20 slots, ne21 tokens, the weights' nb01/nb02 (r32 tiles)
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne0;
+    int32_t  ne20;
+    int32_t  ne21;
+    int32_t  ncol;  // tiles of at most ncol pairs (at most 4) take the column tile
+    int32_t  pad0;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_moe_sp;
+
 // kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
 // rows, ne1 tokens, dst rows nb1 bytes apart
 typedef struct {
