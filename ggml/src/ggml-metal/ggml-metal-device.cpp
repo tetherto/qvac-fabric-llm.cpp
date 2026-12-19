@@ -1632,7 +1632,7 @@ static constexpr int GGML_METAL_MM_ID_GRP_LONG_K     = 2048;
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted, bool glu, int r, int nsg_force, int h) {
     char name[256];
 
-    GGML_ASSERT(!glu || (sorted && op->src[0]->type == GGML_TYPE_Q8_0));
+    GGML_ASSERT(!glu || (sorted && (op->src[0]->type == GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(op->src[0]))));
     GGML_ASSERT(r == 1 || sorted);
 
     static const int pf_env = getenv("GGML_METAL_MMID_PF") ? atoi(getenv("GGML_METAL_MMID_PF")) : -1;
@@ -2147,6 +2147,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
     const bool r32 = ggml_metal_tensor_is_r32(op->src[0]);
+    // its r32 branch decodes Q8_0 tiles only (see ggml_metal_op_mul_mat_id_use_mm)
+    GGML_ASSERT(!r32 || op->src[0]->type == GGML_TYPE_Q8_0);
 
     snprintf(base, 256, "kernel_mul_mm_id_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
     snprintf(name, 256, "%s_bci=%d_r32=%d", base, bc_inp, r32);
@@ -2166,6 +2168,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     res.smem = 8192;
 
     return res;
+}
+
+// simdgroups of the k-quant tile mat-vecs (kernel_mul_mv_kq_r32_f32_impl, kernel_mul_mv_k6_r32_f32_impl), which split K:
+// M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M: 1 token down [512 -> 2048] 7.8 -> 7.5 us, gate [2048 -> 512] 8.8 -> 7.8.
+// GGML_METAL_KQ_R32_NSG overrides it with a divisor of 32 (a simdgroup writes 32/nsg rows of the tile)
+static int ggml_metal_kq_r32_nsg(int64_t ne00) {
+    static const int nsg_env = [] {
+        const char * e = getenv("GGML_METAL_KQ_R32_NSG");
+        if (e == nullptr) {
+            return 0;
+        }
+        const int v = atoi(e);
+        if (v < 1 || v > GGML_METAL_R32_ROWS || GGML_METAL_R32_ROWS % v != 0) {
+            GGML_LOG_WARN("%s: GGML_METAL_KQ_R32_NSG=%s is not a divisor of %d, using the default\n", __func__, e, GGML_METAL_R32_ROWS);
+            return 0;
+        }
+        return v;
+    }();
+    return nsg_env > 0 ? nsg_env : ne00 >= 2048 ? 2*N_SG_KQ_R32 : N_SG_KQ_R32/2;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op, int has_scale) {
@@ -2279,19 +2300,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_Q3_K;
             } break;
         case GGML_TYPE_Q4_K:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows (kernel_mul_mv_kq_r32_f32_impl), as q8_0's
+                nsg = ggml_metal_kq_r32_nsg(ne00);
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else {
                 nsg = N_SG_Q4_K;
-                nr0 = N_R0_Q4_K;
+                nr0 = N_R0_Q4_K_ID;
             } break;
         case GGML_TYPE_Q5_K:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                nsg = ggml_metal_kq_r32_nsg(ne00);
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else {
                 nsg = N_SG_Q5_K;
-                nr0 = N_R0_Q5_K;
+                nr0 = N_R0_Q5_K_ID;
+                if (const int rg = ggml_metal_mul_mv_id_kq_rg(op); rg > 1) {
+                    // rg row groups of nr0 rows a simdgroup
+                    suffix = rg == 2 ? "_rg2" : "_rg4";
+                    nr0 *= rg;
+                }
             } break;
         case GGML_TYPE_Q6_K:
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows (kernel_mul_mv_k6_r32_f32_impl), then iq4_xs's 16 values
+                nsg = ggml_metal_kq_r32_nsg(ne00);
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float) + 16*sizeof(float);
+            } else
             {
                 nsg = N_SG_Q6_K;
-                nr0 = N_R0_Q6_K;
+                nr0 = N_R0_Q6_K_ID;
             } break;
         case GGML_TYPE_IQ2_XXS:
             {
@@ -2382,9 +2423,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows (kernel_mul_mv_k6_r32_f32_impl), then iq4_xs's 16 values
+                nsg = ggml_metal_kq_r32_nsg(ne00);
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float) + 16*sizeof(float);
+            } else
             {
                 nsg = N_SG_IQ4_XS;
-                nr0 = N_R0_IQ4_XS;
+                nr0 = N_R0_IQ4_XS_ID;
                 smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
@@ -2441,6 +2488,8 @@ static bool ggml_metal_mul_mv_glu_type_supported(enum ggml_type type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:   // tiles only
+        case GGML_TYPE_IQ4_XS: // tiles only
             return true;
         default:
             return false;
@@ -2595,15 +2644,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
                 nsg = N_SG_Q4_0;
                 nr0 = N_R0_Q4_0_GLU;
             } break;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            GGML_ASSERT(ggml_metal_tensor_is_r32(op->src[0]));
+            nsg = N_SG_KQ_R32_GLU;
+            nr0 = GGML_METAL_R32_ROWS;
+            smem = 2*nsg*GGML_METAL_R32_ROWS*sizeof(float) + 16*sizeof(float); // + iq4_xs's values
+            break;
         case GGML_TYPE_Q4_K:
-            {
-                nsg = N_SG_Q4_K;
-                nr0 = N_R0_Q4_K;
-            } break;
         case GGML_TYPE_Q5_K:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows of the up and the gate weights, its simdgroups split the units of K
+                nsg = N_SG_KQ_R32_GLU;
+                nr0 = GGML_METAL_R32_ROWS;
+                smem = 2*nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else if (tsrc0 == GGML_TYPE_Q4_K) {
+                nsg = N_SG_Q4_K;
+                nr0 = N_R0_Q4_K_ID;
+            } else {
                 nsg = N_SG_Q5_K;
-                nr0 = N_R0_Q5_K;
+                nr0 = N_R0_Q5_K_ID;
             } break;
         default:
             GGML_ABORT("not implemented");

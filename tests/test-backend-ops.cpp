@@ -13196,14 +13196,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const bool skew; // glu_split_down: router-like popularity of the experts, the last one always picked (a shared expert)
     const int64_t b_offs; // b a view this many floats into a larger tensor (an offset not 16-byte aligned for 1-3)
     const bool edge;      // b rows of zeros, tiny values and outliers (init_mul_mat_edge_rows)
+    const float b_scale;  // b times this (activations past the half range of a dot of 4 quants)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
                                  mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false,
-                                 int64_t b_offs = 0, bool edge = false) :
-        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
-        b_offs(b_offs), edge(edge) {}
+                                 ggml_type type = GGML_TYPE_Q8_0, int64_t b_offs = 0, bool edge = false, float b_scale = 1.0f) :
+        test_mul_mat_id(type, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
+        b_offs(b_offs), edge(edge), b_scale(b_scale) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -13212,7 +13213,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
     std::string vars() override {
         return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "") +
-            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "");
+            (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "") +
+            (b_scale != 1.0f ? ",b_scale=" + std::to_string((int) b_scale) : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13252,8 +13254,10 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     }
 
     // the stacked GLU fuses only when the up half starts a tile of 32 rows (GGML_METAL_R32_ROWS)
+    // k-quants of tokens that share experts (8*n_used*n >= 3*n_mats) run on the grouped matrix-unit kernel (Metal), unfused
     bool expect_fusion() override {
-        return has_label && variant != mmid_repack_variant::plain && n < 12 &&
+        const bool grp = type_a != GGML_TYPE_Q8_0 && 8*n_used*n >= 3*n_mats;
+        return has_label && variant != mmid_repack_variant::plain && n < 12 && !grp &&
             (variant != mmid_repack_variant::glu_stacked || m % 32 == 0);
     }
 
@@ -13380,6 +13384,16 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         // b is in the compute context, not the weight one
         if (edge && ggml_get_tensor(ctx, "b") != nullptr) {
             init_mul_mat_edge_rows(ggml_get_tensor(ctx, "b"));
+        }
+        if (b_scale != 1.0f && ggml_get_tensor(ctx, "b") != nullptr) {
+            ggml_tensor * t = ggml_get_tensor(ctx, "b");
+            GGML_ASSERT(ggml_is_contiguous(t));
+            std::vector<float> v(ggml_nelements(t));
+            ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+            for (float & x : v) {
+                x *= b_scale;
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
         }
 
         // the extra slot is the last expert
@@ -23558,6 +23572,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
+    // q4_K, q5_K, q6_K and iq4_xs experts in tiles (unsloth's UD-Q4_K_M of Qwen4-35B-A3B): the tile mat-vec and its GLU (1-11 tokens),
+    // the grouped and sorted matrix-unit kernels (6-8192), with the routing weights and the whole expert FFN
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
+        for (int64_t n : { 1, 3, 8, 11, 12, 20, 33, 1040 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 256, mmid_repack_variant::plain, false, false, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  96, n, 512, mmid_repack_variant::plain, false, false, t));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, 5, 256, mmid_repack_variant::plain, true, false, t));
+        for (int64_t n : { 1, 5, 11, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, n, 256, mmid_repack_variant::glu_split, false, false, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 512, mmid_repack_variant::mul,       false, false, t));
+        }
+        for (int64_t n : { 1, 4, 8, 16, 32 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_split, false, false, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, false, 2048, n, 512,  mmid_repack_variant::mul,       false, false, t));
+        }
+        for (int64_t n : { 5, 12, 33 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, false, t));
+        }
+        // Qwen4-35B-A3B's 256 experts with router-like picks: the sorted gate+up+GLU kernel and the one-sort expert FFN
+        for (int64_t n : { 16, 64, 300, 1000, 2500 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, true, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, true, t));
+        }
+        // activations of up to 2000 (the GLU outputs that feed the down projections reach such outliers): the tile
+        // mat-vec and its GLU, whose dots of 4 quants overflowed in half from a few hundred
+        for (int64_t n : { 1, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 4, false, 64, n, 512, mmid_repack_variant::plain,     false, false, t, 0, false, 2000.0f));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 4, true,  64, n, 256, mmid_repack_variant::glu_split, false, false, t, 0, false, 2000.0f));
+        }
+        // more tokens than GGML_METAL_MMID_SRT_MAX (8192): k-quant tiles stay on the sorted kernels (kernel_mul_mm_id
+        // decodes q8_0 tiles only)
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 64, 8200, 256, mmid_repack_variant::plain,          false, false, t));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 256, 8200, 256, mmid_repack_variant::glu_split_down, false, false, t));
+    }
     // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
     // several 128-row tiles, an odd number of blocks never reaches it (k = 96)
     for (int64_t n : { 256, 300, 1030 }) {
@@ -23570,7 +23619,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t b_offs : { 0, 1, 4 }) {
         test_cases.emplace_back(new test_mul_mat_q8_b_view(384, 300, 2048, b_offs, true));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, 300, 2048, mmid_repack_variant::glu_split_down,
-            false, false, b_offs, true));
+            false, false, GGML_TYPE_Q8_0, b_offs, true));
     }
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
@@ -25939,6 +25988,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Qwen4-35B-A3B routed experts (256, 8 used): gate or up [2048 -> 512] and down [512 -> 2048] at decode and verify
+    // sizes, for the expert types of unsloth's UD-Q4_K_M against Q8_0 (file layout and the Metal REPACK tiles)
+    for (int n : {1, 2, 4, 8, 12, 16, 32, 64}) {
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 512, n, 2048, mmid_repack_variant::plain, false, false, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 2048, n, 512, mmid_repack_variant::plain, false, false, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, false, t));
+        }
+    }
+    // all pairs of 8 tokens on 8 shared experts: the weights from cache, the decode's ALU cost (tiles)
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(8, 8, false, 512, 8, 2048, mmid_repack_variant::plain, false, false, t));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(8, 8, false, 2048, 8, 512, mmid_repack_variant::plain, false, false, t));
+    }
     // Qwen4-35B-A3B hyper-connection mixer: down (+ inject) [8192 -> 260] and up [256 -> 8192] at 1 to 16 tokens
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int n : {1, 4, 8, 16}) {

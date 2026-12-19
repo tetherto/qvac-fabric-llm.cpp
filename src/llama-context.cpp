@@ -2599,6 +2599,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // the schedulers of the graph cache entries and the embd stream have no reserve: they plan the graphs they compute,
+        // whose sizes still vary within an entry's shape (qwen4exp's QSA pool counts grow with the context, the draft's
+        // graphs take the accepted paths' shape). the main scheduler's reserves take token ubatches: a graph of embedding
+        // inputs (a drafter's inject of the target's features) is planned on demand there, and so are the graphs after
+        // it until the next reserve. GGML_SCHED_NO_REALLOC does not report these reallocations
+        if (sched_ub != sched.get() || ubatch.token == nullptr) {
+            ggml_backend_sched_set_plan_on_demand(sched_ub);
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched_ub, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
