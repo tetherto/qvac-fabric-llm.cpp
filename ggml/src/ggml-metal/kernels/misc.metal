@@ -582,6 +582,7 @@ kernel void kernel_dflash2_conv_f32(
         device const char * coef,
         device const char * base,
         device       char * dst,
+        device const char * res,
         uint3   tgpig [[threadgroup_position_in_grid]],
         ushort3 tpitg [[thread_position_in_threadgroup]],
         ushort3 ntg   [[threads_per_threadgroup]]) {
@@ -603,8 +604,78 @@ kernel void kernel_dflash2_conv_f32(
         const float4 x1 = ((device const float4 *) (x + (uint64_t) (t - 1)*args.nbx1))[c4];
         r = r + x1*w1;
     }
+    // GGML_METAL_FUSION_DFLASH2_CONV_ADD: plus the residual, conv + res as the ADD computes it
+    if (args.nbr1 != 0) {
+        r = r + ((device const float4 *) (res + (uint64_t) t*args.nbr1))[c4];
+    }
 
     ((device float4 *) (dst + (uint64_t) t*args.nbd1))[c4] = r;
+}
+
+// the conv above plus the residual, then the RMS_NORM + MUL of that sum (GGML_METAL_FUSION_DFLASH2_CONV_NORM): one
+// threadgroup per token, writing the sum to dst and its norm times the weight w to dst_n
+kernel void kernel_dflash2_conv_norm_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const char * x,
+        device const char * coef,
+        device const char * base,
+        device       char * dst,
+        device const char * res,
+        device const char * w,
+        device       char * dst_n,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort  sgitg [[simdgroup_index_in_threadgroup]],
+        ushort  tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int t  = tgpig.y;
+    const int n4 = args.ne0/4;
+
+    if (sgitg == 0) {
+        shmem[tiisg] = 0.0f;
+    }
+
+    device const float * ct = (device const float *) (coef + (uint64_t) t*args.nbc2);
+    device       float4 * d = (device float4 *) (dst + (uint64_t) t*args.nbd1);
+
+    float sumf = 0.0f;
+    for (int c4 = tpitg.x; c4 < n4; c4 += ntg.x) {
+        const int g = (4*c4)/args.gs;
+
+        const float4 w0 = ct[g] + ((device const float4 *) base)[c4];
+        const float4 x0 = ((device const float4 *) (x + (uint64_t) t*args.nbx1))[c4];
+
+        float4 r = x0*w0;
+        if (t % args.block != 0) {
+            const float4 w1 = ((device const float *) ((device const char *) ct + args.nbc1))[g] + ((device const float4 *) (base + args.nbb1))[c4];
+            const float4 x1 = ((device const float4 *) (x + (uint64_t) (t - 1)*args.nbx1))[c4];
+            r = r + x1*w1;
+        }
+        r = r + ((device const float4 *) (res + (uint64_t) t*args.nbr1))[c4];
+
+        d[c4] = r;
+        sumf += dot(r, r);
+    }
+
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = simd_sum(shmem[tiisg]);
+
+    const float scale = 1.0f/sqrt(sumf/args.ne0 + args.eps);
+
+    device float4 * dn = (device float4 *) (dst_n + (uint64_t) t*args.nbn1);
+    for (int c4 = tpitg.x; c4 < n4; c4 += ntg.x) {
+        dn[c4] = (d[c4]*scale)*((device const float4 *) w)[c4];
+    }
 }
 
 template <typename T>

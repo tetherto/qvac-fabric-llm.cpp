@@ -3941,8 +3941,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_m
     char name[256];
 
     if (mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_MROPE) {
-        GGML_ASSERT(tdst == GGML_TYPE_F32 && (n_dims == 64 || n_dims == 128 || n_dims == 256));
-        snprintf(base, 256, "kernel_rms_norm_rope_%s_q%d_f32", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64);
+        GGML_ASSERT(n_dims == 64 || n_dims == 128 || n_dims == 256);
+        snprintf(base, 256, "kernel_rms_norm_rope_%s_q%d_%s", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64,
+                ggml_type_name(tdst));
     } else {
         snprintf(base, 256, "kernel_rms_norm_rope_%s_%s", mode == GGML_ROPE_TYPE_NEOX ? "neox" : "norm", ggml_type_name(tdst));
     }
@@ -4095,6 +4096,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggm
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv_norm(ggml_metal_library_t lib) {
+    const char * name = "kernel_dflash2_conv_norm_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
 
     return res;
 }

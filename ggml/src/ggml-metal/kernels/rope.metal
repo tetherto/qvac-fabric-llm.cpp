@@ -473,7 +473,14 @@ kernel void kernel_rms_norm_rope_multi(
     const float inv_ndims = -1.f/args.n_dims;
     const int   sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
 
-    device T * y = (device T *) (dst + i2*args.nb2 + i1*args.nb1);
+    // with a SET_ROWS, row i1 of token i2 goes to the cache row of the token
+    device T * y;
+    if (args.set_rows) {
+        const int64_t r = args.idx_i32 ? (int64_t) ((device const int32_t *) srci)[i2] : ((device const int64_t *) srci)[i2];
+        y = (device T *) (dst + r*args.nb_set) + i1*args.ne00;
+    } else {
+        y = (device T *) (dst + i2*args.nb2 + i1*args.nb1);
+    }
 
     FOR_UNROLL (short q = 0; q < NQ; ++q) {
         const int ic     = tiisg + N_SIMDWIDTH*q;
@@ -650,6 +657,12 @@ template [[host_name("kernel_rms_norm_rope_imrope_q4_f32")]] kernel kernel_rms_n
 template [[host_name("kernel_rms_norm_rope_mrope_q1_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 1>;
 template [[host_name("kernel_rms_norm_rope_mrope_q2_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 2>;
 template [[host_name("kernel_rms_norm_rope_mrope_q4_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 4>;
+template [[host_name("kernel_rms_norm_rope_imrope_q1_f16")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  true,  1>;
+template [[host_name("kernel_rms_norm_rope_imrope_q2_f16")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  true,  2>;
+template [[host_name("kernel_rms_norm_rope_imrope_q4_f16")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  true,  4>;
+template [[host_name("kernel_rms_norm_rope_mrope_q1_f16")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  false, 1>;
+template [[host_name("kernel_rms_norm_rope_mrope_q2_f16")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  false, 2>;
+template [[host_name("kernel_rms_norm_rope_mrope_q4_f16")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<half,  false, 4>;
 
 template [[host_name("kernel_rms_norm_rope_neox_f32")]] kernel kernel_rms_norm_rope_t kernel_rms_norm_rope<float, true>;
 template [[host_name("kernel_rms_norm_rope_neox_f16")]] kernel kernel_rms_norm_rope_t kernel_rms_norm_rope<half,  true>;
