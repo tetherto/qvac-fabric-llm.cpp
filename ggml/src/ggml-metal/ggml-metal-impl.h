@@ -1002,6 +1002,11 @@ typedef struct {
     int32_t  ig_off;
     int32_t  ig_x0;
     int32_t  ig_x1;
+    // kernel_moe_sp_ch: its grid {ig_ch*tiles, 1, 1} after the two (0: none), and its ch_words counters a tile zeroed
+    // from u32 index ch_off of the tile list's buffer
+    int32_t  ig_ch;
+    int32_t  ch_off;
+    int32_t  ch_words;
 } ggml_metal_kargs_mul_mm_id_map0;
 
 // the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
@@ -1060,6 +1065,23 @@ typedef struct {
     uint64_t nb01;
     uint64_t nb02;
 } ggml_metal_kargs_moe_sp;
+
+// kernel_moe_sp_ch: at most this many down column tiles of 64 rows (the kernel's per-tile marks[], one a thread of its
+// 128-thread threadgroup), so a down weight of at most 64*64 outputs
+#define GGML_METAL_MOE_SP_CH_MAX_DN 64
+
+// kernel_moe_sp_ch: the gate/up and down passes of kernel_moe_sp in one dispatch (Splash 1.8.1's chained passes):
+// threadgroup i < ngu*tiles runs gate/up column tile i % ngu of tile i / ngu, the rest down column tile j % ndn of tile
+// j / ndn (j = i - ngu*tiles); cnt is the u32 index of the tiles' counters (1 + ndn words a tile) in the tile list's
+// buffer, polls the down threadgroups' loads of their word before they hand their tile to the last gate/up one
+typedef struct {
+    ggml_metal_kargs_moe_sp gu;
+    ggml_metal_kargs_moe_sp dn;
+    int32_t  ngu;
+    int32_t  ndn;
+    int32_t  cnt;
+    int32_t  polls;
+} ggml_metal_kargs_moe_sp_ch;
 
 // kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
 // rows, ne1 tokens, dst rows nb1 bytes apart

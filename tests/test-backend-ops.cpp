@@ -13318,14 +13318,16 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const int64_t b_offs; // b a view this many floats into a larger tensor (an offset not 16-byte aligned for 1-3)
     const bool edge;      // b rows of zeros, tiny values and outliers (init_mul_mat_edge_rows)
     const float b_scale;  // b times this (activations past the half range of a dot of 4 quants)
+    const ggml_type type_down; // the glu_split_down variants' down weight (GGML_TYPE_COUNT: type_a)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
                                  mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false,
-                                 ggml_type type = GGML_TYPE_Q8_0, int64_t b_offs = 0, bool edge = false, float b_scale = 1.0f) :
+                                 ggml_type type = GGML_TYPE_Q8_0, int64_t b_offs = 0, bool edge = false, float b_scale = 1.0f,
+                                 ggml_type type_down = GGML_TYPE_COUNT) :
         test_mul_mat_id(type, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew),
-        b_offs(b_offs), edge(edge), b_scale(b_scale) {}
+        b_offs(b_offs), edge(edge), b_scale(b_scale), type_down(type_down == GGML_TYPE_COUNT ? type : type_down) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -13335,7 +13337,8 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     std::string vars() override {
         return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "") +
             (b_offs ? ",b_offs=" + std::to_string(b_offs) : "") + (edge ? ",edge=1" : "") +
-            (b_scale != 1.0f ? ",b_scale=" + std::to_string((int) b_scale) : "");
+            (b_scale != 1.0f ? ",b_scale=" + std::to_string((int) b_scale) : "") +
+            (type_down != type_a ? ",type_down=" + std::string(ggml_type_name(type_down)) : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13468,7 +13471,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_gu);
                     ggml_set_name(as_up, "as_up");
                     out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
-                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_dn);
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_down, m, k, n_dn);
                     ggml_set_name(as_down, "as_down");
                     out = ggml_mul_mat_id(ctx, as_down, out, ids);
                 } break;
@@ -13533,9 +13536,14 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             }
             ggml_backend_tensor_set(ids_dup, data.data(), 0, ggml_nbytes(ids_dup));
         }
-        // the extra slot is the last expert
+        // the extra slot is the last expert; with skip, -1 (no expert) for some tokens (mask_skipped_ids' rows)
         if (ggml_tensor * extra = ggml_get_tensor(ctx, "extra_ids")) {
             std::vector<int32_t> data(ggml_nelements(extra), n_mats);
+            for (int64_t t = 0; skip && t < (int64_t) data.size(); ++t) {
+                if (t % 4 == 1 || t % 3 == 0) {
+                    data[t] = -1;
+                }
+            }
             ggml_backend_tensor_set(extra, data.data(), 0, ggml_nbytes(extra));
         }
         // the top-k of log p_e plus Gumbel noise samples n_used experts in proportion to p_e without replacement:
@@ -23899,6 +23907,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 5, 12, 33 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, false, t));
         }
+        // the shared expert slot with -1 ids for some tokens (Metal: kernel_moe_sp_ch with the zero dispatch beside it at
+        // 33 tokens of 64 experts and 8 of 256; 12 tokens of 64 experts share them and take the grouped kernel)
+        for (auto [n_mats, n] : std::initializer_list<std::pair<int, int64_t>> { { 64, 12 }, { 64, 33 }, { 256, 8 } }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(n_mats, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_cat, true, false, t));
+        }
         // Qwen4-35B-A3B's 256 experts with router-like picks: the sorted gate+up+GLU kernel and the one-sort expert FFN
         for (int64_t n : { 16, 64, 300, 1000, 2500 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, true, t));
@@ -23930,6 +23943,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 5, 8, 12 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 8, true, 256, n, 1024, mmid_repack_variant::glu_split_down_dup,
                 false, false, t));
+        }
+    }
+    // a down weight of another type than gate/up (UD-Q4_K_M: q4_K or iq4_xs gate/up, q5_K or q6_K down; Metal: the mixed
+    // kernel_moe_sp_ch instances), with the shared expert slot and -1 ids too
+    for (auto [t_gu, t_dn] : std::initializer_list<std::pair<ggml_type, ggml_type>> {
+             { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K } }) {
+        for (auto [n_mats, n] : std::initializer_list<std::pair<int, int64_t>> { { 64, 12 }, { 64, 33 }, { 256, 8 } }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(n_mats, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down,
+                false, false, t_gu, 0, false, 1.0f, t_dn));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(n_mats, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down_cat,
+                true, false, t_gu, 0, false, 1.0f, t_dn));
         }
     }
 

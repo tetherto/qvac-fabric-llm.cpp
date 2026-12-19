@@ -396,6 +396,8 @@ kernel void kernel_mul_mm_id_map0(
     // staging of the ids of ntg tokens
     threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + FC_mul_mm_id_map0_ne02);
 
+    threadgroup uint32_t ntiles[1];
+
     // pass 1: count the entries of this expert - every occurrence of this expert within the
     // ids is an entry (duplicate ids produce multiple entries for the same token)
     uint32_t n_all = 0;
@@ -483,10 +485,25 @@ kernel void kernel_mul_mm_id_map0(
                 tpe_u32[args.ig_off + 4] = 1;
                 tpe_u32[args.ig_off + 5] = tile;
             }
+            if (args.ig_ch > 0) {
+                tpe_u32[args.ig_off + 6] = args.ig_ch*tile;
+                tpe_u32[args.ig_off + 7] = 1;
+                tpe_u32[args.ig_off + 8] = 1;
+            }
+            ntiles[0] = tile;
         }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // kernel_moe_sp_ch's counters of the live tiles, zero
+    if (args.ig_ch > 0) {
+        device uint32_t * ch = (device uint32_t *) htpe + args.ch_off;
+        const uint32_t n = ntiles[0]*(uint32_t) args.ch_words;
+        for (uint32_t i = tpitg; i < n; i += ntg) {
+            ch[i] = 0;
+        }
+    }
 
     // pass 2: write the entries of this expert into its slice of the compact list
     device int32_t * ids_i32 = (device int32_t *) (hids);
@@ -3844,8 +3861,10 @@ static inline half4 mmid_sp_bytes(uint q) {
 // the activation stage of a simdgroup: R rows of a 64-input unit, padded
 #define MOE_SP_AST (64 + 8)
 
-// one tile of kernel_moe_sp on R-row matmuls (R at most the dispatch's rows, so the stages fit its threadgroup memory)
-template<bool GU, short WT, short R, short KP>
+// one tile of kernel_moe_sp on R-row matmuls (R at most the dispatch's rows, so the stages fit its threadgroup memory);
+// CH: in kernel_moe_sp_ch, where the GLU rows pass between threadgroups of one dispatch, through coherent(device)
+// pointers (the gate/up pass's stores and the down pass's loads)
+template<bool GU, short WT, short R, short KP, bool CH = false>
 static inline void moe_sp_tile(
         constant ggml_metal_kargs_moe_sp & args,
         device const char * htpe,
@@ -3921,7 +3940,10 @@ static inline void moe_sp_tile(
     const short ac = (tiisg%LPR)*(8*NV);
     const bool  av = ar < na;
     const int   arow = !av ? 0 : GU && gat ? ents[first + ar]/args.ne20 : ar;
-    device const uint4 * pav = (device const uint4 *) (pa + (uint64_t) arow*args.ne00 + ac);
+    // coherent only for the down pass's GLU rows, written by other threadgroups of the dispatch (the gate/up pass's
+    // input rows come from an earlier dispatch)
+    typedef typename metal::conditional<CH && !GU, device coherent(device) const uint4 *, device const uint4 *>::type act_t;
+    act_t pav = (act_t) (pa + (uint64_t) arow*args.ne00 + ac);
 
     float cs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     uint4 ra[NV];
@@ -4113,7 +4135,12 @@ static inline void moe_sp_tile(
                 g += pk0[(2*p    )*PKS + tok*32 + r];
                 v += pk0[(2*p + 1)*PKS + tok*32 + r];
             }
-            ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = (half) (g/(1.0f + exp(-g))*v);
+            const half o = (half) (g/(1.0f + exp(-g))*v);
+            if (CH) {
+                ((device coherent(device) half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = o;
+            } else {
+                ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = o;
+            }
         }
     } else {
         if (part != 0) {
@@ -4167,6 +4194,134 @@ kernel void kernel_moe_sp(
 
 typedef decltype(kernel_moe_sp<true, MOE_I8_Q4_K, 8, 2>) kernel_moe_sp_t;
 
+// kernel_moe_sp's gate/up and down passes in one dispatch (Splash 1.8.1's chained MoE passes, runtime/metal/kernels/
+// shared/moe_gguf.metal, and 1.8.2's coherent intermediate, Apache License 2.0): the down threadgroups start beside the
+// gate/up pass's tail instead of after a dependent dispatch. Threadgroup i < ngu*tiles runs gate/up column tile i % ngu
+// of tile i / ngu; the rest run down column tile j % ndn of tile j / ndn. A tile's counters (zeroed by
+// kernel_mul_mm_id_map0): the arrivals of its gate/up threadgroups, then a word per down column tile. The last gate/up
+// arrival marks each word ready; a down threadgroup loads its word at most polls times and runs once it is ready, else
+// marks it given up and returns, and the last arrival, which then finds that mark, runs the tile itself: every down
+// tile runs once, after all of its tile's gate/up ones, and no threadgroup waits on another beyond its bounded loads.
+// The GLU rows pass through coherent(device) stores and loads between device-scope fences
+#define MOE_SP_CH_READY   1u
+#define MOE_SP_CH_GIVENUP 2u
+#define MOE_SP_CH_MAX_DN  GGML_METAL_MOE_SP_CH_MAX_DN
+
+template<short WG, short WD, short R, short KP>
+kernel void kernel_moe_sp_ch(
+        constant ggml_metal_kargs_moe_sp_ch & args,
+        device       char * htpe,
+        device const char * hids,
+        device const half * act,
+        device const char * src0g,
+        device const char * src0u,
+        device const char * src0d,
+        device       char * glu,
+        device       char * dst,
+        threadgroup  char * smem [[threadgroup(0)]],
+        uint   tgid [[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    device const uint32_t * tpe = (device const uint32_t *) htpe;
+    const uint live = tpe[0];
+    const uint ngu  = args.ngu;
+    const uint ndn  = args.ndn;
+
+    if (tgid >= (ngu + ndn)*live) {
+        return;
+    }
+
+    threadgroup half2 lut[WG == MOE_I8_IQ4_XS || WD == MOE_I8_IQ4_XS ? 256 : 1];
+    if (WG == MOE_I8_IQ4_XS || WD == MOE_I8_IQ4_XS) {
+        for (short i = tiitg; i < 256; i += 32*2*KP) {
+            lut[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    static_assert(MOE_SP_CH_MAX_DN <= 32*2*KP, "a thread for each down column tile's mark");
+
+    threadgroup uint flag[1];
+    threadgroup uint marks[MOE_SP_CH_MAX_DN];
+
+    device atomic_uint * cnt = (device atomic_uint *) ((device uint32_t *) htpe + args.cnt);
+
+    auto down = [&](uint x, uint y) {
+        const uint3 g = uint3(x, 0, y);
+        if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
+            moe_sp_tile<false, WD, 8, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
+        } else {
+            moe_sp_tile<false, WD, R, KP, true>(args.dn, htpe, hids, (device const half *) glu, src0d, src0d, dst, smem, lut, g, tiisg, sgitg);
+        }
+    };
+
+    if (tgid < ngu*live) {
+        const uint y = tgid/ngu;
+        const uint3 g = uint3(tgid % ngu, 0, y);
+        if (R > 8 && (int) tpe[1 + 3*y + 2] <= 8) {
+            moe_sp_tile<true, WG, 8, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
+        } else {
+            moe_sp_tile<true, WG, R, KP, true>(args.gu, htpe, hids, act, src0g, src0u, glu, smem, lut, g, tiisg, sgitg);
+        }
+
+        device atomic_uint * tc = cnt + y*(1 + ndn);
+
+        // this threadgroup's GLU stores, then its arrival; the last arrival takes the tile's down columns
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiitg == 0) {
+            flag[0] = atomic_fetch_add_explicit(tc, 1u, memory_order_relaxed) == ngu - 1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!flag[0]) {
+            return;
+        }
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        if (tiitg < ndn) {
+            marks[tiitg] = atomic_exchange_explicit(tc + 1 + tiitg, MOE_SP_CH_READY, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint x = 0; x < ndn; ++x) {
+            if (marks[x] == MOE_SP_CH_GIVENUP) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                down(x, y);
+            }
+        }
+        return;
+    }
+
+    const uint j = tgid - ngu*live;
+    const uint y = j/ndn;
+    const uint x = j%ndn;
+
+    device atomic_uint * mark = cnt + y*(1 + ndn) + 1 + x;
+    if (tiitg == 0) {
+        bool ready = false;
+        for (int p = 0; p < args.polls && !ready; ++p) {
+            ready = atomic_load_explicit(mark, memory_order_relaxed) == MOE_SP_CH_READY;
+        }
+        flag[0] = ready || atomic_exchange_explicit(mark, MOE_SP_CH_GIVENUP, memory_order_relaxed) == MOE_SP_CH_READY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!flag[0]) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    down(x, y);
+}
+
+typedef decltype(kernel_moe_sp_ch<MOE_I8_Q4_K, MOE_I8_Q5_K, 8, 2>) kernel_moe_sp_ch_t;
+
+#define MOE_SP_CH_INST2(TG, WG_, TD, WD_) \
+template [[host_name("kernel_moe_sp_ch_" #TG "_" #TD "_8_2")]]  kernel kernel_moe_sp_ch_t kernel_moe_sp_ch<WG_, WD_, 8,  2>; \
+template [[host_name("kernel_moe_sp_ch_" #TG "_" #TD "_16_2")]] kernel kernel_moe_sp_ch_t kernel_moe_sp_ch<WG_, WD_, 16, 2>;
+#define MOE_SP_CH_INST(TG, WG_) \
+MOE_SP_CH_INST2(TG, WG_, q4_K, MOE_I8_Q4_K) \
+MOE_SP_CH_INST2(TG, WG_, q5_K, MOE_I8_Q5_K) \
+MOE_SP_CH_INST2(TG, WG_, q6_K, MOE_SP_Q6_K) \
+MOE_SP_CH_INST2(TG, WG_, iq4_xs, MOE_I8_IQ4_XS)
+
 // 16 rows and 4 K parts (38 KB of stages) never fit 32 KB of threadgroup memory: no instances
 
 #define MOE_SP_INST(T, WT_) \
@@ -4185,5 +4340,10 @@ MOE_SP_INST(q4_K, MOE_I8_Q4_K)
 MOE_SP_INST(q5_K, MOE_I8_Q5_K)
 MOE_SP_INST(q6_K, MOE_SP_Q6_K)
 MOE_SP_INST(iq4_xs, MOE_I8_IQ4_XS)
+
+MOE_SP_CH_INST(q4_K, MOE_I8_Q4_K)
+MOE_SP_CH_INST(q5_K, MOE_I8_Q5_K)
+MOE_SP_CH_INST(q6_K, MOE_SP_Q6_K)
+MOE_SP_CH_INST(iq4_xs, MOE_I8_IQ4_XS)
 
 #endif // GGML_METAL_HAS_TENSOR
