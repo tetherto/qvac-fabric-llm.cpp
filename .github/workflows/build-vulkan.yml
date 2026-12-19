@@ -149,7 +149,8 @@ jobs:
           source ./vulkan_sdk/setup-env.sh
           cmake -B build \
             -DGGML_NATIVE=OFF \
-            -DGGML_VULKAN=ON
+            -DGGML_VULKAN=ON \
+            -DGGML_VULKAN_TEST_HOOKS=ON
           cmake --build build --config Release -j $(nproc)
 
       - name: ccache-buckets-save
@@ -197,6 +198,68 @@ jobs:
             fi
           fi
           exit $CTEST_EXIT
+
+  android-arm64:
+    runs-on: ubuntu-26.04
+
+    env:
+      NDK_VERSION: "29.0.14206865"
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: Dependencies
+        id: depends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev ninja-build cmake
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          log-accepted-android-sdk-licenses: false
+          packages: platform-tools
+
+      - name: Install NDK
+        run: |
+          sdkmanager "ndk;${{ env.NDK_VERSION }}"
+          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+
+      # The NDK has only the Vulkan C headers: take vulkan.hpp from the host package without the rest of /usr/include.
+      - name: Build
+        id: cmake_build
+        run: |
+          VK_INC=$RUNNER_TEMP/vulkan-include
+          mkdir -p "$VK_INC"
+          ln -s /usr/include/vulkan "$VK_INC/vulkan"
+          ln -s /usr/include/vk_video "$VK_INC/vk_video"
+          cmake -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-31 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DVulkan_INCLUDE_DIR="$VK_INC" \
+            -DVulkan_LIBRARY=${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/31/libvulkan.so \
+            -DVulkan_GLSLC_EXECUTABLE=$(command -v glslc)
+          time cmake --build build -j $(nproc)
 
   windows:
     name: windows / ${{ matrix.arch }}

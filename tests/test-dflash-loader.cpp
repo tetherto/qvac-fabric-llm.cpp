@@ -23,6 +23,10 @@
 #include <string>
 #include <vector>
 
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
+#endif
+
 static constexpr const char * PATH = "test-dflash-loader.gguf";
 // a whole Q4_0 block per head row, so the CPU backend can repack a quantized head
 static constexpr int64_t N_EMBD = 32;
@@ -1314,7 +1318,32 @@ static bool check_block_reserve_tokens() {
            llama_block_reserve_tokens(n_tokens, 2, 0x80000000u) == n_tokens;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    if (argc == 3 && std::strcmp(argv[1], "--vk-dflash2-order-identity") == 0) {
+#ifdef LLAMA_TEST_CPU_MODULE
+        GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
+#endif
+        llama_backend_init();
+        const bool ok = run_on_dflash2_context(case_type::valid_selector, [&](llama_context * ctx) {
+            const auto mctx = llama_get_memory(ctx)->init_full();
+            auto * graph = ctx->graph_reserve(N_BLOCK, 1, N_BLOCK, mctx.get(), true);
+            // Require a real selector draft, not the same architecture's shorter feature-injection graph.
+            const auto * lattice = graph ? ggml_graph_get_tensor(graph, "dflash2_lattice") : nullptr;
+            if (!lattice || lattice->ne[1] != N_BLOCK) {
+                std::fprintf(stderr, "missing full DFlash2 selector lattice\n");
+                return false;
+            }
+            return test_vk_order_identity(graph, "dflash2_block", N_BLOCK, false, argv[2]) == 0;
+        });
+        std::remove(PATH);
+        llama_backend_free();
+        return ok ? 0 : 1;
+    }
+#else
+    GGML_UNUSED(argc);
+    GGML_UNUSED(argv);
+#endif
     if (!check_block_reserve_tokens()) {
         fprintf(stderr, "block drafter reserve size is wrong\n");
         return 1;

@@ -786,7 +786,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 
 `-DGGML_VULKAN_TEST_HOOKS=ON` (default `OFF`) adds test-only entry points to the Vulkan backend and builds the tests that use them, such as `test-vk-cover-check`, which checks the graph optimizer on a simulated device and needs no GPU.
 
-Tests that need an AMD GFX11 device carry the `vulkan-strix` label and are not part of `ctest -L main`. Before each merge into the Vulkan stack, run `ctest -L vulkan-strix` on a Radeon 8060S (RADV, gfx1151).
+Tests that need an AMD GFX11 device carry the `vulkan-strix` label and are not part of `ctest -L main`. Before each merge into the Vulkan stack, run `ctest -L "main|vulkan-strix"` on a Radeon 8060S (RADV, gfx1151): the `main` cases include ones that fuse only on RADV RDNA3, such as `test-vk-glue-fusions`.
 
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
