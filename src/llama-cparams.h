@@ -60,6 +60,8 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_top_k_sel;    // per-token cell lists that select their picks (ggml_top_k_rows_sel): no top_k pass
+    bool auto_ftks;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of kv_rows_grp_n tokens for prompt-size
                              // ubatches, else those take the dense mask (Metal's vec kernel is compute-bound there)

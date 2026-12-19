@@ -8362,6 +8362,51 @@ struct ggml_tensor * ggml_top_k_rows(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_rows_sel(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int64_t               n_top,
+        int64_t               n_kv,
+        int64_t               n_res,
+        enum ggml_type        type) {
+    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(score->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(n_top > 0 && n_top <= score->ne[0] && n_top <= INT32_MAX);
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == score->ne[1] && extra->ne[2] == score->ne[2] && extra->ne[3] == score->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    GGML_ASSERT(n_res >= n_top*n_blk + n_extra);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_res, score->ne[1], score->ne[2], score->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
+    ggml_set_op_params_i32(result, 1, 1);
+    ggml_set_op_params_i32(result, 2, (int32_t) n_top);
+
+    // src[0] is the score as well: a top_k tensor is I32, and no source before the blocks is NULL
+    result->op     = GGML_OP_TOP_K_ROWS;
+    result->src[0] = score;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
+
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {

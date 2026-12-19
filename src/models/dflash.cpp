@@ -865,9 +865,26 @@ static bool dflash_head_dev_supports(ggml_tensor * output, bool rows_view) {
 // build_draft_vocab_logits views row ranges of the stored head: its owner must keep the row layout, and the view
 // skips the input rotation and LoRA delta of build_lora_mm
 static bool dflash_head_rows_viewable(const llm_graph_context & g, const llama_model & owner, ggml_tensor * output) {
-    // a repacked head: when its device runs mat-muls of row views of it (Metal's r32 LM heads)
-    if (owner.has_backend_layout(output) && !dflash_head_dev_supports(output, true)) {
-        return false;
+    // a repacked head: when its device runs mat-muls of row views of it (Metal's r32 LM heads). Only a GPU's own
+    // preferred or extra buffer type: a CPU repack interleaves rows that a view at an arbitrary row does not address,
+    // and a split head has no one device
+    if (owner.has_backend_layout(output)) {
+        ggml_backend_buffer_type_t buft = output->buffer ? ggml_backend_buffer_get_type(output->buffer) : nullptr;
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return false;
+        }
+        bool own_buft = false;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        for (const char * fn_name : { "ggml_backend_dev_get_preferred_bufts", "ggml_backend_dev_get_extra_bufts" }) {
+            auto fn = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, fn_name) : nullptr;
+            for (ggml_backend_buffer_type_t * b = fn ? fn(dev) : nullptr; b && *b; ++b) {
+                own_buft = own_buft || *b == buft;
+            }
+        }
+        if (!own_buft || !dflash_head_dev_supports(output, true)) {
+            return false;
+        }
     }
     if (g.hdmd && g.hdmd->rot.count(output) > 0) {
         return false;

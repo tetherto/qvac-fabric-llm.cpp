@@ -845,6 +845,281 @@ kernel void kernel_moe_reduce_f32(
     dst[token * args.ne00 + col] = sum;
 }
 
+// ggml_top_k_rows_sel: the list of ggml_top_k_rows (n_group == 1) of the n_top largest scores of each row, ties to the
+// lower pick, without a top_k pass or a sort. one threadgroup per row; thread t holds the keys of picks t + j*ntg (in
+// registers for j < TKR_SEL_REG). a radix select over the bits in which the live keys differ (11 bits a pass, a
+// threadgroup histogram) finds the n_top-th largest key and how many of its ties to take; the place of a pick in index
+// order is the count of picks in the chunks before it, in the simdgroups before it in its chunk, and in its simdgroup
+#define TKR_SEL_REG 16
+
+static inline uint tkr_sel_key(float s) {
+    const uint u = as_type<uint>(s);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+kernel void kernel_top_k_rows_sel(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup  uint * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int i1  = tgpig.x;
+    const int i2  = tgpig.y;
+    const int i3  = tgpig.z;
+    const int ntg = ntg3.x;
+    const int nsg = (ntg + 31)/32;
+
+    const int  n_pick = args.n_pick;
+    const int  n_blk  = args.n_blk;
+    const uint n_top  = (uint) args.n_top;
+    const int  per    = (n_pick + ntg - 1)/ntg; // chunks of ntg picks, at most OP_TOP_K_ROWS_SEL_CHUNKS
+
+    device const float * s = (device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3);
+
+    threadgroup uint * hist = shmem;                                    // [2048] the histogram of a pass
+    threadgroup uint * tot  = shmem + 2048;                             // [32] simdgroup totals, then their prefix
+    threadgroup uint * res  = tot + 32;                                 // [3] the bin of a pass, its remainder, whole
+    threadgroup uint * cgt  = res + 3;                                  // [per*nsg] picks above T a (chunk, simdgroup)
+    threadgroup uint * ceq  = cgt + OP_TOP_K_ROWS_SEL_CHUNKS*32;        // [per*nsg] keys equal to T
+
+    uint kr[TKR_SEL_REG];
+    FOR_UNROLL (int j = 0; j < TKR_SEL_REG; ++j) {
+        const int p = tiitg + j*ntg;
+        kr[j] = j < per && p < n_pick ? tkr_sel_key(s[p]) : 0;
+    }
+
+    // the live keys (above -inf): their count, min and max. keys of absent picks are 0, below every live key
+    const uint k_dead = tkr_sel_key(-INFINITY);
+    uint n_live = 0;
+    uint kmin   = 0xffffffffu;
+    uint kmax   = 0;
+    auto live_stats = [&](uint k) {
+        if (k > k_dead) {
+            ++n_live;
+            kmin = min(kmin, k);
+            kmax = max(kmax, k);
+        }
+    };
+    FOR_UNROLL (int j = 0; j < TKR_SEL_REG; ++j) {
+        live_stats(kr[j]);
+    }
+    for (int j = TKR_SEL_REG; j < per; ++j) {
+        const int p = tiitg + j*ntg;
+        if (p < n_pick) {
+            live_stats(tkr_sel_key(s[p]));
+        }
+    }
+    n_live = simd_sum(n_live);
+    kmin   = simd_min(kmin);
+    kmax   = simd_max(kmax);
+    if (tiisg == 0) {
+        hist[sgitg]      = n_live;
+        hist[32 + sgitg] = kmin;
+        hist[64 + sgitg] = kmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint x = tiisg < nsg ? hist[tiisg]      : 0;
+        const uint y = tiisg < nsg ? hist[32 + tiisg] : 0xffffffffu;
+        const uint z = tiisg < nsg ? hist[64 + tiisg] : 0;
+        n_live = simd_sum(x);
+        kmin   = simd_min(y);
+        kmax   = simd_max(z);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // T: the n_top-th largest key, need: how many keys equal to T the picks take. with low_bits > 0 a key is compared
+    // by its bits above low_bits only (the select stopped at a bin that is taken whole)
+    uint T;
+    uint need;
+    int  low_bits = 0;
+    if (n_live <= n_top) {
+        // every live pick, then the dead ones from the lowest
+        T    = k_dead;
+        need = n_top - n_live;
+    } else {
+        // the live keys share the bits above hb
+        const uint diff = kmin ^ kmax;
+        int  hb     = diff == 0 ? -1 : 31 - (int) clz(diff);
+        low_bits = 0;
+        uint pmask  = hb < 0 ? 0xffffffffu : hb == 31 ? 0u : ~((2u << hb) - 1u);
+        uint prefix = kmin & pmask;
+        need = n_top;
+        while (hb >= 0) {
+            const int  nbits = min(hb + 1, 11);
+            const int  shift = hb + 1 - nbits;
+            const int  nb    = 1 << nbits;
+            const uint bmask = (uint) nb - 1;
+
+            for (int b = tiitg; b < nb; b += ntg) {
+                hist[b] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto add = [&](uint k) {
+                if ((k & pmask) == prefix) {
+                    atomic_fetch_add_explicit((threadgroup atomic_uint *) &hist[(k >> shift) & bmask], 1, memory_order_relaxed);
+                }
+            };
+            FOR_UNROLL (int j = 0; j < TKR_SEL_REG; ++j) {
+                if (j < per && (int) tiitg + j*ntg < n_pick) {
+                    add(kr[j]);
+                }
+            }
+            for (int j = TKR_SEL_REG; j < per; ++j) {
+                const int p = tiitg + j*ntg;
+                if (p < n_pick) {
+                    add(tkr_sel_key(s[p]));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // the bins from the top: thread t holds bins nb-1 - (t*bper + j)
+            const int bper = (nb + ntg - 1)/ntg;
+            uint c = 0;
+            for (int j = 0; j < bper; ++j) {
+                const int b = nb - 1 - ((int) tiitg*bper + j);
+                c += b >= 0 ? hist[b] : 0;
+            }
+            const uint pre = simd_prefix_exclusive_sum(c);
+            if (tiisg == 31) {
+                tot[sgitg] = pre + c;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgitg == 0) {
+                const uint x  = tiisg < nsg ? tot[tiisg] : 0;
+                const uint px = simd_prefix_exclusive_sum(x);
+                if (tiisg < nsg) {
+                    tot[tiisg] = px;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint above = tot[sgitg] + pre;
+            if (above < need && above + c >= need) {
+                for (int j = 0; j < bper; ++j) {
+                    const int b = nb - 1 - ((int) tiitg*bper + j);
+                    if (above + hist[b] >= need) {
+                        res[0] = (uint) b;
+                        res[1] = need - above;
+                        res[2] = hist[b] == need - above ? 1u : 0u;
+                        break;
+                    }
+                    above += hist[b];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix |= res[0] << shift;
+            pmask  |= bmask  << shift;
+            need    = res[1];
+            hb      = shift - 1;
+            if (res[2] != 0 && shift > 0) {
+                // the bin holds exactly the keys still needed (need of them): all of them are picks, so the keys
+                // compare by their bits above the bin's and the bin's keys all count as equal to T
+                low_bits = shift;
+                break;
+            }
+        }
+        T = prefix;
+    }
+
+    // keys compare by their bits from low_bits up
+    const uint Tc = T >> low_bits;
+
+    // the counts of each (chunk, simdgroup), then their exclusive prefix in index order (chunk major)
+    auto count = [&](int j, uint k) {
+        const int  p  = tiitg + j*ntg;
+        const bool in = p < n_pick;
+        const uint g  = simd_sum(in && (k >> low_bits) >  Tc ? 1u : 0u);
+        const uint e  = simd_sum(in && (k >> low_bits) == Tc ? 1u : 0u);
+        if (tiisg == 0) {
+            cgt[j*nsg + sgitg] = g;
+            ceq[j*nsg + sgitg] = e;
+        }
+    };
+    FOR_UNROLL (int j = 0; j < TKR_SEL_REG; ++j) {
+        if (j < per) {
+            count(j, kr[j]);
+        }
+    }
+    for (int j = TKR_SEL_REG; j < per; ++j) {
+        const int p = tiitg + j*ntg;
+        count(j, p < n_pick ? tkr_sel_key(s[p]) : 0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg < 2) {
+        threadgroup uint * c = sgitg == 0 ? cgt : ceq;
+        const int m   = per*nsg;
+        const int mpl = (m + 31)/32;
+        const int a0  = min((int) tiisg*mpl, m);
+        const int a1  = min(a0 + mpl, m);
+        uint sum = 0;
+        for (int a = a0; a < a1; ++a) {
+            sum += c[a];
+        }
+        uint run = simd_prefix_exclusive_sum(sum);
+        for (int a = a0; a < a1; ++a) {
+            const uint v = c[a];
+            c[a] = run;
+            run += v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the picks by place in index order (the histogram is free now), -1 - p for a dead pick
+    threadgroup int * picks = (threadgroup int *) hist;
+    auto place = [&](int j, uint k) {
+        const int  p  = tiitg + j*ntg;
+        const bool in = p < n_pick;
+        const bool g  = in && (k >> low_bits) >  Tc;
+        const bool e  = in && (k >> low_bits) == Tc;
+        const uint og = cgt[j*nsg + sgitg] + simd_prefix_exclusive_sum(g ? 1u : 0u);
+        const uint oe = ceq[j*nsg + sgitg] + simd_prefix_exclusive_sum(e ? 1u : 0u);
+        if (g || (e && oe < need)) {
+            picks[og + min(oe, need)] = k > k_dead ? p : -1 - p;
+        }
+    };
+    FOR_UNROLL (int j = 0; j < TKR_SEL_REG; ++j) {
+        if (j < per) {
+            place(j, kr[j]);
+        }
+    }
+    for (int j = TKR_SEL_REG; j < per; ++j) {
+        const int p = tiitg + j*ntg;
+        place(j, p < n_pick ? tkr_sel_key(s[p]) : 0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the list: n_blk cells per pick (-1 for a dead pick), the extra cells of the row, then the padding
+    device char * row = dst + (uint64_t) i1*args.nb1 + (uint64_t) i2*args.nb2 + (uint64_t) i3*args.nb3;
+    const int n_sel = (int) n_top*n_blk;
+    for (int e = tiitg; e < args.n_res; e += ntg) {
+        int c = -1;
+        if (e < n_sel) {
+            const int p = picks[e / n_blk];
+            if (p >= 0) {
+                c = args.nbb1 != 0 ? *((device const int *) (blocks + (uint64_t) p*args.nbb1) + e % n_blk) : p;
+            }
+        } else if (e < n_sel + args.n_extra) {
+            c = *((device const int *) (extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - n_sel));
+        }
+        c = c >= 0 && c < args.n_kv ? c : -1;
+        if (args.out_type == 0) {
+            ((device int *) row)[e] = c;
+        } else if (args.out_type == 1) {
+            ((device half *) row)[e] = c >= 0 ? half(0.0f) : half(-INFINITY);
+        } else {
+            ((device float *) row)[e] = c >= 0 ? 0.0f : -INFINITY;
+        }
+    }
+}
+
 // ggml_top_k_rows: the cells that ggml_top_k_mask keeps, as one list per group of n_group rows (and with a mask
 // type, each row's mask over its group's list). one threadgroup per group: the picks of its rows are sorted in
 // threadgroup memory (bitonic), as the CPU sorts them

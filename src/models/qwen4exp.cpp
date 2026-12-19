@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 // the shared expert as an extra routed expert slot (TENSOR_PAD_EXPERT at load, the extra ids in the graph);
@@ -1036,11 +1037,46 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    // per-token lists (decode-size ubatches) whose op selects the n_top_pool largest scores itself: no top_k pass and
+    // no sort of its picks (cparams.fused_top_k_sel). ties go to the lower pool, where top_k's order is arbitrary.
+    // Only for one sequence of at most LLAMA_TOP_K_SEL_MAXT tokens (64): the op runs a threadgroup a row over all the
+    // ubatch's pools, so prompt ubatches and steps of several sequences (whose pools add up in a unified cache) lose to
+    // top_k (M5 Ultra, Qwen4-35B-A3B DFlash2, 8 slots of 67584: 16k prompt 2.95 -> 2.17 s, 64k at 8 users 174 -> 120
+    // ms/step with the select off)
+    // and at most LLAMA_TOP_K_SEL_MAXP pools (65536, Metal's kernel_top_k_rows_sel): past that the scheduler would run
+    // the select on the CPU. Only in graphs with a scheduler of their own shape (the graph cache), as the dense lists:
+    // the main scheduler plans one worst-case graph of each kind, and a select it planned for one sequence would be
+    // planned again for the top_k of several
+    static const int64_t sel_maxt = getenv("LLAMA_TOP_K_SEL_MAXT") ? atoll(getenv("LLAMA_TOP_K_SEL_MAXT")) : 64;
+    static const int64_t sel_maxp = getenv("LLAMA_TOP_K_SEL_MAXP") ? atoll(getenv("LLAMA_TOP_K_SEL_MAXP")) : 65536;
+    if (inp_kpool->n_group == 1 && cparams.fused_top_k_sel && sched_per_shape && ubatch.n_seqs_unq == 1 &&
+            n_tokens <= sel_maxt && n_pool <= sel_maxp) {
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+        const int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, 1);
+
+        *sel_rows = ggml_top_k_rows_sel(ctx0, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs, n_top_pool,
+                inp_kpool->n_kv, n_res, GGML_TYPE_I32); // [n_res, n_tokens]
+        cb(*sel_rows, "indexer_sel_rows", il);
+
+        ggml_tensor * sel = ggml_top_k_rows_sel(ctx0, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs, n_top_pool,
+                inp_kpool->n_kv, n_res, type_mask); // [n_res, n_tokens]
+        cb(sel, "indexer_sel", il);
+
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_SEL,          *sel_rows, il});
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_SEL,          sel,       il});
+
+        return sel;
+    }
+
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    cb(top_k, "indexer_top_k", il);
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed

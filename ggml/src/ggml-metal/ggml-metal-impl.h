@@ -2258,6 +2258,8 @@ typedef struct {
 
 // GGML_OP_TOP_K_ROWS (ggml_top_k_rows): one threadgroup per group of n_group rows, the picks sorted in threadgroup memory
 #define OP_TOP_K_ROWS_N_SORT_MAX 4096
+// kernel_top_k_rows_sel: chunks of 1024 picks of a row (65536 picks)
+#define OP_TOP_K_ROWS_SEL_CHUNKS 64
 
 typedef struct {
     int32_t  n_kv;

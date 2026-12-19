@@ -2452,6 +2452,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
         case GGML_OP_TOP_K_ROWS:
             {
+                // ggml_top_k_rows_sel (an F32 score in src[0]): kernel_top_k_rows_sel, a threadgroup per row
+                if (op->src[0]->type == GGML_TYPE_F32) {
+                    return op->src[0]->ne[0] <= 1024*OP_TOP_K_ROWS_SEL_CHUNKS && ggml_get_op_params_i32(op, 2) <= 2048 && op->nb[0] == ggml_type_size(op->type) &&
+                        op->src[1] == op->src[0] && op->src[1]->nb[0] == sizeof(float) &&
+                        (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t))) &&
+                        (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_I32 && op->src[3]->nb[0] == sizeof(int32_t)));
+                }
                 // kernel_top_k_rows sorts the picks of a group in threadgroup memory
                 const int64_t n_group = ggml_get_op_params_i32(op, 1);
                 int64_t n_sort = 1;
