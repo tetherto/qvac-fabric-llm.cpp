@@ -2,6 +2,7 @@
 
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "ggml-cpp.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
@@ -836,10 +837,36 @@ static ggml_tensor * build_inp_draft_vocab(llm_graph_context & g, const std::vec
     return ids;
 }
 
+// whether the device of a head stored in a backend layout (repacked or split) runs a probe op on it: a mat-mul of a
+// row view of it (rows_view) or a GET_ROWS of it. The probe view gets the head's buffer, since backends tell a repacked
+// source by its buffer (CPU_REPACK) or its view_src's (Metal)
+static bool dflash_head_dev_supports(ggml_tensor * output, bool rows_view) {
+    ggml_backend_dev_t dev = output->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) : nullptr;
+    if (dev == nullptr || output->ne[1] < 2) {
+        return false;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*4,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * op = nullptr;
+    if (rows_view) {
+        ggml_tensor * w = ggml_view_2d(ctx.get(), output, output->ne[0], output->ne[1] - 1, output->nb[1], output->nb[1]);
+        w->buffer = output->buffer;
+        op = ggml_mul_mat(ctx.get(), w, ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, output->ne[0], 4));
+    } else {
+        op = ggml_get_rows(ctx.get(), output, ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4));
+    }
+    return ggml_backend_dev_supports_op(dev, op);
+}
+
 // build_draft_vocab_logits views row ranges of the stored head: its owner must keep the row layout, and the view
 // skips the input rotation and LoRA delta of build_lora_mm
 static bool dflash_head_rows_viewable(const llm_graph_context & g, const llama_model & owner, ggml_tensor * output) {
-    if (owner.has_backend_layout(output)) {
+    // a repacked head: when its device runs mat-muls of row views of it (Metal's r32 LM heads)
+    if (owner.has_backend_layout(output) && !dflash_head_dev_supports(output, true)) {
         return false;
     }
     if (g.hdmd && g.hdmd->rot.count(output) > 0) {
@@ -888,8 +915,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     if (model.dspine_codebook && output->ne[1] != model.dspine_codebook->ne[1]) {
         throw std::runtime_error("DSpine draft codebook does not match the target vocabulary");
     }
-    // the lattice reads head rows with get_rows, which a repacked or row-split buffer does not store in row order
-    if (model.dspine_codebook && head_owner->has_backend_layout(output)) {
+    // the lattice reads head rows with get_rows, which a repacked or row-split buffer does not store in row order, unless
+    // the head's device gathers its rows itself (Metal's r32 LM heads)
+    if (model.dspine_codebook && head_owner->has_backend_layout(output) && !dflash_head_dev_supports(output, false)) {
         throw std::runtime_error("DSpine draft needs the target output head in a plain buffer, not a repacked or row-split one (load the target with --no-repack and without -sm row)");
     }
 

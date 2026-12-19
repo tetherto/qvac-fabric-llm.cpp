@@ -605,6 +605,32 @@ typedef struct {
     int32_t  sect_3;
 } ggml_metal_kargs_norm_rope;
 
+// the k-pool indexer upkeep of qwen4exp (kernel_kpool_rope_multi): a pool's kpool member rows of the f16 key cache
+// gathered and summed, RMS_NORM + MUL + multi-section ROPE, and the f16 result set into the pool's slot
+typedef struct {
+    int32_t  ne00;     // row width
+    int32_t  n_pool;   // pools
+    int32_t  kpool;    // members a pool
+    uint64_t nb_g;     // key cache row stride
+    uint64_t nb_set;   // pooled slot row stride
+    int32_t  g_i32;    // member indices are I32 (else I64)
+    int32_t  r_i32;    // slot indices are I32 (else I64)
+    float    eps;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  src2;
+    int32_t  n_dims;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+} ggml_metal_kargs_kpool_rope;
+
 typedef struct {
     int32_t  ne0;
     int32_t  ne1;
@@ -955,6 +981,10 @@ typedef struct {
     float    s_bias;
     int32_t  n_lo;
     int32_t  ld_lo;
+    // r32 tiles (kernel_mul_mm_sk_q8_0_r32): threadgroup x reads tile r32_t0 + x, whose rows are dst rows 32 x - r32_sh ..
+    // (a row view of the tiles from row 32 r32_t0 + r32_sh); the rows outside 0 .. ne01 are dropped
+    int32_t  r32_t0;
+    int32_t  r32_sh;
 } ggml_metal_kargs_mul_mm_sk;
 
 typedef struct {
