@@ -855,15 +855,24 @@ void memory_schedule(const std::string & gguf, const std::string & cache_dir) {
     const std::vector<float> latent = make_latent(model.hparams.latent_channels, latent_len, 29u);
     std::vector<float> wav;
     std::string error, backend;
-    for (int i = 0; i < 2; ++i) {  // warm the ggml arena
-        const bool ok = supertonic_vocoder_forward_ggml(model, latent.data(), latent_len, wav, &error, &backend);
-        if (classify_call(ok, backend, SUPERTONIC_VOCODER_GGML_BACKEND, "") != schedule_call::ggml) {
-            fail("memory schedule: the ggml warm-up call succeeds (" + backend + (ok ? "" : ": " + error) + ")");
-            return;
-        }
+    // The baseline once the footprint settles under the ggml vocoder
+    // (settle_baseline).
+    bool warm_ok = true;
+    const settled_baseline settled = settle_baseline([&] {
+        warm_ok = supertonic_vocoder_forward_ggml(model, latent.data(), latent_len, wav, &error, &backend);
+        return classify_call(warm_ok, backend, SUPERTONIC_VOCODER_GGML_BACKEND, "") == schedule_call::ggml;
+    });
+    std::fprintf(stderr, "  baseline: %s\n", settle_report(settled).c_str());
+    if (settled.status == settle_status::unit_failed) {
+        fail("memory schedule: the ggml warm-up call succeeds (" + backend + (warm_ok ? "" : ": " + error) + ")");
+        return;
     }
-    uint64_t base = 0;
-    const bool base_ok = phys_footprint(base);
+    if (settled.status == settle_status::never_settled) {
+        fail("memory schedule: the footprint never settled (" + settle_report(settled) + ")");
+        return;
+    }
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == settle_status::settled;
     size_t footprint_failures = 0;
     std::atomic<bool> stop{false};
     std::atomic<int> phase{(int) mem_phase::ggml};
@@ -975,14 +984,16 @@ void memory_schedule(const std::string & gguf, const std::string & cache_dir) {
                  mib(c.envelope), mib(ane.peak), MEASURED_MARGIN * mib(ane.peak), mib(c.ane_reserve),
                  mib(ane.growth), before_load, mib(ane_peak));
     std::fprintf(stderr,
-                 "  memory report: {\"chip\":\"%s\",\"template\":\"%s\",\"units\":\"%s\",\"base\":%llu,\"prepare\":%llu,"
-                 "\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,\"warm\":%llu,\"steady\":%llu,"
+                 "  memory report: {\"chip\":\"%s\",\"template\":\"%s\",\"units\":\"%s\",\"base\":%llu,"
+                 "\"settle_ms\":%lld,\"settle_calls\":%zu,\"prepare\":%llu,\"generate\":%llu,\"compile\":%llu,"
+                 "\"load_warm\":%llu,\"load\":%llu,\"warm\":%llu,\"steady\":%llu,"
                  "\"steady_over_base\":%llu,\"workspace\":%llu,\"total\":%llu,\"ane_compiler_load_peak\":%llu,"
                  "\"ane_compiler_before_load\":%llu,\"ane_compiler_growth\":%llu,\"ane_compiler_peak\":%llu,"
                  "\"ane_compiler_baseline\":\"%s\",\"samples\":%zu,\"ane_compiler_loading_samples\":%zu,"
                  "\"ane_compiler_crossing\":%zu}\n",
                  chip.c_str(), route.template_id.c_str(), route.compute_units.c_str(), (unsigned long long) base,
-                 (unsigned long long) b.prepare, (unsigned long long) b.generate, (unsigned long long) b.compile,
+                 (long long) settled.waited.count(), settled.calls, (unsigned long long) b.prepare,
+                 (unsigned long long) b.generate, (unsigned long long) b.compile,
                  (unsigned long long) b.load_warm, (unsigned long long) b.load, (unsigned long long) b.warm,
                  (unsigned long long) b.steady, (unsigned long long) b.steady_over_base,
                  (unsigned long long) workspace, (unsigned long long) b.total, (unsigned long long) ane.peak,

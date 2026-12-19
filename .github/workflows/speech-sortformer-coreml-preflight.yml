@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/speech-sortformer-coreml-preflight.yml'
+      - '.github/actions/coreml-tmpdir/**'
       - 'engines/speech/scripts/benchmarks/*'
       - 'engines/speech/parakeet/**'
   workflow_dispatch:
@@ -44,6 +45,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
       - name: Initialize isolated paths
         run: |
           preflight_root="$RUNNER_TEMP/sortformer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

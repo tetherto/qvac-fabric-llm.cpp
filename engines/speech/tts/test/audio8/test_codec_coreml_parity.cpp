@@ -914,18 +914,25 @@ bool check_overlap(owned_codec & codec, bool generated, uint64_t budget,
     std::vector<float> pcm;
     decode_timing timing;
     std::string error;
-    for (int i = 0; i < 2; ++i) {
-        if (!decode(codec.model, rows, LONG_FRAMES, nullptr, pcm, timing, error,
-                    &ggml)) {
-            fail("could not warm the ggml baseline: " + error);
-            return false;
-        }
-    }
-    const uint64_t base = qvac_coreml_memory::phys_footprint();
-    if (base == 0) {
-        fail("could not read the process footprint baseline");
+    // The baseline once the footprint settles under the ggml decode
+    // (qvac_coreml_memory::settle_baseline).
+    const auto settled = qvac_coreml_memory::settle_baseline([&] {
+        return decode(codec.model, rows, LONG_FRAMES, nullptr, pcm, timing,
+                      error, &ggml);
+    });
+    std::printf("audio8 overlap baseline: %s\n",
+                qvac_coreml_memory::settle_report(settled).c_str());
+    using qvac_coreml_memory::settle_status;
+    if (settled.status == settle_status::unit_failed) {
+        fail("could not warm the ggml baseline: " + error);
         return false;
     }
+    if (settled.status != settle_status::settled) {
+        fail("could not read a settled process footprint baseline (" +
+             qvac_coreml_memory::settle_report(settled) + ")");
+        return false;
+    }
+    const uint64_t base = settled.base;
     std::atomic<bool> stop{false}, inference{false};
     const auto stage_state = [&] {
         return stage(codec.model.coreml->status())
@@ -1386,15 +1393,24 @@ void memory_schedule(const std::string & gguf, const fs::path & cache) {
     std::vector<float> pcm;
     decode_timing timing;
     const codec_coreml_call ggml_call;
-    for (int i = 0; i < 2; ++i) {  // warm the ggml arena
-        if (!decode(codec.model, rows, LONG_FRAMES, nullptr, pcm, timing, error,
-                    &ggml_call)) {
-            fail("memory schedule: the ggml warm-up failed: " + error);
-            return;
-        }
+    // The baseline once the footprint settles under the ggml decode
+    // (settle_baseline).
+    const settled_baseline settled = settle_baseline([&] {
+        return decode(codec.model, rows, LONG_FRAMES, nullptr, pcm, timing,
+                      error, &ggml_call);
+    });
+    std::printf("  baseline: %s\n", settle_report(settled).c_str());
+    if (settled.status == settle_status::unit_failed) {
+        fail("memory schedule: the ggml warm-up failed: " + error);
+        return;
     }
-    uint64_t base = 0;
-    const bool base_ok = phys_footprint(base);
+    if (settled.status == settle_status::never_settled) {
+        fail("memory schedule: the footprint never settled (" +
+             settle_report(settled) + ")");
+        return;
+    }
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == settle_status::settled;
     size_t footprint_failures = 0;
     std::atomic<bool> stop{false};
     const auto slot_phase = [&] {
@@ -1516,7 +1532,8 @@ void memory_schedule(const std::string & gguf, const fs::path & cache) {
     std::fprintf(
         stderr,
         "  memory report: {\"chip\":\"%s\",\"os\":\"%s\",\"template\":\"audio8-"
-        "codec-w64\",\"units\":\"all\",\"base\":%llu,\"prepare\":%llu,"
+        "codec-w64\",\"units\":\"all\",\"base\":%llu,\"settle_ms\":%lld,"
+        "\"settle_calls\":%zu,\"prepare\":%llu,"
         "\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,"
         "\"warm\":%llu,\"steady\":%llu,\"steady_over_base\":%llu,\"total\":%llu,"
         "\"ane_compiler_load_peak\":%llu,\"ane_compiler_before_load\":%llu,"
@@ -1525,6 +1542,7 @@ void memory_schedule(const std::string & gguf, const fs::path & cache) {
         "\"ane_compiler_loading_samples\":%zu,\"ane_compiler_crossing\":%zu,"
         "\"ggml_calls\":%d,\"coreml_calls\":%d,\"streamed_calls\":%d}\n",
         chip.c_str(), os_version().c_str(), trace_cast(base),
+        (long long) settled.waited.count(), settled.calls,
         trace_cast(b.prepare), trace_cast(b.generate), trace_cast(b.compile),
         trace_cast(b.load_warm), trace_cast(b.load), trace_cast(b.warm),
         trace_cast(b.steady), trace_cast(b.steady_over_base),

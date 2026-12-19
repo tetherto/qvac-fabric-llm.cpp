@@ -18,12 +18,14 @@ on:
       - 'engines/speech/coreml/**'
       - 'ggml/**'
       - '.github/workflows/speech-audiogen-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   pull_request:
     paths:
       - 'engines/speech/audiogen/**'
       - 'engines/speech/coreml/**'
       - 'ggml/**'
       - '.github/workflows/speech-audiogen-ci.yml'
+      - '.github/actions/coreml-tmpdir/**'
   workflow_dispatch:
 
 permissions:
@@ -172,6 +174,9 @@ jobs:
         working-directory: .
 
       - uses: actions/checkout@v4
+
+      - name: Job TMPDIR and stale Core ML temp sweep
+        uses: ./.github/actions/coreml-tmpdir
 
       - name: Install ccache
         run: echo "CCACHE_DIR=${{ github.workspace }}/engines/speech/.ccache" >> "$GITHUB_ENV"

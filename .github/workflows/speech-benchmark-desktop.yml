@@ -350,6 +350,10 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Job TMPDIR and stale Core ML temp sweep
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/coreml-tmpdir
+
       # jq is used by every step from Pre-flight seed onwards. Neither
       # runner image is guaranteed to ship it (contrary to the previous
       # comment: macOS does NOT ship jq by default), so install

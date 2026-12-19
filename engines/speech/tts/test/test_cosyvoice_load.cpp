@@ -25,6 +25,14 @@
 #include <set>
 #endif
 
+#ifndef _WIN32
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 static int g_failures = 0;
 
 #define CHECK(cond, ...) do {                                  \
@@ -175,6 +183,48 @@ static void check_roundtrip(const std::string & path) {
     cosyvoice_free(m);
 }
 
+#ifndef _WIN32
+// The descriptor limit the exhaustion check lowers the process to: room for
+// what the test holds open, small enough to fill quickly.
+static constexpr rlim_t kDescriptorLimit = 256;
+
+// With every descriptor but one in use, the load's own open takes the last
+// one and duplicating it for the metadata read fails: the load must name
+// that failure, not report a readable GGUF as unparseable.
+static void check_descriptor_exhaustion(const std::string & path) {
+    rlimit saved {};
+    if (getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+        CHECK(false, "getrlimit failed");
+        return;
+    }
+    rlimit tight = saved;
+    tight.rlim_cur = std::min(saved.rlim_cur, kDescriptorLimit);
+    if (setrlimit(RLIMIT_NOFILE, &tight) != 0) {
+        CHECK(false, "setrlimit failed");
+        return;
+    }
+    std::vector<int> held;
+    for (int fd; (fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;) held.push_back(fd);
+    const bool exhausted = errno == EMFILE && !held.empty();
+    if (!held.empty()) {
+        close(held.back());
+        held.pop_back();
+    }
+    std::string message;
+    try {
+        model_ctx m = cosyvoice_load_gguf(path);
+        cosyvoice_free(m);
+    } catch (const std::exception & e) {
+        message = e.what();
+    }
+    for (int fd : held) close(fd);
+    setrlimit(RLIMIT_NOFILE, &saved);
+    CHECK(exhausted, "could not exhaust the descriptor table");
+    CHECK(message.find("descriptor") != std::string::npos && message.find(std::strerror(EMFILE)) != std::string::npos,
+          "a load that runs out of descriptors names that failure, got '%s'", message.c_str());
+}
+#endif
+
 // Copy the fixture but drop the tail so the last tensor's data runs past EOF.
 static std::string write_truncated(const std::string & src) {
     FILE * in = fopen(src.c_str(), "rb");
@@ -280,6 +330,9 @@ bool build_rejects(const std::string & path, int n_tokens) {
 int main() {
     const std::string path = write_fixture();
     check_roundtrip(path);
+#ifndef _WIN32
+    check_descriptor_exhaustion(path);
+#endif
 
     const std::string trunc = write_truncated(path);
     bool threw = false;

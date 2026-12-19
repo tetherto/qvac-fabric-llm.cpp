@@ -147,8 +147,8 @@ int write_hints(const fs::path & cache, const std::string & units, bool stale) {
 struct Charges {
     uint64_t prepare, load, resident, envelope;
 };
-constexpr Charges TOKENIZER_CHARGES{134217728, 1023410176, 1023410176, 1023410176ULL + 1023410176};
-constexpr Charges VAE_CHARGES{545259520, 1358954496, 1375731712, 1375731712ULL + 1358954496};
+constexpr Charges TOKENIZER_CHARGES{134217728, 1023410176, 1115684864, 1115684864ULL + 1023410176};
+constexpr Charges VAE_CHARGES{545259520, 1384120320, 1392508928, 1392508928ULL + 1384120320};
 
 Charges expected_charges(GeneratedStage stage) {
     return stage == GeneratedStage::speech_tokenizer ? TOKENIZER_CHARGES : VAE_CHARGES;

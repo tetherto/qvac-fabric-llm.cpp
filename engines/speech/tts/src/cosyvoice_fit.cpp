@@ -12,7 +12,8 @@
 #include "backend_selection.h"
 #include "backend_util.h"
 #include "cosyvoice_fit_internal.h"
-#include "cosyvoice_coreml.h"
+#include "cosyvoice_coreml_stages.h"
+#include "coreml_fit_verdict.h"
 #include "fit_util.h"
 
 #include "ggml-backend.h"
@@ -21,7 +22,26 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
+
+cosyvoice_coreml_fit_verdict cosyvoice_decide_coreml_fit(uint64_t required, uint64_t coreml_bytes, bool generate,
+                                                         uint64_t device_free, const std::optional<int64_t> & budget) {
+    // One capacity, min(device_free, budget) on a generated route with a
+    // budget, decides every verdict, so fit never approves more than the
+    // caller allowed.
+    const ::tts_cpp::detail::coreml_fit_verdict d =
+        ::tts_cpp::detail::decide_coreml_fit(required, coreml_bytes, generate, device_free, budget);
+    cosyvoice_coreml_fit_verdict v;
+    v.ggml_only_fits = d.ggml_only_fits;
+    v.coreml_fits = d.coreml_fits;
+    v.degraded = d.degraded;
+    v.fits = d.fits;
+    v.charged = d.charged;
+    v.capacity = d.capacity;
+    return v;
+}
 
 namespace tts_cpp {
 namespace cosyvoice {
@@ -71,11 +91,24 @@ FitResult fit_params(const FitOptions & opts) {
         return r;
     }
 
-    if (cosyvoice_coreml::has_sidecar(opts.llm_gguf_path) ||
-        cosyvoice_coreml::has_sidecar(opts.flow_gguf_path) ||
-        cosyvoice_coreml::has_sidecar(opts.flow_gguf_path, "-frontend") ||
-        cosyvoice_coreml::has_sidecar(opts.hift_gguf_path) ||
-        cosyvoice_coreml::has_sidecar(opts.hift_gguf_path, "-f0")) {
+    // The front-end, F0 and HiFT routes, decided without reading the cache.
+    // Prebuilt sidecars run outside ggml and their resident models and
+    // prediction buffers are not projected, as for the LM and flow-DiT
+    // sidecars; generated ones are charged their templates' envelope below.
+    cosyvoice_coreml_plan coreml_plan;
+    bool legacy_coreml = false;
+    try {
+        coreml_plan = cosyvoice_plan_coreml(opts.flow_gguf_path, opts.hift_gguf_path, opts.coreml,
+                                            opts.coreml_ignore_prebuilt);
+        legacy_coreml = cosyvoice_coreml_enabled(opts.coreml);
+    } catch (const std::invalid_argument &) {
+        r.reason = "invalid-arguments";
+        return r;
+    }
+    r.coreml.route = coreml_plan.any_generate ? "generate" : coreml_plan.any_prebuilt ? "prebuilt" : "none";
+    if ((legacy_coreml && (cosyvoice_coreml::has_sidecar(opts.llm_gguf_path) ||
+                           cosyvoice_coreml::has_sidecar(opts.flow_gguf_path))) ||
+        coreml_plan.any_prebuilt) {
         r.reason = "coreml-memory-estimate-unavailable";
         r.report = "Core ML resident models and prediction buffers cannot be projected.\n";
         return r;
@@ -298,7 +331,21 @@ FitResult fit_params(const FitOptions & opts) {
     if (r.device_shares_host_memory) {
         required = sat_add(required, r.host_bytes);
     }
-    r.fits   = required <= r.device_free_bytes;
+    // Core ML-inclusive verdict for generated stages: the ggml projection
+    // keeps its residency (ggml serves each stage until its sidecar is ready)
+    // plus the envelope, charged in every phase because the sidecars stay
+    // loaded across them.
+    if (coreml_plan.any_generate) {
+        r.coreml.bytes = coreml_plan.envelope_bytes;
+        r.coreml.validated = coreml_plan.validated;
+    }
+    const cosyvoice_coreml_fit_verdict v = cosyvoice_decide_coreml_fit(
+        required, r.coreml.bytes, coreml_plan.any_generate, r.device_free_bytes, opts.coreml.memory_budget_bytes);
+    r.coreml.ggml_only_fits = v.ggml_only_fits;
+    r.coreml.fits = v.coreml_fits;
+    if (v.degraded) r.coreml.disabled_reason = "memory";
+    required = v.charged;
+    r.fits   = v.fits;
     r.status = r.fits ? FitStatus::Success : FitStatus::Failure;
     r.reason = r.fits ? "fits" : "does-not-fit";
 
@@ -352,12 +399,23 @@ FitResult fit_params(const FitOptions & opts) {
         std::snprintf(line, sizeof(line), "margin:          %14s\n",
                       fmt_mib(opts.margin_bytes).c_str());
         s += line;
+        if (coreml_plan.any_generate) {
+            std::snprintf(line, sizeof(line), "core ml:         %14s (generated front-end/F0/HiFT envelope%s)%s\n",
+                          fmt_mib(r.coreml.bytes).c_str(), r.coreml.validated ? ", validated" : "",
+                          v.degraded ? ": memory-degrade, ggml only" : "");
+            s += line;
+        }
+        if (v.capacity != r.device_free_bytes) {
+            std::snprintf(line, sizeof(line), "capacity:        %14s (Core ML memory budget)\n",
+                          fmt_mib(v.capacity).c_str());
+            s += line;
+        }
         if (r.fits) {
             std::snprintf(line, sizeof(line), "verdict: FITS (headroom %s)\n",
-                          fmt_mib(r.device_free_bytes - required).c_str());
+                          fmt_mib(v.capacity - required).c_str());
         } else {
             std::snprintf(line, sizeof(line), "verdict: DOES NOT FIT (short by %s)\n",
-                          fmt_mib(required - r.device_free_bytes).c_str());
+                          fmt_mib(required - v.capacity).c_str());
         }
         s += line;
         r.report = std::move(s);

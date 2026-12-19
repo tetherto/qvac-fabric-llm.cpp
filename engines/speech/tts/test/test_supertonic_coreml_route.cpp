@@ -154,7 +154,7 @@ constexpr uint64_t VOCODER_RESIDENT = 72 * MIB;  // 1.25 x 52.8 MiB of steady st
 // on any validated host (the M4 Max)
 constexpr uint64_t VOCODER_ANE_RESERVE = 1392 * MIB;
 const std::map<std::string, uint64_t> TEMPLATE_PREPARE = {
-    {SUPERTONIC_VOCODER_TEMPLATE_W64, 40 * MIB},       // 1.25 x 28.6 MiB (an M4 Max CI run)
+    {SUPERTONIC_VOCODER_TEMPLATE_W64, 48 * MIB},       // 1.25 x 32.4 MiB (an M4 Max CI run), rounded up to 8 MiB
     {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 72 * MIB},  // 1.25 x 52.5 MiB (dequantising the pointwise weights, an M4 Max CI run)
 };
 

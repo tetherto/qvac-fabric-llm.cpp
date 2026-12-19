@@ -640,20 +640,35 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
         check(false, std::string(name) + ": memory schedule: route " + planned + " (" + route.state + ")");
         return;
     }
-    for (int i = 0; i < 2; ++i) {  // warm the ggml arena
-        const ScheduleCall call = ggml_call();
-        if (classify_call(call.ok, call.backend, GGML_STAGE_BACKEND, "") != schedule_call::ggml) {
-            check(false, std::string(name) + ": memory schedule: the ggml warm-up call succeeds (" + call.backend +
-                             ")");
-            return;
-        }
-    }
     // The stage and its slot exist before the sampler starts reading them.
     const std::shared_ptr<CoremlStage> coreml =
         make_coreml_stage(stage, model, GgufSample(model), options, geometry, std::nullopt);
 
-    uint64_t base = 0;
-    const bool base_ok = phys_footprint(base);
+    // The baseline once the footprint settles under the ggml call
+    // (settle_baseline); the slot does no work until the first acquire. A
+    // VAE call takes about 5 s on the M2, so the wait may take 90 s here.
+    settle_rule rule;
+    rule.timeout = std::chrono::milliseconds(90000);
+    std::string warm_backend;
+    const settled_baseline settled = settle_baseline(
+        [&] {
+            const ScheduleCall call = ggml_call();
+            warm_backend = call.backend;
+            return classify_call(call.ok, call.backend, GGML_STAGE_BACKEND, "") == schedule_call::ggml;
+        },
+        rule);
+    std::printf("  baseline: %s\n", settle_report(settled).c_str());
+    if (settled.status == settle_status::unit_failed) {
+        check(false, std::string(name) + ": memory schedule: the ggml warm-up call succeeds (" + warm_backend + ")");
+        return;
+    }
+    if (settled.status == settle_status::never_settled) {
+        check(false, std::string(name) + ": memory schedule: the footprint never settled (" + settle_report(settled) +
+                         ")");
+        return;
+    }
+    const uint64_t base = settled.base;
+    const bool base_ok = settled.status == settle_status::settled;
     size_t footprint_failures = 0;
     std::vector<mem_sample> samples;
     samples.reserve(1 << 20);
@@ -721,11 +736,13 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
                 mib(workspace), mib(route.workspace_bytes), mib(b.steady_over_base), mib(b.total), mib(b.total),
                 mib(c.envelope));
     std::printf("  memory report: {\"chip\":\"%s\",\"template\":\"%s\",\"route\":\"%s\",\"units\":\"%s\","
-                "\"base\":%llu,\"prepare\":%llu,\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,"
+                "\"base\":%llu,\"settle_ms\":%lld,\"settle_calls\":%zu,\"prepare\":%llu,\"generate\":%llu,"
+                "\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,"
                 "\"warm\":%llu,\"steady\":%llu,\"steady_over_base\":%llu,\"workspace\":%llu,\"total\":%llu,"
                 "\"samples\":%zu}\n",
                 chip.c_str(), route.template_id.c_str(), prebuilt ? "prebuilt" : "generate",
-                route.compute_units.c_str(), (unsigned long long) base, (unsigned long long) b.prepare,
+                route.compute_units.c_str(), (unsigned long long) base, (long long) settled.waited.count(),
+                settled.calls, (unsigned long long) b.prepare,
                 (unsigned long long) b.generate, (unsigned long long) b.compile, (unsigned long long) b.load_warm,
                 (unsigned long long) b.load, (unsigned long long) b.warm, (unsigned long long) b.steady,
                 (unsigned long long) b.steady_over_base, (unsigned long long) workspace, (unsigned long long) b.total,

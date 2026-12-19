@@ -8,6 +8,7 @@
 #include "memory_probe.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +38,9 @@ namespace qvac_coreml_memory {
 //               memory the allocator still holds when the load begins is the
 //               prepare transient's, which the envelope charges next to the
 //               resident; the whole run checks the sum;
-//   whole run   the peak over the baseline, against the envelope fit charges
+//   whole run   the peak over the baseline (the footprint once it settled
+//               under the schedule's ggml calls: settle_baseline), against
+//               the envelope fit charges
 //               (as measured: the envelope adds phases that each carry the
 //               margin);
 //   compiler    ANECompilerService's size while loading and warming (its
@@ -124,6 +127,122 @@ inline mem_breakdown mem_breakdown_of(const std::vector<mem_sample> & samples, u
         last = s.phase;
     }
     return b;
+}
+
+// The baseline must hold everything the process keeps before Core ML
+// starts: memory that lands after it is charged to whichever Core ML phase
+// is in progress. Two ggml warm-up calls are not always enough: on the CI's
+// M4 Max the footprint can still move by 130-160 MiB a second or two later
+// with nothing of Core ML's running. So the schedule runs its ggml call and
+// reads the footprint after each one until the reads stay flat: at least
+// `reads` reads, spanning at least `window`, all within `tolerance` of each
+// other. Memory that lands inside the window restarts it. The wait gives up
+// after `timeout`, and the schedule then fails.
+struct settle_rule {
+    size_t reads = 3;
+    std::chrono::milliseconds window{3000};
+    uint64_t tolerance = 2ull << 20;
+    std::chrono::milliseconds timeout{30000};
+};
+
+// One footprint read, `at` from the start of the wait.
+struct footprint_read {
+    std::chrono::milliseconds at{0};
+    uint64_t footprint = 0;
+};
+
+// The index of the first read of the settled window: the longest run of
+// trailing reads within the tolerance of each other, when it holds at least
+// rule.reads reads spanning at least rule.window. nullopt until then.
+inline std::optional<size_t> settled_from(const std::vector<footprint_read> & reads, const settle_rule & rule) {
+    if (reads.empty()) return std::nullopt;
+    uint64_t lo = reads.back().footprint, hi = lo;
+    size_t first = reads.size() - 1;
+    while (first > 0) {
+        const uint64_t f = reads[first - 1].footprint;
+        if (std::max(hi, f) - std::min(lo, f) > rule.tolerance) break;
+        lo = std::min(lo, f);
+        hi = std::max(hi, f);
+        --first;
+    }
+    if (reads.size() - first < rule.reads || reads.back().at - reads[first].at < rule.window) return std::nullopt;
+    return first;
+}
+
+enum class settle_status { settled, unit_failed, probe_failed, never_settled };
+
+struct settled_baseline {
+    settle_status status = settle_status::never_settled;
+    uint64_t base = 0;                    // the settled window's last read
+    uint64_t last = 0;                    // the last read, settled or not
+    size_t calls = 0;                     // ggml calls made while waiting
+    std::chrono::milliseconds waited{0};  // from the start of the wait to the last read
+    uint64_t low = 0, high = 0;           // the smallest and largest read
+};
+
+// Waits for the footprint to settle (settle_rule): runs `unit` (one ggml
+// call of the schedule: bool(), false when it failed, which ends the wait),
+// then reads the footprint with `probe` (bool(uint64_t &), false when it
+// failed, which also ends it), timed by `now` (std::chrono::milliseconds()
+// from any fixed point).
+template <class Unit, class Probe, class Clock>
+settled_baseline settle_footprint(Unit && unit, Probe && probe, Clock && now, const settle_rule & rule = {}) {
+    settled_baseline out;
+    std::vector<footprint_read> reads;
+    const std::chrono::milliseconds start = now();
+    for (;;) {
+        if (!unit()) {
+            out.status = settle_status::unit_failed;
+            return out;
+        }
+        ++out.calls;
+        uint64_t fp = 0;
+        if (!probe(fp)) {
+            out.status = settle_status::probe_failed;
+            return out;
+        }
+        const std::chrono::milliseconds at = now() - start;
+        out.low = reads.empty() ? fp : std::min(out.low, fp);
+        out.high = std::max(out.high, fp);
+        out.waited = at;
+        out.last = fp;
+        reads.push_back({at, fp});
+        if (settled_from(reads, rule)) {
+            out.status = settle_status::settled;
+            out.base = fp;
+            return out;
+        }
+        if (at >= rule.timeout) {
+            out.status = settle_status::never_settled;
+            return out;
+        }
+    }
+}
+
+// This process's settled footprint under `unit` (see settle_footprint).
+template <class Unit>
+settled_baseline settle_baseline(Unit && unit, const settle_rule & rule = {}) {
+    return settle_footprint(
+        unit, [](uint64_t & v) { return phys_footprint(v); },
+        [] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch());
+        },
+        rule);
+}
+
+// The wait in the report's words: "settled at 238.5 MiB after 212 ggml calls
+// in 3.1 s (reads 119.5 to 238.5 MiB)", or that it never settled.
+inline std::string settle_report(const settled_baseline & s) {
+    const auto mib = [](uint64_t v) { return (double) v / (1024.0 * 1024.0); };
+    char line[256];
+    const char * what = s.status == settle_status::settled       ? "settled at"
+                        : s.status == settle_status::never_settled ? "never settled; last read"
+                                                                   : "not settled (a call or probe failed); last read";
+    std::snprintf(line, sizeof(line), "%s %.1f MiB after %zu ggml calls in %.1f s (reads %.1f to %.1f MiB)", what,
+                  mib(s.last), s.calls,
+                  (double) s.waited.count() / 1000.0, mib(s.low), mib(s.high));
+    return line;
 }
 
 // The template's charges for one run and the envelope.
