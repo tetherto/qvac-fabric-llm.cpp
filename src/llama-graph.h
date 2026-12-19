@@ -56,6 +56,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_TOP_K_SEL,
+    LLM_FUSED_OP_MOE_X,
 };
 
 enum llm_ffn_op_type : int {
@@ -1727,6 +1728,13 @@ struct llm_graph_context {
     ggml_tensor * build_inp_slot_rev() const;
     mutable ggml_tensor * inp_slot_rev = nullptr;
     mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tree_cols_rep; // (table, repeated) per n_rep
+
+    // set around a build_moe_ffn call: build_lora_mm_id of an expert weight in moe_x (weight, extra) runs
+    // ggml_mul_mat_id_x with the extra 2-D weight as expert moe_x_id (a shared expert of its own type in the padded
+    // expert slot, see qwen4exp), tagged LLM_FUSED_OP_MOE_X of layer moe_x_il
+    mutable std::pair<ggml_tensor *, ggml_tensor *> moe_x[3] = {};
+    mutable int32_t moe_x_id = -1;
+    mutable int32_t moe_x_il = -1;
 
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch. a tree (one

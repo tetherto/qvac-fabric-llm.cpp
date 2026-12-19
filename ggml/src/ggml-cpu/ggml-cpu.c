@@ -1835,10 +1835,39 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    // GGML_OP_MUL_MAT_ID_X: the rows of expert x_id read ax (src[3]), of its own type
+    const struct ggml_tensor * ax = dst->op == GGML_OP_MUL_MAT_ID_X ? dst->src[3] : NULL;
+    const int32_t x_id = ax ? ggml_get_op_params_i32(dst, 1) : -1;
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
         if (cne1 == 0) {
+            continue;
+        }
+
+        if (cur_a == x_id) {
+            // each thread a range of ax's rows over all of the expert's src1 rows, converted for ax's vec_dot as it goes
+            GGML_ASSERT(src1->type == GGML_TYPE_F32);
+            const struct vec_dot_selection xs = ggml_cpu_select_vec_dot(ax, src1);
+            const size_t xrs = ggml_row_size(xs.vec_dot_type, ne10);
+            char * xbuf = xs.vec_dot_type == GGML_TYPE_F32 ? NULL : (char *) malloc(xrs);
+            const int64_t r0 = ne01*ith/nth;
+            const int64_t r1 = ne01*(ith + 1)/nth;
+            for (int64_t ir1 = 0; ir1 < cne1 && r0 < r1; ++ir1) {
+                const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1);
+                const float * s1 = (const float *) ((const char *) src1->data + (rm.i1 % ne11)*nb11 + rm.i2*nb12);
+                const void * col = s1;
+                if (xbuf) {
+                    type_traits_cpu[xs.vec_dot_type].from_float(s1, xbuf, ne10);
+                    col = xbuf;
+                }
+                float * d = (float *) ((char *) dst->data + rm.i1*nb1 + rm.i2*nb2);
+                for (int64_t ir0 = r0; ir0 < r1; ++ir0) {
+                    xs.vec_dot(ne00, &d[ir0], 0, (const char *) ax->data + ir0*ax->nb[1], 0, col, 0, 1);
+                }
+            }
+            free(xbuf);
             continue;
         }
 
@@ -2062,6 +2091,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_convrot(params, tensor);
             } break;
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
             } break;
@@ -2672,6 +2702,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT_CONVROT:
         case GGML_OP_CONVROT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_X:
         case GGML_OP_MUL_MAT_ID_BACK_A:
         case GGML_OP_MUL_MAT_ID_BACK_B:
         case GGML_OP_OUT_PROD:
@@ -3276,6 +3307,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_tiled_wdata_size(n_tasks, node);
                     } break;
                 case GGML_OP_MUL_MAT_ID:
+                case GGML_OP_MUL_MAT_ID_X:
                     {
                         cur = 0;
                         const struct ggml_tensor * src0 = node->src[0];

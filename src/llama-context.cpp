@@ -193,6 +193,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_moe_x_probe = {
+    /*.op               =*/ LLM_FUSED_OP_MOE_X,
+    /*.name             =*/ "shared expert in the routed experts' pass",
+    /*.n_tokens_per_seq =*/ 8,
+};
+
 static const llm_fused_op_probe llm_fused_op_top_k_sel_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_SEL,
     /*.name             =*/ "top-k cell lists from the scores",
@@ -410,6 +416,14 @@ llama_context::llama_context(
     // top_k + the list 19.6 -> 13.1 us a QSA layer at 16k, 30.9 -> 21.8 at 64k). LLAMA_TOP_K_SEL=0 keeps top_k + the list
     cparams.fused_top_k_sel = true;
     cparams.auto_ftks       = hparams.indexer_top_k > 0;
+    // a shared expert whose type differs from the routed experts' (UD-Q4_K_M: q8_0 vs q4_K/q5_K/iq4_xs) as one more
+    // expert of the routed pass, read in its own type (ggml_mul_mat_id_x; Qwen4-35B-A3B, M5 Ultra, DFlash2 8-row verify
+    // at 16k: see qwen4exp). LLAMA_MOE_X=0 keeps the separate mat-muls
+    cparams.fused_moe_x = model.arch == LLM_ARCH_QWEN4EXP;
+    if (const char * e = getenv("LLAMA_MOE_X")) {
+        cparams.fused_moe_x = cparams.fused_moe_x && atoi(e) != 0;
+    }
+    cparams.auto_fmx = cparams.fused_moe_x;
     if (const char * e = getenv("LLAMA_TOP_K_SEL")) {
         cparams.fused_top_k_sel = atoi(e) != 0;
         cparams.auto_ftks       = cparams.auto_ftks && cparams.fused_top_k_sel;
@@ -1022,6 +1036,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_free(ctx);
         }
         cparams.auto_ftks = false;
+    }
+
+    if (cparams.auto_fmx) {
+        // Metal only (the expert-tile kernels): a CPU with repacked experts runs no other op on them
+        for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            cparams.fused_moe_x = cparams.fused_moe_x && reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+        }
+        resolve(llm_fused_op_moe_x_probe, cparams.fused_moe_x);
+        cparams.auto_fmx = false;
     }
 }
 

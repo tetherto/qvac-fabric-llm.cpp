@@ -528,6 +528,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_mul_mat_id(ctx, idx);
             } break;
+        case GGML_OP_MUL_MAT_ID_X:
+            {
+                n_fuse = ggml_metal_op_mul_mat_id_x(ctx, idx);
+            } break;
         case GGML_OP_MUL_MAT_ID_BACK_A:
             {
                 n_fuse = ggml_metal_op_mul_mat_id_back_a(ctx, idx);
@@ -6761,7 +6765,7 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op, int64_
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_MUL_MAT_ID);
+    assert(op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_MUL_MAT_ID_X);
 
     // row map of kernel_mul_mm_id: total tile count + one
     // (expert, first entry, valid rows) descriptor per tile; the sorted grouped kernel has the smaller tiles
@@ -6775,7 +6779,7 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 
 // a broadcast src1 (one row a token) of a repacked expert (any tile type): its rows as half, 16-byte aligned after the tile list
 size_t ggml_metal_op_mul_mat_id_extra_in_half(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_MUL_MAT_ID);
+    assert(op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_MUL_MAT_ID_X);
 
     // kernel_mul_mm_id_in_half reads the rows in float4 loads: 16-byte aligned rows, also for a view at an offset
     const ggml_tensor * src1 = op->src[1];
@@ -6788,7 +6792,7 @@ size_t ggml_metal_op_mul_mat_id_extra_in_half(const ggml_tensor * op) {
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
-    assert(op->op == GGML_OP_MUL_MAT_ID);
+    assert(op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_MUL_MAT_ID_X);
 
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
@@ -7706,6 +7710,13 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
     const int32_t ne20 = (int32_t) gate->src[2]->ne[0];
     const int32_t ne21 = (int32_t) gate->src[2]->ne[1];
 
+    // GGML_OP_MUL_MAT_ID_X: expert x_id's q8_0 gate, up and down rows (file layout)
+    const bool          has_x = gate->op == GGML_OP_MUL_MAT_ID_X;
+    const ggml_tensor * xg    = has_x ? gate->src[3] : nullptr;
+    const ggml_tensor * xu    = has_x ? up->src[3]   : nullptr;
+    const ggml_tensor * xd    = has_x ? down->src[3] : nullptr;
+    const int32_t       x_id  = has_x ? ggml_get_op_params_i32(gate, 1) : -1;
+
     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(src1);
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(gate->src[2]);
     ggml_metal_buffer_id bid_glu  = ggml_metal_get_buffer_id(glu);
@@ -7832,8 +7843,8 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         const ggml_tensor * wd = down->src[0];
 
         ggml_metal_kargs_moe_sp_ch args = {
-            /*.gu    =*/ { ne00, nf, ne20, ne21, ncol, 0, wg->nb[1], wg->nb[2] },
-            /*.dn    =*/ { nf,   nh, ne20, ne21, ncol, 0, wd->nb[1], wd->nb[2] },
+            /*.gu    =*/ { ne00, nf, ne20, ne21, ncol, x_id, wg->nb[1], wg->nb[2], xg ? xg->nb[1] : 0 },
+            /*.dn    =*/ { nf,   nh, ne20, ne21, ncol, x_id, wd->nb[1], wd->nb[2], xd ? xd->nb[1] : 0 },
             /*.ngu   =*/ nf/32,
             /*.ndn   =*/ nh/64,
             /*.cnt   =*/ (int32_t) ((bid_cnt.offs - bid_tpe.offs)/sizeof(uint32_t)),
@@ -7858,6 +7869,9 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(wd), 6);
         ggml_metal_encoder_set_buffer  (enc, bid_sg,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst, 8);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xg ? xg : wg), 9);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xu ? xu : wg), 10);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xd ? xd : wd), 11);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, ggml_metal_op_moe_sp_smem(rr, kp_ch), 0);
 
@@ -7887,9 +7901,10 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
             /*.ne20 =*/ ne20,
             /*.ne21 =*/ ne21,
             /*.ncol =*/ ncol,
-            /*.pad0 =*/ 0,
+            /*.x_id =*/ x_id,
             /*.nb01 =*/ w->nb[1],
             /*.nb02 =*/ w->nb[2],
+            /*.xnb01 =*/ (gu ? xg : xd) ? (gu ? xg : xd)->nb[1] : 0,
         };
 
         const int kp = clamp_kp(gu ? kp_gu : kp_dn);
@@ -7932,6 +7947,12 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w), 4);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gu ? up->src[0] : w), 5);
         ggml_metal_encoder_set_buffer  (enc, gu ? bid_sg : bid_dst, 6);
+        {
+            const ggml_tensor * xa = gu ? xg : xd;
+            const ggml_tensor * xb = gu ? xu : xd;
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(xa ? xa : w), 7);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(xb ? xb : w), 8);
+        }
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -7973,6 +7994,21 @@ static int ggml_metal_op_moe_srt(ggml_metal_op_t ctx, int idx, int n_fuse) {
     }
 
     return n_fuse;
+}
+
+// GGML_OP_MUL_MAT_ID_X runs only as the gate, up and down of a few-row MoE on the expert tiles (kernel_moe_sp(_ch)), whose
+// tiles of expert x_id read the q8_0 rows of src[3] (see ggml_metal_op_moe_sp_x_ok, which supports_op asks)
+int ggml_metal_op_mul_mat_id_x(ggml_metal_op_t ctx, int idx) {
+    int n = 1;
+    const ggml_metal_fusion * fusion = ctx->use_fusion() ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n) : nullptr;
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_SRT ||
+        !ggml_metal_device_get_props(ctx->dev)->has_tensor_mmid ||
+        !ggml_metal_op_moe_sp_ok(ctx->node(idx + n - 2), ctx->node(idx + n - 1))) {
+        GGML_ABORT("%s: %s runs only as the fused few-row MoE (gate, up, GLU, down of MUL_MAT_ID_X)", __func__, ctx->node(idx)->name);
+    }
+    ctx->count_fusions(fusion);
+
+    return ggml_metal_op_moe_sp(ctx, idx, n);
 }
 
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {

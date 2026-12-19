@@ -1061,9 +1061,10 @@ typedef struct {
     int32_t  ne20;
     int32_t  ne21;
     int32_t  ncol;  // tiles of at most ncol pairs (at most 4) take the column tile
-    int32_t  pad0;
+    int32_t  x_id;  // GGML_OP_MUL_MAT_ID_X: the expert whose tiles read the q8_0 rows (file layout) of srcx, xnb01 bytes a row; else -1
     uint64_t nb01;
     uint64_t nb02;
+    uint64_t xnb01;
 } ggml_metal_kargs_moe_sp;
 
 // kernel_moe_sp_ch: at most this many down column tiles of 64 rows (the kernel's per-tile marks[], one a thread of its
