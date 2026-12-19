@@ -13,6 +13,10 @@ inputs:
     description: "Stop deleting if fewer than this many caches would remain (e.g. 1). By default there is no minimum"
     required: false
     default: "0"
+  ref:
+    description: "Only delete caches of this git ref (e.g. refs/heads/master). By default caches of every ref are matched"
+    required: false
+    default: ""
   dry-run:
     description: "Only print the caches that would be deleted, without deleting them"
     required: false
@@ -53,4 +57,5 @@ runs:
           --key "${{ inputs.key }}" \
           --older "${{ inputs.older }}" \
           --min "${{ inputs.min }}" \
+          --ref "${{ inputs.ref }}" \
           ${{ inputs.dry-run == 'true' && '--dry-run' || '' }}

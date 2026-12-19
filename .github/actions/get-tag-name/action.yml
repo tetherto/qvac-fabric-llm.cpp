@@ -12,11 +12,17 @@ runs:
       id: tag
       shell: bash
       run: |
+        # read the branch as a runtime variable, never expanded into the script
+        BRANCH="${BRANCH_NAME:-}"
         BUILD_NUMBER="$(git rev-list --count HEAD)"
         SHORT_HASH="$(git rev-parse --short=7 HEAD)"
-        if [[ "${{ env.BRANCH_NAME }}" == "master" || "${{ env.BRANCH_NAME }}" == "b${BUILD_NUMBER}" ]]; then
-          echo "name=b${BUILD_NUMBER}" >> $GITHUB_OUTPUT
+        if [[ "$BRANCH" == "master" || "$BRANCH" == "b${BUILD_NUMBER}" ]]; then
+          NAME="b${BUILD_NUMBER}"
         else
-          SAFE_NAME=$(echo "${{ env.BRANCH_NAME }}" | tr '/' '-')
-          echo "name=${SAFE_NAME}-b${BUILD_NUMBER}-${SHORT_HASH}" >> $GITHUB_OUTPUT
+          NAME="${BRANCH//\//-}-b${BUILD_NUMBER}-${SHORT_HASH}"
         fi
+        if [[ ! "$NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::invalid tag name derived from the branch"
+          exit 1
+        fi
+        echo "name=${NAME}" >> "$GITHUB_OUTPUT"
