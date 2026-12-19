@@ -1176,7 +1176,7 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         for (int32_t k = 0; k < top_k; ++k) {
             by_q[k] = k;
         }
-        std::sort(by_q.begin(), by_q.end(), [&](int32_t a, int32_t c) { return lp[a] > lp[c]; });
+        std::stable_sort(by_q.begin(), by_q.end(), [&](int32_t a, int32_t c) { return lp[a] > lp[c]; });
         float left = 1.0f;
         for (const int32_t k : by_q) {
             const float q  = std::min(std::max(std::exp(lp[k]), q_eps), 1.0f - q_eps);

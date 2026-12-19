@@ -2259,6 +2259,22 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_spec_accept(params, tensor);
             } break;
+        case GGML_OP_SPEC_TREE:
+            {
+                ggml_compute_forward_spec_tree(params, tensor);
+            } break;
+        case GGML_OP_TREE_WALK:
+            {
+                ggml_compute_forward_tree_walk(params, tensor);
+            } break;
+        case GGML_OP_TREE_MASK:
+            {
+                ggml_compute_forward_tree_mask(params, tensor);
+            } break;
+        case GGML_OP_NGRAM_HASH:
+            {
+                ggml_compute_forward_ngram_hash(params, tensor);
+            } break;
         case GGML_OP_ZERO_UPSAMPLE:
             {
                 ggml_compute_forward_zero_upsample(params, tensor);
@@ -2804,6 +2820,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GET_REL_POS:
         case GGML_OP_TDT_STEP:
         case GGML_OP_SPEC_ACCEPT:
+        case GGML_OP_SPEC_TREE:
+        case GGML_OP_TREE_WALK:
+        case GGML_OP_TREE_MASK:
+        case GGML_OP_NGRAM_HASH:
             {
                 n_tasks = 1;
             } break;

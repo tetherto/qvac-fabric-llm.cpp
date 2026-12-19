@@ -1744,6 +1744,322 @@ static inline int32_t spec_accept_walk(
     return len;
 }
 
+// GGML_OP_NGRAM_HASH: a token a thread
+kernel void kernel_ngram_hash(
+        constant ggml_metal_kargs_ngram_hash & args,
+        device const int32_t * win,
+        device const int32_t * hp,
+        device       int32_t * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t i = (int64_t) tgpig*ntg + tiitg;
+    if (i >= args.n_tokens) {
+        return;
+    }
+    const int32_t n_gram = args.n_gram;
+    device const int32_t * w = win + i*n_gram;
+    device const int32_t * vocab = hp + 2*n_gram;
+    device const int32_t * offs  = vocab + args.n_heads;
+
+    int64_t c[16];
+    c[0] = w[0];
+    bool cut = false;
+    for (int32_t s = 1; s < n_gram; ++s) {
+        const int32_t t = cut ? -1 : w[s];
+        cut = cut || t < 0 || t == args.eos;
+        c[s] = cut ? args.eos : t;
+    }
+    for (int32_t n = 2; n <= n_gram; ++n) {
+        ulong mixed = 0;
+        for (int32_t j = 0; j < n; ++j) {
+            const ulong mult = (ulong) (uint) hp[2*j] | ((ulong) (uint) hp[2*j + 1] << 32);
+            const ulong v = (ulong) c[j] * mult;
+            mixed = j == 0 ? v : mixed ^ v;
+        }
+        for (int32_t g = 0; g < args.per_gram; ++g) {
+            const int32_t hi = (n - 2)*args.per_gram + g;
+            dst[i*args.n_heads + hi] = (int32_t) (mixed % (ulong) (uint) vocab[hi] + (ulong) (uint) offs[hi]);
+        }
+    }
+}
+
+// GGML_OP_TREE_WALK: one threadgroup; the copy of base, then a thread a (row, step)
+kernel void kernel_tree_walk(
+        constant ggml_metal_kargs_tree_walk & args,
+        device const int32_t * par,
+        device const int32_t * tv,
+        device const int32_t * hv,
+        device const int32_t * base,
+        device       int32_t * dst,
+        device const int32_t * phase,
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    if (args.has_base) {
+        for (int64_t i = tiitg; i < args.n_base; i += ntg.x) {
+            dst[i] = base[i];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    const int32_t cnt_a = args.cnt_a + (args.has_phase     ? phase[0] : 0);
+    const int64_t off   = args.off   + (args.has_phase > 1 ? phase[1] : 0);
+
+    for (int32_t x = tiitg; x < args.n_rows*args.n_steps; x += ntg.x) {
+        const int32_t r  = x / args.n_steps;
+        const int32_t j  = x % args.n_steps;
+        const int32_t st = args.step0 + j*args.step_inc;
+
+        int32_t depth = 0;
+        if (args.cnt_m > 0 || args.d_mul != 0) {
+            for (int32_t e = r; par[e] >= 0; e = par[e]) {
+                ++depth;
+            }
+        }
+        const int32_t cnt = args.cnt_m > 0 ? (cnt_a + depth) % args.cnt_m : INT_MAX;
+
+        int32_t v = args.sentinel;
+        if (st < cnt) {
+            int32_t e = r;
+            int32_t k = 0;
+            for (int32_t q = 0; q < st; ++q) {
+                if (e >= 0 && par[e] >= 0) {
+                    e = par[e];
+                } else {
+                    e = -1;
+                    ++k;
+                }
+            }
+            if (e >= 0) {
+                v = args.has_tv ? tv[e] : e*args.e_mul + args.tv_add;
+            } else if (args.has_hv) {
+                v = k <= args.H ? hv[args.H - k] : args.sentinel;
+            } else {
+                v = args.h_add - k;
+            }
+            v += args.d_mul*depth;
+        }
+        const int64_t o = off + r*args.s_row + j*args.s_step;
+        if (!args.has_base || (o >= 0 && o < args.n_base)) {
+            dst[o] = v;
+        }
+    }
+}
+
+// GGML_OP_TREE_MASK: a column of the mask a thread, copied, then the entries of tree rows by ancestry
+template <typename T>
+kernel void kernel_tree_mask(
+        constant ggml_metal_kargs_tree_mask & args,
+        device const T       * mask,
+        device const int32_t * par,
+        device const int32_t * cols,
+        device       T       * dst,
+        device const int32_t * phase,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t c = (int64_t) tgpig*ntg + tiitg;
+    if (c >= args.n_cols) {
+        return;
+    }
+    for (int64_t i = 0; i < args.n_mask_rows; ++i) {
+        dst[i*args.n_cols + c] = mask[i*args.n_cols + c];
+    }
+
+    // the tree row whose cell is this column, if any
+    int32_t u = -1;
+    for (int32_t k = 0; k < args.n_rows; ++k) {
+        if (cols[k] == c) {
+            u = k;
+        }
+    }
+    if (u < 0) {
+        return;
+    }
+    int32_t du = 0;
+    for (int32_t e = u; par[e] >= 0; e = par[e]) {
+        ++du;
+    }
+    const int32_t d_a = args.d_a + (args.has_phase ? phase[0] : 0);
+    const bool depth_ok = args.d_m == 0 || (d_a + du) % args.d_m == 0;
+    for (int32_t i = 0; i < args.n_rows; ++i) {
+        bool anc = false;
+        for (int32_t a = i; a >= 0; a = par[a]) {
+            anc = anc || a == u;
+        }
+        dst[(int64_t) i*args.n_cols + c] = anc && depth_ok ? T(0.0f) : T(-INFINITY);
+    }
+}
+
+template [[host_name("kernel_tree_mask_f32")]] kernel void kernel_tree_mask<float>(constant ggml_metal_kargs_tree_mask &, device const float *, device const int32_t *, device const int32_t *, device float *, device const int32_t *, uint, uint, uint);
+template [[host_name("kernel_tree_mask_f16")]] kernel void kernel_tree_mask<half> (constant ggml_metal_kargs_tree_mask &, device const half  *, device const int32_t *, device const int32_t *, device half  *, device const int32_t *, uint, uint, uint);
+
+// GGML_OP_SPEC_TREE: common_speculative_lattice_tree on the device, one threadgroup a sequence. The estimates of every
+// (row, predecessor) pair first, a thread a pair summing in the host's order; then the best-first selection in one
+// simdgroup (a frontier array instead of a heap, the same order: path estimate, then row, candidate, parent); then the
+// nodes in depth order
+static inline bool spec_tree_better(float a, int32_t pa, float b, int32_t pb) {
+    return a > b || (a == b && pa > pb);
+}
+
+kernel void kernel_spec_tree(
+        constant ggml_metal_kargs_spec_tree & args,
+        device const char    * lat,
+        device const int32_t * anchor,
+        device       char    * dst,
+        threadgroup  char    * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int32_t s  = tgpig.x;
+    const int32_t K  = args.top_k;
+    const int32_t N  = args.n_nodes;
+    const int32_t R  = args.n_rows;
+    const int32_t F  = K + N*K;
+
+    threadgroup float   * LP  = (threadgroup float   *) shmem;     // [R][K pred][K]
+    threadgroup float   * fl  = LP + R*K*K;                         // frontier estimates [F]
+    threadgroup int32_t * fi  = (threadgroup int32_t *) (fl + F);   // frontier row << 24 | k << 16 | parent + 1, -1 popped
+    threadgroup int32_t * srw = fi + F;                             // selected nodes: row, k, parent, lp bits, new index
+    threadgroup int32_t * skk = srw + N;
+    threadgroup int32_t * spr = skk + N;
+    threadgroup float   * slp = (threadgroup float *) (spr + N);
+    threadgroup int32_t * snw = (threadgroup int32_t *) (slp + N);
+
+    device const char * base = lat + s*args.nb2;
+
+    constexpr float q_eps = 1e-7f;
+
+    for (int32_t pair = tiitg; pair < (R - 1)*K; pair += ntg.x) {
+        const int32_t i    = 1 + pair / K;
+        const int32_t pred = pair % K;
+        device const float * sc = (device const float *) (base + i*args.nb1) + K + pred*K;
+
+        float lp[GGML_METAL_SPEC_TREE_K_MAX];
+        float m = sc[0];
+        for (int32_t k = 1; k < K; ++k) {
+            m = max(m, sc[k]);
+        }
+        float sum = 0.0f;
+        for (int32_t k = 0; k < K; ++k) {
+            sum += precise::exp(sc[k] - m);
+        }
+        const float lse = m + precise::log(sum);
+        for (int32_t k = 0; k < K; ++k) {
+            lp[k] = sc[k] - lse;
+        }
+        if (args.n_cal >= 2) {
+            const float b = args.cal[min(i, args.n_cal - 1)];
+            // the candidates by estimate, ties by index (a stable sort)
+            int32_t ord[GGML_METAL_SPEC_TREE_K_MAX];
+            for (int32_t k = 0; k < K; ++k) {
+                int32_t r = 0;
+                for (int32_t j = 0; j < K; ++j) {
+                    r += lp[j] > lp[k] || (lp[j] == lp[k] && j < k);
+                }
+                ord[r] = k;
+            }
+            float left = 1.0f;
+            for (int32_t r = 0; r < K; ++r) {
+                const int32_t k  = ord[r];
+                const float   q  = min(max(precise::exp(lp[k]), q_eps), 1.0f - q_eps);
+                const float   pk = min(left, 1.0f / (1.0f + precise::exp(-(args.cal[0] * precise::log(q / (1.0f - q)) + b))));
+                left -= pk;
+                lp[k] = pk > 0.0f ? precise::log(pk) : -INFINITY;
+            }
+        }
+        for (int32_t k = 0; k < K; ++k) {
+            LP[(i*K + pred)*K + k] = lp[k];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    for (int32_t k = tiisg; k < K; k += 32) {
+        fl[k] = LP[(1*K + 0)*K + k];
+        fi[k] = (1 << 24) | (k << 16);
+    }
+    int32_t n_f = K;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int32_t n = 0; n < N; ++n) {
+        float   bv = -INFINITY;
+        int32_t bp = -1;
+        int32_t bi = -1;
+        for (int32_t j = tiisg; j < n_f; j += 32) {
+            const int32_t pj = fi[j];
+            if (pj >= 0 && (bi < 0 || spec_tree_better(fl[j], pj, bv, bp))) {
+                bv = fl[j]; bp = pj; bi = j;
+            }
+        }
+        for (ushort o = 16; o > 0; o >>= 1) {
+            const float   ov = simd_shuffle_xor(bv, o);
+            const int32_t op = simd_shuffle_xor(bp, o);
+            const int32_t oi = simd_shuffle_xor(bi, o);
+            if (oi >= 0 && (bi < 0 || spec_tree_better(ov, op, bv, bp))) {
+                bv = ov; bp = op; bi = oi;
+            }
+        }
+        const int32_t row = bp >> 24;
+        const int32_t k   = (bp >> 16) & 0xff;
+        if (tiisg == 0) {
+            srw[n] = row;
+            skk[n] = k;
+            spr[n] = (bp & 0xffff) - 1;
+            slp[n] = bv;
+            fi[bi] = -1;
+        }
+        if (row + 1 < R) {
+            for (int32_t k2 = tiisg; k2 < K; k2 += 32) {
+                fl[n_f + k2] = bv + LP[((row + 1)*K + k)*K + k2];
+                fi[n_f + k2] = ((row + 1) << 24) | (k2 << 16) | (n + 1);
+            }
+            n_f += K;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // depth order, stable: within a depth the selection order
+    if (tiisg < N) {
+        const int32_t r = srw[tiisg];
+        int32_t ni = 0;
+        for (int32_t j = 0; j < N; ++j) {
+            ni += srw[j] < r || (srw[j] == r && j < (int32_t) tiisg);
+        }
+        snw[tiisg] = ni;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    device int32_t * out = (device int32_t *) (dst + s*args.nbd2);
+    const int32_t n_out = args.n_out;
+    if (tiisg <= N) {
+        int32_t r, tok, par, depth;
+        float   est;
+        if (tiisg == 0) {
+            r = 0; tok = anchor[s]; par = -1; depth = 0; est = 1.0f;
+        } else {
+            const int32_t i = tiisg - 1;
+            r     = 1 + snw[i];
+            tok   = (int32_t) ((device const float *) (base + srw[i]*args.nb1))[skk[i]];
+            par   = spr[i] < 0 ? 0 : 1 + snw[spr[i]];
+            depth = srw[i];
+            est   = precise::exp(slp[i]);
+        }
+        out[0*n_out + r] = tok;
+        out[1*n_out + r] = par;
+        out[2*n_out + r] = depth;
+        out[3*n_out + r] = as_type<int32_t>(est);
+        out[4*n_out + 2*r + 0] = tok;
+        out[4*n_out + 2*r + 1] = par;
+    }
+}
+
 kernel void kernel_spec_accept(
         constant ggml_metal_kargs_spec_accept & args,
         device const int32_t * am,

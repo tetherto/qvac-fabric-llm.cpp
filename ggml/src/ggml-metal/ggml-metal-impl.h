@@ -2442,6 +2442,67 @@ typedef struct {
     int64_t ne01;
 } ggml_metal_kargs_argmax;
 
+// GGML_OP_SPEC_TREE
+#define GGML_METAL_SPEC_TREE_K_MAX     32
+#define GGML_METAL_SPEC_TREE_NODES_MAX 31
+
+typedef struct {
+    int32_t  top_k;
+    int32_t  n_nodes;
+    int32_t  n_cal;
+    int32_t  n_rows;
+    int32_t  n_out;
+    uint64_t nb1;     // lattice row stride
+    uint64_t nb2;     // lattice sequence stride
+    uint64_t nbd2;    // result sequence stride
+    float    cal[12]; // GGML_SPEC_TREE_CAL_MAX
+} ggml_metal_kargs_spec_tree;
+
+// GGML_OP_TREE_WALK
+#define GGML_METAL_TREE_ROWS_MAX 256
+
+typedef struct {
+    int32_t n_rows;
+    int32_t n_steps;
+    int32_t cnt_a;
+    int32_t cnt_m;
+    int32_t sentinel;
+    int32_t off;
+    int32_t s_row;
+    int32_t s_step;
+    int32_t H;
+    int32_t has_tv;
+    int32_t has_hv;
+    int32_t has_base;
+    int64_t n_base;   // elements of base
+    int32_t step0;
+    int32_t step_inc;
+    int32_t d_mul;
+    int32_t e_mul;
+    int32_t tv_add;
+    int32_t h_add;
+    int32_t has_phase;
+} ggml_metal_kargs_tree_walk;
+
+// GGML_OP_TREE_MASK
+typedef struct {
+    int32_t n_rows;
+    int32_t d_a;
+    int32_t d_m;
+    int32_t has_phase;
+    int64_t n_cols;
+    int64_t n_mask_rows; // ne1*ne2*ne3
+} ggml_metal_kargs_tree_mask;
+
+// GGML_OP_NGRAM_HASH
+typedef struct {
+    int32_t n_gram;
+    int32_t n_heads;
+    int32_t per_gram;
+    int32_t eos;
+    int64_t n_tokens;
+} ggml_metal_kargs_ngram_hash;
+
 // GGML_OP_SPEC_ACCEPT
 #define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
 

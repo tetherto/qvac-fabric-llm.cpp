@@ -9232,6 +9232,257 @@ struct test_gated_delta_net_tree : public test_case {
 };
 
 // GGML_OP_SPEC_ACCEPT: greedy acceptance of token trees for a draft context's next step
+// a random tree of n rows: row 0 is the root, each other row's parent comes before it
+static std::vector<int32_t> test_tree_parents(std::mt19937 & rng, int32_t n) {
+    std::vector<int32_t> p(n);
+    for (int32_t j = 0; j < n; ++j) {
+        p[j] = j == 0 ? -1 : (int32_t) (rng() % j);
+    }
+    return p;
+}
+
+// GGML_OP_NGRAM_HASH
+struct test_ngram_hash : public test_case {
+    const int32_t n_gram;
+    const int32_t per_gram;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_gram, per_gram, n_tokens);
+    }
+
+    test_ngram_hash(int32_t n_gram = 3, int32_t per_gram = 4, int64_t n_tokens = 33)
+        : n_gram(n_gram), per_gram(per_gram), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * win = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_gram, n_tokens);
+        ggml_tensor * hp  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2*n_gram + 2*(n_gram - 1)*per_gram);
+        ggml_set_name(win, "win");
+        ggml_set_name(hp, "hp");
+        ggml_tensor * out = ggml_ngram_hash(ctx, win, hp, per_gram, 2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937_64 rng(5);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            std::vector<int32_t> v(ggml_nelements(t));
+            if (strcmp(t->name, "win") == 0) {
+                // tokens, some EOS (2) and missing (-1) predecessors
+                for (auto & x : v) {
+                    const uint64_t r = rng() % 20;
+                    x = r == 0 ? -1 : r == 1 ? 2 : (int32_t) (rng() % 150000);
+                }
+            } else if (strcmp(t->name, "hp") == 0) {
+                const int64_t n_heads = (n_gram - 1)*per_gram;
+                for (int32_t j = 0; j < n_gram; ++j) {
+                    const uint64_t m = rng() | 1;
+                    v[2*j] = (int32_t) (uint32_t) m;
+                    v[2*j + 1] = (int32_t) (uint32_t) (m >> 32);
+                }
+                for (int64_t h = 0; h < n_heads; ++h) {
+                    v[2*n_gram + h] = (int32_t) (1000 + rng() % 70000);
+                    v[2*n_gram + n_heads + h] = (int32_t) (h*70000);
+                }
+            } else {
+                init_tensor_uniform(t);
+                continue;
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
+// GGML_OP_TREE_WALK
+struct test_tree_walk : public test_case {
+    const int32_t              n_rows;
+    const int32_t              step0;
+    const int32_t              step_inc;
+    const int32_t              n_steps;
+    const int32_t              cnt_m; // 0: no count limit
+    const bool                 use_tv;
+    const bool                 use_hv;
+    const bool                 use_base;
+    const int32_t              d_mul;
+
+    static constexpr int32_t H = 24;
+
+    std::string vars() override {
+        return VARS_TO_STR9(n_rows, step0, step_inc, n_steps, cnt_m, use_tv, use_hv, use_base, d_mul);
+    }
+
+    test_tree_walk(int32_t n_rows = 8, int32_t step0 = 3, int32_t step_inc = -1, int32_t n_steps = 3, int32_t cnt_m = 0,
+            bool use_tv = true, bool use_hv = true, bool use_base = false, int32_t d_mul = 0)
+        : n_rows(n_rows), step0(step0), step_inc(step_inc), n_steps(n_steps), cnt_m(cnt_m), use_tv(use_tv), use_hv(use_hv),
+          use_base(use_base), d_mul(d_mul) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * parents = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_set_name(parents, "parents");
+        ggml_tensor * tv = nullptr;
+        ggml_tensor * hv = nullptr;
+        ggml_tensor * base = nullptr;
+        if (use_tv) {
+            tv = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+            ggml_set_name(tv, "tv");
+        }
+        if (use_hv) {
+            hv = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, H);
+            ggml_set_name(hv, "hv");
+        }
+        if (use_base) {
+            // a rec_idx-like table: 3 header columns, then the walked values of each row
+            base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 + n_rows*n_steps, 2);
+            ggml_set_name(base, "base");
+        }
+        ggml_tensor * phase = nullptr;
+        if (cnt_m > 0) {
+            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, use_base ? 2 : 1);
+            ggml_set_name(phase, "phase");
+        }
+        ggml_tensor * out = use_base
+            ? ggml_tree_walk(ctx, parents, tv, hv, base, phase, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 3, n_steps, 1)
+            : ggml_tree_walk(ctx, parents, tv, hv, nullptr, phase, step0, step_inc, n_steps, 2, cnt_m, -7, d_mul, 3, 5, 9, 0, 0, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(77);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            std::vector<int32_t> v;
+            if (strcmp(t->name, "parents") == 0) {
+                v = test_tree_parents(rng, n_rows);
+            } else if (strcmp(t->name, "phase") == 0) {
+                v = { 3, 1 };
+                v.resize(ggml_nelements(t));
+            } else if (strcmp(t->name, "tv") == 0 || strcmp(t->name, "hv") == 0 || strcmp(t->name, "base") == 0) {
+                v.resize(ggml_nelements(t));
+                for (auto & x : v) {
+                    x = (int32_t) (rng() % 100000);
+                }
+            } else {
+                init_tensor_uniform(t);
+                continue;
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
+// GGML_OP_TREE_MASK
+struct test_tree_mask : public test_case {
+    const ggml_type type;
+    const int32_t   n_rows;
+    const int64_t   n_cols;
+    const int32_t   d_a;
+    const int32_t   d_m;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_rows, n_cols, d_a, d_m);
+    }
+
+    test_tree_mask(ggml_type type = GGML_TYPE_F16, int32_t n_rows = 8, int64_t n_cols = 300, int32_t d_a = 0, int32_t d_m = 0)
+        : type(type), n_rows(n_rows), n_cols(n_cols), d_a(d_a), d_m(d_m) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // padded rows, as the attention mask's
+        ggml_tensor * mask    = ggml_new_tensor_2d(ctx, type, n_cols, GGML_PAD(n_rows, 8) + 2);
+        ggml_tensor * parents = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_tensor * cols    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_set_name(mask, "mask");
+        ggml_set_name(parents, "parents");
+        ggml_set_name(cols, "cols");
+        ggml_tensor * phase = nullptr;
+        if (d_m > 0) {
+            phase = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(phase, "phase");
+        }
+        ggml_tensor * out = ggml_tree_mask(ctx, mask, parents, cols, phase, d_a, d_m);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(99);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "parents") == 0) {
+                const auto v = test_tree_parents(rng, n_rows);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "phase") == 0) {
+                const int32_t v = 2;
+                ggml_backend_tensor_set(t, &v, 0, sizeof(v));
+            } else if (strcmp(t->name, "cols") == 0) {
+                // distinct columns, one row without a cell
+                std::vector<int32_t> c(n_cols);
+                std::iota(c.begin(), c.end(), 0);
+                std::shuffle(c.begin(), c.end(), rng);
+                c.resize(n_rows);
+                c[n_rows/2] = -1;
+                ggml_backend_tensor_set(t, c.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_SPEC_TREE
+struct test_spec_tree : public test_case {
+    const int32_t top_k;
+    const int32_t n_rows;
+    const int32_t n_nodes;
+    const int32_t n_seq;
+    const bool    cal;
+
+    std::string vars() override {
+        return VARS_TO_STR5(top_k, n_rows, n_nodes, n_seq, cal);
+    }
+
+    test_spec_tree(int32_t top_k = 16, int32_t n_rows = 8, int32_t n_nodes = 7, int32_t n_seq = 1, bool cal = true)
+        : top_k(top_k), n_rows(n_rows), n_nodes(n_nodes), n_seq(n_seq), cal(cal) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // rows wider than the candidates and their scores, as the drafter's output rows are
+        ggml_tensor * lattice = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, top_k + top_k*top_k + 5, n_rows, n_seq);
+        ggml_tensor * anchor  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seq);
+        ggml_set_name(lattice, "lattice");
+        ggml_set_name(anchor,  "anchor");
+
+        static const float c[] = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
+        ggml_tensor * out = ggml_spec_tree(ctx, lattice, anchor, top_k, n_nodes, c, cal ? 8 : 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(4321);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lattice") == 0) {
+                std::vector<float> v(ggml_nelements(t));
+                const int64_t ne0 = t->ne[0];
+                for (int64_t r = 0; r < t->ne[1]*t->ne[2]; ++r) {
+                    for (int64_t j = 0; j < ne0; ++j) {
+                        // candidate tokens, then scores
+                        v[r*ne0 + j] = j < top_k ? (float) (1000 + (rng() % 50000)) : nd(rng);
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "anchor") == 0) {
+                std::vector<int32_t> a(ggml_nelements(t));
+                for (auto & x : a) {
+                    x = (int32_t) (rng() % 1000);
+                }
+                ggml_backend_tensor_set(t, a.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t); // the sentinels
+            }
+        }
+    }
+};
+
 struct test_spec_accept : public test_case {
     const int                  mode;
     const std::vector<int32_t> n_rows; // rows of each sequence's tree: its root, then its nodes
@@ -25912,6 +26163,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int mode = GGML_SPEC_ACCEPT_PATH; mode <= GGML_SPEC_ACCEPT_RESULT; ++mode) {
         test_cases.emplace_back(new test_spec_accept(mode, {5, 1, 8}, 8, 4, true));
         test_cases.emplace_back(new test_spec_accept(mode, {8, 8, 3, 2}, 8, 8, true));
+    }
+    for (int32_t n_nodes : { 1, 7, 15, 16 }) {
+        for (bool cal : { true, false }) {
+            test_cases.emplace_back(new test_spec_tree(16, 8, n_nodes, 1, cal));
+        }
+    }
+    test_cases.emplace_back(new test_spec_tree(16, 8, 7, 3, true));
+    test_cases.emplace_back(new test_spec_tree(16, 2, 16, 2, true));
+    test_cases.emplace_back(new test_spec_tree(8, 16, 8, 1, true));
+    test_cases.emplace_back(new test_spec_tree(32, 4, 31, 1, true));
+    test_cases.emplace_back(new test_ngram_hash(3, 4, 33));
+    test_cases.emplace_back(new test_ngram_hash(5, 2, 300));
+    test_cases.emplace_back(new test_tree_walk(8,  3, -1, 3));
+    test_cases.emplace_back(new test_tree_walk(17, 0,  1, 11, 0, true,  true,  false));
+    test_cases.emplace_back(new test_tree_walk(8,  0,  1, 3,  4, true,  true,  false));
+    test_cases.emplace_back(new test_tree_walk(8,  1,  0, 1,  0, false, false, true));
+    test_cases.emplace_back(new test_tree_walk(33, 6, -2, 3,  0, false, true,  false));
+    test_cases.emplace_back(new test_tree_walk(8,  7, -1, 8,  8, true,  true,  true));
+    test_cases.emplace_back(new test_tree_walk(9,  0,  0, 3,  0, true,  false, true, 1)); // positions
+    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        test_cases.emplace_back(new test_tree_mask(t, 8, 300, 0, 0));
+        test_cases.emplace_back(new test_tree_mask(t, 17, 1000, 3, 4));
     }
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {5, 1, 8}, 8, 4, false));
     test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {8, 8, 3, 2}, 8, 8, false));
