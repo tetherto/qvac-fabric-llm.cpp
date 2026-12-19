@@ -1128,6 +1128,9 @@ common_init_result_ptr common_init_from_model_and_params(llama_model * model, co
                                                          common_params & params);
 common_init_result_ptr common_init_from_model_and_params(llama_model * model, common_params & params);
 
+// true when one of the model's devices is a Metal GPU
+bool common_model_has_metal_device(const llama_model * model);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
