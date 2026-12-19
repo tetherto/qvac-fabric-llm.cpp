@@ -60,6 +60,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool tree_fix(llama_seq_id seq_id, const std::vector<llama_token> & tok, const std::vector<llama_pos> & pos) override;
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
     bool tree_accept_check(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) const override;
     bool can_tree_accept() const override;
@@ -221,7 +222,16 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0,
-                         ggml_tensor * dense_top_k = nullptr) const;
+                         ggml_tensor * dense_top_k = nullptr, ggml_tensor * tree_aux = nullptr) const;
+
+    // the tree on the device (llama_ubatch::tree_dev): every tree row holds a pool slot, whose members, visibility, tail
+    // and position the graph derives from the device's tree with tree_aux (I32 [kpool_tree_aux_size(n_tokens)]):
+    //   [0, n)      the cell of each tree row          [n, 2n)  its global cell (stream offset)
+    //   [2n, 3n)    root position - kpool + 1           [3n, 4n) the pool slot of each tree row
+    //   then kpool - 1 cells and kpool - 1 global cells before the root, oldest first (-1: none)
+    //   then the phases {r0 + 1, ip0*kpool}, {r0 + 1, i_new0*kpool}, {r0 + 1, i_new0}: r0 the root's rank, ip0 and i_new0
+    //   the first tree row's pool slot and new pool
+    static int64_t kpool_tree_aux_size(int64_t n, uint32_t kpool) { return 4*n + 2*(int64_t) (kpool - 1) + 6; }
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

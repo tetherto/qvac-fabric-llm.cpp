@@ -1114,21 +1114,7 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
     }
 }
 
-void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
-        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
-    result.clear();
-    parents.clear();
-    if (est) {
-        est->clear();
-    }
-
-    // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
-    // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
-    // The nodes are the largest products of p along their paths. The default is a fit for one pair only, the target's
-    // greedy choices on Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): there the draft's top
-    // candidate at q 0.70 is accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains
-    // too deep. Other targets and drafts need their own fit: LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also
-    // separates) overrides it, a single value ranks by q. A list that does not parse keeps the default
+const std::vector<float> & common_speculative_lattice_tree_cal() {
     static const std::vector<float> cal = [] {
         const std::vector<float> cal_qwen4_35b_a3b_dflash2 = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
         const char * e = getenv("LLAMA_SPEC_TREE_CAL");
@@ -1151,6 +1137,25 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         }
         return v;
     }();
+    return cal;
+}
+
+void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
+        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
+    result.clear();
+    parents.clear();
+    if (est) {
+        est->clear();
+    }
+
+    // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
+    // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
+    // The nodes are the largest products of p along their paths. The default is a fit for one pair only, the target's
+    // greedy choices on Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): there the draft's top
+    // candidate at q 0.70 is accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains
+    // too deep. Other targets and drafts need their own fit: LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also
+    // separates) overrides it, a single value ranks by q. A list that does not parse keeps the default
+    const std::vector<float> & cal = common_speculative_lattice_tree_cal();
 
     // q is kept this far inside (0, 1), so that logit(q) stays finite at q = 0 or 1
     static constexpr float q_eps = 1e-7f;
@@ -2204,9 +2209,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return false;
         }
 
+        // a verify from the device tree: one sequence, the tree is the device's (the passed one has placeholders), so the
+        // inject takes the longest path any tree of its rows allows
+        const bool tree_dev = seqs[0].tree_dev;
+        if (tree_dev && seqs.size() != 1) {
+            return false;
+        }
+
         // the inject rows a sequence: the longest path a tree allows
         int32_t k1 = 1;
-        {
+        if (tree_dev) {
+            k1 = seqs[0].n_rows;
+        } else {
             const int32_t n_rows = (int32_t) tree.size()/2;
             std::vector<int32_t> depth(n_rows, 0);
             for (const auto & sq : seqs) {
@@ -2232,7 +2246,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 return false; // the batches hold the sequences in ascending order
             }
         }
-        if (!llama_spec_accept_set(ctx_dft, sa.data(), (int32_t) sa.size(), tree.data(), (int32_t) tree.size()/2, k1, nb, mask_token_id)) {
+        if (!llama_spec_accept_set(ctx_dft, sa.data(), (int32_t) sa.size(), tree_dev ? nullptr : tree.data(), (int32_t) tree.size()/2, k1, nb, mask_token_id)) {
             return false;
         }
 
@@ -2263,6 +2277,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (vocab_tiers) {
             bool narrow = true;
             for (const auto & sq : seqs) {
+                if (sq.tree_dev) {
+                    // the tree's tokens are on the device: the sequence's recent tokens decide, one step behind
+                    narrow = narrow && sq.recent != nullptr && !sq.recent->empty();
+                    if (narrow) {
+                        const auto & p = *sq.recent;
+                        const size_t n = std::min(p.size(), QWEN_DRAFT_VOCAB_WINDOW);
+                        narrow = std::all_of(p.end() - n, p.end(), in_narrow_vocab);
+                    }
+                    continue;
+                }
                 narrow = narrow && vocab_narrow_ok[sq.seq_id];
                 for (int32_t r = sq.root; narrow && r < sq.root + sq.n_rows; ++r) {
                     narrow = in_narrow_vocab(tree[2*r]);

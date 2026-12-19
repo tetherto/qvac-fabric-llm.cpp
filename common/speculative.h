@@ -67,6 +67,9 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
 void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
         llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est = nullptr);
 
+// the calibration of common_speculative_lattice_tree (slope, b_1, ..), for the tree built on the device (llama_set_spec_tree)
+const std::vector<float> & common_speculative_lattice_tree_cal();
+
 // common_speculative_process for the rows rows[i] of the target's last batch instead of rows 0 .. batch.size() - 1, e.g.
 // the accepted path of a tree verify
 bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows);
@@ -77,6 +80,11 @@ struct common_speculative_deferred_seq {
     int32_t      root;   // target batch row of the token sampled before the tree
     int32_t      n_rows; // the root and the nodes, consecutive rows
     llama_pos    pos;    // the root's position
+
+    // the verify read its tree from the device (llama_tree_dev_next): the acceptance reads it there too, the tree passed
+    // has placeholders. recent: the sequence's last tokens, the sampled one last (the draft vocabulary tier)
+    bool                       tree_dev = false;
+    const std::vector<llama_token> * recent = nullptr;
 };
 
 // greedy trees in the target batch just submitted (tree: token and parent row of each target batch row, -1 at a root):

@@ -610,6 +610,17 @@ public:
         used.insert(i);
     }
 
+    // move a cell that is not empty to position p, in the position index of its sequences too
+    // does not modify "has_shift"
+    void pos_move(uint32_t i, llama_pos p) {
+        assert(i < pos.size());
+        assert(pos[i] != -1);
+
+        seq_pos_rm(i);
+        pos[i] = p;
+        seq_pos_add(i);
+    }
+
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
         assert(i < ext.size());
         ext[i] = p;

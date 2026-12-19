@@ -91,12 +91,15 @@ struct server_spec_n_auto {
         }
         const size_t  i = (size_t) (n_gen - 1) * (n_max + 1) + k;
         const int32_t n = std::min(n_timed_gk[i] - 1, t_window);
+        // the mean of the size's last samples. The minimum rated the size in use, timed every step, against neighbors
+        // timed only by probes: the minimum of more samples is lower, so the size in use looked cheap. One request on an
+        // M5 Ultra (Qwen4-35B-A3B + DFlash2, 12 prompts of 16K): it timed 6 nodes 0.45 ms above 5 where fixed sizes
+        // differ by 0.24, sized the trees at 5.6-6.6 nodes, 233.5 t/s (5 runs); the mean 236.3 (2 runs; fixed 7 nodes 238.9)
         double t = 0.0;
         for (int32_t s = 0; s < n; ++s) {
-            const double ts = t_samples_gk[i * t_window + s];
-            t = t > 0.0 ? std::min(t, ts) : ts;
+            t += t_samples_gk[i * t_window + s];
         }
-        return t;
+        return n > 0 ? t / n : 0.0;
     }
 
     // timed samples of k on n_gen slots (the first step of a shape is not timed)
