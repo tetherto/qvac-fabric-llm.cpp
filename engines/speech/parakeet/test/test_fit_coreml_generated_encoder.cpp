@@ -1,11 +1,14 @@
 // fit_params on a GGUF whose encoder the engine generates (no encoder bundle
-// beside it; EOU 120M) charges the generated encoder's Core ML envelope and
+// beside it; EOU 120M, TDT 0.6B) charges the generated encoder's Core ML envelope and
 // reports the generate route, and the charge never depends on the cache:
 // an empty cache, a cache holding the generated encoder, and that encoder's
 // warm hint fresh or stale all give the same Core ML bytes, validation and
 // verdicts at free-memory readings at the Core ML-inclusive total and one
 // byte under it. The charge is exactly the template's envelope under its
-// default units (`all`), recomputed here from template.json.
+// default units (`all` for EOU, `cpu_and_ane` for TDT 0.6B),
+// recomputed here from template.json. With a bundle beside the GGUF (the
+// same file under another name, next to an empty `-encoder.mlmodelc`) no
+// generated encoder is charged.
 //
 // An Engine whose memory budget lies between the ggml-only total and the Core
 // ML-inclusive total (one byte under the latter, or half the envelope above
@@ -73,10 +76,11 @@ void print(const char * what, const parakeet::FitResult & r) {
                 (unsigned long long) r.device_free_bytes);
 }
 
-// The template's envelope under `all`, as the runtime computes it: resident
-// (runtime_weight_bytes + 2 x I/O + state + workspace) plus one transient,
-// max(generation_peak_bytes + 8 MiB + compile_peak_bytes, load_peak_bytes.all),
-// times the margin (1.0: the measured constants carry the 1.25).
+// The template's envelope under its default units, as the runtime computes
+// it: resident (runtime_weight_bytes + 2 x I/O + state + workspace) plus one
+// transient, max(generation_peak_bytes + 8 MiB + compile_peak_bytes,
+// load_peak_bytes.<units>), times the margin (1.0: the measured constants
+// carry the 1.25).
 struct Envelope {
     uint64_t bytes = 0;
     double   margin = 0;
@@ -100,8 +104,9 @@ Envelope template_envelope() {
                               j.value("state_bytes", uint64_t{0}) + m.value("workspace_bytes", uint64_t{0});
     const uint64_t prepare =
         j.at("generation_peak_bytes").get<uint64_t>() + 8ull * 1024 * 1024 + m.at("compile_peak_bytes").get<uint64_t>();
+    const std::string units = j.at("default_compute_units").get<std::string>();
     Envelope e;
-    e.bytes = resident + std::max(prepare, m.at("load_peak_bytes").at("all").get<uint64_t>());
+    e.bytes = resident + std::max(prepare, m.at("load_peak_bytes").at(units).get<uint64_t>());
     e.margin = m.at("margin").get<double>();
     return e;
 }
@@ -162,6 +167,24 @@ bool same_charge(const parakeet::FitResult & a, const parakeet::FitResult & b) {
            a.coreml.validated == b.coreml.validated && a.ggml_required_bytes == b.ggml_required_bytes;
 }
 
+// The GGUF under another name in its own directory, beside an empty encoder
+// bundle: the bundle wins over the template, so no generated encoder is
+// charged.
+void check_bundle_beside(const std::string & gguf, const std::string & cache) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(cache + "-bundle");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    bool staged = fs::create_directories(dir / "model-encoder.mlmodelc", ec);
+    fs::create_symlink(fs::absolute(gguf), dir / "model.gguf", ec);
+    staged = staged && !ec;
+    const parakeet::FitResult r = project((dir / "model.gguf").string(), coreml_options(cache));
+    print("bundle beside the GGUF", r);
+    check(staged && r.status != parakeet::FitStatus::Error && r.coreml.encoder_route != "generate",
+          "a bundle beside the GGUF: no generated encoder is charged (route " + r.coreml.encoder_route + ")");
+    fs::remove_all(dir, ec);
+}
+
 // The returned verdicts at free-memory readings at the Core ML-inclusive
 // total and one byte under it: the ggml-only verdict passes, the Core ML one
 // passes exactly when the reading covers the total.
@@ -204,6 +227,7 @@ int main(int argc, char ** argv) {
     check(before.coreml.bytes == envelope.bytes, "the Core ML bytes are the template's envelope");
     const uint64_t at_charge = before.ggml_required_bytes + before.coreml.bytes;
     check_verdicts(gguf, cache, "empty cache", at_charge);
+    check_bundle_beside(gguf, cache);
 
     // A budget one byte under the Core ML-inclusive total, and one half the
     // envelope above the ggml-only total: Core ML off for memory before any

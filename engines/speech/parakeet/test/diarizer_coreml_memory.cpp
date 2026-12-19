@@ -1,6 +1,6 @@
 // Memory validation of the generated Core ML diarizers (Nemotron 3
 // Diarization, Sortformer v2.1) and generated encoders (EOU at its stream
-// window) under overlapped schedules: diarizer passes,
+// window, the offline encoders at their 15 s capacity) under overlapped schedules: diarizer passes,
 // one pass size per capacity of the model's templates (the clip alone for
 // the smallest capacity, then the clip after cache rows that fill each larger
 // capacity exactly), or encoder passes over one window (the clip's mel
@@ -42,9 +42,11 @@
 // (counted by the capacity that served them), a ggml pass ran during a
 // prepare and one during a load or warm, and the peak increment stays within
 // the charged envelope (always 0 with --ggml-only); 1 otherwise; 2 on usage or setup
-// errors. The ANECompilerService size is also recorded at the start of each
+// errors, among them a stage that can never become ready (no matching
+// template, for one), found at the first pass. The ANECompilerService size is also recorded at the start of each
 // load, so the checker can hold each load's own compile growth to the reserve.
 
+#include "long_form.h"
 #include "mel_preprocess.h"
 #include "parakeet/fit.h"
 #include "parakeet_ctc.h"
@@ -213,15 +215,24 @@ bool load_model(const std::string & gguf, const parakeet::CoremlOptions & option
 }
 
 // True when the model's generated stage is its encoder (an encoder
-// template), not a set of diarizers.
+// template), not a set of diarizers: the families the engine probes encoder
+// templates for.
 bool encoder_mode(const parakeet::ParakeetCtcModel & model) {
-    return model.model_type == parakeet::ParakeetModelType::EOU;
+    return parakeet::coreml_encoder_template_family(model.model_type, model.model_variant);
+}
+
+// A state the slot was planned into and never leaves: the stage has no Core
+// ML route (no matching template, no bundle, Core ML or generation off).
+bool never_ready(const std::string & state) {
+    return state.rfind("unsupported", 0) == 0 || state == "disabled" || state == "absent" ||
+           state == "no_template" || state == "retired";
 }
 
 // The capacities of the model's embedded diarizer templates, ascending:
 // Nemotron 3 Diarization's three, or the Sortformer v2.1 AOSC variant's one.
 // For an encoder template, its one window in mel frames: EOU's default
-// stream window, 1 + (10 s left context + 1 s chunk + 2 s lookahead) / 10 ms.
+// stream window, 1 + (10 s left context + 1 s chunk + 2 s lookahead) / 10 ms,
+// or an offline encoder's 15 s capacity.
 std::vector<int> template_capacities(const parakeet::ParakeetCtcModel & model) {
     if (model.model_type == parakeet::ParakeetModelType::NEMOTRON_DIARIZATION) return {358, 745, 1125};
     if (model.model_type == parakeet::ParakeetModelType::SORTFORMER &&
@@ -229,6 +240,8 @@ std::vector<int> template_capacities(const parakeet::ParakeetCtcModel & model) {
         return {410};
     }
     if (model.model_type == parakeet::ParakeetModelType::EOU) return {1301};
+    // The offline encoders' templates: 15 s, 1 + 240000 / 160 = 1501 mel frames.
+    if (encoder_mode(model)) return {1501};
     return {};
 }
 
@@ -320,6 +333,9 @@ int main(int argc, char ** argv) {
     uint64_t baseline = 0;
     int passes_after_ready = 6;
     int ggml_passes = 30;
+    // How long the stages may take to become ready. A 6-bit palettized 0.6B
+    // encoder spends minutes in k-means before its compile.
+    int deadline_minutes = 10;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -331,6 +347,7 @@ int main(int argc, char ** argv) {
         else if (a == "--baseline-bytes") baseline = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--passes-after-ready") passes_after_ready = std::atoi(next().c_str());
         else if (a == "--ggml-passes") ggml_passes = std::atoi(next().c_str());
+        else if (a == "--deadline-minutes") deadline_minutes = std::atoi(next().c_str());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -338,7 +355,8 @@ int main(int argc, char ** argv) {
     }
     if (gguf.empty() || wav.empty() || (!ggml_only && cache_dir.empty())) {
         std::fprintf(stderr, "usage: %s --gguf M.gguf --wav A.wav --cache-dir DIR [--ggml-only] "
-                             "[--baseline-bytes N] [--passes-after-ready N] [--ggml-passes N] [--json OUT]\n",
+                             "[--baseline-bytes N] [--passes-after-ready N] [--ggml-passes N] "
+                             "[--deadline-minutes N] [--json OUT]\n",
                      argv[0]);
         return 2;
     }
@@ -454,7 +472,7 @@ int main(int argc, char ** argv) {
     std::map<int, int> coreml_by_capacity;
     std::vector<PassInterval> intervals;
     double t_all_ready = -1;
-    const auto deadline = Clock::now() + std::chrono::minutes(10);
+    const auto deadline = Clock::now() + std::chrono::minutes(std::max(1, deadline_minutes));
     for (;;) {
         const int size = sizes[passes % sizes.size()];
         bool used_coreml = false;
@@ -476,6 +494,13 @@ int main(int argc, char ** argv) {
         }
         const std::map<std::string, std::string> st =
             stage_states(parakeet::model_coreml_status_json(model), encoder.load());
+        const auto never = std::find_if(st.begin(), st.end(), [](const auto & kv) { return never_ready(kv.second); });
+        if (never != st.end()) {
+            finish();
+            std::fprintf(stderr, "stage %s is %s: it can never become ready\n", never->first.c_str(),
+                         never->second.c_str());
+            return 2;
+        }
         const bool all_ready = st.size() == capacities.size() &&
                                std::all_of(st.begin(), st.end(), [](const auto & kv) {
                                    return kv.second == "ready";

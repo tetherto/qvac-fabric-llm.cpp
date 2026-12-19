@@ -148,6 +148,83 @@ class DraftTest(unittest.TestCase):
         self.assertIn(f"blob {blobs[1].offset} fp16 24 ???", lines)
         self.assertEqual(lines[-1], "end")
 
+    def test_packed_count(self):
+        # Three uint6 indices take 3 bytes, which could hold 4: the spec's
+        # shape gives the count; without it the draft says it is a bound.
+        out = bytearray(64)
+        struct.pack_into("<II", out, 0, 1, 2)
+        hdr = bytearray(64)
+        struct.pack_into("<IIQQ", hdr, 0, 0xDEADBEEF, 13, 3, 128)
+        data = bytes(out + hdr + bytes([0x41, 0x20, 0x0c]) + bytes(61))
+        blobs = ctpl.read_weight_bin(data)
+        self.assertTrue(blobs[0].packed)
+        self.assertEqual(blobs[0].count, 4)
+        text, flagged, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {}, None, {64: 3})
+        self.assertEqual(flagged, [64])
+        self.assertIn("blob 64 uint6 3 ???", text.splitlines())
+        self.assertNotIn("# COUNT", text)
+        text, _, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {})
+        lines = text.splitlines()
+        i = lines.index("blob 64 uint6 4 ???")
+        self.assertTrue(lines[i - 1].startswith("# COUNT: at most 4"))
+
+    @needs(HAVE_CT, "coremltools")
+    def test_blob_counts(self):
+        from coremltools.proto import Model_pb2
+
+        m = Model_pb2.Model()
+        m.specificationVersion = 9
+        block = m.mlProgram.functions["main"].block_specializations["CoreML8"]
+        for name, offset, dims in (("idx", 64, [3]), ("lut", 192, [1, 1, 64, 1]), ("w", 384, [16, 1024])):
+            op = block.operations.add()
+            op.type = "const"
+            op.outputs.add().name = name
+            a = op.attributes["val"]
+            a.type.tensorType.dataType = 4
+            a.type.tensorType.rank = len(dims)
+            for d in dims:
+                a.type.tensorType.dimensions.add().constant.size = d
+            a.blobFileValue.fileName = "@model_path/weights/weight.bin"
+            a.blobFileValue.offset = offset
+        self.assertEqual(ctpl.blob_counts(m), {64: 3, 192: 64, 384: 16384})
+        self.assertEqual(ctpl.blob_counts(Model_pb2.Model()), {})
+
+    @needs(HAVE_CT, "coremltools")
+    def test_blob_counts_of_op_inputs(self):
+        # coremltools keeps a palettized weight's packed indices as the
+        # "indices" input of constexpr_lut_to_dense (the LUT too, on newer
+        # opsets): three uint6 indices in 3 bytes, which could hold 4.
+        from coremltools.proto import Model_pb2
+
+        m = Model_pb2.Model()
+        m.specificationVersion = 9
+        block = m.mlProgram.functions["main"].block_specializations["CoreML8"]
+        op = block.operations.add()
+        op.type = "constexpr_lut_to_dense"
+        op.outputs.add().name = "w"
+        for name, offset, dims, dtype in (("indices", 64, [3], 38), ("lut", 192, [1, 1, 64, 1], 10)):
+            v = op.inputs[name].arguments.add().value
+            v.type.tensorType.dataType = dtype
+            v.type.tensorType.rank = len(dims)
+            for d in dims:
+                v.type.tensorType.dimensions.add().constant.size = d
+            v.blobFileValue.fileName = "@model_path/weights/weight.bin"
+            v.blobFileValue.offset = offset
+        op.inputs["shape"].arguments.add().name = "a_name_binding_is_no_constant"
+        counts = ctpl.blob_counts(m)
+        self.assertEqual(counts, {64: 3, 192: 64})
+        # Through the draft: the count is the shape's, with no bound note.
+        out = bytearray(64)
+        struct.pack_into("<II", out, 0, 1, 2)
+        hdr = bytearray(64)
+        struct.pack_into("<IIQQ", hdr, 0, 0xDEADBEEF, 13, 3, 128)
+        data = bytes(out + hdr + bytes([0x41, 0x20, 0x0c]) + bytes(61))
+        blobs = ctpl.read_weight_bin(data)
+        text, flagged, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {}, None, counts)
+        self.assertEqual(flagged, [64])
+        self.assertIn("blob 64 uint6 3 ???", text.splitlines())
+        self.assertNotIn("# COUNT", text)
+
     def test_refresh_header(self):
         text = ("mlrecipe 1\ntemplate old\nspec_sha256 00\nweight_bin_size 1\nblobs 1\n"
                 'source "a" f32 [2]\n# blobs follow\nblob 64 fp16 2 f16(t("a"))\nend\n')
@@ -419,6 +496,42 @@ class StringPatchSiteTest(unittest.TestCase):
             self.assertEqual(pkg.name, "twin-a.gguf.mlpackage")
             with self.assertRaisesRegex(ctpl.TemplateError, "plain"):
                 ctpl.run_exporter(dict(exp, gguf_name="../x.gguf"), gguf, tmp / "export-c")
+
+    @needs(HAVE_CT, "coremltools")
+    def test_palettizing_exporter_gets_kmeans_workers(self):
+        # A palettizing exporter runs as its own __main__ (argv, sibling
+        # imports), with OpPalettizerConfig defaulting to the harness's k-means
+        # workers; any other exporter runs unchanged, with coremltools' one.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "sibling.py").write_text("VALUE = 7\n")
+            script = tmp / "exporter.py"
+            script.write_text(
+                "import json, pathlib, sys\n"
+                "import sibling\n"
+                "import coremltools.optimize as cto\n"
+                "config = cto.coreml.OpPalettizerConfig(mode='kmeans', nbits=6)\n"
+                "out = pathlib.Path(sys.argv[2])\n"
+                "(out / 'export.mlpackage').mkdir(parents=True)\n"
+                "(out / 'seen.json').write_text(json.dumps({'workers': config.num_kmeans_workers,\n"
+                "    'argv0': pathlib.Path(sys.argv[0]).name, 'main': __name__, 'sibling': sibling.VALUE}))\n")
+            gguf = tmp / "twin-a.gguf"
+            gguf.write_bytes(b"GGUF")
+            old = os.environ.get("QVAC_COREML_KMEANS_WORKERS")
+            os.environ["QVAC_COREML_KMEANS_WORKERS"] = "3"
+            try:
+                self.assertEqual(ctpl.kmeans_workers(), 3)
+                ctpl.run_exporter({"path": str(script), "args": ["--palettize-bits", "{out}"]}, gguf, tmp / "p")
+                ctpl.run_exporter({"path": str(script), "args": ["--precision", "{out}"]}, gguf, tmp / "f")
+            finally:
+                if old is None:
+                    del os.environ["QVAC_COREML_KMEANS_WORKERS"]
+                else:
+                    os.environ["QVAC_COREML_KMEANS_WORKERS"] = old
+            seen = json.loads((tmp / "p" / "seen.json").read_text())
+            self.assertEqual(seen, {"workers": 3, "argv0": "exporter.py", "main": "__main__", "sibling": 7})
+            seen = json.loads((tmp / "f" / "seen.json").read_text())
+            self.assertEqual(seen["workers"], 1)
 
 
 class PatchDraftTest(unittest.TestCase):
