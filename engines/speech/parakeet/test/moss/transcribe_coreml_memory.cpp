@@ -7,10 +7,14 @@
 // attributes the peaks to phases:
 //   - prepare (digest, generate, compile) of the encoder while windows run on
 //     ggml;
-//   - load and warm of the encoder while windows run on ggml;
+//   - load of the encoder while windows run on ggml;
 // and records the resident growth the encoder leaves behind: the settled
 // footprint (the median sample) from the moment it is ready to the end of the
-// run, less the ggml-only run's peak. It also records ANECompilerService's
+// run, less the ggml-only run's peak. The encoder has no warm-up prediction
+// at load (its slot reaches ready when the model is open), so its first
+// prediction, the first window that runs on Core ML, is reported on its own
+// (first_coreml_pass: its peak over the footprint when it started). It also
+// records ANECompilerService's
 // growth during the load (its peak less its size when the load starts), and
 // compares the run's peak footprint with the Core ML bytes fit charges for
 // the same options, as an increment over a ggml-only run of the same
@@ -58,6 +62,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int kThreads = 4;
 constexpr const char * kStage = "encoder";
+constexpr int kWindowFrames = 3000;  // one 30 s window: the encoder template's mel frames
 constexpr double kMiB = 1048576.0;
 constexpr double kTraceSeconds = 0.1;  // the bucket of the report's footprint trace
 constexpr double kWindowSeconds = 30.0;
@@ -387,6 +392,20 @@ int main(int argc, char ** argv) {
     const uint64_t level = t_ready >= 0 ? settled(t_ready, t_end) : 0;
     const uint64_t steady_increment = baseline > 0 && t_ready >= 0 && level > baseline ? level - baseline : 0;
 
+    // The encoder's first prediction: the first window that ran on Core ML.
+    double first_t0 = -1, first_t1 = -1;
+    for (const PassInterval & pass : intervals) {
+        if (pass.coreml) {
+            first_t0 = pass.t0;
+            first_t1 = pass.t1;
+            break;
+        }
+    }
+    const bool measure_first = first_t0 >= 0;
+    const uint64_t first_before = measure_first ? at(first_t0) : 0;
+    const uint64_t first_peak = measure_first ? std::max(first_before, peak_in(first_t0, first_t1 + 0.004)) : 0;
+    const uint64_t first_inc = first_peak - first_before;
+
     std::string json = "{";
     char buf[1024];
     std::snprintf(buf, sizeof(buf),
@@ -447,22 +466,30 @@ int main(int argc, char ** argv) {
         json += buf;
         first = false;
     }
-    // The checker keys Core ML passes by the stage name's last '-' field,
-    // which for "encoder" is the whole name.
+    // The checker keys an encoder's Core ML passes by its window's mel frames.
     std::snprintf(buf, sizeof(buf),
                   "],\"max_generate_increment\":%llu,\"max_compile_increment\":%llu,\"max_load_increment\":%llu,"
                   "\"max_resident_increment\":%llu,\"steady_increment_over_baseline\":%llu,"
                   "\"ane_compiler_peak_during_load\":%llu,\"ane_compiler_before_loads\":%llu,"
                   "\"ane_compiler_growth\":%llu,\"ane_compiler_max_load_growth\":%llu,"
                   "\"peak_increment_over_baseline\":%llu,\"ane_compiler_baseline\":\"%s\","
-                  "\"coreml_passes_by_capacity\":{\"%s\":%d},\"trace\":[",
+                  "\"coreml_passes_by_capacity\":{\"%d\":%d},\"load_phase\":\"load\",",
                   (unsigned long long) generate_inc, (unsigned long long) compile_inc,
                   (unsigned long long) load_inc, (unsigned long long) steady_increment,
                   (unsigned long long) steady_increment, (unsigned long long) ane_load_peak,
                   (unsigned long long) ane_before_loads, (unsigned long long) ane_growth,
-                  (unsigned long long) ane_load_growth, (unsigned long long) increment, ane_baseline, kStage,
+                  (unsigned long long) ane_load_growth, (unsigned long long) increment, ane_baseline, kWindowFrames,
                   coreml_after_ready);
     json += buf;
+    if (measure_first) {
+        std::snprintf(buf, sizeof(buf),
+                      "\"first_coreml_pass\":{\"t0\":%.4f,\"t1\":%.4f,\"before\":%llu,\"peak\":%llu,"
+                      "\"increment\":%llu},",
+                      first_t0, first_t1, (unsigned long long) first_before, (unsigned long long) first_peak,
+                      (unsigned long long) first_inc);
+        json += buf;
+    }
+    json += "\"trace\":[";
     first = true;
     for (size_t i = 0; i < samples.size();) {
         const double b0 = std::floor(samples[i].t / kTraceSeconds) * kTraceSeconds;
@@ -490,11 +517,16 @@ int main(int argc, char ** argv) {
                 ggml_only ? "ggml-only" : "coreml", passes, coreml_passes, t_end, t_all_ready, peak / kMiB,
                 first_pass / kMiB, fr.coreml.bytes / kMiB, fr.coreml.validated ? 1 : 0);
     if (!ggml_only) {
-        std::printf("increments: generate %.1f MiB, compile %.1f MiB, load+warm %.1f MiB, resident step %.1f MiB "
+        std::printf("increments: generate %.1f MiB, compile %.1f MiB, load %.1f MiB, resident step %.1f MiB "
                     "over ggml; ANECompilerService peak %.1f MiB (min %.1f), %.1f MiB before the load (%s), "
                     "growth %.1f MiB\n",
                     generate_inc / kMiB, compile_inc / kMiB, load_inc / kMiB, steady_increment / kMiB,
                     ane_peak / kMiB, ane_min / kMiB, ane_before_loads / kMiB, ane_baseline, ane_growth / kMiB);
+        if (measure_first) {
+            std::printf("first Core ML window (the encoder's first prediction): +%.1f MiB over the footprint "
+                        "before it\n",
+                        first_inc / kMiB);
+        }
         std::printf("peak increment over the ggml-only baseline %.1f MiB, envelope %.1f MiB: %s\n",
                     increment / kMiB, fr.coreml.bytes / kMiB,
                     baseline == 0 ? "no baseline" : (increment <= fr.coreml.bytes ? "WITHIN" : "OVER"));

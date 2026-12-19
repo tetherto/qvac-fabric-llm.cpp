@@ -10,7 +10,7 @@
 // evaluate_patches() the spec patches. The op vocabulary grows with its
 // consumers; this generator version knows:
 //   t f32 f64 f16 add mul div recip clip reshape permute take concat (+ let)
-//   slice neg zeros ones lit tile exp l2norm
+//   slice neg zeros ones lit tile exp sin cos l2norm
 //   sub sqrt
 //   meta_f meta_s provided
 // and `patch` lines of dtype fp16 and fp32, which rewrite inline constants of
@@ -20,7 +20,7 @@
 //
 // Arithmetic is IEEE in the operand dtype with no FMA contraction (the
 // interpreter is compiled with -ffp-contract=off). A blob whose expression
-// contains exp(), l2norm(), or provided() is `ulp` (compare_blob());
+// contains exp(), sin(), cos(), l2norm(), or provided() is `ulp` (compare_blob());
 // every other blob of this vocabulary is `exact`.
 
 #include "qvac_coreml/slot.h"
@@ -397,6 +397,9 @@ struct TemplateInfo {
     bool shareable = true;
     std::string match_architecture;
     std::string match_metadata_json;  // the `match.metadata` object as JSON text
+    // `match.absent_tensors`: optional tensors the traced graph folded to a
+    // constant (e.g. a bias it never had); a GGUF holding one does not match.
+    std::vector<std::string> match_absent_tensors;
     NameSpec names;                   // template.json `names`; empty: the recipe uses the GGUF's own names
 };
 

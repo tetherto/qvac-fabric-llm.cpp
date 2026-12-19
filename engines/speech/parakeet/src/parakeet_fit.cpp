@@ -499,6 +499,34 @@ CoremlCharge coreml_encoder_fit_charge(const ParakeetCtcModel & model, const Fit
     return prebuilt ? coreml_programs_charge(programs) : CoremlCharge{};
 }
 
+// A generated encoder's charge: with no adjacent bundle, the template
+// plan() routes the encoder slot to generate from, as the engine registers
+// it (encoder_request). Its validated memory section is the envelope;
+// zero with no generate route.
+CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts,
+                                                 bool enabled) {
+#ifdef PARAKEET_USE_COREML
+    if (!enabled || !coreml_encoder_template_family(model.model_type)) return {};
+    // Clean Mode loads the Clean Mode function, which a generated bundle
+    // lacks, so the engine never generates for it.
+    if (opts.clean_mode) return {};
+    const std::string path = coreml_encoder_sidecar_path(opts.model_gguf_path);
+    if (bundle_present(path)) return {};
+    CoremlSidecars sidecars(opts.coreml);
+    // Without generation plan() routes nothing to generate: skip the probe.
+    if (!sidecars.generation_status().supported) return {};
+    const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, opts.model_gguf_path);
+    const SidecarRequest request = encoder_request("encoder", path, false, false, true, nullptr,
+                                                   pick_encoder_template(probed), pcm::SourceStat{});
+    return encoder_generated_charge(sidecars, request);
+#else
+    (void) model;
+    (void) opts;
+    (void) enabled;
+    return {};
+#endif
+}
+
 const char * ggml_only_verdict(const FitResult & r) {
     if (r.coreml.required) return "cannot run (encoder-less GGUF)";
     return r.ggml_only_fits ? "fits" : "does not fit";
@@ -1022,10 +1050,20 @@ FitResult fit_params(const FitOptions & opts) {
             model.model_type == ParakeetModelType::SORTFORMER
                 ? coreml_model_diarizers_charge(model, opts, diarizer_demand)
                 : CoremlDiarizersCharge{};
+        // A generated encoder (no bundle beside the GGUF) is charged its
+        // template's envelope like the generated diarizer capacities; the
+        // two never meet (Sortformer has no encoder template).
+        const CoremlCharge generated_encoder =
+            encoder_prebuilt ? CoremlCharge{} : coreml_generated_encoder_fit_charge(model, opts, enabled);
+        CoremlCharge generated = diarizers.prebuilt ? CoremlCharge{} : diarizers.charge;
+        generated.resident = fitutil::sat_add(generated.resident, generated_encoder.resident);
+        generated.transient = std::max(generated.transient, generated_encoder.transient);
         apply_coreml_verdicts(r, required, enabled, disabled_reason,
                               diarizers.prebuilt ? diarizers.charge : CoremlCharge{}, encoder_prebuilt, encoder,
-                              diarizers.prebuilt ? CoremlCharge{} : diarizers.charge,
-                              coreml_decoder_fit_charge(model, opts, enabled));
+                              generated, coreml_decoder_fit_charge(model, opts, enabled));
+        if (enabled && (generated_encoder.resident > 0 || generated_encoder.transient > 0)) {
+            r.coreml.encoder_route = "generate";
+        }
         if (encoder_on_coreml) require_coreml_route(r);
     }
 

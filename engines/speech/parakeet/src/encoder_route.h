@@ -292,4 +292,27 @@ inline std::string coreml_call_label(const EncoderRoute & route,
     return "coreml";
 }
 
+// Whether an encoder input of `n_mel_frames` mel frames, the first
+// `mel_valid` valid and the rest zero, is a full exact-shape call for a Core
+// ML encoder traced at `n_mel_frames`: one whose output equals ggml's, which
+// subsamples only the valid prefix. Every frame valid: yes.
+//
+// An EOU stream window is a whole number of hops, so the mel preprocessor
+// zeroes its last frame (NeMo's length is n_samples / hop, one short of the
+// frame count). With causal downsampling the first subsampling stage has
+// len / 2 + 1 outputs, output j reading frames 2j - 2 .. 2j (two frames of
+// left zero padding, one of right). When mel_valid / 2 == n_mel_frames / 2
+// (n_mel_frames odd and one frame short, e.g. 1300 of 1301), both passes give
+// the same outputs at that stage: the only frame Core ML reads beyond the
+// prefix is the zeroed one, where ggml reads its right zero padding. Every
+// later stage then sees the same input. A shorter prefix changes the first
+// stage even where the final frame count is the same (1299 of 1301: 650
+// outputs against 651, both giving 164 encoder frames), so it stays a padded
+// call. Other models never take this path.
+inline bool coreml_full_window(bool eou, bool causal_downsampling, int mel_valid, int n_mel_frames) {
+    if (mel_valid == n_mel_frames) return true;
+    return eou && causal_downsampling && mel_valid > 0 && mel_valid < n_mel_frames &&
+           mel_valid / 2 == n_mel_frames / 2;
+}
+
 }  // namespace parakeet
