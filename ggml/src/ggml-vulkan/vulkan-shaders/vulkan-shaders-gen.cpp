@@ -1173,6 +1173,12 @@ void process_shaders() {
         single_subgroup("mul_mat_vec_id_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}), true);
         }
 
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+        if (tname == "q8_0") {
+            string_to_spv("mul_mat_vec_q8_0_f32_f32_wmma_f16", "mul_mat_vecq_wmma_wide_f16.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), true, true);
+        }
+#endif
+
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs" || tname == "ptq1_0" || tname == "pq2_0") {
@@ -1186,8 +1192,9 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", mmvq_shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             single_subgroup("mul_mat_vec_id_" + tname + "_q8_1_f32", mmvq_shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-            if (tname == "q4_k" || tname == "q5_k" || tname == "iq4_xs") {
-                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_wmma", "mul_mat_vecq_wmma.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}), true, true);
+            if (tname == "q4_k" || tname == "q5_k" || tname == "iq4_xs" || tname == "q8_0") {
+                const std::string wmma_shader = tname == "q8_0" ? "mul_mat_vecq_wmma_wide.comp" : "mul_mat_vecq_wmma.comp";
+                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_wmma", wmma_shader, merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}), true, true);
             }
 #endif
         } else if (tname == "tq2_0") {

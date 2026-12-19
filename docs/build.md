@@ -599,6 +599,18 @@ Finally, after finishing your build, you should be able to do something like thi
 # ggml_vulkan: Using Intel(R) Graphics (ADL GT2) | uma: 1 | fp16: 1 | warp size: 32
 ```
 
+### Opt-in relaxed numerics (RADV RDNA3)
+
+These switches are off by default. Each trades a small, measured KLD against the default routes for speed, and applies to Q8_0 mat-vecs of 9 to 48 columns on RADV RDNA3.
+
+- `GGML_VK_RELAXED_NUMERICS=1` turns on both routes below.
+- `GGML_VK_MMVQ_WMMA_WIDE=1` runs the mat-vecs on int8 WMMA with Q8_1 activations.
+- `GGML_VK_MMVQ_WMMA_WIDE_F16=1` runs them on f16 WMMA with f32 accumulation. It takes the shapes it covers (512 to 4095 rows and the 8192 x 256 shape) when both routes are on.
+
+A route's own switch wins over `GGML_VK_RELAXED_NUMERICS` when it is set: `GGML_VK_RELAXED_NUMERICS=1 GGML_VK_MMVQ_WMMA_WIDE=0` leaves the int8 route off. `GGML_VK_MMVQ_WMMA=0` also turns the int8 route off, because it builds on the same WMMA mat-vec device check; the f16 route does not read it.
+
+K is a multiple of 64 from 256: the int8 route takes K up to 4096, the f16 route K up to 4096 or, from 2048 rows, any larger K. The rule was fitted on K <= 4096; 2048 rows and up keep the shape the ship lease measured at K = 6144, and the other larger K (Qwen3.8 Q8_0, K = 5120 at 1024 rows, loses in-model) stays on the default routes.
+
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.
@@ -761,6 +773,8 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_MMQ_PACKSTORE` | 0: keep the per-element store in int8 MMQ instead of the packed vec4 store; default on |
 | `GGML_VK_MMVQ_WIDE` | 0: keep 9-16 column dense mat-muls off the mat-vec; default on |
 | `GGML_VK_MMVQ_WMMA` | 0: keep the wide mat-vecs on the integer-dot shader instead of WMMA; default on |
+| `GGML_VK_MMVQ_WMMA_WIDE` | 1: run Q8_0 mat-vecs of 9 to 48 columns on int8 WMMA on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
+| `GGML_VK_MMVQ_WMMA_WIDE_F16` | 1: run them on f16 WMMA with f32 accumulation on RADV RDNA3; unset: follows `GGML_VK_RELAXED_NUMERICS`, off |
 | `GGML_VK_MM_PREFETCH` | 0: run the f16-B GEMMs on the generic quant coopmat matmul, which has no XL tile; default on |
 | `GGML_VK_MM_XL` | 0: keep the prefetch matmuls on their 128x128 L tile; default on |
 | `GGML_VK_MOE_HC_COMBINE` | 0: disable the MoE hyper-connection combine; default on |
@@ -773,6 +787,7 @@ Every `GGML_VK_*` variable the Vulkan backend reads. Unless noted, "Set" means a
 | `GGML_VK_PREFER_HOST_MEMORY` | 0: allocate buffers in device memory; any other value: prefer host memory; unset: on for RADV gfx1151, where it avoids "Not enough memory for command submission" on large contexts, off elsewhere. Before this change any value, including 0, turned it on |
 | `GGML_VK_Q8_0_WMMA` | 0: keep dense Q8_0 GEMMs on int8 MMQ; default on |
 | `GGML_VK_Q8_0_WMMA_PW` | 0: keep narrow dense Q8_0 GEMMs on the dense tile without producer waves; default on |
+| `GGML_VK_RELAXED_NUMERICS` | 1: turn on both wide WMMA mat-vec routes unless their own switch is set; default off |
 | `GGML_VK_SERIALIZE_SUBMISSIONS` | Set: serialize queue submissions for diagnostics |
 | `GGML_VK_SHARED_AVAIL_REWRITE` | 0: keep the per-access shared availability operations on Mesa before 25.3; default on |
 | `GGML_VK_SSMCONV_DIRECT` | 0: keep the CONCAT before SSM_CONV; default reads the state directly for ubatches of 8 or more tokens |

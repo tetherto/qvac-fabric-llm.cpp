@@ -21,6 +21,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-route-switches.h"
 
 #define GGML_COMMON_DECL_CPP
 #include "../ggml/src/ggml-common.h"
@@ -26316,6 +26317,51 @@ static void add_mul_mat_strided_vec4_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
+// The environment's reading of a route switch, the oracle for the backend probe: the route's own switch wins when set, otherwise GGML_VK_RELAXED_NUMERICS decides.
+static bool vk_route_switch_on(const char * route_switch) {
+    const char * e = getenv(route_switch);
+    if (e == nullptr) {
+        e = getenv("GGML_VK_RELAXED_NUMERICS");
+    }
+    return e != nullptr && atoi(e) != 0;
+}
+
+// The route switch bits the backend resolved, read through its probe.
+static bool vk_route_resolved(ggml_backend_t backend, uint32_t bit) {
+    using switches_fn = uint32_t (*)(ggml_backend_t);
+    auto resolved = backend_proc<switches_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_switches");
+    return resolved != nullptr && (resolved(backend) & bit) != 0;
+}
+
+// Whether a switched-on wide WMMA mat-vec route (f16 or int8) takes this Q8_0 shape from the dense tile.
+struct wmma_wide_route_hooks {
+    uint32_t switch_bit;
+    const char * supported;
+    const char * rule;
+};
+
+static constexpr wmma_wide_route_hooks wmma_wide_route_hook_table[] = {
+    {VK_MMVQ_WMMA_WIDE_F16_BIT, "ggml_backend_vk_mmvq_wmma_wide_f16_supported", "ggml_backend_vk_mmvq_wmma_wide_f16_rule"},
+    {VK_MMVQ_WMMA_WIDE_INT8_BIT, "ggml_backend_vk_mmvq_wmma_wide_supported", "ggml_backend_vk_mmvq_wmma_wide_rule"},
+};
+
+static bool wmma_wide_route_takes(ggml_backend_t backend, const wmma_wide_route_hooks & hooks, int64_t m, int64_t n, int64_t k) {
+    using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
+    auto supported = backend_proc<backend_supported_fn>(backend, hooks.supported);
+    auto rule = backend_proc<rule_fn>(backend, hooks.rule);
+    return vk_route_resolved(backend, hooks.switch_bit) && supported != nullptr && supported(backend) && rule != nullptr &&
+           rule(backend, GGML_TYPE_Q8_0, (uint32_t) m, (uint32_t) n, (uint32_t) k);
+}
+
+static bool any_wmma_wide_route_takes(ggml_backend_t backend, int64_t m, int64_t n, int64_t k) {
+    for (const auto & hooks : wmma_wide_route_hook_table) {
+        if (wmma_wide_route_takes(backend, hooks, m, n, k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A dense Q8_0 projection that the Vulkan WMMA tile takes from one 128-row tile (a ragged last tile included) up to
 // 16384 rows and from K 256: from 32 columns, and from 17 when M is 2048 or more.
 struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
@@ -26329,6 +26375,7 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
+    bool mat_vec_takes = false;
 
     test_mul_mat_dense_q8_0_wmma(int64_t m, int64_t n, int64_t k) :
         test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
@@ -26337,12 +26384,13 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         hc_down = hc_down_replaces_dense(backend, m, n, k);
+        mat_vec_takes = any_wmma_wide_route_takes(backend, m, n, k);
         return backend_fusion_count(backend, "ggml_backend_vk_dense_q8_0_wmma_count", "ggml_backend_vk_dense_q8_0_wmma_supported",
                                     has_counter, supported);
     }
 
     bool takes_wmma() const {
-        return !hc_down && m >= wmma_min_m && m <= wmma_max_m && k >= wmma_min_k && k % wmma_k_step == 0 &&
+        return !hc_down && !mat_vec_takes && m >= wmma_min_m && m <= wmma_max_m && k >= wmma_min_k && k % wmma_k_step == 0 &&
                (n >= wmma_wide_n || (n >= wmma_min_n && m >= wmma_narrow_min_m));
     }
 
@@ -26860,6 +26908,440 @@ struct test_mul_mat_vec_float_route : public test_mul_mat {
             return {};
         }
         return ran ? "K rotation ran unexpectedly" : "K rotation did not run";
+    }
+};
+
+// Q8_0 mat-vecs of 9 to 48 columns take the f16 wide WMMA pipelines of RADV RDNA3 from 512 to 4095 rows, and the hc_up shape (8192 x 256), for K of
+// from 256 to 4096 (or any larger one from 2048 rows) that is a multiple of 64, only when GGML_VK_MMVQ_WMMA_WIDE_F16=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0). The bounds are written out here, not read from the route's rule.
+// b_scale widens the activations toward the f16 range.
+struct test_mul_mat_vec_wmma_wide_f16 : public test_mul_mat {
+    using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
+    static constexpr int64_t min_n = 9;
+    static constexpr int64_t max_n = 48;
+    static constexpr int64_t min_m = 512;
+    static constexpr int64_t max_m_excl = 4096;
+    static constexpr int64_t min_k = 256;
+    static constexpr int64_t max_k = 4096;
+    static constexpr int64_t keep_k_min_m = 2048;
+    static constexpr int64_t k_multiple = 64;
+    static constexpr int64_t hc_up_m = 8192;
+    static constexpr int64_t hc_up_k = 256;
+    const float b_scale;
+    const float weight_scale;
+    bool vulkan = false;
+    backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_f16_count"};
+    bool device_supported = false;
+    bool switch_resolved = false;
+    rule_fn rule = nullptr;
+
+    test_mul_mat_vec_wmma_wide_f16(ggml_type type, int64_t m, int64_t n, int64_t k, float b_scale = 1.0f, float weight_scale = 1.0f) :
+        test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true),
+        b_scale(b_scale), weight_scale(weight_scale) {}
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE_F16"; }
+
+    std::string vars() override {
+        std::string v = test_mul_mat::vars();
+        if (b_scale != 1.0f) {
+            v += ",b_scale=" + std::to_string((int) b_scale);
+        }
+        if (weight_scale != 1.0f) {
+            v += ",weight_scale=" + std::to_string(weight_scale);
+        }
+        return v;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t, -b_scale, b_scale);
+            } else {
+                init_tensor_uniform(t, -weight_scale, weight_scale);
+            }
+        }
+    }
+
+    bool inside_bounds() const {
+        const bool rows = (m >= min_m && m < max_m_excl) || (m == hc_up_m && k == hc_up_k);
+        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && rows && k >= min_k && (k <= max_k || m >= keep_k_min_m) && k % k_multiple == 0;
+    }
+
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved; }
+
+    // Activations near the f16 maximum sum past 65504 on routes that accumulate in f16, so they only run on a Vulkan device where this route engages.
+    bool skip_backend(ggml_backend_t backend) override {
+        if (b_scale == 1.0f) {
+            return false;
+        }
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0) {
+            return true;
+        }
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
+        return !(supported != nullptr && supported(backend) && vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) && inside_bounds());
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
+        device_supported = supported != nullptr && supported(backend);
+        switch_resolved = vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT);
+        rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_rule");
+        routed.sample(backend);
+        return fusion_count(backend);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override { return routed.read ? routed.read(backend) : 0; }
+
+    bool expect_fusion() override { return vulkan && routed.read && takes_wide_route(); }
+
+    bool expect_no_fusion() override { return vulkan && routed.read && !takes_wide_route(); }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!vulkan) {
+            return {};
+        }
+        if (!routed.read || !rule) {
+            return "missing f16 wide mat-vec route hooks";
+        }
+        if (rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k) != inside_bounds()) {
+            return "f16 wide mat-vec rule differs from the documented bounds";
+        }
+        return {};
+    }
+};
+
+// The f16 wide mat-vec against the dense Q8_0 tile on the same inputs: the first n columns of a 64-column product (dense tile) next to the
+// n-column product (wide route). Both read f16 operands with f32 accumulation, so only the sum order may differ; the largest deviation, relative
+// to the rms of the dense result, stays under parity_max_rel. The case is skipped where the route cannot run and fails if it does not run.
+struct test_mul_mat_vec_wmma_wide_f16_parity : public test_case {
+    using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
+    static constexpr int64_t dense_cols = 64;
+    static constexpr double parity_max_rel = 2e-3;
+    const int64_t m, n, k;
+    ggml_tensor * wide = nullptr;
+    ggml_tensor * dense = nullptr;
+    backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_f16_count"};
+
+    test_mul_mat_vec_wmma_wide_f16_parity(int64_t m, int64_t n, int64_t k) : m(m), n(n), k(k) {}
+
+    std::string vars() override { return VARS_TO_STR3(m, n, k); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE_F16_PARITY"; }
+    bool use_weight_context() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0) {
+            return true;
+        }
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
+        return supported == nullptr || !supported(backend) || !vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) || dense_reference_route_off();
+    }
+
+    // the 64-column reference takes the dense f16 Q8_0 tile, which these switches move elsewhere
+    static bool dense_reference_route_off() {
+        const char * dense_tile = getenv("GGML_VK_Q8_0_WMMA");
+        return (dense_tile != nullptr && atoi(dense_tile) == 0) || getenv("GGML_VK_DISABLE_MMVQ") != nullptr;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        wide = ggml_mul_mat(ctx, a, b);
+        dense = ggml_mul_mat(ctx, a, ggml_pad(ctx, b, 0, (int) (dense_cols - n), 0, 0));
+        ggml_set_output(wide);
+        ggml_set_output(dense);
+        return ggml_concat(ctx, wide, ggml_view_2d(ctx, dense, m, n, dense->nb[1], 0), 1);
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        routed.sample(backend);
+        return fusion_count(backend);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override { return routed.read ? routed.read(backend) : 0; }
+
+    bool expect_fusion() override { return true; }
+
+    std::vector<float> read_columns(ggml_tensor * t) const {
+        std::vector<float> values(m * n);
+        ggml_backend_tensor_get(t, values.data(), 0, values.size() * sizeof(float));
+        return values;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        const std::vector<float> w = read_columns(wide);
+        const std::vector<float> d = read_columns(dense);
+        double sq = 0.0, worst = 0.0;
+        for (size_t i = 0; i < d.size(); ++i) {
+            sq += (double) d[i] * d[i];
+            worst = std::max(worst, (double) std::fabs(w[i] - d[i]));
+        }
+        const double rel = worst / std::max(std::sqrt(sq / d.size()), 1e-30);
+        if (rel <= parity_max_rel) {
+            return {};
+        }
+        char msg[96];
+        snprintf(msg, sizeof(msg), "wide f16 mat-vec deviates %.3e from the dense tile, bound %.1e", rel, parity_max_rel);
+        return msg;
+    }
+};
+
+// the model shapes and edge controls of the f16 wide route: other types, a K that is not a whole number of units, and rows and K one step
+// either side of the bounds
+static constexpr small_m_mat_vec_shape wmma_wide_f16_shapes[] = {
+    {GGML_TYPE_Q8_0, 12288, 2048}, {GGML_TYPE_Q8_0, 8192, 2048}, {GGML_TYPE_Q8_0, 6144, 2048}, {GGML_TYPE_Q8_0, 2048, 4096},
+    {GGML_TYPE_Q8_0, 512, 2048},   {GGML_TYPE_Q8_0, 2048, 2048}, {GGML_TYPE_Q8_0, 2048, 512},  {GGML_TYPE_Q8_0, 8192, 256},
+    {GGML_TYPE_Q8_0, 4096, 2048},  {GGML_TYPE_Q8_0, 64, 2048},   {GGML_TYPE_Q8_0, 128, 8192},  {GGML_TYPE_Q8_0, 260, 8192},
+    {GGML_TYPE_Q8_0, 16384, 256},  {GGML_TYPE_Q6_K, 2048, 2048}, {GGML_TYPE_Q4_0, 4096, 2048}, {GGML_TYPE_Q8_0, 4096, 96},
+    {GGML_TYPE_Q8_0, 4096, 160},   {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4095, 2048}, {GGML_TYPE_Q8_0, 4096, 192},
+    {GGML_TYPE_Q8_0, 1024, 5120},  {GGML_TYPE_Q8_0, 2048, 4160}, {GGML_TYPE_Q8_0, 2048, 6144}, {GGML_TYPE_Q8_0, 2047, 6144}, {GGML_TYPE_Q8_0, 2047, 4160}, {GGML_TYPE_Q8_0, 2032, 4160}, {GGML_TYPE_Q8_0, 4096, 4160}, {GGML_TYPE_Q8_0, 6144, 5120},
+};
+
+// columns on either side of the route's edges and of the 16-column tiles
+static constexpr int64_t wmma_wide_f16_widths[] = {8, 9, 12, 16, 17, 24, 32, 40, 48, 49};
+
+// large-|B| cases, activations up to 6e4 (the f16 maximum is 65504)
+static constexpr int64_t wmma_wide_f16_big_widths[] = {9, 16, 17, 32, 48};
+static constexpr float wmma_wide_f16_big_scale = 6e4f;
+// weights that quantize to a Q8_0 scale near 1e-6, where an f16 scale is subnormal
+static constexpr float wmma_wide_f16_small_weight_scale = 1.3e-4f;
+static constexpr int64_t wmma_wide_f16_small_weight_widths[] = {9, 16, 48};
+static constexpr small_m_mat_vec_shape wmma_wide_f16_big_shapes[] = {
+    {GGML_TYPE_Q8_0, 512, 2048}, {GGML_TYPE_Q8_0, 2048, 2048}, {GGML_TYPE_Q8_0, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256},
+};
+
+// the shapes the route takes, at widths on and between the 16-column tiles
+static constexpr int64_t wmma_wide_f16_parity_widths[] = {9, 16, 17, 32, 48};
+static constexpr small_m_mat_vec_shape wmma_wide_f16_parity_shapes[] = {
+    {GGML_TYPE_Q8_0, 512, 2048}, {GGML_TYPE_Q8_0, 2048, 512}, {GGML_TYPE_Q8_0, 2048, 2048}, {GGML_TYPE_Q8_0, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256},
+};
+
+static void add_wmma_wide_f16_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_f16_widths) {
+        for (const auto & s : wmma_wide_f16_shapes) {
+            cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16(s.type, s.m, n, s.k));
+        }
+    }
+    for (int64_t n : wmma_wide_f16_big_widths) {
+        for (const auto & s : wmma_wide_f16_big_shapes) {
+            cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16(s.type, s.m, n, s.k, wmma_wide_f16_big_scale));
+        }
+    }
+    for (int64_t n : wmma_wide_f16_small_weight_widths) {
+        cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16(GGML_TYPE_Q8_0, 2048, n, 2048, 1.0f, wmma_wide_f16_small_weight_scale));
+    }
+    for (int64_t n : wmma_wide_f16_parity_widths) {
+        for (const auto & s : wmma_wide_f16_parity_shapes) {
+            cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16_parity(s.m, n, s.k));
+        }
+    }
+}
+
+// Q8_0 mat-vecs of 9 to 48 columns, at least 512 rows and K from 256 to 4096 (a multiple of 64) take the int8 wide WMMA pipelines of RADV RDNA3
+// only when GGML_VK_MMVQ_WMMA_WIDE=1 (or GGML_VK_RELAXED_NUMERICS=1 without it set to 0), and no other mat-vec does; a shape the f16 route takes (GGML_VK_MMVQ_WMMA_WIDE_F16=1) goes there instead.
+// The bounds are written out here, not read from the route's rule.
+struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
+    using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
+    static constexpr int64_t min_n = 9;
+    static constexpr int64_t max_n = 48;
+    static constexpr int64_t min_m = 512;
+    static constexpr int64_t min_k = 256;
+    static constexpr int64_t max_k = 4096;
+    static constexpr int64_t k_multiple = 64;
+    bool vulkan = false;
+    backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_count"};
+    bool device_supported = false;
+    bool switch_resolved = false;
+    rule_fn rule = nullptr;
+    bool f16_takes_shape = false;
+
+    test_mul_mat_vec_wmma_wide(ggml_type type, int64_t m, int64_t n, int64_t k) :
+        test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE"; }
+
+    // the route is a quantized-B mat-vec, which GGML_VK_DISABLE_MMVQ turns off
+    bool skip_backend(ggml_backend_t backend) override {
+        return getenv("GGML_VK_DISABLE_MMVQ") != nullptr &&
+               strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+    }
+
+    bool inside_bounds() const {
+        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k <= max_k && k % k_multiple == 0;
+    }
+
+    bool f16_route_takes_shape(ggml_backend_t backend) const {
+        auto f16_supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
+        auto f16_rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_rule");
+        return vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_F16_BIT) && f16_supported != nullptr && f16_supported(backend) && f16_rule != nullptr &&
+               f16_rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k);
+    }
+
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_resolved && !f16_takes_shape; }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_supported");
+        device_supported = supported != nullptr && supported(backend);
+        switch_resolved = vk_route_resolved(backend, VK_MMVQ_WMMA_WIDE_INT8_BIT);
+        rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_rule");
+        f16_takes_shape = f16_route_takes_shape(backend);
+        routed.sample(backend);
+        return 0;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!vulkan) {
+            return {};
+        }
+        if (!routed.read || !rule) {
+            return "missing wide WMMA mat-vec route hooks";
+        }
+        if (rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k) != inside_bounds()) {
+            return "wide WMMA mat-vec rule differs from the documented bounds";
+        }
+        const bool ran = routed.read(backend) > routed.before;
+        if (ran == takes_wide_route()) {
+            return {};
+        }
+        return ran ? "wide WMMA mat-vec ran unexpectedly" : "wide WMMA mat-vec did not run";
+    }
+};
+
+// A chain of [k -> m] mat-vecs over distinct weights, each optionally followed by an [m -> k_down] one; the output feeds the next input as its
+// first k * n values (or zero-padded rows when it is shorter than k), so the weights come from DRAM rather than cache.
+struct test_mat_vec_cold_chain : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t k;
+    const int64_t k_down;  // rows of the down projection output, 0 for an up-only chain
+    const int64_t n;
+    const int64_t copies;
+
+    std::string vars() override { return VARS_TO_STR6(type, m, k, k_down, n, copies); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MAT_VEC_COLD_CHAIN"; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2 * n * copies * m * (k + k_down); }
+    bool repeat_perf_output() override { return false; }
+    bool use_weight_context() override { return true; }
+
+    test_mat_vec_cold_chain(ggml_type type, int64_t m, int64_t k, int64_t k_down, int64_t n, int64_t copies) :
+        type(type), m(m), k(k), k_down(k_down), n(n), copies(copies) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * next_input(ggml_context * ctx, ggml_tensor * x) const {
+        if (x->ne[0] >= k) {
+            return ggml_view_2d(ctx, x, k, n, k * sizeof(float), 0);
+        }
+        return ggml_pad(ctx, x, (int) (k - x->ne[0]), 0, 0, 0);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        for (int64_t i = 0; i < copies; ++i) {
+            x = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx_weights, type, k, m), x);
+            if (k_down > 0) {
+                x = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx_weights, type, m, k_down), x);
+            }
+            if (i + 1 < copies) {
+                x = next_input(ctx, x);
+            }
+        }
+        return x;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            } else {
+                const float bound = std::sqrt(3.0f / (float) t->ne[0]);
+                init_tensor_uniform(t, -bound, bound);
+            }
+        }
+    }
+};
+
+// (type, M, K, rows of the down projection or 0, cold-chain copies) of the wide mat-vec sweep: hc_up, hc_down (as up and down pair), the dense
+// projections of the model, two generic shapes, and the LM head
+struct wmma_wide_shape {
+    ggml_type type;
+    int64_t m, k, k_down, copies;
+};
+
+static constexpr wmma_wide_shape wmma_wide_shapes[] = {
+    {GGML_TYPE_Q8_0, 12288, 2048, 0, 3},   {GGML_TYPE_Q8_0, 8192, 2048, 0, 4},   {GGML_TYPE_Q8_0, 2048, 4096, 0, 8},
+    {GGML_TYPE_Q8_0, 512, 2048, 0, 44},    {GGML_TYPE_Q8_0, 2048, 512, 0, 44},   {GGML_TYPE_Q8_0, 64, 2048, 0, 44},
+    {GGML_TYPE_Q8_0, 8192, 256, 0, 48},    {GGML_TYPE_Q8_0, 8192, 256, 260, 24}, {GGML_TYPE_Q8_0, 128, 8192, 0, 44},
+    {GGML_TYPE_Q8_0, 16384, 256, 0, 16},   {GGML_TYPE_Q8_0, 4096, 2048, 0, 8},
+};
+
+// columns on either side of the route's edges and of the 16-column tiles, for the route checks
+static constexpr int64_t wmma_wide_widths[] = {8, 9, 12, 16, 17, 24, 32, 40, 48, 49};
+
+// columns of the cold-chain perf cases
+static constexpr int64_t wmma_wide_perf_widths[] = {1, 8, 9, 12, 16, 24, 32, 40, 48};
+
+// off-route controls: other types, a K that is not a whole number of units, and rows and K one step under the bounds
+static constexpr small_m_mat_vec_shape wmma_wide_off_route_shapes[] = {
+    {GGML_TYPE_Q4_0, 4096, 2048}, {GGML_TYPE_Q6_K, 4096, 2048}, {GGML_TYPE_Q8_0, 4096, 96}, {GGML_TYPE_Q8_0, 4096, 160},
+    {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4096, 192}, {GGML_TYPE_Q8_0, 1024, 5120}, {GGML_TYPE_Q8_0, 2048, 4160},
+    {GGML_TYPE_Q8_0, 2048, 6144}, {GGML_TYPE_Q8_0, 2047, 6144}, {GGML_TYPE_Q8_0, 2047, 4160}, {GGML_TYPE_Q8_0, 2032, 4160}, {GGML_TYPE_Q8_0, 4096, 4160}, {GGML_TYPE_Q8_0, 6144, 5120},
+};
+
+static void add_wmma_wide_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_widths) {
+        for (const auto & s : wmma_wide_shapes) {
+            if (s.k_down == 0) {
+                cases.emplace_back(new test_mul_mat_vec_wmma_wide(s.type, s.m, n, s.k));
+            }
+        }
+        cases.emplace_back(new test_mul_mat_vec_wmma_wide(GGML_TYPE_Q8_0, 260, n, 8192));
+        for (const auto & s : wmma_wide_off_route_shapes) {
+            cases.emplace_back(new test_mul_mat_vec_wmma_wide(s.type, s.m, n, s.k));
+        }
+    }
+}
+
+static void add_wmma_wide_perf_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_perf_widths) {
+        for (const auto & s : wmma_wide_shapes) {
+            cases.emplace_back(new test_mat_vec_cold_chain(s.type, s.m, s.k, s.k_down, n, s.copies));
+        }
+    }
+}
+
+// The resolved switches of the two wide WMMA routes follow the environment: a route's own switch wins, GGML_VK_RELAXED_NUMERICS decides otherwise.
+struct test_vk_wmma_wide_switches : public test_case {
+    using switches_fn = uint32_t (*)(ggml_backend_t);
+
+    std::string vars() override { return "env"; }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "VK_WMMA_WIDE_SWITCHES"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        return ggml_add(ctx, a, b);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        auto resolved = backend_proc<switches_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_switches");
+        if (resolved == nullptr) {
+            return "missing switch hook";
+        }
+        const uint32_t expected = (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE_F16") ? VK_MMVQ_WMMA_WIDE_F16_BIT : 0u) |
+                                  (vk_route_switch_on("GGML_VK_MMVQ_WMMA_WIDE") ? VK_MMVQ_WMMA_WIDE_INT8_BIT : 0u);
+        if (resolved(backend) == expected) {
+            return {};
+        }
+        return "resolved route switches " + std::to_string(resolved(backend)) + ", environment says " + std::to_string(expected);
     }
 };
 
@@ -29184,6 +29666,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 3, 4, 8});
     add_float_route_cases(test_cases, float_route_edge_shapes, {1, 2, 3, 4, 8});
+    add_wmma_wide_f16_cases(test_cases);
+    test_cases.emplace_back(new test_vk_wmma_wide_switches());
+    add_wmma_wide_cases(test_cases);
     // batched one-column mat-vecs with broadcast A: B starts at a batch offset (rotated F32, four-subgroup F16)
     test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F32, 64, 1, 2048, {2, 3}, {2, 1}));
     test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F16, 64, 1, 2048, {2, 3}, {2, 1}));
@@ -32883,6 +33368,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 4, 8});
+    add_wmma_wide_perf_cases(test_cases);
     // DRAM-resident weights (more than 64 MB per chain) for the float mat-vec routes, rows a multiple of 4 KB apart or not
     for (int64_t n : {1, 8}) {
         for (auto [type, m, copies] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{
