@@ -76,8 +76,12 @@
 // 16-byte heads of the 32 rows (d, dmin and the 12 scale bytes), row r at HEAD + 16*r
 #define GGML_METAL_R32_TILE_Q4_K 4608
 #define GGML_METAL_R32_TILE_Q5_K 5632
+// the offsets in such a tile: a unit, a lane's bytes in a unit (and in the q5_K high bits), where the high bits start,
+// a row's head and where the heads start (tile = heads + 32 heads)
 #define GGML_METAL_R32_KQ_UNIT   1024 // the bytes of a 64-value unit (q4_K/q5_K) or a 32-byte ql/qh group (q6_K)
+#define GGML_METAL_R32_KQ_LANE   32
 #define GGML_METAL_R32_KQ_QH     4096 // q5_K: the high bits
+#define GGML_METAL_R32_KQ_HEAD_SIZE 16
 #define GGML_METAL_R32_Q4_K_HEAD 4096 // the 16-byte row heads
 #define GGML_METAL_R32_Q5_K_HEAD 5120
 // q6_K: for each of the 4 groups g of 32 ql bytes (ql bytes 32*g .., sub-blocks i and i + 2 of half g/2) 1024 bytes, 32
@@ -103,7 +107,10 @@
 #define GGML_METAL_MOE_I8_NP       64
 #define GGML_METAL_MOE_I8_BUF      (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4 + 4*32*2)
 #define GGML_METAL_MOE_I8_SMEM     (2*GGML_METAL_MOE_I8_BUF)
-#define GGML_METAL_MOE_I8_SMEM_GU  (2*GGML_METAL_MOE_I8_BUF > 2*GGML_METAL_MOE_I8_NP*32*4 ? 2*GGML_METAL_MOE_I8_BUF : 2*GGML_METAL_MOE_I8_NP*32*4)
+// the k-quant tiles (q4_K/q5_K): two activation scale arrays (scale, int sum) and float2 weight scales/mins
+#define GGML_METAL_MOE_I8_BUF_KQ   (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4*2 + 4*32*8)
+#define GGML_METAL_MOE_I8_SMEM_KQ  (2*GGML_METAL_MOE_I8_BUF_KQ)
+#define GGML_METAL_MOE_I8_SMEM_GU  (GGML_METAL_MOE_I8_SMEM_KQ > 2*GGML_METAL_MOE_I8_NP*32*4 ? GGML_METAL_MOE_I8_SMEM_KQ : 2*GGML_METAL_MOE_I8_NP*32*4)
 // simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4
