@@ -307,9 +307,15 @@ template constant that charges it:
   `ane_compile_reserve_bytes`. Each `ps` query of the service is bracketed
   by two reads of the slot state; one that crossed the load's start or end
   is dropped, so a size read before the load never counts as one during it.
+  A query whose `ps` failed is run once more, 10 ms later. One that failed
+  again is skipped, never read as 0, and the report prints its reason; an
+  isolated one (the queries next to it succeeded) costs one sampling interval,
+  as a dropped crossing does, and the run goes on.
 
 A run also fails when a state was never sampled (the digest does not count
-for the generation), when a probe failed, or when a decode failed or ran on
+for the generation), when a probe failed (for `ANECompilerService`: no
+successful query while loading, two failed queries in a row, or failures in
+more than one query in ten), or when a decode failed or ran on
 another backend than ggml or the route's own label (only successful decodes
 count towards the schedule's ggml and Core ML calls).
 

@@ -896,10 +896,11 @@ void memory_schedule(const std::string & gguf, const std::string & cache_dir) {
         while (!stop.load()) {
             const mem_phase before = slot_phase();
             uint64_t a = 0;
-            const bool ok = ane_compiler_rss(a);
+            std::string why;
+            const bool ok = ane_compiler_rss(a, &why);
             const std::optional<bool> loading = ane_query_loading(before, slot_phase());
             if (loading) {
-                ane_samples.push_back({a, *loading, ok});
+                ane_samples.push_back({a, *loading, ok, why});
             } else {
                 ++ane_crossing;
             }
@@ -989,6 +990,8 @@ void memory_schedule(const std::string & gguf, const std::string & cache_dir) {
                  (unsigned long long) ane.before, (unsigned long long) ane.growth, (unsigned long long) ane_peak,
                  ane_baseline_name(baseline), samples.size(), ane.loading_samples, ane_crossing);
     const bool ane_units = route.compute_units == "all" || route.compute_units == "cpu_and_ane";
+    const std::string ane_note = ane_compiler_query_note(ane);
+    if (!ane_note.empty()) std::fprintf(stderr, "  %s\n", ane_note.c_str());
     std::vector<std::string> failures = probe_failures(base_ok, footprint_failures, ane_units, ane);
     for (const std::string & f : mem_failures(b, ane.peak, c)) failures.push_back(f);
     for (const std::string & f : failures) fail("memory schedule: " + f);
