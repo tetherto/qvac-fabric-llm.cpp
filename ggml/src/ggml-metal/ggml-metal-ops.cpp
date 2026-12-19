@@ -2769,7 +2769,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) nk*OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t), 0);
+            // the K tile, then a flag per simdgroup (the threadgroup's early exit)
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) nk*OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t) + 16*sizeof(int16_t), 0);
             ggml_metal_encoder_dispatch_threadgroups(enc,
                     (n_kv + nk - 1)/nk,
                     (q->ne[2] + ntg - 1)/ntg,

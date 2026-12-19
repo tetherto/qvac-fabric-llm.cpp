@@ -635,6 +635,48 @@ kernel void kernel_lightning_indexer_fh(
     const int i_stream = tgpig.z;
     const int i_kv_0   = tgpig.x*NK;
 
+    // a threadgroup whose tokens see none of its keys (the mask is -inf for all: the pools of other sequences in a
+    // step of several, the keys after a prompt token) writes -inf, what the scores would give, and skips the K tile
+    // and the products. Qwen4-35B-A3B at 8 requests of 64K: 3 of 4 threadgroups of a decode step
+    {
+        threadgroup short * sany = (threadgroup short *) (sk + NK*DK16*16);
+
+        const int i_batch_0 = tgpig.y*NSG*TPS;
+        const int n_tok     = min((int) (NSG*TPS), args.n_batch - i_batch_0);
+        const int n_key     = min((int) NK, args.n_kv - i_kv_0);
+
+        bool any = false;
+        for (int i = tiitg; i < n_tok*NK; i += NTG) {
+            const int it = i/NK;
+            const int ik = i%NK;
+            if (ik < n_key) {
+                device const half * pm = (device const half *) (m + (i_batch_0 + it)*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                any = any || (float) pm[i_kv_0 + ik] > -INFINITY;
+            }
+        }
+        any = simd_any(any);
+        if (tiisg == 0) {
+            sany[sgitg] = any ? 1 : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool any_tg = false;
+        for (short s = 0; s < NSG; ++s) {
+            any_tg = any_tg || sany[s] != 0;
+        }
+        if (!any_tg) {
+            for (int i = tiitg; i < n_tok*NK; i += NTG) {
+                const int it = i/NK;
+                const int ik = i%NK;
+                if (ik < n_key) {
+                    device float * pd = (device float *) (dst + (i_batch_0 + it)*args.nb1 + i_stream*args.nb3);
+                    pd[i_kv_0 + ik] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+
     // the K tile [NK, DK], keys past n_kv are zero
     for (short i = tiitg; i < NK*DK16; i += NTG) {
         const short ik  = i/DK16;
