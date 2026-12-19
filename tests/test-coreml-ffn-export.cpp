@@ -76,6 +76,15 @@ int main() {
         check(plan(768, 256, true, false) == "0+512/512 512+256/512", "a rest of min_tokens is padded");
         check(plan(32768, 256, true, false) == repeat(0, 512, 512, 64) && plan(32768 + 256, 256, true, false).empty(),
             "64-chunk cap on 512-row chunks");
+        const auto programs = [](int64_t hidden, int packages, int64_t min_tokens) {
+            bool large, small;
+            llama_coreml_ffn_programs(hidden, packages, min_tokens, large, small);
+            return std::string(large ? "L" : "") + (small ? "S" : "");
+        };
+        check(programs(1024, 1, 64) == "LS" && programs(2048, 1, 128) == "LS" && programs(2048, 1, 129) == "L" &&
+            programs(1024, 1, 256) == "L", "0.8B and 2B load the 64-row program only up to a 128-token threshold");
+        check(programs(2560, 1, 256) == "S" && programs(4096, 1, 32) == "S", "4B and 9B load only the 64-row program");
+        check(programs(5120, 1, 32) == "L" && programs(5120, 2, 256) == "L", "Qwen3.8-27B loads only the 512-row program");
         check(plan(16384 + 255, 256, true, false, 32) == repeat(0, 512, 512, 32) && plan(16384 + 256, 256, true, false, 32).empty(),
             "32-chunk cap with two packages");
 

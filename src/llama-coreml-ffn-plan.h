@@ -17,6 +17,16 @@ constexpr size_t llama_coreml_ffn_max_chunks = 64;
 // small chunks (measured on 0.8B and 2B, M4)
 constexpr int64_t llama_coreml_ffn_max_small_rest = 128;
 
+// programs a context loads for a supported shape. Each loaded program takes about as much memory as its compiled cache,
+// so 4B and 9B (hidden 2560 and 4096) load only the small one: with both, batched decode nearly ran out of memory on a
+// 16 GB Mac. Qwen3.8-27B (hidden 5120) and two-package splits have only the large one. 0.8B and 2B load the small one
+// only when min_tokens lets it take whole batches; above that it would only take the short rest of a prompt.
+inline void llama_coreml_ffn_programs(int64_t hidden, int n_packages, int64_t min_tokens, bool & large, bool & small) {
+    const bool small_only = hidden == 2560 || hidden == 4096;
+    large = !small_only;
+    small = hidden != 5120 && n_packages == 1 && (small_only || min_tokens <= llama_coreml_ffn_max_small_rest);
+}
+
 // Core ML chunks of an n-row batch: full large_rows chunks if the large program is loaded, then the rest in small_rows
 // chunks (the last one padded) if the small program is loaded, unless the large one is too and the rest is longer than
 // llama_coreml_ffn_max_small_rest rows. Otherwise a rest of min_tokens or more is padded to large_rows and a shorter one

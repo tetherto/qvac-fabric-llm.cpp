@@ -34,6 +34,12 @@ LLAMA_API bool llama_set_coreml_ffn(
         struct llama_context * ctx, const struct llama_coreml_ffn_params * params,
         char * error, size_t error_size);
 
+// Upper estimate, in bytes, of the memory the sidecar keeps resident for the GGUF at path with these params: the int8
+// Core ML weights once per loaded program plus a fixed overhead. It sits outside the Metal buffers a memory fit
+// measures, so add it to the fit's margin for the Metal device. 0 for unsupported builds and models, and for splits
+// outside the FFN.
+LLAMA_API size_t llama_coreml_ffn_memory_estimate(const char * path, const struct llama_coreml_ffn_params * params);
+
 #ifdef __cplusplus
 }
 #endif

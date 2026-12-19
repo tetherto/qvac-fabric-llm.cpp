@@ -30,8 +30,9 @@ int llama_fit_params(int argc, char ** argv) {
     auto cparams = common_context_params_to_llama(params);
 
     if (!params.fit_params_print) {
+        std::vector<size_t> targets = common_fit_targets(params);
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
-                params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(), params.fit_params_min_ctx,
+                params.tensor_split, params.tensor_buft_overrides.data(), targets.data(), params.fit_params_min_ctx,
                 nullptr,
                 params.prefetch_weights_auto,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
