@@ -90,6 +90,11 @@ struct PlanInput {
 // memory envelope was not validated for (state unsupported(unvalidated_units)).
 inline constexpr char kUnvalidatedUnits[] = "unvalidated_units";
 
+// The macOS generation needs (plan() answers unsupported(os) below it), and
+// the higher floor of a multifunction ANE template.
+inline constexpr OsVersion kGenerationMinMacos{15, 0, 0};
+inline constexpr OsVersion kMultifunctionAneMinMacos{15, 7, 0};
+
 struct Plan {
     Route route = Route::none;
     SlotState none_state = SlotState::unsupported;  // when route == none

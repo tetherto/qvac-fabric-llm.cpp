@@ -28,6 +28,9 @@
 
 namespace tts_cpp::acestep::detail {
 
+// The decoder template's family, and the prefix of its environment
+// (ACESTEP_COREML_*).
+constexpr const char * VAE_COREML_FAMILY       = "acestep";
 constexpr const char * VAE_COREML_ENV_PREFIX   = "ACESTEP";
 constexpr const char * VAE_COREML_TEMPLATE_ID  = "acestep-vae-t64";
 // The generated decoder's fixed window in latent frames (the template's

@@ -49,6 +49,8 @@ namespace detail {
 
 struct supertonic_model;
 
+// The family of the vocoder templates.
+constexpr const char * SUPERTONIC_VOCODER_FAMILY            = "supertonic";
 constexpr const char * SUPERTONIC_VOCODER_TEMPLATE_W64      = "supertonic-vocoder-w64";
 constexpr const char * SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64 = "supertonic-vocoder-pw2d-w64";
 constexpr const char * SUPERTONIC_VOCODER_GGML_BACKEND      = "ggml";

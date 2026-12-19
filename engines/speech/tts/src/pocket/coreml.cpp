@@ -798,6 +798,10 @@ struct stage_slot {
 
 } // namespace
 
+pcm::Resolved coreml_resolve_stage(const CoremlEngineOptions & opts, CoremlStage stage) {
+    return resolve_stage(opts, stage);
+}
+
 CoremlRoute coreml_plan_route(CoremlStage stage, const CoremlEngineOptions & opts) {
     return plan_stage(stage, opts).route;
 }

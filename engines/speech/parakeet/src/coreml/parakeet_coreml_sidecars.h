@@ -36,12 +36,15 @@ namespace parakeet {
 
 namespace pcm = QVAC_COREML_NS;
 
+// The prefix of Parakeet's environment (PARAKEET_COREML_*).
+constexpr const char * PARAKEET_COREML_ENV_PREFIX = "PARAKEET";
+
 // Public options -> the runtime's internal mirror (field by field).
 pcm::Options to_runtime_options(const CoremlOptions & opts);
 
 // Resolves once with Parakeet's environment prefix (PARAKEET_COREML_*), or
 // another engine's (MOSS-Transcribe resolves with MOSS_COREML_*).
-pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts, const char * env_prefix = "PARAKEET");
+pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts, const char * env_prefix = PARAKEET_COREML_ENV_PREFIX);
 
 pcm::Prewarm to_runtime_prewarm(CoremlOptions::Prewarm scope);
 
@@ -149,7 +152,7 @@ public:
     explicit CoremlSidecars(const CoremlOptions & opts,
                             std::shared_ptr<pcm::Manager> manager = nullptr,
                             bool memory_degraded = false,
-                            const char * env_prefix = "PARAKEET");
+                            const char * env_prefix = PARAKEET_COREML_ENV_PREFIX);
     CoremlSidecars(const CoremlSidecars &) = delete;
     CoremlSidecars & operator=(const CoremlSidecars &) = delete;
     // Drops the slots; never waits.

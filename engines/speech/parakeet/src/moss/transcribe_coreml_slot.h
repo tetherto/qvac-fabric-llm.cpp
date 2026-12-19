@@ -23,6 +23,8 @@ namespace pcm = ::parakeet::pcm;
 // The options resolve with MOSS_COREML_DISABLE, MOSS_COREML_STRICT and
 // MOSS_COREML_COMPUTE_UNITS.
 constexpr const char * TRANSCRIBE_COREML_ENV_PREFIX = "MOSS";
+// The family of its template.
+constexpr const char * TRANSCRIBE_COREML_FAMILY = "moss-transcribe";
 // The embedded template of the encoder and adaptor: one 30 s window,
 // 3000 mel frames in, 375 adaptor tokens out.
 constexpr const char * TRANSCRIBE_ENCODER_TEMPLATE = "moss-transcribe-enc-f3000";

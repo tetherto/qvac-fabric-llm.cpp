@@ -36,6 +36,12 @@ struct EmbeddedFile {
 // The generated table (qvac_coreml.cmake). `count` receives its length.
 const EmbeddedFile * embedded_files(size_t & count);
 
+// The template ids this library no longer embeds but generated from in an
+// earlier version (qvac_coreml_add_to(... RETIRED_TEMPLATES <ids>)), sorted:
+// prune still collects their artifacts, which another library leaves alone.
+// Generated with the table; `count` receives its length.
+const char * const * retired_ids(size_t & count);
+
 // The embedded template ids, sorted.
 std::vector<std::string> embedded_ids();
 

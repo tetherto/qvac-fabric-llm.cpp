@@ -365,6 +365,7 @@ set(TTS_CPP_LIB_SOURCES
     src/parler/dac_coreml.cpp
     src/parler/dac_source.cpp
     src/coreml_exit.cpp
+    src/coreml_cache.cpp
     src/parler/engine.cpp
     # Audio8 engine (DualAR semantic LM + DAC-style codec with in-process cloning).
     src/audio8/unicode.cpp
@@ -3948,6 +3949,29 @@ if (TTS_CPP_BUILD_TESTS)
         LABEL    "fixture"
         ARGS     "${TTS_CPP_TEST_REF_DIR}/lavasr-enhancer"
         REQUIRES "${TTS_CPP_TEST_REF_DIR}/lavasr-enhancer/real.npy")
+
+    # The Core ML host API (tts-cpp/coreml_cache.h) through the library, with
+    # Core ML on or off.
+    qvac_coreml_add_host_test(test-tts-coreml-cache tts-cpp test/test_coreml_cache.cpp)
+    if (TARGET test-tts-coreml-cache)
+        tts_cpp_apply_ccache(test-tts-coreml-cache)
+        if (TARGET qvac-coreml-tool)
+            # Eligibility against the Chatterbox encoder's twin, whose template
+            # needs a provided() implementation, and the Supertonic vocoder's,
+            # whose templates prefer ggml on some devices.
+            set(_tcc_supertonic_twin "${CMAKE_CURRENT_BINARY_DIR}/supertonic-vocoder-w64-twin.gguf")
+            add_test(NAME test-tts-coreml-cache-twin-supertonic
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-w64/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_tcc_supertonic_twin}")
+            set_tests_properties(test-tts-coreml-cache-twin-supertonic PROPERTIES LABELS "unit"
+                                 FIXTURES_SETUP tts-coreml-cache-twins)
+            set(_tcc_env "TTS_COREML_CACHE_CHATTERBOX_TWIN=${CMAKE_CURRENT_BINARY_DIR}/chatterbox-enc-twin.gguf"
+                         "TTS_COREML_CACHE_SUPERTONIC_TWIN=${_tcc_supertonic_twin}")
+            set_tests_properties(test-tts-coreml-cache PROPERTIES
+                FIXTURES_REQUIRED "chatterbox-twins;tts-coreml-cache-twins" ENVIRONMENT "${_tcc_env}")
+        endif()
+    endif()
 
     # LavaSR enhancer GGUF round-trip: load the converted GGUF via
     # load_enhancer_gguf() + the public tts_cpp::lavasr::Enhancer API, compare

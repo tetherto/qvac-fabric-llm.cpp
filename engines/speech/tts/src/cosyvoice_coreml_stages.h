@@ -7,6 +7,10 @@
 #include "cosyvoice_coreml.h"
 #include "tts-cpp/coreml_options.h"
 
+#if defined(QVAC_COREML_NS)
+#include "qvac_coreml/options.h"
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -21,6 +25,18 @@ enum class cosyvoice_stage : int { frontend = 0, f0 = 1, hift = 2 };
 constexpr int COSYVOICE_STAGE_COUNT = 3;
 constexpr const char * COSYVOICE_GGML_LABEL = "ggml";
 constexpr const char * COSYVOICE_MIXED_LABEL = "mixed";
+// The family of the stages' templates, and the prefix of the environment
+// their options resolve with (COSYVOICE_COREML_*).
+constexpr const char * COSYVOICE_COREML_FAMILY = "cosyvoice3";
+constexpr const char * COSYVOICE_COREML_ENV_PREFIX = "COSYVOICE";
+
+#if defined(QVAC_COREML_NS)
+// `options` as the stages resolve them: validated (std::invalid_argument),
+// with the legacy COSYVOICE_COREML_COMPUTE_UNITS=disabled and the
+// COSYVOICE_COREML_* environment applied.
+QVAC_COREML_NS::Resolved cosyvoice_resolve_coreml(const tts_cpp::CoremlOptions & options);
+#endif
+
 // The margin a generated stage's memory is charged with when its template
 // declares none.
 constexpr double COSYVOICE_DEFAULT_TEMPLATE_MARGIN = 1.25;
