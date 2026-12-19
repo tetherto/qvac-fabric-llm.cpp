@@ -26318,6 +26318,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2000, n, 4096, {1, 1}, {1, 1}));
     }
 
+    // q4_0 projections on the skinny tile (Metal, from 5 tokens): the DFlash2 drafter's FFN shapes, K slices ([6144 -> 2048]),
+    // a partial row tile (2000 rows) and token counts that are not a multiple of 16
+    for (int64_t n : {4, 5, 8, 9, 17, 33, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 6144, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2048, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2000, n, 4096, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 512, 8, 2048, {1, 1}, {1, 1}));
+
     // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens
     for (int64_t n : {1, 2, 5, 8, 13, 16, 24, 32, 48, 64}) {
         test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, n, 512));
@@ -27649,6 +27658,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t n : {8, 32, 64, 128, 512, 2048}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 248320, n, 2048, {1, 1}, {1, 1}));
+    }
+    // the DFlash2 drafter's FFN (gate/up [2048 -> 6144], down [6144 -> 2048]) and attention ([2048 x 2048]) in q8_0 and q4_0
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t n : {8, 16}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 6144, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, n, 6144, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, n, 2048, {1, 1}, {1, 1}));
+        }
     }
     // and in the Metal REPACK buffer (to 2048 tokens: perplexity and embeddings take logits of every token)
     for (int64_t n : {1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 512, 2048}) {

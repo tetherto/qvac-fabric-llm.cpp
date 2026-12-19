@@ -2247,6 +2247,18 @@ struct mm_sk_q8_0 {
     }
 };
 
+// q4_0: the lane's 4 bytes of the block hold its low K values (low nibbles) and the values 16 further on (high nibbles)
+struct mm_sk_q4_0 {
+    static constant constexpr bool r32 = false;
+    static void load(device const char * row, int g, short c, thread half4 & lo, thread half4 & hi) {
+        device const uchar * blk = (device const uchar *) row + 18*g;
+        const half d = *((device const half *) blk);
+        const uint q = mmid_mm_q6_K::ld2x2(blk + 2 + 4*c);
+        lo = (half4(as_type<uchar4>(q & 0x0F0F0F0Fu)) - 8.0h)*d;
+        hi = (half4(as_type<uchar4>((q >> 4) & 0x0F0F0F0Fu)) - 8.0h)*d;
+    }
+};
+
 #define MM_SK_NSG 8
 
 constant short FC_mul_mm_sk_ns    [[function_constant(FC_MUL_MM_SK + 0)]]; // K slices (the grid's y)
@@ -2473,6 +2485,14 @@ template [[host_name("kernel_mul_mm_sk_q8_0_f1")]] kernel mul_mm_sk_t kernel_mul
 template [[host_name("kernel_mul_mm_sk_q8_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 1>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 2>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 3>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f1_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 1, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f2_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 2, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f3_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 3, 4>;
+template [[host_name("kernel_mul_mm_sk_q4_0_f4_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q4_0, 4, 4>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f1")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 1>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_r32_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0_r32, 3>;
