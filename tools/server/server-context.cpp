@@ -66,7 +66,9 @@ static common_speculative_output_limits server_output_limits(const common_params
     // a tree draft (LLAMA_SPEC_TREE_N nodes) can be longer than the chain drafts: need_n_rs_seq() is the longest draft
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel,
-            std::max<int32_t>(common_speculative_n_max(&params.speculative), (int32_t) params.speculative.need_n_rs_seq()));
+            std::max<int32_t>(common_speculative_n_max(&params.speculative) +
+                              (common_spec_tree_env_get().mode != 0 ? common_spec_lookup_n() : 0), // the prompt-lookup chain's tree nodes
+                              (int32_t) params.speculative.need_n_rs_seq()));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -317,6 +319,22 @@ struct server_slot {
     llama_tokens         spec_tree_obs_tok;
     std::vector<int32_t> spec_tree_obs_par;
     std::vector<float>   spec_tree_obs_est;
+
+    // the prompt-lookup chain of the last tree draft (LLAMA_SPEC_LOOKUP_N): its tokens (depths 1 ..), the history index of
+    // the token it follows and that token, its match-length bucket, and the depth of it the step kept, scored against the
+    // tokens the next step finds after it
+    llama_tokens spec_lk_chain;
+    size_t       spec_lk_hist = SIZE_MAX;
+    llama_token  spec_lk_last = LLAMA_TOKEN_NULL;
+    int32_t      spec_lk_bucket = 0;
+    int32_t      spec_lk_kept = 0;
+    // the nodes this step's draft may have (the slot's n_draft_max before the n-auto cap; 0: the slot did not draft this
+    // step): the chain takes what the drafter's tree leaves of it
+    int32_t      spec_lk_room = 0;
+    // after a merge, per node of spec_draft: the drafter's estimate (-1: a chain-only node) and the chain's (0: not on
+    // the chain); spec_draft_est is the larger. Empty: no merge this step
+    std::vector<float> spec_draft_est_dft;
+    std::vector<float> spec_draft_est_lk;
 
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
@@ -1175,6 +1193,173 @@ private:
     std::vector<int32_t> spec_tree_probe_left; // its steps left
     std::vector<double>  spec_tree_e;
     static constexpr double spec_tree_e_decay = 0.95;
+
+    // prompt-lookup chains: per match-length bucket (spec_lk_len_min, from spec_lk_len_mid, from spec_lk_len_long tokens)
+    // and depth (1 .. COMMON_SPEC_LOOKUP_N_MAX), the decayed count of chain nodes the target saw with their parent
+    // accepted, and of those it accepted
+    static constexpr int32_t spec_lk_len_min  = 3;  // the shortest match
+    static constexpr int32_t spec_lk_len_mid  = 4;  // the second bucket from here
+    static constexpr int32_t spec_lk_len_long = 8;  // the third from here
+    static constexpr int32_t spec_lk_len_max  = 16; // how far back a match is measured
+    static constexpr int32_t spec_lk_nb       = 3;
+    static constexpr double  spec_lk_prior_a  = 4.0; // prior rate 0.5 worth 8 observations
+    static constexpr double  spec_lk_prior_n  = 8.0;
+    static constexpr double  spec_lk_decay    = 0.999;
+    double spec_lk_n[spec_lk_nb][COMMON_SPEC_LOOKUP_N_MAX + 1] = {};
+    double spec_lk_a[spec_lk_nb][COMMON_SPEC_LOOKUP_N_MAX + 1] = {};
+
+    double spec_lk_rate(int32_t b, int32_t d) const {
+        return (spec_lk_a[b][d] + spec_lk_prior_a) / (spec_lk_n[b][d] + spec_lk_prior_n);
+    }
+
+    // score the slot's last lookup chain against the tokens after it, then find the new chain and merge it into the slot's
+    // tree draft (spec_draft, spec_draft_parents, spec_draft_est): a chain token that is a child of its parent there joins
+    // it, the others become nodes; each node's estimate is at least its parent's times the chain's rate at its depth, so
+    // a node's estimate stays at most its parent's. The nodes are then ordered by depth, parents before children.
+    // Only for a slot that drafted this step (spec_lk_room > 0), and at most spec_lk_room nodes in all: the context has
+    // room for those (a tree verify cannot be split)
+    void spec_lookup_merge(server_slot & slot) {
+        slot.spec_draft_est_dft.clear();
+        slot.spec_draft_est_lk.clear();
+        if (slot.spec_lk_room <= 0) {
+            // no draft this step, so no history to score the last chain against: drop it
+            slot.spec_lk_chain.clear();
+            slot.spec_lk_hist = SIZE_MAX;
+            slot.spec_lk_kept = 0;
+            return;
+        }
+        const int32_t ln = std::min(common_spec_lookup_n(), slot.spec_lk_room - (int32_t) slot.spec_draft.size());
+
+        const llama_tokens & hp = slot.spec_prompt;
+        const size_t nh = hp.size() + 1; // the history: the prompt's tokens, then the sampled one
+        const auto H = [&](size_t i) { return i + 1 < nh ? hp[i] : slot.sampled; };
+
+        // the last chain: H[hist + d] is the target's token at depth d while the path before it was accepted
+        if (slot.spec_lk_hist != SIZE_MAX && slot.spec_lk_hist < nh && H(slot.spec_lk_hist) == slot.spec_lk_last) {
+            for (int32_t d = 1; d <= slot.spec_lk_kept && slot.spec_lk_hist + d < nh; ++d) {
+                const bool ok = H(slot.spec_lk_hist + d) == slot.spec_lk_chain[d - 1];
+                double & n = spec_lk_n[slot.spec_lk_bucket][d];
+                double & a = spec_lk_a[slot.spec_lk_bucket][d];
+                n = spec_lk_decay*n + 1.0;
+                a = spec_lk_decay*a + (ok ? 1.0 : 0.0);
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+        slot.spec_lk_chain.clear();
+        slot.spec_lk_hist = SIZE_MAX;
+        slot.spec_lk_kept = 0;
+
+        const int32_t n = (int32_t) slot.spec_draft.size();
+        if (ln <= 0 || nh < (size_t) spec_lk_len_min + 1 || slot.spec_draft_parents.size() != (size_t) n || slot.spec_draft_est.size() != (size_t) n) {
+            return;
+        }
+
+        // the latest earlier occurrence of the last spec_lk_len_min tokens, and how far back the match goes
+        const size_t e = nh - 1;
+        size_t j = SIZE_MAX;
+        for (size_t i = e; i-- > (size_t) spec_lk_len_min - 1; ) {
+            bool match = true;
+            for (int32_t q = 0; q < spec_lk_len_min && match; ++q) {
+                match = H(i - q) == H(e - q);
+            }
+            if (match) {
+                j = i;
+                break;
+            }
+        }
+        if (j == SIZE_MAX) {
+            return;
+        }
+        int32_t len = spec_lk_len_min;
+        while (len < spec_lk_len_max && j >= (size_t) len && H(j - len) == H(e - len)) {
+            ++len;
+        }
+        const int32_t bucket = len >= spec_lk_len_long ? 2 : len >= spec_lk_len_mid ? 1 : 0;
+
+        for (size_t i = j + 1; i < nh && (int32_t) slot.spec_lk_chain.size() < ln; ++i) {
+            slot.spec_lk_chain.push_back(H(i));
+        }
+        if (slot.spec_lk_chain.empty()) {
+            return;
+        }
+        slot.spec_lk_hist   = e;
+        slot.spec_lk_last   = H(e);
+        slot.spec_lk_bucket = bucket;
+
+        // merge
+        llama_tokens         & tok = slot.spec_draft;
+        std::vector<int32_t> & par = slot.spec_draft_parents;
+        std::vector<float>   & est = slot.spec_draft_est;
+        std::vector<float>     e_dft(est);
+        std::vector<float>     e_lk(n, 0.0f);
+        int32_t cur   = -1;
+        float   e_cur = 1.0f;
+        for (size_t d = 0; d < slot.spec_lk_chain.size(); ++d) {
+            const float e_new = e_cur*(float) spec_lk_rate(bucket, (int32_t) d + 1);
+            int32_t nx = -1;
+            for (size_t i = 0; i < tok.size(); ++i) {
+                if (par[i] == cur && tok[i] == slot.spec_lk_chain[d]) {
+                    nx = (int32_t) i;
+                    break;
+                }
+            }
+            if (nx < 0) {
+                nx = (int32_t) tok.size();
+                tok.push_back(slot.spec_lk_chain[d]);
+                par.push_back(cur);
+                est.push_back(e_new);
+                e_dft.push_back(-1.0f);
+                e_lk.push_back(e_new);
+            } else {
+                est[nx]  = std::max(est[nx], e_new);
+                e_lk[nx] = e_new;
+            }
+            cur   = nx;
+            e_cur = est[nx];
+        }
+
+        // by depth, parents before children (stable)
+        const int32_t m = (int32_t) tok.size();
+        if (m == n) {
+            slot.spec_draft_est_dft = std::move(e_dft);
+            slot.spec_draft_est_lk  = std::move(e_lk);
+            return;
+        }
+        std::vector<int32_t> depth(m, 0);
+        for (int32_t i = 0; i < m; ++i) {
+            for (int32_t q = par[i]; q >= 0; q = par[q]) {
+                depth[i]++;
+            }
+        }
+        std::vector<int32_t> ord(m);
+        for (int32_t i = 0; i < m; ++i) {
+            ord[i] = i;
+        }
+        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return depth[a] < depth[b]; });
+        std::vector<int32_t> pos(m);
+        for (int32_t i = 0; i < m; ++i) {
+            pos[ord[i]] = i;
+        }
+        llama_tokens         tok2(m);
+        std::vector<int32_t> par2(m);
+        std::vector<float>   est2(m);
+        std::vector<float>   dft2(m);
+        std::vector<float>   lk2(m);
+        for (int32_t i = 0; i < m; ++i) {
+            tok2[pos[i]] = tok[i];
+            par2[pos[i]] = par[i] < 0 ? -1 : pos[par[i]];
+            est2[pos[i]] = est[i];
+            dft2[pos[i]] = e_dft[i];
+            lk2 [pos[i]] = e_lk[i];
+        }
+        tok = std::move(tok2);
+        par = std::move(par2);
+        est = std::move(est2);
+        slot.spec_draft_est_dft = std::move(dft2);
+        slot.spec_draft_est_lk  = std::move(lk2);
+    }
 
     // the tree size of n_gen tree slots: the last one picked, else 3 nodes. Not the size of another count of slots: one
     // request takes 5-7 nodes on an M5 Ultra, two of them 3, and with the step cost flat from 10 to 16 rows the search
@@ -4024,7 +4209,9 @@ private:
         spec_n_auto_rows = 0;
         if (spec && params_base.speculative.draft.n_auto) {
             if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()), params_base.speculative.draft.n_min);
+                // the sizes of tree steps reach past the drafter's n_max by the lookup chain; a chain step's draft does not
+                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()) + (spec_tree_tgt ? common_spec_lookup_n() : 0),
+                        params_base.speculative.draft.n_min);
             }
 
             std::vector<int32_t> seqs;
@@ -4044,13 +4231,16 @@ private:
                 spec_n_auto_timed = timed;
                 spec_n_auto_gen   = (int32_t) tree_slots.size();
             } else if (!seqs.empty()) {
-                n_draft_cap      = spec_n_auto.pick(seqs);
+                n_draft_cap      = spec_n_auto.pick(seqs, common_speculative_n_max(spec.get()));
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
                 spec_n_auto_gen  = (int32_t) seqs.size();
             }
         }
 
         // determine which slots are generating and drafting
+        for (auto & slot : slots) {
+            slot.spec_lk_room = 0;
+        }
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -4080,6 +4270,7 @@ private:
                 // batch into one ubatch per length (split_equal), a full pass over the weights each. Inkling 2 Mini at 16
                 // requests on an M5 Ultra: a 61-row step with one short draft took 140-260 ms, a 64-row one 68 ms
                 int n_draft_max = slot.get_n_draft_max(/*cap_remaining =*/ n_draft_cap < 0);
+                const int n_draft_room = n_draft_max;
                 if (n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
@@ -4126,9 +4317,14 @@ private:
                         // greedy only: the tree accept walk below takes the target's argmax at each node
                         slot.spec_draft_parents.clear();
                         slot.spec_draft_est.clear();
+                        slot.spec_draft_est_dft.clear();
+                        slot.spec_draft_est_lk.clear();
                         if (is_tree_slot(&slot)) {
                             common_speculative_get_draft_params(spec.get(), slot.id).result_parents = &slot.spec_draft_parents;
                             common_speculative_get_draft_params(spec.get(), slot.id).result_est     = &slot.spec_draft_est;
+                            // the n-auto cap sets how deep the drafter goes; the tree, lookup chain included, is sized
+                            // below, within the room the context has
+                            slot.spec_lk_room = n_draft_room;
                         }
 
                         drafting.push_back(&slot);
@@ -4142,6 +4338,14 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+        }
+
+        // the prompt-lookup chain (LLAMA_SPEC_LOOKUP_N) joins the tree of each slot that drafted this step: scored first,
+        // then merged, within the slot's room (spec_lk_room)
+        if (common_spec_lookup_n() > 0) {
+            for (auto * sp : tree_slots) {
+                spec_lookup_merge(*sp);
+            }
         }
 
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
@@ -4172,6 +4376,11 @@ private:
                     }
                     has_est[g] = 0;
                 }
+                // no lookup chain merged: every node the drafter's
+                if (slot.spec_draft_est_dft.size() != (size_t) n || slot.spec_draft_est_lk.size() != (size_t) n) {
+                    slot.spec_draft_est_dft = slot.spec_draft_est;
+                    slot.spec_draft_est_lk.assign(n, 0.0f);
+                }
 
                 n_min = std::min(n_min, n);
                 n_max = std::max(n_max, n);
@@ -4182,16 +4391,41 @@ private:
                 std::stable_sort(order[g].begin(), order[g].end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
             }
 
-            // the values of the nodes, by rank in each slot's order: the drafter's estimates times what the target accepted
-            // of such nodes (spec_tree_ratios), kept non-increasing along the order so that every prefix stays a tree
+            // the drafter's nodes of each slot by its estimate (stable), and each one's rank there (-1: a node of the
+            // lookup chain only): the ranks of spec_tree_ratios and spec_tree_obs_*, which score the drafter alone
+            std::vector<std::vector<int32_t>> order_dft(n_gen);
+            std::vector<std::vector<int32_t>> rank_dft(n_gen);
+            for (int32_t g = 0; g < n_gen; ++g) {
+                const auto &  e_dft = tree_slots[g]->spec_draft_est_dft;
+                const int32_t n     = (int32_t) e_dft.size();
+                rank_dft[g].assign(n, -1);
+                for (int32_t i = 0; i < n; ++i) {
+                    if (e_dft[i] >= 0.0f) {
+                        order_dft[g].push_back(i);
+                    }
+                }
+                std::stable_sort(order_dft[g].begin(), order_dft[g].end(), [&](int32_t a, int32_t b) { return e_dft[a] > e_dft[b]; });
+                for (size_t j = 0; j < order_dft[g].size(); ++j) {
+                    rank_dft[g][order_dft[g][j]] = (int32_t) j;
+                }
+            }
+
+            // the values of the nodes, in each slot's order: the drafter's estimates times what the target accepted of
+            // such nodes at their rank (spec_tree_ratios), or a lookup chain's estimate, itself the target's measured
+            // rate, if larger; kept non-increasing along the order so that every prefix stays a tree
             const std::vector<double> ratio = spec_tree_ratios(n_max);
             std::vector<std::vector<float>> val(n_gen);
             for (int32_t g = 0; g < n_gen; ++g) {
-                const auto & est = tree_slots[g]->spec_draft_est;
+                const auto & slot = *tree_slots[g];
                 val[g].resize(order[g].size());
                 float v_prev = INFINITY;
                 for (size_t j = 0; j < order[g].size(); ++j) {
-                    const float v = has_est[g] ? (float) (ratio[j] * est[order[g][j]]) : est[order[g][j]];
+                    const int32_t i = order[g][j];
+                    float v = slot.spec_draft_est[i];
+                    if (has_est[g]) {
+                        const int32_t r = rank_dft[g][i];
+                        v = std::max(r >= 0 ? (float) (ratio[r] * slot.spec_draft_est_dft[i]) : 0.0f, slot.spec_draft_est_lk[i]);
+                    }
                     val[g][j] = std::min(v_prev, v);
                     v_prev    = val[g][j];
                 }
@@ -4371,19 +4605,18 @@ private:
                 const int32_t n    = (int32_t) slot.spec_draft.size();
                 const int32_t nk   = std::min(n_keep[g], n);
 
-                // what the verify scores: the whole drafted tree by rank, pruned nodes too. Scoring only the nodes a step
-                // keeps would score the larger ranks on the rich steps, which keep more nodes, and the estimates run lower
+                // what the verify scores: the drafter's whole tree by rank, pruned nodes too, with the drafter's estimates
+                // (lookup chain nodes not: their rates are scored apart, spec_lk_*). Scoring only the nodes a step keeps
+                // would score the larger ranks on the rich steps, which keep more nodes, and the estimates run lower
                 // there: offline, the 5th node's accepted over estimated was 1.09 over all steps and 1.21 over those
                 slot.spec_tree_obs_tok.clear();
                 slot.spec_tree_obs_par.clear();
                 slot.spec_tree_obs_est.clear();
                 if (has_est[g]) {
-                    std::vector<int32_t> rank(n, -1);
-                    for (int32_t j = 0; j < n; ++j) {
-                        rank[order[g][j]] = j;
-                    }
-                    for (int32_t j = 0; j < n; ++j) {
-                        const int32_t i = order[g][j];
+                    // a chain-only node is never the parent of a drafter's node: the drafter's nodes are a tree
+                    const std::vector<int32_t> & rank = rank_dft[g];
+                    for (int32_t j = 0; j < (int32_t) order_dft[g].size(); ++j) {
+                        const int32_t i = order_dft[g][j];
                         const int32_t p = slot.spec_draft_parents[i];
                         if (p >= 0 && rank[p] >= j) {
                             // a parent after its child: not a tree by estimate, so not scored
@@ -4394,7 +4627,7 @@ private:
                         }
                         slot.spec_tree_obs_tok.push_back(slot.spec_draft[i]);
                         slot.spec_tree_obs_par.push_back(p < 0 ? -1 : rank[p]);
-                        slot.spec_tree_obs_est.push_back(slot.spec_draft_est[i]);
+                        slot.spec_tree_obs_est.push_back(slot.spec_draft_est_dft[i]);
                     }
                 }
 
@@ -4422,9 +4655,32 @@ private:
                     slot.spec_draft_parents = std::move(parents);
                     slot.spec_draft_est     = std::move(est);
                 }
+                slot.spec_draft_est_dft.clear();
+                slot.spec_draft_est_lk.clear();
             }
             if (params_base.speculative.draft.n_auto) {
                 spec_n_auto_rows = spec_n_auto_timed && auto_k ? n_gen*(k_best + 1) : 0;
+            }
+
+            // the depth of each lookup chain the step kept: its path from the root in the kept tree
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto & slot = *tree_slots[g];
+                slot.spec_lk_kept = 0;
+                int32_t par = -1;
+                for (size_t d = 0; d < slot.spec_lk_chain.size(); ++d) {
+                    int32_t nx = -1;
+                    for (size_t i = 0; i < slot.spec_draft.size(); ++i) {
+                        if (slot.spec_draft_parents[i] == par && slot.spec_draft[i] == slot.spec_lk_chain[d]) {
+                            nx = (int32_t) i;
+                            break;
+                        }
+                    }
+                    if (nx < 0) {
+                        break;
+                    }
+                    par = nx;
+                    slot.spec_lk_kept = (int32_t) d + 1;
+                }
             }
         }
 
