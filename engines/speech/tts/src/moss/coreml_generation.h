@@ -21,7 +21,7 @@ enum class GeneratedStage { speech_tokenizer, sfx_vae };
 inline constexpr int GENERATED_VAE_WINDOW = 320;
 
 // One Core ML model acquired for a whole unit of work (a full tokenizer
-// segment, a SoundEffect request). It stays usable for that unit even if the
+// segment, a SoundEffect decode). It stays usable for that unit even if the
 // stage changes state meanwhile.
 class StageModel {
 public:

@@ -23,6 +23,10 @@ constexpr int TENTHS_PER_SECOND = 10;
 constexpr int GUIDED_LATENT_BUFFERS = 4;
 constexpr int UNGUIDED_LATENT_BUFFERS = 2;
 constexpr int PROMPT_CONTEXTS = 2;
+// The worst-case projection's guidance: any guided value measures the
+// two-pass path, which bounds the unguided one.
+constexpr float WORST_CASE_GUIDANCE = 4.0f;
+static_assert(WORST_CASE_GUIDANCE > detail::SFX_UNGUIDED, "the worst case must be guided");
 
 // A prebuilt sidecar the engine will load, whose memory fit does not price:
 // the DiT's (outside the shared runtime, so only the environment's kill
@@ -65,10 +69,11 @@ detail::SfxMemory measure_texts(detail::SfxModel & model, detail::SfxTokenizer &
 
 detail::SfxMemory measure_dit(detail::SfxModel & model, const detail::ResolvedRequest & request) {
     const auto & config = model.config();
-    detail::SfxDitSession session(model, config.latent_frames(), true, request.guidance == 1.0f ? 1 : PROMPT_CONTEXTS);
+    const bool unguided = request.guidance == detail::SFX_UNGUIDED;
+    detail::SfxDitSession session(model, config.latent_frames(), true, unguided ? 1 : PROMPT_CONTEXTS);
     auto result = session.measure();
     const auto latents = sat_mul(config.latent_frames(), config.dit.in_channels);
-    const auto buffers = request.guidance == 1.0f ? UNGUIDED_LATENT_BUFFERS : GUIDED_LATENT_BUFFERS;
+    const auto buffers = unguided ? UNGUIDED_LATENT_BUFFERS : GUIDED_LATENT_BUFFERS;
     result.host_bytes = sat_add(result.host_bytes, sat_mul(sat_mul(latents, buffers), sizeof(float)));
     result.host_bytes = sat_add(result.host_bytes, sat_mul(config.latent_frames(), sizeof(int32_t)));
     result.host_bytes = sat_add(result.host_bytes, sat_mul(request.steps, sizeof(float)));
@@ -130,7 +135,7 @@ uint64_t worst_case_required(detail::SfxModel & model, uint64_t margin_bytes) {
     detail::ResolvedRequest worst_case;
     worst_case.tenths = (int)(model.config().max_seconds * TENTHS_PER_SECOND);
     worst_case.steps = detail::SFX_MAX_STEPS;
-    worst_case.guidance = 4.0f;
+    worst_case.guidance = WORST_CASE_GUIDANCE;
     auto result = model.measure_weights();
     measure_workload(result, model, worst_case, true);
     return ggml_required(result, margin_bytes);

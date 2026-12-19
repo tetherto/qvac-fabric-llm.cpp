@@ -1392,9 +1392,9 @@ construct`, with its warm-up prediction, and with ggml until it is ready or
 if it cannot load.
 
 Each unit acquires its stage once, at its start, and keeps that route to the
-end: a full tokenizer segment before its log-mel, a SoundEffect request
-before its text encoding. A stage that becomes ready partway through serves
-the next unit. Under the default policy a unit waits for a load in progress
+end: a full tokenizer segment before its log-mel, a SoundEffect decode
+after its diffusion. A stage that becomes ready partway through serves the
+next unit, so a VAE that loads during diffusion serves that request's decode. Under the default policy a unit waits for a load in progress
 only when the stage has a hint (a previous load on this host) and the hinted
 load ends within the unit's estimated ggml time (about 4 ms per kept latent
 frame for the VAE, so 6 s for a 30 s request, and 250 ms for a full tokenizer
@@ -1408,7 +1408,7 @@ first request on Core ML. Under the other prewarm scopes the construction
 group has already queued that adoption as a preparation, so the first request
 decodes on ggml while the cached sidecar loads.
 `SpeechResult::coreml_pending` (some full segment of the response) and
-`SoundEffectResult::coreml_pending` (the request's VAE) are true when that
+`SoundEffectResult::coreml_pending` (the request's VAE decode) are true when that
 unit ran on ggml only because the stage was not ready yet, and are never set
 for a unit that was cancelled before it ran; `tokenizer_backend` and
 `vae_backend` name where it ran. `cancel()` also ends an acquisition that is

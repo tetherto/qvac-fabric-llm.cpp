@@ -143,6 +143,20 @@ void check_host_budget(const FitResult &fit) {
         "scheduler host allocations falsely fit within 1 GiB");
 }
 
+// coreml.memory_budget_bytes is a Core ML option: this build has no Core ML
+// (the test compiles without it), so a budget leaves both verdicts on the
+// device's free memory.
+void check_budget(const std::filesystem::path & path, const FitResult & fit) {
+    TranscribeOptions options;
+    options.model_path = path.string();
+    options.coreml.memory_budget_bytes = 1;
+    const auto budgeted = parakeet::moss::fit_params(options, {}, SHORT_SECONDS, 0);
+    check(budgeted.device_free_bytes != 1 && budgeted.fits == fit.fits &&
+              budgeted.ggml_only_fits == fit.ggml_only_fits &&
+              budgeted.ggml_required_bytes == fit.ggml_required_bytes && budgeted.coreml.disabled_reason == "build",
+          "a build without Core ML ignores the memory budget");
+}
+
 void check_thread_scaling(const std::filesystem::path &path) {
   TranscribeOptions options;
   options.model_path = path.string();
@@ -181,6 +195,7 @@ int main() try {
     check_scaling(path, fit);
     check_runtime_parity(path, fit);
     check_host_budget(fit);
+    check_budget(path, fit);
     check_thread_scaling(path);
     std::filesystem::remove(path);
     check_real_model();

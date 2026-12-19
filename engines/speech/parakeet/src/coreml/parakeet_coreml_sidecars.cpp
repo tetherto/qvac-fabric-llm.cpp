@@ -16,7 +16,6 @@ namespace parakeet {
 namespace {
 
 constexpr const char * kEngine = "parakeet";
-constexpr const char * kEnvPrefix = "PARAKEET";
 constexpr const char * kWeightsFile = "/weights/weight.bin";
 // Default ane_compile_reserve_bytes: ANECompilerService peaked at about
 // 1.6x the weights compiling a 199 MB model.
@@ -84,8 +83,8 @@ pcm::Options to_runtime_options(const CoremlOptions & o) {
     return r;
 }
 
-pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts) {
-    return pcm::resolve_coreml(to_runtime_options(opts), kEnvPrefix);
+pcm::Resolved resolve_parakeet_coreml(const CoremlOptions & opts, const char * env_prefix) {
+    return pcm::resolve_coreml(to_runtime_options(opts), env_prefix);
 }
 
 pcm::Prewarm to_runtime_prewarm(CoremlOptions::Prewarm scope) {
@@ -133,8 +132,8 @@ uint64_t ane_compile_reserve_bytes(const std::string & mlmodelc, pcm::ComputeUni
 }
 
 CoremlSidecars::CoremlSidecars(const CoremlOptions & opts, std::shared_ptr<pcm::Manager> manager,
-                               bool memory_degraded)
-    : resolved_(resolve_parakeet_coreml(opts)),
+                               bool memory_degraded, const char * env_prefix)
+    : resolved_(resolve_parakeet_coreml(opts, env_prefix)),
       manager_(manager ? std::move(manager) : pcm::Manager::instance()) {
     if (memory_degraded) {
         pcm::FitVerdict verdict;
@@ -147,6 +146,30 @@ CoremlSidecars::CoremlSidecars(const CoremlOptions & opts, std::shared_ptr<pcm::
 CoremlSidecars::~CoremlSidecars() = default;
 
 namespace {
+
+// The compiler reserve measured for `memory` when its units were validated;
+// 0 otherwise.
+uint64_t validated_reserve(const pcm::generation::TemplateMemory & memory, pcm::ComputeUnits units) {
+    const std::vector<pcm::ComputeUnits> & validated = memory.validated_units;
+    if (std::find(validated.begin(), validated.end(), units) == validated.end()) return 0;
+    return pcm::generation::ane_compile_reserve_bytes(memory, units);
+}
+
+// A prebuilt bundle of a model whose template matched it, or whose network
+// the engine names in SidecarRequest::prebuilt_memory, compiles the measured
+// network, so a cold load of it takes the compiler reserve measured for it
+// when its units were validated (the larger of the reserves is kept); 0
+// otherwise.
+uint64_t measured_prebuilt_reserve(const SidecarRequest & request, pcm::ComputeUnits units) {
+    uint64_t reserve = 0;
+    if (request.generated != nullptr && request.generated->matched) {
+        reserve = validated_reserve(request.generated->memory, units);
+    }
+    if (request.prebuilt_memory != nullptr) {
+        reserve = std::max(reserve, validated_reserve(*request.prebuilt_memory, units));
+    }
+    return reserve;
+}
 
 pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & resolved, const pcm::Manager & m) {
     pcm::PlanInput in;
@@ -195,6 +218,10 @@ std::shared_ptr<pcm::Slot> CoremlSidecars::add(const SidecarRequest & request, c
         spec.artifact_path = canonical_bundle_path(request.path);
         spec.ane_compile_reserve_bytes =
             plan.route == pcm::Route::prebuilt ? ane_compile_reserve_bytes(spec.artifact_path, in.units) : 0;
+        if (plan.route == pcm::Route::prebuilt) {
+            spec.ane_compile_reserve_bytes =
+                std::max(spec.ane_compile_reserve_bytes, measured_prebuilt_reserve(request, in.units));
+        }
     }
     if (request.generated != nullptr && !request.present) {
         const bool unvalidated = plan.route == pcm::Route::none && plan.reason == pcm::kUnvalidatedUnits;
@@ -261,11 +288,33 @@ pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wa
     return wait ? group->wait(std::nullopt, cancel) : group->result();
 }
 
+pcm::PrewarmResult CoremlSidecars::prewarm(CoremlOptions::Prewarm scope, bool wait,
+                                           const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    std::vector<pcm::SlotStatus> skipped;
+    const auto reqs = requests(to_runtime_prewarm(scope), pcm::GroupKind::prewarm, skipped);
+    auto group = manager_->issue_group(pcm::GroupKind::prewarm, reqs, wait, std::move(skipped));
+    return wait ? group->wait(std::nullopt, cancels, since) : group->result();
+}
+
+namespace {
+
+std::optional<pcm::Clock::duration> wait_timeout(int64_t timeout_ms) {
+    if (timeout_ms < 0) return std::nullopt;
+    return std::chrono::milliseconds(timeout_ms);
+}
+
+}  // namespace
+
 bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<bool> * cancel) {
     if (!construction_) return true;  // no group issued: nothing to wait for
-    std::optional<pcm::Clock::duration> timeout;
-    if (timeout_ms >= 0) timeout = std::chrono::milliseconds(timeout_ms);
-    return construction_->wait(timeout, cancel).success;
+    return construction_->wait(wait_timeout(timeout_ms), cancel).success;
+}
+
+bool CoremlSidecars::wait_construction(int64_t timeout_ms, const std::atomic<uint64_t> & cancels) {
+    const uint64_t since = cancels.load(std::memory_order_relaxed);
+    if (!construction_) return true;
+    return construction_->wait(wait_timeout(timeout_ms), cancels, since).success;
 }
 
 std::string CoremlSidecars::construction_json() const {
