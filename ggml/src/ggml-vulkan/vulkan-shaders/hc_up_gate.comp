@@ -1,0 +1,68 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "integer_dot.glsl"
+#include "types.glsl"
+
+// A wave reduces the four gate rows of one output channel. Each lane
+// handles eight of the 256 low-rank coefficients from every stream.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint cols = 4;
+layout(binding = 0, std430) readonly buffer Weights { ivec2 a[]; };
+layout(binding = 0, std430) readonly buffer Scales { uint scales[]; };
+#ifdef F32_INPUT
+#include "hc_decode.glsl"
+layout(binding = 1, std430) readonly buffer Input { vec4 b[]; };
+#else
+layout(binding = 1, std430) readonly buffer Input { block_q8_1_x4_packed64 b[]; };
+#endif
+layout(binding = 2, std430) readonly buffer Streams { float x[]; };
+layout(binding = 3, std430) writeonly buffer Output { float dst[]; };
+layout(push_constant) uniform Params {
+    uint x_offset, x_stride, d_offset, d_stride;
+    float scale;
+} p;
+
+void main() {
+    const uint ch = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    // Use one lane per token for the four-stream mix. All lanes must
+    // still participate in every dot product and subgroup reduction.
+    const uint col = min(lane, cols - 1u);
+    float value[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        value[i] = x[p.x_offset + col * p.x_stride + i * 2048 + ch];
+    }
+
+    float mixed = 0.0;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint pos = (ch + i * 2048) * 32 + lane;
+        const uint offset = (pos / 64) * 68;
+        const ivec2 q = a[offset + pos % 64];
+        const float s = unpackHalf2x16(scales[2 * offset + 128 + (pos % 64) / 8])[(pos / 4) % 2];
+#ifdef F32_INPUT
+        const float part = hc_dot8(q, b[2 * lane], b[2 * lane + 1]);
+        const float logit = subgroupAdd(part * s);
+#else
+        float logit = 0.0;
+        [[unroll]] for (uint j = 0; j < cols; ++j) {
+            const uint iy = j * 2 + lane / 16;
+            const ivec2 codes = b[iy].qs[lane % 16];
+            const float d = float(b[iy].ds[(lane / 4) % 4].x);
+            const int v = dotPacked4x8EXT(q.x, codes.x) + dotPacked4x8EXT(q.y, codes.y);
+            const float g = subgroupAdd(float(v) * s * d);
+            if (j == col) {
+                logit = g;
+            }
+        }
+#endif
+        const float gate = 1.0 / (1.0 + exp(-logit));
+        mixed = fma(value[i], gate, mixed);
+    }
+    if (lane < cols) {
+        dst[p.d_offset + lane * p.d_stride + ch] = mixed * p.scale;
+    }
+}

@@ -358,6 +358,7 @@ struct vk_op_dsv4_hc_post_push_constants {
 struct vk_moe_hc_combine_push_constants {
     uint32_t width4, used, has_router, reuse_slots, gamma_stride;
     float eps;
+    uint32_t res_flags;
 };
 
 struct vk_op_top_k_mask_push_constants {
@@ -990,6 +991,7 @@ struct vk_op_gdn_conv_deferred_push_constants {
     uint32_t s1, s2;
     uint32_t s_hist;
     uint32_t x_off;
+    uint32_t packed_seqs;
 };
 
 struct vk_op_gated_delta_net_back_push_constants {

@@ -60,6 +60,7 @@ layout(constant_id = 0) const bool A_SELECT = false;
 #else
 const bool A_SELECT = false;
 #endif
+layout(constant_id = 1) const bool ALTERNATING_A = false;
 const uint OUT_VECS = F / 4, OUT_COL_STEP = 32 / OUT_VECS;
 #ifdef ROUTED_PAIR_BITS
 const uint PAIR_WAVES = MMID_ROUTED_PAIR_BM / F;
@@ -159,7 +160,7 @@ uvec2 decode_word(uint word, vec2 dm) {
 }
 
 // one row's K16 half as eight packed f16 words, element order = K order
-uvec4[2] decode_weight(WeightRaw raw, uint block, uint k0, uint half_k, uint sub, bool live) {
+uvec4[2] decode_weight(WeightRaw raw, uint block, uint k0, uint half_k, uint sub) {
     const uint group = (k0 % QUANT_K) / GROUP_K + sub;
 #if defined(DATA_A_Q6_K)
     const uint q = group % 4;
@@ -188,14 +189,11 @@ uvec4[2] decode_weight(WeightRaw raw, uint block, uint k0, uint half_k, uint sub
     codes |= ((raw.high >> group) & 0x01010101u) << 4;
 #endif
 #endif
-    if (!live) {
-        return uvec4[2](uvec4(0), uvec4(0));
-    }
     return uvec4[2](uvec4(decode_word(codes.x, dm), decode_word(codes.y, dm)),
                     uvec4(decode_word(codes.z, dm), decode_word(codes.w, dm)));
 }
 
-// RADV GFX11 wave32: an A fragment lane holds row lane % 16 with element i = K index i, replicated in both half-waves
+// RADV GFX11 wave32: an A fragment lane holds row lane % 16 with element i = K index i, in the selected half-wave
 A_FRAG a_fragment(uvec4 lo, uvec4 hi) {
     const uint words[8] = uint[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
     A_FRAG a;
@@ -308,8 +306,14 @@ void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows)
 }
 #endif
 
+// An unused 32-row B strip contains only complete N16 fragments
+// that accumulate() skips. No lane needs to fetch it or stage it.
+bool load_b_strip(uint strip, uint live_rows) {
+    return strip == 0 || strip * B_LOAD_ROWS < live_rows;
+}
+
 // one K loop per tile kind, so the full-tile accumulate has no per-fragment branch
-void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B_LOADS], uint b_dst, uint live_rows,
+void k_loop(const bool full, uint weight, uint a_half, uint b_off[B_LOADS], uint b_dst, uint live_rows,
             inout ACC_FRAG sums[NF]) {
 #ifdef HDR_HOIST
     HdrRaw hdr_cur = fetch_hdr(weight, 0, a_half);
@@ -329,11 +333,13 @@ void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B
 #endif
     uvec4 raw_b[B_LOADS];
     [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
-        raw_b[i] = data_b[b_off[i]];
+        raw_b[i] = load_b_strip(i, live_rows) ? data_b[b_off[i]] : uvec4(0);
     }
     for (uint k0 = 0; k0 < p.K; k0 += BK) {
         [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
-            lds_b[b_dst + i * B_LOAD_ROWS * LDS_STRIDE] = raw_b[i];
+            if (load_b_strip(i, live_rows)) {
+                lds_b[b_dst + i * B_LOAD_ROWS * LDS_STRIDE] = raw_b[i];
+            }
         }
 #ifdef HDR_HOIST
         const uint HDR_STAGES = QUANT_K / BK;
@@ -379,17 +385,22 @@ void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B
             raw_a = fetch_weight(weight, next_k, a_half);
 #endif
             [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
-                raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
+                if (load_b_strip(i, live_rows)) {
+                    raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
+                }
             }
         }
         [[unroll]] for (uint sub = 0; sub < GROUPS; ++sub) {
-            const uvec4 own[2] = decode_weight(cur, weight, k0, a_half, sub, live_m);
+            const uvec4 own[2] = decode_weight(cur, weight, k0, a_half, sub);
             uvec4 peer[2];
             [[unroll]] for (uint i = 0; i < 2; ++i) {
                 peer[i] = subgroupShuffleXor(own[i], F);
             }
             A_FRAG a[GROUP_K / F];
-            if (A_SELECT) {
+            if (ALTERNATING_A) {
+                a[0] = a_fragment(own[0], own[1]);
+                a[1] = a_fragment(peer[0], peer[1]);
+            } else if (A_SELECT) {
                 uvec4 first[2], second[2];
                 [[unroll]] for (uint i = 0; i < 2; ++i) {
                     first[i] = mix(own[i], peer[i], bvec4(a_half != 0));
@@ -425,12 +436,15 @@ void main() {
     const uint wave = gl_SubgroupID % PAIR_WAVES, lane = gl_SubgroupInvocationID;
 #else
     const uint m0 = gl_WorkGroupID.x * BM;
-    // lane l of wave w decodes row 16 w + l % 16, K16 half l / 16, which is its own A fragment row
     const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
 #endif
-    const uint a_row = wave * F + lane % F, a_half = lane / F;
-    const bool live_m = m0 + a_row < p.M;
-    // a tail row reads the last live row's weights and stages zeros
+    // On RADV gfx1151 the WMMA instruction takes even A rows from
+    // lanes 0..15 and odd rows from 16..31. Give that lane the first K16
+    // and its peer the second. The shuffle then needs no per-word select.
+    const uint a_row = wave * F + lane % F;
+    const uint a_half = (lane / F) ^ (ALTERNATING_A ? lane % 2 : 0);
+    // Pad the last M fragment with the final valid row. Each row has
+    // an independent accumulator and stores are bounded by p.M.
     const uint weight = expert * (p.batch_stride_a / QUANT_K) + min(m0 + a_row, p.M - 1) * (p.stride_a / QUANT_K);
     const uint b_row = tid / (BK / VEC_K), b_chunk = tid % (BK / VEC_K);
     // Tail columns repeat the last live input row. They are never scattered.
@@ -445,9 +459,9 @@ void main() {
     }
 
     if (live_rows >= BN) {
-        k_loop(true, weight, a_half, live_m, b_off, b_dst, live_rows, sums);
+        k_loop(true, weight, a_half, b_off, b_dst, live_rows, sums);
     } else {
-        k_loop(false, weight, a_half, live_m, b_off, b_dst, live_rows, sums);
+        k_loop(false, weight, a_half, b_off, b_dst, live_rows, sums);
     }
 
 #ifdef ROUTED_PAIR_BITS

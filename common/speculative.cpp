@@ -1118,9 +1118,7 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
         result.push_back((llama_token) row[predecessor]);
     }
     if (rate_policy) {
-        const size_t k = rate_policy->choose(params.widths);
-        result.resize(k);
-        path_p.resize(k);
+        // Price the full proposal after all walks in the draft batch.
         return;
     }
     if (save_p) {
@@ -2130,10 +2128,14 @@ static bool common_model_has_metal_device(const llama_model * model) {
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    bool full_vocab = false;
+    std::vector<bool> needs_full_vocab;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    bool                      split_draft_warned = false; // the split-draft warning is logged once per context
+    bool                      radv_gfx1151 = false;       // the fixed packed step costs are fitted on this device only
 
     // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
     // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
@@ -2183,6 +2185,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
+        radv_gfx1151 = params.radv_gfx1151.value_or(false);
         // DSpine also reports its lattice width here and reuses the DFlash2 lattice path
         is_dflash2 = !llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
@@ -2190,6 +2193,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_seed.assign(n_seq, -1);
         vocab_tiers = params.draft.vocab_tiers;
         vocab_narrow_ok.assign(n_seq, 0);
+        needs_full_vocab.assign(n_seq, false);
         if (this->params.probabilistic && this->params.n_short > 0) {
             LOG_WRN("%s: --spec-draft-n-short applies to greedy drafts only, a sampled draft is never shortened by it\n", __func__);
         }
@@ -2211,6 +2215,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (seq_id < (llama_seq_id) deferred_beg.size()) {
                 deferred_beg[seq_id] = -1;
             }
+            needs_full_vocab[seq_id] = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2339,9 +2344,46 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         return dp.n_max >= 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
     }
 
+    // A prefix can miss much of a language's vocabulary. After three misses
+    // in the last 64 tokens, keep the full head for this request to avoid
+    // oscillating between graph shapes. Exclude chat template control tokens.
+    void select_vocab(const common_speculative_draft_params_vec & dparams) {
+        const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+        const int32_t limit = params.vocab_ranges[1];
+        const auto missed = [&](llama_token id) {
+            return id >= limit && id < llama_vocab_n_tokens(vocab) &&
+                    (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE || !llama_vocab_is_control(vocab, id));
+        };
+        // The draft head is shared by all sequences in a batch.
+        bool want_full = false;
+        for (uint32_t seq = 0; seq < n_seq; ++seq) {
+            const auto & dp = dparams[seq];
+            if (!dp.drafting) {
+                continue;
+            }
+            if (!needs_full_vocab[seq] && dp.prompt) {
+                const auto & history = *dp.prompt;
+                const size_t n = std::min<size_t>(63, history.size());
+                int misses = missed(dp.id_last);
+                for (size_t i = 0; i < n && misses < 3; ++i) {
+                    misses += missed(history[history.size() - 1 - i]);
+                }
+                needs_full_vocab[seq] = misses >= 3;
+            }
+            want_full |= needs_full_vocab[seq];
+        }
+        if (want_full != full_vocab) {
+            GGML_ASSERT(llama_set_draft_vocab(params.ctx_dft, params.vocab_ranges.data(), want_full ? 0 : 1));
+            full_vocab = want_full;
+        }
+    }
+
     void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (params.vocab_auto) {
+            select_vocab(dparams);
+        }
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -2397,6 +2439,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             deferred_drop();
         }
 
+        int32_t packed_chunks = 0; // decode calls of this draft that priced a packed batch on their own
+
         // decodes the blocks in the batch and reads back their drafts
         auto decode_blocks = [&]() -> bool {
             if (batch.size() == 0) {
@@ -2415,6 +2459,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 return false;
             }
 
+            std::vector<common_spec_draft_rate *> policies;
+            std::vector<llama_tokens *> proposals;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_block_beg[seq_id] < 0) {
                     continue;
@@ -2449,6 +2495,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_rows, selector_top_k, n_min,
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
                             greedy_rate_policy(dp));
+                    if (auto * rate = greedy_rate_policy(dp)) {
+                        if (!common_spec_draft_rate::prices_jointly(radv_gfx1151, n_seq, params.widths)) {
+                            const size_t k = rate->choose(params.widths);
+                            result.resize(k);
+                            rate->probs.resize(k);
+                        } else {
+                            policies.push_back(rate);
+                            proposals.push_back(&result);
+                        }
+                    }
+                }
+            }
+
+            if (policies.size() == 1) {
+                const size_t k = policies.front()->choose(params.widths);
+                proposals.front()->resize(k);
+                policies.front()->probs.resize(k);
+            } else if (!policies.empty()) {
+                ++packed_chunks;
+                const auto widths = common_spec_draft_rate::choose_packed(policies);
+                for (size_t i = 0; i < widths.size(); ++i) {
+                    proposals[i]->resize(widths[i]);
+                    policies[i]->probs.resize(widths[i]);
                 }
             }
 
@@ -2482,6 +2551,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         decode_blocks();
+        if (common_spec_draft_rate::note_split_draft(split_draft_warned, packed_chunks)) {
+            LOG_WRN("%s: the drafter batch was split into %d decode calls; each call priced its own packed widths\n", __func__, packed_chunks);
+        }
     }
 };
 
@@ -3228,6 +3300,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_simple_config config;
+    llama_tokens digits;
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -3236,6 +3309,24 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         , params(params.ngram_simple)
         , config(config)
     {
+        if (params.ngram_simple_series && params.draft.ctx_tgt) {
+            // Only tokenizers that encode each digit separately are supported.
+            auto * ctx = params.draft.ctx_tgt;
+            digits = common_tokenize(ctx, "0123456789", false);
+            if (digits.size() == 10) {
+                for (size_t i = 0; i < digits.size(); ++i) {
+                    const auto token = common_tokenize(ctx, std::to_string(i), false);
+                    if (token.size() != 1 || token.front() != digits[i] ||
+                            std::find(digits.begin(), digits.begin() + i, digits[i]) != digits.begin() + i) {
+                        digits.clear();
+                        break;
+                    }
+                }
+            } else {
+                digits.clear();
+            }
+        }
+
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
@@ -3260,6 +3351,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            if (dp.result->empty() && !digits.empty()) {
+                *dp.result = common_ngram_series_draft(config, digits, *dp.prompt, dp.id_last);
+            }
         }
     }
 
@@ -4452,6 +4546,9 @@ static void common_speculative_apply_draft_vocab(common_params_speculative & par
 
     const auto & ranges = params.draft.vocab_ranges;
 
+    if (params.draft.vocab_auto && (ranges.size() != 2 || ranges[0] != 0)) {
+        throw std::runtime_error("automatic draft vocabulary needs a prefix starting at token 0");
+    }
     if (!has_dflash || params.draft.ctx_dft == nullptr) {
         throw std::runtime_error("--spec-draft-vocab needs --spec-type draft-dflash or draft-dflash2 and a draft model");
     }
@@ -4478,6 +4575,9 @@ static bool common_speculative_has_dflash_config(const std::vector<common_specul
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
     common_speculative_apply_draft_vocab(params);
+    if (!params.radv_gfx1151.has_value()) {
+        params.radv_gfx1151 = params.draft.ctx_tgt != nullptr && common_model_is_radv_gfx1151(llama_get_model(params.draft.ctx_tgt));
+    }
 
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
@@ -4589,8 +4689,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 uint16_t mgram_size_value = ngram_map.size_value;
 
                 auto config_simple = common_ngram_simple_config {
-                    /* .size_ngram = */ ngram_size_key,
-                    /* .size_mgram = */ mgram_size_value
+                    /* .size_ngram   = */ ngram_size_key,
+                    /* .size_mgram   = */ mgram_size_value,
+                    /* .strix_period = */ config.params.radv_gfx1151.value_or(false)
                 };
                 auto state = std::make_unique<common_speculative_impl_ngram_simple>(
                     /* .params = */ config.params,

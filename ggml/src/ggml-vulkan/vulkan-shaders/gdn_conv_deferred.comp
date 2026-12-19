@@ -19,6 +19,7 @@ layout(push_constant) uniform Parameters {
     uint s1, s2;
     uint s_hist;
     uint x_off;
+    uint packed_seqs;
 };
 
 layout(binding = 0) readonly buffer XBuf    { float data_x[];    };
@@ -31,16 +32,39 @@ shared float sh[HEAD_DIM];
 
 void main() {
     const uint ih = gl_WorkGroupID.x;
-    const uint t  = gl_WorkGroupID.y;
-    const uint is = gl_WorkGroupID.z;
+    uint t = gl_WorkGroupID.y;
+    uint is = gl_WorkGroupID.z;
     const uint tid = gl_LocalInvocationID.x;
     const uint c  = ih * HEAD_DIM + tid;
 
-    const uint pending = uint(clamp(data_idx[3 * is], 0, int(K)));
-    const uint h_in    = uint(data_idx[3 * is + 1]) * s_hist;
-    const uint h_out   = uint(data_idx[3 * is + 2]) * s_hist;
+    // Dispatch each packed token once. Workgroups share one sequence
+    // lookup across all channels of a head. The offsets are increasing.
+    const bool packed_rows = packed_seqs != 0;
+    if (packed_rows) {
+        uint end = packed_seqs;
+        while (is + 1 < end) {
+            const uint mid = (is + end) / 2;
+            if (uint(data_idx[mid * 5 + 3]) <= t) {
+                is = mid;
+            } else {
+                end = mid;
+            }
+        }
+    }
+    const uint idx = (packed_rows ? 5u : 3u) * is;
+    const uint batch = packed_rows ? 0u : is;
+    const uint off = packed_rows ? uint(data_idx[idx + 3]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    // A token outside every sequence range writes nothing: the whole workgroup agrees.
+    if (t < off || t - off >= count || off + (t - off) >= n_tokens) {
+        return;
+    }
+    t -= off;
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    const uint h_in    = uint(data_idx[idx + 1]) * s_hist;
+    const uint h_out   = uint(data_idx[idx + 2]) * s_hist;
 
-    const uint xs = x_off + is * sx2 + c;
+    const uint xs = x_off + batch * sx2 + off * sx1 + c;
 
     // conv input column i: the window for i < 3, then the new inputs
     float ci[4];
@@ -69,10 +93,10 @@ void main() {
         y *= 1.0 / sqrt(sh[0] + eps);
     }
 
-    data_dst[t * s1 + is * s2 + c] = y;
+    data_dst[(off + t) * s1 + batch * s2 + c] = y;
 
-    // keep the last R + 3 conv input columns, i.e. column i - (n_tokens - R) for i >= n_tokens - R
-    const uint i0 = n_tokens - min(n_tokens, K);
+    // keep the last R + 3 conv input columns, i.e. column i - (count - R) for i >= count - R
+    const uint i0 = count - min(count, K);
     if (t + 3 >= i0) {
         data_hist[h_out + (t + 3 - i0) * C + c] = ci[3];
     }

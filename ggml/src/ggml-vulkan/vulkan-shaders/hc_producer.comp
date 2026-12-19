@@ -18,6 +18,7 @@ layout(local_size_x = 512) in;
 layout(push_constant) uniform Params {
     float eps;
     uint gamma_stride; // floats between streams (zero for broadcast)
+    uint res_flags;
 } p;
 layout(std430, binding = 0) readonly buffer Input { float x[]; };
 layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
@@ -68,6 +69,21 @@ float rms_scale(float sum, uint tid) {
     return inversesqrt(sum / 2048.0 + p.eps);
 }
 
+#if HC_POST
+layout(std430, binding = 0) readonly buffer Residual16 { uint residual16[]; };
+float read_residual(uint idx) {
+    if (p.res_flags == 0u) {
+        return x[idx];
+    }
+    const uint u = residual16[idx / 2];
+    if ((p.res_flags & 4u) != 0u) {
+        return unpackHalf2x16(u)[idx & 1u];
+    }
+    return uintBitsToFloat((idx & 1u) != 0u ? u & 0xffff0000u : u << 16);
+}
+#endif
+
+
 void main() {
     const uint tok = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
@@ -87,7 +103,7 @@ void main() {
 #if HC_POST
             // Match hc_post_x: allow the same multiply/add contraction.
             float xi = block[i] * post_w[s];
-            xi += x[base + col];
+            xi += read_residual(base + col);
 #if !DEFER_POST
             hc[base + col] = xi;
 #endif

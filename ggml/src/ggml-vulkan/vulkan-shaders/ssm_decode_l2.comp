@@ -1,0 +1,52 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One wave64 updates one 128-channel head for a single decode token.
+// Q and K are private until the normalization. Only V uses the SiLU
+// tensor, at its original offset within the combined channel row.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Parameters {
+    uint qk_width;
+    float rms_eps, post_scale;
+} p;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { vec4 taps[]; };
+layout(binding = 2) buffer State { float history[]; };
+layout(binding = 3) writeonly buffer Silu { float silu[]; };
+layout(binding = 4) writeonly buffer Query { float q[]; };
+layout(binding = 5) writeonly buffer Key { float k[]; };
+
+void main() {
+    const uint head = gl_WorkGroupID.x * 128;
+    const uint lane = gl_SubgroupInvocationID;
+    vec2 y;
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        const uint c = head + lane + 64 * i;
+        const uint h = 3 * c;
+        const vec4 v = vec4(history[h], history[h + 1], history[h + 2], x[c]);
+        const float sum = dot(v, taps[c]);
+        y[i] = sum / (1.0 + exp(-sum));
+        history[h]     = v.y;
+        history[h + 1] = v.z;
+        history[h + 2] = v.w;
+    }
+    if (head < 2 * p.qk_width) {
+        // Match the two iterations of rms_norm_small on a wave64.
+        precise float ss = y.x * y.x;
+        ss = fma(y.y, y.y, ss);
+        const float scale = inversesqrt(subgroupAdd(ss) / 128.0 + p.rms_eps);
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const uint c = head + lane + 64 * i;
+            precise float v = scale * y[i];
+            if (c < p.qk_width) { q[c] = v * p.post_scale; }
+            else                { k[c - p.qk_width] = v * p.post_scale; }
+        }
+    } else {
+        silu[head + lane] = y.x;
+        silu[head + lane + 64] = y.y;
+    }
+}

@@ -42,6 +42,7 @@ layout(binding = 8) readonly buffer ZBuf { float data_z[]; };
 layout(binding = 9) readonly buffer GammaBuf { float data_gamma[]; };
 
 // Exchange one row per subgroup so all subgroups can normalize a full tile in parallel.
+#if !GDN_PREFILL_WINDOW
 const uint TILE_ROWS = S_V / COLS_PER_WG;
 shared float tile[TILE_ROWS * S_V];
 
@@ -76,6 +77,11 @@ void store_gated_row(uint head, uint seq, uint token) {
 }
 #endif
 
+#endif
+
+#if GDN_PREFILL_WINDOW
+#include "gated_delta_net_window.glsl"
+#else
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
@@ -266,3 +272,4 @@ void main() {
         }
     }
 }
+#endif

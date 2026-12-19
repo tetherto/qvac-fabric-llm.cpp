@@ -1,0 +1,23 @@
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+#include "types.glsl"
+
+// Reorder adjacent Q8_0 row pairs (K = 256). Keep the original 16 half
+// scales after their 512 quantized bytes so vector reads stay aligned.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint blocks, rows; } p;
+layout(binding = 0, std430) readonly buffer Source { block_q8_0_packed16 src[]; };
+layout(binding = 1, std430) writeonly buffer Packed { int dst[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint offset = (i / 128) * 136;
+    const uint block = i / 8;
+    const uint j = (i % 8) * 2;
+    dst[offset + i % 128] = pack32(i16vec2(src[block].qs[j], src[block].qs[j + 1]));
+    if (i % 128 < 8) {
+        const uint first = (i / 128) * 16 + 2 * (i % 128);
+        dst[offset + 128 + i % 128] = int(packHalf2x16(vec2(src[first].d, src[first + 1].d)));
+    }
+}

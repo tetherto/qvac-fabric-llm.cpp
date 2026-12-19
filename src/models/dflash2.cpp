@@ -2,6 +2,11 @@
 
 #include "llama-impl.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -113,6 +118,15 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     return result;
 }
 
+// the shortlist route mirrors what the Vulkan draft-head kernel accepts
+static constexpr int64_t SHORTLIST_SIZE             = 32;
+static constexpr int64_t SHORTLIST_N_EMBD           = 2048;
+static constexpr int64_t SHORTLIST_TOKENS_PER_BLOCK = 8;
+static constexpr int64_t SHORTLIST_MAX_BLOCKS       = 8;
+static constexpr int64_t SHORTLIST_MIN_ROWS         = 2048;
+static constexpr int64_t SHORTLIST_MAX_ROWS         = 262144;
+static constexpr int64_t SHORTLIST_ROW_MULTIPLE     = 16;
+
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
@@ -137,6 +151,49 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
+    // Only the selector consumes the head when no logits were requested.
+    // Accept the shared head and its identity prefix. Mapped vocabularies,
+    // adapters, transformed logits and nonstandard layouts take the full path.
+    ggml_tensor * shortlist = nullptr;
+    const auto is_shared_head = [&]() {
+        const llama_model * target = llama_get_model(g.cparams.ctx_other);
+        const ggml_tensor * weight = logits->src[0];
+        if (!target->output || target->has_backend_layout(target->output) || !g.loras->empty()) {
+            return false;
+        }
+        return weight == target->output ||
+               (weight->op == GGML_OP_VIEW && weight->view_src == target->output && weight->view_offs == 0);
+    };
+    const auto shortlist_fits = [&]() {
+        return g.n_outputs == 0 && !draft_ids && !model.output && !model.d2t && g.cparams.ctx_other &&
+               n_blocks <= SHORTLIST_MAX_BLOCKS && tokens_per_block == SHORTLIST_TOKENS_PER_BLOCK &&
+               n_embd == SHORTLIST_N_EMBD && top_k <= SHORTLIST_SIZE &&
+               logits->ne[0] >= SHORTLIST_MIN_ROWS && logits->ne[0] <= SHORTLIST_MAX_ROWS &&
+               logits->ne[0] % SHORTLIST_ROW_MULTIPLE == 0 && logits->op == GGML_OP_MUL_MAT && is_shared_head() &&
+               logits->src[0]->type == GGML_TYPE_Q6_K && ggml_is_contiguous(logits->src[0]) &&
+               ggml_is_contiguous(logits->src[1]);
+    };
+    const char * option = std::getenv("LLAMA_DFLASH2_SHORTLIST");
+    const bool shortlist_requested = option && std::strcmp(option, std::to_string(SHORTLIST_SIZE).c_str()) == 0;
+    if (shortlist_requested && !shortlist_fits()) {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            LLAMA_LOG_INFO("%s: LLAMA_DFLASH2_SHORTLIST ignored: the drafter does not match the shortlist kernel "
+                           "(shared Q6_K head of %d columns, blocks of %d tokens)\n",
+                           __func__, (int) SHORTLIST_N_EMBD, (int) SHORTLIST_TOKENS_PER_BLOCK);
+        }
+    }
+    if (shortlist_requested && shortlist_fits()) {
+        // Rerank the selected rows in float using the original head, including
+        // the same hidden states as the first pass. Target verification is unchanged.
+        ggml_mul_mat_set_hint(logits, GGML_HINT_DRAFT_SHORTLIST);
+        shortlist = ggml_top_k(ctx0, logits, SHORTLIST_SIZE);
+        ggml_tensor * rows = ggml_get_rows(ctx0, logits->src[0], ggml_reshape_1d(ctx0, shortlist, SHORTLIST_SIZE * n_tokens));
+        ggml_tensor * hidden = ggml_reshape_3d(ctx0, logits->src[1], n_embd, 1, n_tokens);
+        rows = ggml_reshape_3d(ctx0, rows, n_embd, SHORTLIST_SIZE, n_tokens);
+        logits = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, rows, hidden), SHORTLIST_SIZE, n_tokens);
+    }
+
     ggml_tensor * cand_cols   = ggml_top_k(ctx0, logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
@@ -145,6 +202,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * candidates  = !draft_ids ? cand_cols : ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, draft_ids, 1, draft_ids->ne[0]), ggml_reshape_1d(ctx0, cand_cols, top_k * n_tokens)),
             top_k, n_tokens);
+    if (shortlist) {
+        ggml_tensor * ids = ggml_reshape_3d(ctx0, shortlist, 1, SHORTLIST_SIZE, n_tokens);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ids, cand_cols), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block

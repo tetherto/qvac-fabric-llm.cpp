@@ -1,0 +1,49 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "types.glsl"
+#include "hc_decode.glsl"
+
+// Single-token HC down projection. Each wave reduces one output row.
+// The first 256 rows are low-rank features and the last four are stream gates.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Weights { block_q8_0_packed16 w[]; };
+layout(binding = 1, std430) readonly buffer Input { vec4 x[]; };
+layout(binding = 2, std430) writeonly buffer Low { float low[]; };
+layout(binding = 3, std430) writeonly buffer Inject { float inject[]; };
+layout(push_constant) uniform Params {
+    uint count, width, low_width;
+    uint src_offset, low_offset, inject_offset;
+    float scale_in, bias_in, scale_out, bias_out;
+} p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    float sum = 0.0;
+    for (uint start = 0; start < 1024; start += 256) {
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            const uint k = start + j * 64 + lane;
+            const uint block = row * 256 + k / 4;
+            const uint i = (k % 4) * 4;
+            const ivec2 q = ivec2(pack32(i16vec2(w[block].qs[i], w[block].qs[i + 1])),
+                                  pack32(i16vec2(w[block].qs[i + 2], w[block].qs[i + 3])));
+            const float dot8 = hc_dot8(q, x[2 * k], x[2 * k + 1]);
+            sum = fma(dot8, float(w[block].d), sum);
+        }
+    }
+    const float total = subgroupAdd(sum);
+    if (lane == 0) {
+        const float v = total * p.scale_in + p.bias_in;
+        const float denominator = 1.0 + exp(-v);
+        if (row < p.low_width) {
+            low[p.low_offset + row] = v / denominator;
+        } else {
+            const float sigmoid = 1.0 / denominator;
+            inject[p.inject_offset + row - p.low_width] = sigmoid * p.scale_out + p.bias_out;
+        }
+    }
+}

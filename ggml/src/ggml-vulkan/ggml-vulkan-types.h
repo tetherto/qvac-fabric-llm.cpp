@@ -1062,6 +1062,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_ssm_in_conv, pipeline_ssm_in_conv_boundary;
     vk_pipeline pipeline_ssm_in_conv_l2, pipeline_ssm_in_conv_boundary_l2;
+    vk_pipeline pipeline_ssm_deferred, pipeline_ssm_deferred_packed, pipeline_ssm_deferred_edge;
+    vk_pipeline pipeline_ssm_in_conv_pack, pipeline_ssm_in_conv_l2_packed;
+    vk_pipeline pipeline_q8_0_wmma_pack;
+    vk_pipeline pipeline_q8_0_wmma_packed;
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_hc_pre;
@@ -1098,6 +1102,21 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_mmvq_wmma_wide[GGML_TYPE_COUNT][mul_mat_vecq_wmma_wide_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_draft_head_pack, pipeline_draft_head_act, pipeline_draft_head[2];
+    vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
+    vk_pipeline pipeline_mmvq_q8_0_pack, pipeline_mmvq_q8_0_tile[2];
+    vk_pipeline pipeline_hc_up_pack;
+    vk_pipeline pipeline_hc_down_act;
+    vk_pipeline pipeline_ffn_router;
+    vk_pipeline pipeline_ssm_gates;
+    vk_pipeline pipeline_ssm_qkvz;
+    vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mmvq_q8_0_8[3][4]; // K = 2048, 4096, 8192, tile = 5..8 columns
+    vk_pipeline pipeline_mmvq_id_q45_k[2];
+    vk_pipeline pipeline_mmvq_id_swiglu[2];
+    vk_pipeline pipeline_mmvq_id_groups;
+    vk_pipeline pipeline_mmvq_id_gate[2]; // Q4_K, Q5_K
+    vk_pipeline pipeline_mmvq_id_down[3]; // Q5_K, Q6_K, Q6_K with SwiGLU
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
     std::vector<std::unordered_map<const vk_pipeline_struct *, vk_pipeline>> small_k_matvec;
 
@@ -1301,6 +1320,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_moe_hc_combine[2]; // HC only / HC + weighted RMS norm
     // [mask - 1: defer=1, gate=2][bare / norm / norm+Q8 / norm+Q8+F16]
     vk_pipeline pipeline_moe_hc_extended[3][4];
+    vk_pipeline pipeline_moe_hc_2048[3]; // same input/output storage, F32, BF16 or F16
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
@@ -1332,11 +1352,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net[4][2];
     vk_pipeline pipeline_gdn_gated_norm;
     vk_pipeline pipeline_gdn_gated_norm_f16out;
+    vk_pipeline pipeline_gdn_gated_norm_window[2]; // F32 and packed F16 outputs
     vk_pipeline pipeline_gdn_gated_norm_token_ahead;
     vk_pipeline pipeline_gdn_gated_norm_ref;
     vk_pipeline pipeline_gdn_gated_norm_ref_f16out;
     // [size_idx][kda], as pipeline_gated_delta_net
     vk_pipeline pipeline_gated_delta_net_deferred[4][2];
+    vk_pipeline pipeline_gdn_deferred_prefix;
     vk_pipeline pipeline_gdn_conv_deferred_f32;
     // [size_idx][kda] where size_idx: 0=d32, 1=d64, 2=d128 (no d16 backward; falls back to CPU)
     vk_pipeline pipeline_gated_delta_net_back[3][2];
@@ -1364,6 +1386,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_ssm_conv_silu_state_f32;
+    vk_pipeline pipeline_ssm_decode_l2;
+    vk_pipeline pipeline_dflash2_conv;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
     vk_pipeline pipeline_short_conv_state_dyn_f32;
@@ -1902,6 +1926,25 @@ inline uint64_t ggml_vk_next_bf16_epoch() {
     return source.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+struct vk_weight_tiles {
+    vk_buffer tiles;
+    uint64_t epoch;
+};
+
+// Different row widths need different layouts even for the same byte range.
+struct vk_weight_tile_cache {
+    vk_weight_tile_cache(size_t entries, size_t mib) : max_entries(entries), max_bytes(mib * 1024 * 1024) {}
+
+    size_t max_entries;
+    size_t max_bytes;
+#ifdef GGML_VULKAN_TEST_HOOKS
+    uint64_t fills = 0;
+    uint64_t hits  = 0;
+#endif
+    std::map<std::pair<vk_bf16_weight_key, uint32_t>, vk_weight_tiles> weights;
+    size_t bytes = 0;
+};
+
 struct vk_planned_flops {
     ggml_tensor ** nodes;
     int n_nodes;
@@ -1924,10 +1967,16 @@ struct ggml_backend_vk_context {
     // HC tiles survive unrelated GEMMs between the grouped norm and the down projection.
     vk_buffer hc_producer_tiles;
     size_t hc_producer_bytes = 0;
+    // Optional, private inter-layer activation buffer for wide HC prefill.
+    vk_buffer hc_residual_buffer;
+    size_t hc_residual_bytes = 0;
+    const ggml_tensor * hc_residual = nullptr;
+    ggml_type hc_residual_type = GGML_TYPE_F32;
     const ggml_tensor * hc_producer_consumer = nullptr;
     bool hc_producer_need_sync = false;
     vk_buffer gdn_f16b_buf;
     size_t gdn_f16b_bytes = 0;
+    uint32_t gdn_f16b_padding = 0; // extra half elements between rows of the private B matrix
     const ggml_tensor * gdn_f16b_consumer = nullptr;
     bool gdn_f16b_need_sync = false;
     bool gdn_f16b_forced = false;
@@ -1973,6 +2022,20 @@ struct ggml_backend_vk_context {
     // BF16-weight f16 route: the largest finite exponents of BF16 weights, each scanned once per buffer epoch
     vk_buffer bf16_exp_slots;
     std::map<vk_bf16_weight_key, vk_bf16_weight_slot> bf16_weight_slots;
+
+    // Per-context packed weights use the same buffer write tracker.
+    vk_weight_tile_cache q4_k_tiles  { 128,  192 };
+    vk_weight_tile_cache q8_0_tiles  { 256, 1536 };
+    vk_weight_tile_cache hc_up_tiles { 128,  192 };
+    vk_weight_tile_cache ssm_tiles   {  32, 1536 };
+    vk_weight_tile_cache dense_tiles { 192, 1536 };
+
+    struct {
+        vk_buffer buffer;
+        size_t offset = 0;
+        uint64_t epoch = 0;
+        uint32_t rows = 0;
+    } draft_head[2];
 
     struct buffer_range {
         vk_buffer buffer;
@@ -2021,6 +2084,8 @@ struct ggml_backend_vk_context {
     vk_pipeline fused_select_mask;
     bool fused_attn_gate_pack {};
     bool fused_hc_act {};
+    bool fused_ffn_router {};
+    bool fused_ssm_gates {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
     bool fused_sigmoid_gated_norm {};
@@ -2083,6 +2148,7 @@ struct ggml_backend_vk_context {
         int64_t head_size;
     };
     std::vector<short_conv_dyn_match> short_conv_dyn_matches;
+    int fused_dflash2_conv_steps {};
     int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
     bool fused_ple_tap {};
@@ -2090,6 +2156,10 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_glu_q8_1 {};
     bool fused_glu_matvec {};
     ggml_type routed_pair_output = GGML_TYPE_COUNT;
+    // Grouped verification reuses the same routes in gate, up and down.
+    vk_buffer mmid_groups;
+    const ggml_tensor * mmid_group_ids {};
+    uint32_t mmid_group_offset {};
     const ggml_tensor * routed_map_down {};
     uint32_t routed_map_row_ids_offset {};
     std::atomic<uint64_t> routed_map_reuse_count {};
@@ -2108,6 +2178,7 @@ struct ggml_backend_vk_context {
         bool norm {};
         const ggml_tensor * deferred_post = nullptr;
         const ggml_tensor * shared_logit = nullptr;
+        bool pack_residual {};
     } moe_hc;
     const ggml_tensor * hc_deferred_post = nullptr;
     std::atomic<uint64_t> hc_defer_post_count {};
@@ -2189,6 +2260,11 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
+    std::atomic<uint64_t> hc_down_act_fusion_count {};
+    std::atomic<uint64_t> ffn_router_count {};
+    std::atomic<uint64_t> mmvq_id_swiglu_count {};
+    std::atomic<uint64_t> ssm_gates_count {};
+    std::atomic<uint64_t> ssm_qkvz_count {};
     std::atomic<uint64_t> quantize_dispatch_count {};
     std::atomic<uint64_t> hc_q8_fold_norm_count {};
     std::atomic<uint64_t> hc_q8_fold_act_count {};
@@ -2196,6 +2272,7 @@ struct ggml_backend_vk_context {
     bool hc_q8_fold_perturb = false;
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> merged_gates_fusion_count {};
+    std::atomic<uint64_t> dflash2_conv_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 

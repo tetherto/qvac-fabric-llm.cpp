@@ -1,0 +1,31 @@
+#version 450
+
+// Two causal taps. Coefficients are shared within channel groups, with
+// consecutive pairs of coefficient planes selecting a side of the block.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint width4;
+    uint group4;
+    uint steps;
+    uint stride;
+} p;
+layout(binding = 0, std430) readonly buffer Input        { vec4 x[]; };
+layout(binding = 1, std430) readonly buffer Coefficients { float coeff[]; };
+layout(binding = 2, std430) readonly buffer Base         { vec4 base[]; };
+layout(binding = 3, std430) writeonly buffer Output      { vec4 dst[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (c >= p.width4) {
+        return;
+    }
+    const uint i = t * p.width4 + c;
+    const uint j = t * p.stride + c / p.group4;
+    const vec4 prev = t % p.steps != 0u ? x[i - p.width4] : vec4(0.0);
+    // Preserve the MUL/MUL/ADD rounding of the unfused path.
+    precise vec4 a = x[i] * (coeff[j] + base[c]);
+    precise vec4 b = prev * (coeff[j + p.width4 / p.group4] + base[c + p.width4]);
+    precise vec4 sum = a + b;
+    dst[i] = sum;
+}

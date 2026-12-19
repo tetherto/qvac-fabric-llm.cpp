@@ -6,6 +6,9 @@
 // the block reaches it and recording the last R rows. the base may be written in place: each column is read by the
 // lanes that own it before they write it.
 
+const uint FLAG_GATES = 1u;
+const uint FLAG_PACKED = 2u;
+
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Parameters {
@@ -20,7 +23,7 @@ layout(push_constant) uniform Parameters {
     uint ss1, ss2, ss3;
     uint s_rec, rec_v, rec_g, rec_b;
     uint base_off;
-    uint gates;
+    uint flags; // bit 0: raw gates, bit 1: per-sequence offsets and lengths in rec_idx
     float scale;
     uint q_off, k_off, v_off, g_off, b_off, s_off;
 };
@@ -49,9 +52,65 @@ void gdn_step(const FLOAT_TYPE k_reg[ROWS_PER_LANE], const FLOAT_TYPE g_exp[ROWS
     }
 }
 
+#if GDN_DEFERRED_PREFIX
+// The prefix is committed directly to the base. No token from this
+// part of the prompt needs a record for a later rollback.
+// Struct assignment in GLSL requires a literal array size. This pipeline
+// is restricted to 128 state rows and eight lanes per column.
+struct PrefixToken {
+    FLOAT_TYPE k[16], q[16];
+    FLOAT_TYPE v, beta, g;
+};
+
+PrefixToken read_prefix(uint seq, uint head, uint col, uint lane, uint t) {
+    const uint inner = seq * sq3 + t * sq2 + (head % H_k) * sq1;
+    const uint ko = k_off + inner;
+    const uint qo = q_off + inner;
+    PrefixToken row;
+    row.beta = data_beta[b_off + seq * sb3 + t * sb2 + head * sb1];
+    row.g = data_g[g_off + seq * sg3 + t * sg2 + head * sg1];
+    row.v = data_v[v_off + seq * sv3 + t * sv2 + head * sv1 + col];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        const uint i = r * LANES_PER_COLUMN + lane;
+        row.k[r] = data_k[ko + i];
+        row.q[r] = data_q[qo + i];
+    }
+    return row;
+}
+
+// Keep the raw gate product rounded before exp, as in the recorded suffix.
+FLOAT_TYPE step_prefix(PrefixToken row, FLOAT_TYPE dt, FLOAT_TYPE a) {
+    const FLOAT_TYPE x = row.g + dt;
+    const FLOAT_TYPE beta = 1.0 / (1.0 + exp(-row.beta));
+    precise FLOAT_TYPE decay = ((x > 20.0) ? x : log(1.0 + exp(x))) * a;
+    const FLOAT_TYPE ge = exp(decay);
+    FLOAT_TYPE g_exp[ROWS_PER_LANE], k_reg[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        g_exp[r] = ge;
+        k_reg[r] = row.k[r];
+    }
+    gdn_step(k_reg, g_exp, row.v, beta);
+    FLOAT_TYPE partial = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; ++r) {
+        partial += s_shard[r] * row.q[r];
+    }
+    return reduce_partial(partial);
+}
+#endif
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id  = gl_WorkGroupID.y;
+
+    const bool packed_rows = (flags & FLAG_PACKED) != 0;
+    const uint idx = (packed_rows ? 5u : 3u) * seq_id;
+    const uint xoff = packed_rows ? uint(data_idx[idx + 3]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    // A sequence outside the token range is skipped: the whole workgroup agrees.
+    if (xoff > n_tokens || count > n_tokens - xoff) {
+        return;
+    }
+
     const uint lane    = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col     = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
@@ -63,9 +122,10 @@ void main() {
         s_shard[r] = FLOAT_TYPE(data_state[s_base + r * LANES_PER_COLUMN + lane]);
     }
 
-    const uint pending = uint(clamp(data_idx[3 * seq_id], 0, int(K)));
-    const uint rin     = uint(data_idx[3 * seq_id + 1]) * s_rec;
-    const uint rout    = uint(data_idx[3 * seq_id + 2]) * s_rec;
+    const uint xseq = packed_rows ? 0u : seq_id;
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    const uint rin     = uint(data_idx[idx + 1]) * s_rec;
+    const uint rout    = uint(data_idx[idx + 2]) * s_rec;
 
     FLOAT_TYPE k_reg[ROWS_PER_LANE];
     FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -89,26 +149,43 @@ void main() {
         gdn_step(k_reg, g_exp, data_rec[rin + rec_v + (p * H + head_id) * S_V + col], data_rec[rin + rec_b + p * H + head_id]);
     }
 
-    const uint R      = min(n_tokens, K);
-    const uint t_base = n_tokens - R;
+    const uint R      = min(count, K);
+    const uint t_base = count - R;
 
     const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
-    uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
+    uint attn_off = ((xseq * n_tokens + xoff) * H + head_id) * S_V;
 
-    const FLOAT_TYPE dt_h = gates != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
-    const FLOAT_TYPE a_h  = gates != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
+    const FLOAT_TYPE dt_h = (flags & FLAG_GATES) != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
+    const FLOAT_TYPE a_h  = (flags & FLAG_GATES) != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
 
-    for (uint t = 0; t < n_tokens; t++) {
+    uint first = 0;
+#if GDN_DEFERRED_PREFIX
+    // Issue the next input loads before updating the current state.
+    if (t_base > 0) {
+        PrefixToken next = read_prefix(seq_id, head_id, col, lane, 0);
+        for (uint t = 0; t < t_base; ++t) {
+            const PrefixToken row = next;
+            next = read_prefix(seq_id, head_id, col, lane, min(t + 1, t_base - 1));
+            const FLOAT_TYPE value = step_prefix(row, dt_h, a_h);
+            if (lane == 0) {
+                data_dst[attn_off + col] = value * scale;
+            }
+            attn_off += S_V * H;
+        }
+        first = t_base;
+    }
+#endif
+    for (uint t = first; t < count; t++) {
         if (t == t_base) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
             }
         }
 
-        const uint qo = q_off + seq_id * sq3 + t * sq2 + hk * sq1;
-        const uint ko = k_off + seq_id * sq3 + t * sq2 + hk * sq1;
-        const uint vo = v_off + seq_id * sv3 + t * sv2 + head_id * sv1;
-        const uint go = g_off + seq_id * sg3 + t * sg2 + head_id * sg1;
+        const uint qo = q_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;
+        const uint ko = k_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;
+        const uint vo = v_off + xseq * sv3 + (t + xoff) * sv2 + head_id * sv1;
+        const uint go = g_off + xseq * sg3 + (t + xoff) * sg2 + head_id * sg1;
 
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             const uint i = r * LANES_PER_COLUMN + lane;
@@ -118,10 +195,10 @@ void main() {
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[vo + col]);
 
-        // raw gates (gates != 0): g = softplus(g + dt) * a, beta = sigmoid(beta)
-        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off + seq_id * sb3 + t * sb2 + head_id * sb1]);
+        // raw gates (FLAG_GATES): g = softplus(g + dt) * a, beta = sigmoid(beta)
+        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off + xseq * sb3 + (t + xoff) * sb2 + head_id * sb1]);
         FLOAT_TYPE g_val    = FLOAT_TYPE(data_g[go]);
-        if (gates != 0) {
+        if ((flags & FLAG_GATES) != 0) {
             const FLOAT_TYPE x = g_val + dt_h;
             g_val    = ((x > 20.0) ? x : log(1.0 + exp(x))) * a_h;
             beta_val = 1.0 / (1.0 + exp(-beta_val));

@@ -280,9 +280,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
 | `--spec-draft-n-short N` | lattice drafters (DFlash2, DSpine, LiliCorr): keep only N drafts in a step unless the expected accepted tokens of<br/>the full draft pay for --spec-draft-long-cost; greedy drafts only, a DFlash2 draft sampled with<br/>--spec-draft-sampling probabilistic is never shortened (default: 0, 0 = off)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_SHORT) |
 | `--spec-draft-long-cost R` | time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts<br/>(default: 1.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_LONG_COST) |
-| `--spec-draft-vocab B:E[,B:E...]` | token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary<br/>(default: full vocabulary)<br/>(env: LLAMA_ARG_SPEC_DRAFT_VOCAB) |
+| `--spec-draft-vocab B:E[,B:E...]\|auto:N` | DFlash2 draft token id ranges [B, E) or auto:N for [0, N) with a full-vocabulary fallback on low coverage. The target always verifies over the full vocabulary (default: full vocabulary)<br/>(env: LLAMA_ARG_SPEC_DRAFT_VOCAB) |
 | `--spec-draft-n-auto, --no-spec-draft-n-auto` | pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance, so that slots draft less when many generate at once (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO) |
-| `--spec-draft-n-auto-confidence, --no-spec-draft-n-auto-confidence` | with `--spec-draft-n-auto`, price greedy DFlash2 verification widths after drafting on a single slot (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE) |
+| `--spec-draft-n-auto-confidence, --no-spec-draft-n-auto-confidence` | with `--spec-draft-n-auto`, use calibrated draft probabilities to choose the greedy DFlash2 verification width for one generator or jointly for packed greedy batches with unrestricted widths on RADV gfx1151 with fixed Strix Halo step costs; other devices choose each request's width alone from its learned rate (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE) |
 | `--spec-draft-widths LIST` | allowed DFlash2 rate-policy widths, ascending and unique (default: empty, all widths from 1 to n-max)<br/>(env: LLAMA_ARG_SPEC_DRAFT_WIDTHS) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
@@ -295,6 +295,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
 | `--spec-ngram-simple-size-n N` | ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: 12) |
 | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
+| `--spec-ngram-simple-series` | let ngram-simple propose repeated patterns with progressing decimal fields (default: disabled) |
 | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 | `--spec-ngram-map-k-size-n N` | ngram size N for ngram-map-k speculative decoding, length of lookup n-gram (default: 12) |
 | `--spec-ngram-map-k-size-m N` | ngram size M for ngram-map-k speculative decoding, length of draft m-gram (default: 48) |

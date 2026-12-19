@@ -764,6 +764,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         // RADV GFX11 dense GEMM with activations in WMMA registers
         if (matmul_id_type == MatMulIdType::NONE) {
             string_to_spv("matmul_q8_0_f16_wmma", "mul_mm_q8_0_wmma.comp", base_dict, fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_q8_0_f16_wmma_packed", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"PACKED_F16", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw_wide", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}, {"WMMA_PW_WIDE", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}}), fp16, coopmat, coopmat2, f16acc);
@@ -866,8 +867,30 @@ void process_shaders() {
 #endif
         }
     }
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("hc_up_pack", "hc_up_pack.comp", {});
+    string_to_spv("ssm_gates", "ssm_gates.comp", {});
+    string_to_spv("ssm_qkvz", "ssm_gates.comp", {{"SSM_QKVZ", "1"}});
+    string_to_spv("ffn_router", "ffn_router.comp", {});
+    string_to_spv("hc_down_act", "hc_down_act.comp", {});
+    string_to_spv("hc_up_gate_f32", "hc_up_gate.comp", {{"F32_INPUT", "1"}});
+    string_to_spv("hc_up_gate", "hc_up_gate.comp", {});
+    string_to_spv("mmvq_q8_0_8", "mmvq_q8_0_8.comp", {});
+    string_to_spv("mul_mat_vecq_id_q45_k", "mul_mat_vecq_id_q45_k.comp", {});
+    string_to_spv("mmvq_id_swiglu", "mmvq_id_swiglu.comp", {});
+    string_to_spv("mmvq_id_groups", "mmvq_id_groups.comp", {});
+    string_to_spv("mmvq_id_grouped", "mmvq_id_grouped.comp", {});
+    string_to_spv("mmvq_id_grouped_swiglu", "mmvq_id_grouped.comp", {{"GLU_SWIGLU", "1"}});
+#endif
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("draft_head_pack", "draft_head_pack.comp", {});
+    string_to_spv("draft_head_act", "draft_head_act.comp", {});
+    string_to_spv("draft_head", "draft_head.comp", {}, true, true);
+    string_to_spv("mmvq_q4_k_pack", "mmvq_q4_k_pack.comp", {});
+    string_to_spv("mmvq_q4_k_tile", "mmvq_q4_k_tile.comp", {}, true, true);
+    string_to_spv("mmvq_q8_0_pack", "mmvq_q8_0_pack.comp", {});
+    string_to_spv("mmvq_q8_0_tile", "mmvq_q8_0_tile.comp", {}, true, true);
     string_to_spv("hc_down_quant", "hc_down_quant.comp", {});
     for (bool subgroup : {false, true}) {
         const std::string suffix = subgroup ? "_subgroup" : "";
@@ -897,7 +920,13 @@ void process_shaders() {
 #endif
     string_to_spv("ssm_in_conv", "ssm_in_conv.comp", {}, true, true);
     string_to_spv("ssm_in_conv_boundary", "ssm_in_conv_boundary.comp", {});
+    string_to_spv("ssm_deferred", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}}, true, true);
+    string_to_spv("ssm_deferred_packed", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}, {"PACKED_F16", "1"}}, true, true);
+    string_to_spv("ssm_deferred_edge", "ssm_in_conv_boundary.comp", {{"GDN_L2", "1"}, {"GDN_DEFERRED", "1"}});
     string_to_spv("ssm_in_conv_l2", "ssm_in_conv.comp", {{"GDN_L2", "1"}}, true, true);
+    string_to_spv("ssm_in_conv_l2_packed", "ssm_in_conv.comp", {{"GDN_L2", "1"}, {"PACKED_F16", "1"}}, true, true);
+    string_to_spv("ssm_in_conv_pack", "ssm_in_conv_pack.comp", {});
+    string_to_spv("q8_0_wmma_pack", "ssm_in_conv_pack.comp", {{"DENSE_WMMA", "1"}});
     string_to_spv("ssm_in_conv_boundary_l2", "ssm_in_conv_boundary.comp", {{"GDN_L2", "1"}});
     for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
         string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",
@@ -1703,7 +1732,16 @@ void process_shaders() {
     string_to_spv("gdn_gated_norm_ref_f16out", "gdn_gated_norm_ref.comp", merge_maps(base_dict, {{"GDN_OUT_F16", "1"}}));
     string_to_spv("gdn_gated_norm_token_ahead_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_GATED_NORM", "1"}, {"GDN_TOKEN_AHEAD", "1"}}));
     string_to_spv("gdn_gated_norm_token_ahead_f16out", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_GATED_NORM", "1"}, {"GDN_OUT_F16", "1"}, {"GDN_TOKEN_AHEAD", "1"}}));
+    for (const std::string output : {"f32", "f16out"}) {
+        string_to_spv("gdn_gated_norm_window_" + output, "gated_delta_net.comp", merge_maps(base_dict, {
+            {"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"},
+            {"GDN_GATED_NORM", "1"}, {"GDN_TOKEN_AHEAD", "1"}, {"GDN_PREFILL_WINDOW", "1"},
+            {"GDN_OUT_F16", output == "f16out" ? "1" : "0"},
+        }));
+    }
 
+    string_to_spv("gated_delta_net_deferred_f32_prefix", "gated_delta_net_deferred.comp", merge_maps(base_dict,
+        {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_DEFERRED_PREFIX", "1"}}));
     string_to_spv("gated_delta_net_deferred_f32", "gated_delta_net_deferred.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
     string_to_spv("gated_delta_net_deferred_f32_nocluster", "gated_delta_net_deferred.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
     string_to_spv("gated_delta_net_deferred_f32_shmem", "gated_delta_net_deferred.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
@@ -1805,7 +1843,9 @@ void process_shaders() {
     string_to_spv("ssm_scan_subgroup_f32", "ssm_scan.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_decode_l2", "ssm_decode_l2.comp", {});
     string_to_spv("ssm_conv_silu_state_f32", "ssm_conv_silu_state.comp", {});
+    string_to_spv("dflash2_conv", "dflash2_conv.comp", {});
     string_to_spv("short_conv_f32", "short_conv.comp", {});
     string_to_spv("short_conv_state_f32", "short_conv.comp", {{"WITH_STATE", "1"}});
     string_to_spv("short_conv_state_dyn_f32", "short_conv.comp", {{"WITH_STATE", "1"}, {"DYNAMIC", "1"}});

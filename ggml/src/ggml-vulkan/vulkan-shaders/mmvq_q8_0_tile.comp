@@ -1,0 +1,96 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// RADV GFX11 wave32 WMMA register layout. Eight waves split the K
+// dimension of a single 16-row by 16-token tile. Only write live tokens.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint blocks = 64; // K32 blocks per row
+
+#define MAT_A coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MAT_B coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MAT_C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+layout(binding = 0, std430) readonly buffer W  { uvec4 w[]; };
+layout(binding = 0, std430) readonly buffer WS { uint dw[]; };
+layout(binding = 1, std430) readonly buffer X  { uvec4 x[]; };
+layout(binding = 1, std430) readonly buffer XS { uint dx[]; };
+layout(binding = 2, std430) writeonly buffer D { float y[]; };
+
+layout(push_constant) uniform P { uint tokens; uint rows; } p;
+const uint waves = 8;
+shared float partial[waves * 8 * 32];
+
+void main() {
+    const uint tile = gl_WorkGroupID.x;
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint r = lane % 16;
+    const uint parity = lane / 16;
+    const uint token = min(r, p.tokens - 1);
+
+    float acc[8];
+    [[unroll]] for (uint e = 0; e < 8; ++e) {
+        acc[e] = 0.0;
+    }
+
+    const uint count = blocks / waves;
+    for (uint base = 0; base < count; base += 2) {
+        [[unroll]] for (uint t = 0; t < 2; ++t) {
+            const uint ib = wave * count + base + t;
+            const uint b = tile * blocks + ib;
+            // Q8_1 x4 stores four scales and sums before the quantized data.
+            const uint group = (token * (blocks / 4) + ib / 4) * 9;
+            const uint a0 = group + 1 + (ib % 4) * 2;
+            const float d = unpackHalf2x16(dw[b * 136 + 128 + r / 2])[r % 2];
+            const float act = unpackHalf2x16(dx[group * 4 + ib % 4]).x;
+            const uvec4 raw[2] = { w[b * 34 + r], w[b * 34 + 16 + r] };
+            const uvec4 in8[2] = { x[a0], x[a0 + 1] };
+            MAT_C c = MAT_C(0);
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                MAT_A a;
+                MAT_B wt;
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    const i8vec4 va = unpack8(int32_t(in8[h][i]));
+                    const i8vec4 vb = unpack8(int32_t(raw[h][i]));
+                    [[unroll]] for (uint j = 0; j < 4; ++j) {
+                        a[4 * i + j] = va[j];
+                        wt[4 * i + j] = vb[j];
+                    }
+                }
+                c = coopMatMulAdd(a, wt, c);
+            }
+            [[unroll]] for (uint e = 0; e < 8; ++e) {
+                const float scale = subgroupShuffle(act, 2 * e + parity);
+                acc[e] = fma(float(c[e]) * d, scale, acc[e]);
+            }
+        }
+    }
+
+    if (wave != 0) {
+        [[unroll]] for (uint e = 0; e < 8; ++e) {
+            partial[(wave * 8 + e) * 32 + lane] = acc[e];
+        }
+    }
+    barrier();
+    if (wave != 0) {
+        return;
+    }
+    [[unroll]] for (uint part = 1; part < waves; ++part) {
+        [[unroll]] for (uint e = 0; e < 8; ++e) {
+            acc[e] += partial[(part * 8 + e) * 32 + lane];
+        }
+    }
+    [[unroll]] for (uint e = 0; e < 8; ++e) {
+        const uint n = 2 * e + parity;
+        if (n < p.tokens) {
+            y[n * p.rows + tile * 16 + r] = acc[e];
+        }
+    }
+}

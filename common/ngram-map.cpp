@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ngram-map.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,9 @@ static std::string common_tokens_to_str(const llama_tokens & inp, size_t start, 
 // n-gram simple
 //
 
+// an overlapping match shorter than this (n plus the distance) is not taken as a period
+constexpr size_t min_period_evidence = 6;
+
 /**
  * Perform speculative generation using the model's own token history.
  * Searches for a matching pattern in the token history and returns draft tokens.
@@ -50,65 +54,189 @@ llama_tokens common_ngram_simple_draft(
         const common_ngram_simple_config & config,
         const llama_tokens & tokens, llama_token sampled) {
 
-    // Simple implementation of self-speculative decoding without a draft model.
-    //
-    const size_t cur_len = tokens.size();
+    const size_t n = config.size_ngram;
+    const size_t m = config.size_mgram;
+    const size_t len = tokens.size(); // sampled is the next token, at index len
 
-    const size_t n_draft_min = config.size_ngram; // size of n-gram to lookup in token history
-    const size_t n_draft_max = config.size_mgram; // the m-gram following the found n-gram is used for draft
-
-    // vector for tokens we want to verify.
-    // return empty vector if there is no match.
-    llama_tokens draft_tokens;
-
-    // We need at least n_draft_min + n_draft_max + 1 tokens.
-    if (cur_len <= static_cast<size_t>(n_draft_min + n_draft_max + 1)) {
-        return draft_tokens;
+    if (n == 0 || m == 0 || len < n) {
+        return {};
+    }
+    const bool period = config.strix_period;
+    if (!period && len <= n + m + 1) {
+        return {};
     }
 
-    // pattern search
-    llama_tokens pattern;
-    pattern.reserve(n_draft_min);
-    for (size_t j = cur_len - n_draft_min + 1; j < cur_len; ++j) {
-        pattern.push_back(tokens[j]);
-    }
-    pattern.push_back(sampled); // add the last token to the pattern
+    // Search from the nearest previous occurrence, comparing the final token first.
+    // With strix_period, an overlapping match (distance <= n) proves that the suffix
+    // contains at least two complete periods. Continue it even if no full m-gram fits
+    // in the history. Each proposed token still goes through the ordinary verifier.
+    const size_t at = len + 1 - n;
+    // the original lookup skips a match that touches the current n-gram and one at position 0
+    const size_t first = period ? 1 : 2;
+    const size_t last = period ? at : at - 1;
+    for (size_t distance = first; distance <= last; ++distance) {
+        if (tokens[len - distance] != sampled ||
+                !std::equal(tokens.begin() + at, tokens.end(), tokens.begin() + (at - distance))) {
+            continue;
+        }
+        if (!period) {
+            const size_t copy_max = std::min(m, distance - 1);
+            const auto source = tokens.begin() + (len + 1 - distance);
+            return copy_max < n ? llama_tokens() : llama_tokens(source, source + copy_max);
+        }
+        if (distance <= n) {
+            // Avoid extrapolating long runs from just one or two matching tokens.
+            if (n + distance < min_period_evidence) {
+                continue;
+            }
+            llama_tokens draft;
+            draft.reserve(m);
+            for (size_t i = 0; i < m; ++i) {
+                const size_t pos = len + 1 - distance + i % distance;
+                draft.push_back(pos == len ? sampled : tokens[pos]);
+            }
+            return draft;
+        }
 
-    size_t match_pos = 0; // we ignore position 0, position 0 == no match
-                          // search backwards, but skip the current match (we are currently there)
-    for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
-        bool match = true;
-        for (size_t k = 0; k < pattern.size(); ++k) {
-            if (tokens[j + k] != pattern[k]) {
-                match = false;
-                break;
+        const size_t count = std::min(m, distance - 1);
+        const auto start = tokens.begin() + (len + 1 - distance);
+        return llama_tokens(start, start + count);
+    }
+    return {};
+}
+
+
+// Find a repeated sequence of literal tokens and decimal fields. Only
+// suggest a continuation when each field follows an arithmetic progression.
+// As with a literal copy, the target must verify every proposed token.
+llama_tokens common_ngram_series_draft(const common_ngram_simple_config & config,
+        const llama_tokens & digits, const llama_tokens & tokens, llama_token sampled) {
+    const size_t total = tokens.size() + 1;
+    if (digits.size() != 10 || config.size_mgram == 0 || config.size_ngram == 0 || total < config.size_ngram) {
+        return {};
+    }
+
+    const auto at = [&](size_t i) { return i < tokens.size() ? tokens[i] : sampled; };
+    struct field {
+        size_t      start;
+        llama_token literal;
+        int         width; // zero for a literal
+        int64_t     value;
+    };
+
+    // Bound the work on long prompts. Twelve decimal digits and the
+    // 16-bit draft length also leave ample headroom for signed arithmetic.
+    constexpr size_t window = 512;
+    constexpr size_t max_period = 64;
+    constexpr size_t min_cycles = 4;
+    constexpr int64_t limit = 1000000000000LL;
+    const size_t begin = total > window ? total - window : 0;
+    std::vector<field> fields;
+    fields.reserve(total - begin);
+    bool skip_number = begin != 0 && std::find(digits.begin(), digits.end(), at(begin - 1)) != digits.end();
+    for (size_t i = begin; i < total; ++i) {
+        const llama_token token = at(i);
+        if (token < 0) {
+            fields.clear();
+            skip_number = false;
+            continue;
+        }
+        const auto it = std::find(digits.begin(), digits.end(), token);
+        if (it == digits.end()) {
+            skip_number = false;
+            fields.push_back({ i, token, 0, 0 });
+        } else if (!skip_number) {
+            if (fields.empty() || !fields.back().width) {
+                fields.push_back({ i, LLAMA_TOKEN_NULL, 0, 0 });
+            }
+            auto & number = fields.back();
+            if (++number.width > 12) {
+                fields.clear();
+                skip_number = true;
+            } else {
+                number.value = number.value * 10 + (it - digits.begin());
             }
         }
-        if (match) {
-            match_pos = j;
-            break;
+    }
+    if (fields.empty()) {
+        return {};
+    }
+
+    // The last number might only be a partial prefix of a predicted field.
+    size_t end = total;
+    if (fields.back().width) {
+        end = fields.back().start;
+        fields.pop_back();
+    }
+    const size_t count = fields.size();
+    const auto padded = [&](const field & f) { return f.width > 1 && at(f.start) == digits.front(); };
+    for (size_t period = 1; period <= max_period && period * min_cycles <= count; ++period) {
+        size_t cycles = min_cycles;
+        while ((cycles + 1) * period <= count && total - fields[count - cycles * period].start < config.size_ngram) {
+            ++cycles;
+        }
+        const size_t start = count - period;
+        if (total - fields[count - cycles * period].start < config.size_ngram ||
+                (end < total && !fields[start].width)) {
+            continue;
+        }
+        bool valid = true;
+        bool changed = false;
+        for (size_t i = start; i < count && valid; ++i) {
+            const auto & last = fields[i];
+            const int64_t delta = last.value - fields[i - period].value;
+            changed |= delta != 0;
+            for (size_t j = 1; j < cycles; ++j) {
+                const auto & prev = fields[i - j * period];
+                if (last.literal != prev.literal || last.value - prev.value != int64_t(j) * delta ||
+                        ((padded(prev) || padded(last)) && prev.width != last.width)) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid || !changed) {
+            continue;
+        }
+
+        llama_tokens result;
+        result.reserve(config.size_mgram);
+        size_t next = end;
+        const auto emit = [&](llama_token token) {
+            if (next < total) {
+                valid &= at(next++) == token;
+            } else if (result.size() < config.size_mgram) {
+                result.push_back(token);
+            }
+        };
+        for (int64_t j = 1; valid && result.size() < config.size_mgram; ++j) {
+            for (size_t i = start; i < count && valid && result.size() < config.size_mgram; ++i) {
+                const auto & f = fields[i];
+                if (!f.width) {
+                    emit(f.literal);
+                    continue;
+                }
+                const int64_t value = f.value + j * (f.value - fields[i - period].value);
+                if (value < 0 || value >= limit) {
+                    valid = false;
+                    break;
+                }
+                const auto s = std::to_string(value);
+                if (padded(f)) {
+                    for (size_t k = s.size(); k < size_t(f.width); ++k) {
+                        emit(digits.front());
+                    }
+                }
+                for (char c : s) {
+                    emit(digits[c - '0']);
+                }
+            }
+        }
+        if (valid) {
+            return result;
         }
     }
-    if (match_pos == 0) {
-        return draft_tokens;
-    }
-
-    const size_t copy_max = std::min(
-            n_draft_max,
-            cur_len - (match_pos + n_draft_min)
-            );
-    if (copy_max < n_draft_min) {
-        return draft_tokens;
-    }
-    LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
-            __func__, cur_len,
-            match_pos, pattern.size(), copy_max);
-
-    draft_tokens.reserve(copy_max);
-    for (size_t j = 0; j < copy_max; ++j) {
-        draft_tokens.push_back(tokens[match_pos + n_draft_min + j]);
-    }
-    return draft_tokens;
+    return {};
 }
 
 

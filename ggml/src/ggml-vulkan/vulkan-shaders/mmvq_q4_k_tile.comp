@@ -1,0 +1,94 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Eight-column Q4_K x Q8_1 mat-vec for RADV on Strix Halo. Each of the
+// eight waves works on a disjoint set of K256 blocks. The activation
+// rows repeat in both halves of the 16x16 tile, so only the first four
+// accumulator elements in each lane need to be scaled and reduced.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params { uint blocks, rows; } p;
+layout(binding = 0, std430) readonly buffer Tiles { uvec4 packed[]; };
+layout(binding = 1, std430) readonly buffer Activations { ivec4 x[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+
+#define A_FRAG coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_FRAG coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared float partial[8][4][32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = lane % 16;
+    const uint parity = lane / 16;
+    const uint wave = gl_SubgroupID;
+    const uint tile = gl_WorkGroupID.x;
+
+    vec4 sum = vec4(0.0);
+    for (uint i = wave; i < p.blocks; i += 8) {
+        const uint base = (tile * p.blocks + i) * 9 * 16 + row;
+        const uvec4 header = packed[base + 8 * 16];
+        uvec4 words[8];
+        [[unroll]] for (uint j = 0; j < 8; ++j) {
+            words[j] = packed[base + j * 16];
+        }
+
+        // A K256 superblock covers two block_q8_1_x4 activation blocks.
+        // Each has a vector of (scale, sum) pairs and eight vectors of codes.
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            const uint px = ((lane % 8) * p.blocks * 2 + i * 2 + h) * 9;
+            const uvec4 factors = uvec4(x[px]);
+            [[unroll]] for (uint q = 0; q < 4; ++q) {
+                ACC acc = ACC(0);
+                [[unroll]] for (uint k = 0; k < 2; ++k) {
+                    const ivec4 act = x[px + 1 + q * 2 + k];
+                    const uvec4 w = (words[h * 4 + (q / 2) * 2 + k] >> (4 * (q % 2))) & 0x0f0f0f0fu;
+                    A_FRAG a;
+                    B_FRAG b;
+                    [[unroll]] for (uint j = 0; j < 4; ++j) {
+                        const i8vec4 av = unpack8(act[j]);
+                        const i8vec4 bv = unpack8(int32_t(w[j]));
+                        [[unroll]] for (uint l = 0; l < 4; ++l) {
+                            a[4 * j + l] = av[l];
+                            b[4 * j + l] = bv[l];
+                        }
+                    }
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+
+                const uint s = header.y >> (8 * q);
+                const uint m = header.z >> (8 * q);
+                const uint low = header.w >> (8 * q);
+                const uint scale = h == 0 ? s & 63u : ((s >> 2) & 48u) | (low & 15u);
+                const uint min_q = h == 0 ? m & 63u : ((m >> 2) & 48u) | ((low >> 4) & 15u);
+                const vec2 dm = unpackHalf2x16(header.x) * vec2(scale, min_q);
+                [[unroll]] for (uint j = 0; j < 4; ++j) {
+                    const vec2 ds = unpackHalf2x16(subgroupShuffle(factors[q], 2 * j + parity));
+                    sum[j] += float(acc[j]) * dm.x * ds.x - dm.y * ds.y;
+                }
+            }
+        }
+    }
+    if (wave != 0) {
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            partial[wave][j][lane] = sum[j];
+        }
+    }
+    barrier();
+    if (wave == 0) {
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            float v = sum[j];
+            for (uint w = 1; w < 8; ++w) {
+                v += partial[w][j][lane];
+            }
+            y[(2 * j + parity) * p.rows + tile * 16 + row] = v;
+        }
+    }
+}

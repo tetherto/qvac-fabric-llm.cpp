@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "integer_dot.glsl"
+#include "types.glsl"
+
+// The gate and up projections share a Q8_1 vector and the same eight expert IDs.
+// One wave64 computes both inner products for a row and writes just the SwiGLU.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint Q5 = 0;
+layout(binding = 0, std430) readonly buffer Gate   { uvec4 gate[]; };
+layout(binding = 1, std430) readonly buffer Up     { uvec4 up[]; };
+layout(binding = 2, std430) readonly buffer Input  { block_q8_1_x4_packed128 x[]; };
+layout(binding = 3, std430) readonly buffer Ids    { int ids[]; };
+layout(binding = 4, std430) writeonly buffer Glu   { float output_data[]; };
+layout(push_constant) uniform Params {
+    uint id_offset;
+    uint id_stride;
+} p;
+
+uvec4 load_weight(uint proj, uint idx) {
+    return proj == 0 ? gate[idx] : up[idx];
+}
+
+// Each pair of lanes decodes the two halves of a K32 block. Sixteen
+// lanes share a Q4_K or Q5_K header, as in mul_mat_vecq_id_q45_k.
+float accumulate(uint proj, uint a, vec2 ds, ivec4 b, float sum) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sub = lane / 2 % 8, shift = (sub % 4) * 8;
+    const uint side = lane % 2, part = (sub / 2) * 2 + side;
+    const uvec4 header = load_weight(proj, a);
+    uvec4 q = (load_weight(proj, a + 1 + 2 * Q5 + part) >> (4 * (sub % 2))) & 0x0f0f0f0fu;
+    if (Q5 != 0) {
+        q |= ((load_weight(proj, a + 1 + side) >> sub) & 0x01010101u) << 4;
+    }
+    const uint s = header.y >> shift;
+    const uint m = header.z >> shift;
+    const uint low = header.w >> shift;
+    const uint scale = sub < 4 ? s & 63u : ((s >> 2) & 48u) | (low & 15u);
+    const uint min_q = sub < 4 ? m & 63u : ((m >> 2) & 48u) | ((low >> 4) & 15u);
+    const vec2 dm = unpackHalf2x16(header.x) * vec2(scale, min_q);
+    int dot_q = dotPacked4x8EXT(int(q.x), b.x);
+    dot_q += dotPacked4x8EXT(int(q.y), b.y);
+    dot_q += dotPacked4x8EXT(int(q.z), b.z);
+    dot_q += dotPacked4x8EXT(int(q.w), b.w);
+
+    // Match RADV's two contractions on the separate projection path.
+    return fma(-dm.y, ds.y * 0.5, fma(ds.x * dm.x, float(dot_q), sum));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint slot = gl_WorkGroupID.y;
+    const uint token = slot / 8;
+    const int expert = ids[p.id_offset + token * p.id_stride + slot % 8];
+    if (expert == -1) {
+        if (lane == 0) {
+            output_data[slot * 512 + row] = 0.0;
+        }
+        return;
+    }
+
+    float g = 0.0, u = 0.0;
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        const uint tid = 64 * j + lane;
+        const uint idx = token * 16 + tid / 8;
+        const ivec4 b = x[idx].qs[tid % 8];
+        const vec2 ds = vec2(x[idx].ds[(tid / 2) % 4]);
+        const uint a = ((uint(expert) * 512 + row) * 8 + tid / 16) * (9 + 2 * Q5);
+        g = accumulate(0, a, ds, b, g);
+        u = accumulate(1, a, ds, b, u);
+    }
+    g = subgroupAdd(g);
+    u = subgroupAdd(u);
+    if (lane == 0) {
+        output_data[slot * 512 + row] = g / (1.0 + exp(-g)) * u;
+    }
+}

@@ -1,5 +1,9 @@
 #include "common.h"
 #include "sampling.h"
+#include "sampling-argmax.h"
+
+#include <limits>
+#include <random>
 
 #include <cstdio>
 #include <functional>
@@ -64,7 +68,92 @@ static int count_failures(const std::vector<argmax_case> & cases) {
     return n_failed;
 }
 
+static bool check_unique_max() {
+    std::mt19937 rng(0x1a2b3c);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int n : {0, 1, 2, 63, 64, 65, 127, 128, 129, 257, 4095, 4096, 4097, 4159, 4160, 4161, 248320}) {
+        std::vector<float> row(n, -inf);
+        auto check = [&]() {
+            int best = -1;
+            bool duplicate = false;
+            for (int i = 0; i < n; ++i) {
+                if (std::isnan(row[i])) {
+                    best = -1;
+                    break;
+                }
+                if (best < 0 || row[i] > row[best]) {
+                    best = i;
+                    duplicate = false;
+                } else if (row[i] == row[best]) {
+                    duplicate = true;
+                }
+            }
+            const int expected = duplicate ? -1 : best;
+            const int got = common_argmax_unique(row.data(), n);
+            if (got != expected) {
+                fprintf(stderr, "unique argmax, n=%d, expected %d, got %d\n", n, expected, got);
+                return false;
+            }
+            return true;
+        };
+        if (!check()) {
+            return false;
+        }
+        if (n == 0) {
+            continue;
+        }
+        for (float & v : row) {
+            v = -float(rng() % 4096) - 1;
+        }
+        if (!check()) {
+            return false;
+        }
+        // A tie in two blocks can be superseded by a later, unique winner.
+        row[0] = -0.0f;
+        row[n / 2] = 0.0f;
+        if (!check()) {
+            return false;
+        }
+        // The next tile can have several candidates above the previous
+        // maximum. Only a tie with the final maximum counts.
+        if (n >= 4096) {
+            row[64] = 2.0f;
+            row[65] = 2.0f;
+            row[66] = 1.0f;
+            row[79] = 3.0f;
+            if (!check()) {
+                return false;
+            }
+            row[127] = 3.0f;
+            if (!check()) {
+                return false;
+            }
+        }
+        row[n - 1] = inf;
+        if (!check()) {
+            return false;
+        }
+        row[0] = inf;
+        if (!check()) {
+            return false;
+        }
+        for (int pos : {0, n / 2, n - 1}) {
+            const float value = row[pos];
+            row[pos] = nan;
+            if (!check()) {
+                return false;
+            }
+            row[pos] = value;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!check_unique_max()) {
+        return 1;
+    }
     const int n_failed = count_failures(ARGMAX_CASES);
     if (n_failed > 0) {
         fprintf(stderr, "%d argmax predicate cases failed\n", n_failed);

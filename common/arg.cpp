@@ -4576,17 +4576,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LONG_COST"));
     add_opt(common_arg(
-        {"--spec-draft-vocab"}, "B:E[,B:E...]|all",
-        "token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary\n"
+        {"--spec-draft-vocab"}, "B:E[,B:E...]|all|auto:N",
+        "token id ranges [B, E) a DFlash2 drafter may propose, or auto:N for [0, N) with a full-vocabulary fallback on low coverage; "
+        "the target still verifies over the full vocabulary\n"
         "(default: 0:148288,248000:248320 for the 248320-token Qwen vocabulary, as Splash does, else all; 'all' keeps every token)",
         [](common_params & params, const std::string & value) {
+            auto & draft = params.speculative.draft;
+            draft.vocab_auto = value.compare(0, 5, "auto:") == 0;
             if (value == "all") {
-                params.speculative.draft.vocab_ranges.clear();
-                params.speculative.draft.vocab_full = true;
+                draft.vocab_ranges.clear();
+                draft.vocab_full = true;
                 return;
             }
-            params.speculative.draft.vocab_ranges = parse_token_ranges(value);
-            params.speculative.draft.vocab_full   = false;
+            draft.vocab_full = false;
+            if (draft.vocab_auto) {
+                const int32_t limit = parse_token_id(value.substr(5));
+                if (limit <= 0) {
+                    throw std::invalid_argument("automatic draft vocabulary needs a positive prefix size");
+                }
+                draft.vocab_ranges = { 0, limit };
+            } else {
+                draft.vocab_ranges = parse_token_ranges(value);
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
@@ -4602,8 +4613,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-n-auto-confidence"},
         {"--no-spec-draft-n-auto-confidence"},
-        "with --spec-draft-n-auto, choose a single-slot greedy DFlash2 verification width from calibrated "
-        "draft probabilities and fixed step costs (default: disabled)",
+        "with --spec-draft-n-auto, use calibrated draft probabilities to choose the greedy DFlash2 verification "
+        "width for one generator, or jointly for packed greedy batches with unrestricted widths on RADV gfx1151 with fixed "
+        "Strix Halo step costs; other devices choose each request's width alone from its learned rate (default: disabled)",
         [](common_params & params, bool value) {
             params.speculative.draft.n_auto_confidence = value;
         }
@@ -4734,6 +4746,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size M must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_simple.size_m = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-simple-series"},
+        "let ngram-simple propose repeated patterns with progressing decimal fields (default: disabled)",
+        [](common_params & params) {
+            params.speculative.ngram_simple_series = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

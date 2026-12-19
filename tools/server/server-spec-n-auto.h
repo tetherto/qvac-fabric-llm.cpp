@@ -255,9 +255,20 @@ struct server_spec_n_auto {
 
 struct server_spec_width {
     server_spec_n_auto history;
-    std::optional<common_spec_draft_rate> rate;
+    // Each slot keeps its own calibration across steps with other active
+    // requests. The server can reserve more slots than it is currently using.
+    std::vector<std::optional<common_spec_draft_rate>> rates;
 
-    void begin_request(const common_params_speculative_draft & draft, const common_params_sampling & sampling, bool eligible) {
+    explicit server_spec_width(size_t n_slots = 1) : rates(n_slots) {}
+
+    common_spec_draft_rate * rate_for(int32_t seq) {
+        auto & rate = rates.at(seq);
+        return rate ? &*rate : nullptr;
+    }
+
+    void begin_request(int32_t seq, const common_params_speculative_draft & draft,
+                       const common_params_sampling & sampling, bool eligible) {
+        auto & rate = rates.at(seq);
         rate.reset();
         if (!draft.n_auto_confidence || !eligible || sampling.temp > 0 || sampling.dynatemp_range > 0 || sampling.mirostat != 0) {
             return;
@@ -272,7 +283,16 @@ struct server_spec_width {
     }
 
     // A rate-controlled proposal is priced after the lattice walk; history must not cap it beforehand.
-    server_spec_n_auto * before_draft(bool n_auto) {
-        return n_auto && !rate ? &history : nullptr;
+    // A packed verifier can handle independent widths. With mixed sampling
+    // modes or an equal-width verifier, choose a common model width up front.
+    server_spec_n_auto * before_draft(bool n_auto, const std::vector<int32_t> & seqs, bool packed = false) {
+        if (!n_auto) {
+            return nullptr;
+        }
+        if (!seqs.empty() && (seqs.size() == 1 || packed) &&
+                std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; })) {
+            return nullptr;
+        }
+        return &history;
     }
 };

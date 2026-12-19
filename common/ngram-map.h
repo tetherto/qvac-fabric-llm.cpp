@@ -24,13 +24,21 @@
 struct common_ngram_simple_config {
     uint16_t   size_ngram;      // size of n-grams to lookup in self-mode
     uint16_t   size_mgram;      // size of m-grams to draft in self-mode
+    bool       strix_period = false; // continue periods and accept short and early matches (RADV gfx1151 only); off keeps the original lookup
 };
 
 // Searches for a n-gram in the history and checks whether a draft sequence should be generated.
+// With strix_period off the lookup is the original one: it needs n + m + 1 tokens of history, ignores a match at
+// position 0, and drafts only when the matched n-gram is followed by at least n tokens of history.
 llama_tokens common_ngram_simple_draft(
         const common_ngram_simple_config & config,
         const llama_tokens & tokens, llama_token sampled);
 
+
+// Optional verified continuation of a token pattern with decimal fields.
+// digits[i] is the token encoding decimal digit i.
+llama_tokens common_ngram_series_draft(const common_ngram_simple_config & config,
+        const llama_tokens & digits, const llama_tokens & tokens, llama_token sampled);
 
 // n-gram map
 //

@@ -299,6 +299,9 @@ extern "C" {
         // src0 is the dense normalized ConvRot H256 matrix (ggml_convrot with
         // group_size 256); backends without a native transform run the plain matmul
         GGML_HINT_SRC0_IS_CONVROT_H256 = 2,
+        // Internal proposal ranking only. The caller rescores shortlisted
+        // rows from src0. A backend may approximate this matrix product.
+        GGML_HINT_DRAFT_SHORTLIST      = 3,
     };
 
     // model file types

@@ -230,21 +230,21 @@ static bool check_default_width_stream() {
     common_params_sampling sampling;
     sampling.temp = 0;
     server_spec_width width;
-    width.begin_request(draft, sampling, true);
+    width.begin_request(0, draft, sampling, true);
     width.history.init(1, draft.n_max, 0);
     const std::vector<int32_t> seqs = {0};
     for (size_t i = 0; i < sizeof(expected) - 1; ++i) {
-        auto * history = width.before_draft(draft.n_auto);
+        auto * history = width.before_draft(draft.n_auto, {0});
         int32_t k;
         if (history) {
             k = history->pick(seqs);
             history->observe_step(k + 1, (k == 0 ? 20.0 : 23.0 + 2.0 * k) / 1000, 1);
             history->observe_verify(0, k, std::min(k, matches[i % 8]));
-        } else if (width.rate) {
-            width.rate->probs.assign(draft.n_max, 0.8f);
-            k = (int32_t) width.rate->choose(draft.widths);
-            width.rate->probs.resize(k);
-            width.rate->observe(std::min(k, matches[i % 8]));
+        } else if (auto * rate = width.rate_for(0)) {
+            rate->probs.assign(draft.n_max, 0.8f);
+            k = (int32_t) rate->choose(draft.widths);
+            rate->probs.resize(k);
+            rate->observe(std::min(k, matches[i % 8]));
         } else {
             k = draft.n_max;
         }
@@ -261,22 +261,51 @@ static bool check_request_width_modes() {
     common_params_sampling sampling;
     sampling.temp = 0;
     server_spec_width width;
-    width.begin_request(draft, sampling, true);
-    if (width.rate || width.before_draft(draft.n_auto)) {
+    width.begin_request(0, draft, sampling, true);
+    if (width.rate_for(0) || width.before_draft(draft.n_auto, {0})) {
         return false; // fixed width
     }
     draft.n_auto = draft.n_auto_confidence = true;
-    width.begin_request(draft, sampling, true);
-    if (!width.rate || width.before_draft(draft.n_auto)) {
+    width.begin_request(0, draft, sampling, true);
+    if (!width.rate_for(0) || width.before_draft(draft.n_auto, {0})) {
         return false;
     }
-    width.begin_request(draft, sampling, false);
-    if (width.rate || !width.before_draft(draft.n_auto)) {
+    width.begin_request(0, draft, sampling, false);
+    if (width.rate_for(0) || !width.before_draft(draft.n_auto, {0})) {
         return false;
     }
     sampling.temp = 1;
-    width.begin_request(draft, sampling, true);
-    return !width.rate && width.before_draft(draft.n_auto);
+    width.begin_request(0, draft, sampling, true);
+    return !width.rate_for(0) && width.before_draft(draft.n_auto, {0});
+}
+
+static bool check_reserved_slots() {
+    common_params_speculative_draft draft;
+    draft.n_auto = draft.n_auto_confidence = true;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width(8);
+
+    width.begin_request(6, draft, sampling, true);
+    auto * rate = width.rate_for(6);
+    if (!rate || width.before_draft(true, {6})) {
+        return false;
+    }
+    rate->probs = {0.4f};
+    width.begin_request(2, draft, sampling, true);
+    if (!width.rate_for(2) || width.before_draft(true, {2, 6}) != &width.history ||
+            width.before_draft(true, {2, 6}, true)) {
+        return false;
+    }
+    sampling.temp = 1;
+    width.begin_request(2, draft, sampling, true);
+    if (width.rate_for(2) || !width.before_draft(true, {2}) || width.before_draft(true, {6}) ||
+            width.before_draft(true, {2, 6}, true) != &width.history ||
+            width.rate_for(6) != rate || rate->probs != std::vector<float>{0.4f}) {
+        return false;
+    }
+    width.begin_request(6, draft, sampling, true);
+    return !width.rate_for(6) && width.before_draft(true, {6});
 }
 
 static void check_mixed(const char * path) {
@@ -412,6 +441,7 @@ int main(int argc, char ** argv) {
         const char * name;
     } checks[] = {
         { check_default_width_stream, "confidence flags unset: byte-identical n_auto width stream" },
+        { check_reserved_slots,       "confidence follows the only generating slot" },
         { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },

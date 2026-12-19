@@ -8,7 +8,7 @@
 #include <limits>
 #include <vector>
 
-// Greedy, single-slot DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
+// Greedy DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
 struct common_spec_draft_rate {
     explicit common_spec_draft_rate(bool flat) {
         constexpr std::array<double, n_bins> prior = {
@@ -52,6 +52,61 @@ struct common_spec_draft_rate {
         return best;
     }
 
+    // A packed verification step pays one fixed cost and a marginal cost
+    // per row. The probability of keeping token j is the probability that
+    // the entire prefix through j matches. These probabilities decrease
+    // within a proposal, so a stable sort gives legal prefixes at every
+    // budget, including ties. Keep an anchor and at least one draft per slot.
+    static std::vector<std::size_t> choose_packed(const std::vector<common_spec_draft_rate *> & policies) {
+        struct candidate {
+            double probability;
+            std::size_t seq;
+        };
+        const std::size_t n = policies.size();
+        std::vector<candidate> candidates;
+        std::vector<std::size_t> widths(n, 0);
+        std::size_t base = n;
+        double mass = double(n);
+        for (std::size_t seq = 0; seq < n; ++seq) {
+            const auto & policy = *policies[seq];
+            double survival = 1.0;
+            for (float p : policy.probs) {
+                const std::size_t b = bin(p);
+                survival *= policy.hits[b] / policy.seen[b];
+                if (widths[seq] == 0) {
+                    ++widths[seq];
+                    ++base;
+                    mass += survival;
+                } else {
+                    candidates.push_back({survival, seq});
+                }
+            }
+        }
+        std::stable_sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+            return a.probability > b.probability;
+        });
+
+        const auto step = [n](double rows) { return packed_step_ms(n, rows); };
+        double best_rate = mass / step(base);
+        std::size_t best = 0;
+        for (std::size_t k = 1; k <= candidates.size(); ++k) {
+            mass += candidates[k - 1].probability;
+            // Prefer a small set of reusable graph sizes. Always consider the full batch.
+            if ((base + k) % 2 && k != candidates.size()) {
+                continue;
+            }
+            const double rate = mass / step(base + k);
+            if (rate > best_rate) {
+                best = k;
+                best_rate = rate;
+            }
+        }
+        for (std::size_t k = 0; k < best; ++k) {
+            ++widths[candidates[k].seq];
+        }
+        return widths;
+    }
+
     void observe(std::size_t kept) {
         assert(kept <= probs.size());
         // Only the accepted prefix and the first mismatch have known labels.
@@ -81,6 +136,39 @@ private:
         return std::upper_bound(edges.begin(), edges.end(), p) - edges.begin();
     }
 
+public:
+    // Approximate DFlash2 step time (ms) of a packed verification on Strix Halo, fitted by hand: not measured on
+    // other devices. The marginal cost per row drops once the verifier switches to matrix kernels above 32 rows.
+    static constexpr double packed_fixed_ms      = 17.7;
+    static constexpr double packed_per_seq_ms    = 1.6;
+    static constexpr double packed_per_row_ms    = 2.0;
+    static constexpr double packed_knee_rows     = 6.0;
+    static constexpr double packed_knee_ms       = 0.5;
+    static constexpr double packed_matrix_rows   = 32.0;
+    static constexpr double packed_matrix_save_ms = 1.6;
+
+    // Joint packed pricing needs the fixed Strix Halo costs, a packed batch and unrestricted widths;
+    // every other draft chooses its own width from the learned rate.
+    static bool prices_jointly(bool radv_gfx1151, std::size_t n_seqs, const std::vector<int32_t> & widths) {
+        return radv_gfx1151 && n_seqs > 1 && widths.empty();
+    }
+
+    // True once per owner: the first draft that priced its packed widths in more than one decode call.
+    static bool note_split_draft(bool & warned, int chunks) {
+        if (chunks <= 1 || warned) {
+            return false;
+        }
+        warned = true;
+        return true;
+    }
+
+    static double packed_step_ms(std::size_t n_seqs, double rows) {
+        return packed_fixed_ms + packed_per_seq_ms * double(n_seqs) + packed_per_row_ms * rows +
+               packed_knee_ms * std::max(0.0, rows - packed_knee_rows) -
+               packed_matrix_save_ms * std::max(0.0, rows - packed_matrix_rows);
+    }
+
+private:
     // Linear between the measured (rows, ms) points (3, 21.5), (5, 25.6), (7, 29.4); extrapolate at the ends.
     static double verify_ms(double rows) {
         return rows <= 5 ? 21.5 + (rows - 3) * ((25.6 - 21.5) / 2) : 25.6 + (rows - 5) * ((29.4 - 25.6) / 2);

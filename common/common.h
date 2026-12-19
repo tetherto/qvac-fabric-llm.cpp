@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -375,6 +376,7 @@ struct common_params_speculative_draft {
     bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
     bool vocab_tiers = false;          // set by common_speculative_init with the default Qwen subset: a step drafts from
                                        // its narrower Latin and code tier while it can (LLAMA_SPEC_DRAFT_NARROW=0 never)
+    bool vocab_auto = false;           // --spec-draft-vocab auto:N: a draft prefix may expand to the full vocabulary on low coverage
 
     common_params_model mparams;
 
@@ -428,6 +430,9 @@ const common_spec_tree_env & common_spec_tree_env_get();
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
+    // the target runs on RADV gfx1151 only: speculative behaviors fitted there apply; unset = detect from draft.ctx_tgt
+    std::optional<bool> radv_gfx1151;
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
@@ -436,6 +441,7 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
+    bool ngram_simple_series = false;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
     int32_t ngram_rs_max = 15; // maximum recurrent history requested by copy drafters, per sequence
@@ -1120,6 +1126,12 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 
 // model endpoint from env
 std::string common_get_model_endpoint();
+
+// true when the backend device is a RADV gfx1151 (Strix Halo) Vulkan device
+bool common_device_is_radv_gfx1151(ggml_backend_dev_t dev);
+
+// true when the model has devices and all of them are RADV gfx1151 Vulkan devices
+bool common_model_is_radv_gfx1151(const struct llama_model * model);
 
 // for testing purposes
 char * common_get_model_or_exit(int, char*[]);
