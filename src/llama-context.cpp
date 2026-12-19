@@ -2118,7 +2118,7 @@ bool llama_context::set_argmax_dev(bool value) {
         ggml_tensor * tree = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 4);
         ggml_tensor * seqs = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 1);
         ggml_tensor * op   = ggml_spec_accept(ctx_probe.get(), am, tree, seqs, nullptr, nullptr, nullptr, nullptr,
-                GGML_SPEC_ACCEPT_PATH, 2, 2, 0);
+                GGML_SPEC_ACCEPT_PATH, 2, 2, 0, 0);
         if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_dev_supports_op(dev, op)) {
             return false;
         }
@@ -2355,6 +2355,16 @@ bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t 
         }
         for (const auto * c : kv) {
             if (c != nullptr && c->get_v_trans()) {
+                return false;
+            }
+        }
+    }
+
+    // without a unified cache a ubatch takes consecutive sequence ids only (a stream each), and the draft batch and its
+    // inject must be one ubatch: other sets of sequences accept on the host
+    if (!cparams.kv_unified) {
+        for (int32_t s = 1; s < n_seq; ++s) {
+            if (seqs[s].seq_id != seqs[s - 1].seq_id + 1) {
                 return false;
             }
         }

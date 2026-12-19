@@ -549,7 +549,10 @@ extern "C" {
         GGML_SPEC_ACCEPT_TOKENS = 1, // I32 [nb, n_seq]: the next token, then the mask token
         GGML_SPEC_ACCEPT_POS    = 2, // like a (I32 positions, section-major, base + k1 + i): base + len + i, sections 0-2
         GGML_SPEC_ACCEPT_CELLS  = 3, // I64 [nb*n_seq]: cell len + i of the sequence's list (b: k1 inject cells, a: nb cells)
-        GGML_SPEC_ACCEPT_MASK   = 4, // a copy of a (F16 mask): list cell j visible to block row i iff j <= len + i
+        GGML_SPEC_ACCEPT_MASK   = 4, // a copy of a (F16 mask): list cell j visible to block row i iff j <= len + i;
+                                     // a [n_kv, >= nb, 1, n_seq] mask has a slice a sequence (a KV stream each), whose
+                                     // column c is cell c of the stream of the sequence's first batch cell (streams
+                                     // of n_cells cells; n_cells 0: one stream)
         GGML_SPEC_ACCEPT_RESULT = 5, // I32 [2, n_seq]: len and the next token
     };
 
@@ -2822,7 +2825,8 @@ extern "C" {
             enum ggml_spec_accept_mode mode,
             int32_t               k1,
             int32_t               nb,
-            int32_t               mask_token);
+            int32_t               mask_token,
+            int32_t               n_cells);
 
     // Move tensor elements by an offset given for each dimension. Elements that
     // are shifted beyond the last position are wrapped around to the beginning.

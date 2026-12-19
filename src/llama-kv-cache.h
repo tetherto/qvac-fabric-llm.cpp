@@ -349,11 +349,12 @@ private:
     // scratch of seq_rm: the cells of the removed positions
     std::vector<uint32_t> seq_rm_idxs;
 
-    // the cells of the tokens of the last ubatch when it was a tree, and their sequences (-1 once accepted), see
-    // tree_accept(): a ubatch can hold the trees of several sequences
+    // the cells of each sequence's last tree verify, their streams and sequences (-1 once accepted), see tree_accept():
+    // a ubatch can hold the trees of several sequences, and without a unified cache the trees of one batch take a
+    // ubatch per stream, so a sequence's tree stays until its own next tree or its acceptance
     std::vector<uint32_t>     tree_cells;
+    std::vector<uint32_t>     tree_strms;
     std::vector<llama_seq_id> tree_seqs;
-    uint32_t                  tree_strm = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

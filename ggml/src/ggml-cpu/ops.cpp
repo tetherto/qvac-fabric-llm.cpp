@@ -10412,13 +10412,14 @@ void ggml_compute_forward_spec_accept(
     const ggml_tensor * c      = dst->src[5];
     const ggml_tensor * d      = dst->src[6];
 
-    int32_t op_params[4];
+    int32_t op_params[5];
     memcpy(op_params, dst->op_params, sizeof(op_params));
 
     const int32_t mode       = op_params[0];
     const int32_t k1         = op_params[1];
     const int32_t nb         = op_params[2];
     const int32_t mask_token = op_params[3];
+    const int32_t n_cells    = op_params[4];
 
     const int64_t n_seq = seqs->ne[1];
 
@@ -10480,8 +10481,12 @@ void ggml_compute_forward_spec_accept(
                     const int32_t * inj  = (const int32_t *) b->data;
                     const int64_t * ub   = (const int64_t *) c->data;
                     const int64_t   n_kv = a->ne[0];
+                    // a slice a sequence (cell lists, or a KV stream a sequence): its rows 0 .. nb - 1 of slice s
+                    const bool    sliced = d != nullptr || a->ne[3] > 1;
+                    // the first cell of the sequence's stream
+                    const int64_t base   = n_cells > 0 ? ub[s*nb]/n_cells*n_cells : 0;
                     for (int64_t col = 0; col < n_kv; ++col) {
-                        const int64_t cell = d ? *(const int32_t *) ((const char *) d->data + col*d->nb[0] + s*d->nb[1]) : col;
+                        const int64_t cell = d ? *(const int32_t *) ((const char *) d->data + col*d->nb[0] + s*d->nb[1]) : base + col;
                         if (cell < 0) {
                             continue;
                         }
@@ -10501,8 +10506,8 @@ void ggml_compute_forward_spec_accept(
                             continue;
                         }
                         for (int32_t i = 0; i < nb; ++i) {
-                            const int64_t row   = d ? i : s*nb + i;
-                            const int64_t slice = d ? s : 0;
+                            const int64_t row   = sliced ? i : s*nb + i;
+                            const int64_t slice = sliced ? s : 0;
                             ggml_fp16_t * m = (ggml_fp16_t *) ((char *) dst->data + col*a->nb[0] + row*a->nb[1] + slice*a->nb[3]);
                             *m = GGML_CPU_FP32_TO_FP16(j <= len + i ? 0.0f : -INFINITY);
                         }

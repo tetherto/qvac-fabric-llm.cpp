@@ -6277,7 +6277,8 @@ struct ggml_tensor * ggml_spec_accept(
         enum ggml_spec_accept_mode mode,
         int32_t               k1,
         int32_t               nb,
-        int32_t               mask_token) {
+        int32_t               mask_token,
+        int32_t               n_cells) {
     GGML_ASSERT(argmax->type == GGML_TYPE_I32 && ggml_is_contiguous(argmax));
     GGML_ASSERT(tree->type   == GGML_TYPE_I32 && ggml_is_contiguous(tree) && tree->ne[0] == 2);
     GGML_ASSERT(seqs->type   == GGML_TYPE_I32 && ggml_is_contiguous(seqs) && seqs->ne[0] == 2);
@@ -6309,12 +6310,16 @@ struct ggml_tensor * ggml_spec_accept(
             GGML_ASSERT(a != NULL && a->type == GGML_TYPE_F16);
             GGML_ASSERT(b != NULL && b->type == GGML_TYPE_I32 && ggml_is_contiguous(b) && b->ne[0] == k1 && b->ne[1] == n_seq);
             GGML_ASSERT(c != NULL && c->type == GGML_TYPE_I64 && ggml_is_contiguous(c) && ggml_nelements(c) == nb*n_seq);
+            GGML_ASSERT(n_cells >= 0);
             if (d != NULL) {
                 // one cell list (slice) a sequence, its nb rows
                 GGML_ASSERT(d->type == GGML_TYPE_I32 && d->ne[0] == a->ne[0] && d->ne[1] == n_seq);
                 GGML_ASSERT(a->ne[1] == nb && a->ne[2] == 1 && a->ne[3] == n_seq);
+            } else if (a->ne[3] > 1) {
+                // a slice a sequence: one KV stream each (no unified cache)
+                GGML_ASSERT(a->ne[1] >= nb && a->ne[2] == 1 && a->ne[3] == n_seq);
             } else {
-                GGML_ASSERT(a->ne[1] >= nb*n_seq && a->ne[2] == 1 && a->ne[3] == 1);
+                GGML_ASSERT(a->ne[1] >= nb*n_seq && a->ne[2] == 1);
             }
             // a copy of the mask with the entries of the sequences' lists set (not in place: a backend may read a copy
             // of the mask input, made for its split)
@@ -6328,7 +6333,7 @@ struct ggml_tensor * ggml_spec_accept(
             GGML_ABORT("unknown spec accept mode");
     }
 
-    const int32_t params[] = { (int32_t) mode, k1, nb, mask_token };
+    const int32_t params[] = { (int32_t) mode, k1, nb, mask_token, n_cells };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_SPEC_ACCEPT;
